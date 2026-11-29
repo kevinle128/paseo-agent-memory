@@ -1,0 +1,378 @@
+import { createHash } from "node:crypto";
+import { lstat, readFile, readdir, realpath, stat } from "node:fs/promises";
+import { basename, join, sep } from "node:path";
+import { localSkillNameError } from "../shared/inventory";
+
+/** Manifests a local plugin may use. Claude's file is the marketplace-free plugin link. */
+export const MANIFEST_FILES = [
+  ".claude-plugin/plugin.json",
+  ".antigravity-plugin/plugin.json",
+  ".gemini-plugin/plugin.json",
+  ".cursor-plugin/plugin.json",
+  "plugin.json",
+] as const;
+
+const INSTALLED_NAME_ORDER = [
+  ".antigravity-plugin/plugin.json",
+  ".gemini-plugin/plugin.json",
+  "plugin.json",
+  ".claude-plugin/plugin.json",
+  ".cursor-plugin/plugin.json",
+] as const;
+
+export function isStrictlyInside(parentReal: string, targetReal: string): boolean {
+  const prefix = parentReal.endsWith(sep) ? parentReal : parentReal + sep;
+  return targetReal.startsWith(prefix);
+}
+
+export class CatalogUnreadableError extends Error {
+  constructor() {
+    super("catalog unreadable");
+    this.name = "CatalogUnreadableError";
+  }
+}
+
+export interface LocalSkill {
+  name: string;
+  real: string;
+}
+
+export interface LocalPlugin {
+  name: string;
+  real: string;
+  contentHash: string;
+  installedName: string;
+  hasClaudeManifest: boolean;
+  skills: LocalSkill[];
+  /** Valid plugin without `.claude-plugin/plugin.json` that still has hooks, MCP, commands, agents, rules, or lsp. */
+  claudeSkillsOnly: boolean;
+  /** Codex has no marketplace-free plugin install, so these parts cannot be published. */
+  codexNeedsMarketplace: boolean;
+}
+
+export interface LocalCatalog {
+  skills: LocalSkill[];
+  plugins: LocalPlugin[];
+  unreadableSkills: ReadonlySet<string>;
+  unreadablePlugins: ReadonlySet<string>;
+}
+
+interface ManifestHit {
+  rel: string;
+  value: unknown;
+}
+
+type WalkStop = "ok" | "escape" | "unreadable";
+
+function nameFromManifest(value: unknown): string | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const name = (value as { name?: unknown }).name;
+  if (typeof name !== "string" || localSkillNameError(name)) return null;
+  return name;
+}
+
+function manifestKeys(value: unknown): string[] {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return [];
+  return Object.keys(value as Record<string, unknown>);
+}
+
+async function readManifest(rootReal: string, rel: string): Promise<unknown | undefined> {
+  const abs = join(rootReal, rel);
+  try {
+    if (!(await lstat(abs)).isFile()) return undefined;
+    const fileReal = await realpath(abs);
+    if (!isStrictlyInside(rootReal, fileReal)) return undefined;
+    return JSON.parse(await readFile(abs, "utf8")) as unknown;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    if (error instanceof SyntaxError) return undefined;
+    return undefined;
+  }
+}
+
+async function readManifests(rootReal: string): Promise<ManifestHit[]> {
+  const hits: ManifestHit[] = [];
+  for (const rel of MANIFEST_FILES) {
+    const value = await readManifest(rootReal, rel);
+    if (value !== undefined) hits.push({ rel, value });
+  }
+  return hits;
+}
+
+export async function readInstalledName(dir: string): Promise<string> {
+  let rootReal = dir;
+  try {
+    rootReal = await realpath(dir);
+  } catch {
+    return basename(dir);
+  }
+  const manifests = await readManifests(rootReal);
+  for (const rel of INSTALLED_NAME_ORDER) {
+    const hit = manifests.find((item) => item.rel === rel);
+    const name = hit ? nameFromManifest(hit.value) : null;
+    if (name) return name;
+  }
+  return basename(dir);
+}
+
+async function hashFile(file: string): Promise<string | null> {
+  try {
+    if (!(await lstat(file)).isFile()) return null;
+    return createHash("sha256").update(await readFile(file)).digest("hex");
+  } catch {
+    return null;
+  }
+}
+
+export async function listContainedSkills(containerReal: string, skillsDir: string): Promise<LocalSkill[]> {
+  let entries;
+  try {
+    entries = await readdir(skillsDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const skills: LocalSkill[] = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+    if (localSkillNameError(entry.name)) continue;
+    const skillPath = join(skillsDir, entry.name);
+    try {
+      const skillReal = await realpath(skillPath);
+      if (!isStrictlyInside(containerReal, skillReal)) continue;
+      const skillFile = join(skillPath, "SKILL.md");
+      if (!(await lstat(skillFile)).isFile()) continue;
+      const fileReal = await realpath(skillFile);
+      if (!isStrictlyInside(skillReal, fileReal)) continue;
+      skills.push({ name: entry.name, real: skillReal });
+    } catch {
+      continue;
+    }
+  }
+  skills.sort((left, right) => left.name.localeCompare(right.name));
+  return skills;
+}
+
+/**
+ * True when an Antigravity install directory is this catalog plugin.
+ * A copied install matches only when the manifest name and every skill body match,
+ * so a neighbouring plugin directory is not treated as the catalog.
+ */
+export async function installDirMatchesPlugin(installDir: string, pluginReal: string): Promise<boolean> {
+  let installReal: string;
+  try {
+    const info = await lstat(installDir);
+    if (!info.isDirectory() && !info.isSymbolicLink()) return false;
+    installReal = await realpath(installDir);
+  } catch {
+    return false;
+  }
+  if (installReal === pluginReal) return true;
+  if ((await readInstalledName(pluginReal)) !== (await readInstalledName(installReal))) return false;
+  const sourceSkills = await listContainedSkills(pluginReal, join(pluginReal, "skills"));
+  if (sourceSkills.length === 0) return false;
+  const copiedSkills = await listContainedSkills(installReal, join(installReal, "skills"));
+  // A user plugin that merely contains this catalog's skills is still a different plugin.
+  if (copiedSkills.length !== sourceSkills.length) return false;
+  for (const skill of sourceSkills) {
+    const copied = copiedSkills.find((item) => item.name === skill.name);
+    if (!copied) return false;
+    const sourceHash = await hashFile(join(skill.real, "SKILL.md"));
+    const copiedHash = await hashFile(join(copied.real, "SKILL.md"));
+    if (!sourceHash || sourceHash !== copiedHash) return false;
+  }
+  return true;
+}
+
+async function walkTree(
+  rootReal: string,
+  dir: string,
+  rel: string,
+  files: { rel: string; abs: string }[],
+  seenDirs: Set<string>,
+): Promise<WalkStop> {
+  let dirReal: string;
+  try {
+    dirReal = await realpath(dir);
+  } catch {
+    return "escape";
+  }
+  if (dirReal !== rootReal && !isStrictlyInside(rootReal, dirReal)) return "escape";
+  if (seenDirs.has(dirReal)) return "ok";
+  seenDirs.add(dirReal);
+  let entries;
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? "escape" : "unreadable";
+  }
+  const ordered = [...entries].sort((left, right) => left.name.localeCompare(right.name));
+  for (const entry of ordered) {
+    const abs = join(dir, entry.name);
+    const childRel = rel ? `${rel}/${entry.name}` : entry.name;
+    let info;
+    try {
+      info = await lstat(abs);
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "ENOENT" ? "escape" : "unreadable";
+    }
+    if (info.isSymbolicLink()) {
+      let targetReal: string;
+      try {
+        targetReal = await realpath(abs);
+      } catch {
+        return "escape";
+      }
+      if (targetReal !== rootReal && !isStrictlyInside(rootReal, targetReal)) return "escape";
+      let targetInfo;
+      try {
+        targetInfo = await stat(abs);
+      } catch {
+        return "escape";
+      }
+      if (targetInfo.isDirectory()) {
+        const nested = await walkTree(rootReal, abs, childRel, files, seenDirs);
+        if (nested !== "ok") return nested;
+      } else if (targetInfo.isFile()) {
+        files.push({ rel: childRel, abs });
+      }
+      continue;
+    }
+    if (info.isDirectory()) {
+      const nested = await walkTree(rootReal, abs, childRel, files, seenDirs);
+      if (nested !== "ok") return nested;
+      continue;
+    }
+    if (info.isFile()) files.push({ rel: childRel, abs });
+  }
+  return "ok";
+}
+
+async function hashTree(rootReal: string): Promise<{ ok: true; hash: string } | { ok: false; reason: "escape" | "unreadable" }> {
+  const files: { rel: string; abs: string }[] = [];
+  const walked = await walkTree(rootReal, rootReal, "", files, new Set());
+  if (walked !== "ok") return { ok: false, reason: walked };
+  files.sort((left, right) => (left.rel < right.rel ? -1 : left.rel > right.rel ? 1 : 0));
+  const hash = createHash("sha256");
+  for (const file of files) {
+    try {
+      hash.update(file.rel);
+      hash.update("\0");
+      hash.update(await readFile(file.abs));
+      hash.update("\0");
+    } catch (error) {
+      return { ok: false, reason: (error as NodeJS.ErrnoException).code === "ENOENT" ? "escape" : "unreadable" };
+    }
+  }
+  return { ok: true, hash: hash.digest("hex") };
+}
+
+function partFlags(names: ReadonlySet<string>, manifests: readonly ManifestHit[]): { claude: boolean; codex: boolean } {
+  const keys = new Set(manifests.flatMap((hit) => manifestKeys(hit.value)));
+  const claude =
+    ["hooks", "commands", "agents", "rules", "lsp", ".mcp.json", "mcp.json"].some((name) => names.has(name)) ||
+    ["hooks", "mcpServers", "commands", "agents", "rules", "lsp"].some((key) => keys.has(key));
+  const codex =
+    ["hooks", "commands", "agents", "rules", ".mcp.json", "mcp.json"].some((name) => names.has(name)) ||
+    ["hooks", "mcpServers", "commands", "agents", "rules"].some((key) => keys.has(key));
+  return { claude, codex };
+}
+
+async function loadSkill(rootReal: string, name: string, skillPath: string): Promise<LocalSkill | "unreadable" | null> {
+  if (localSkillNameError(name)) return null;
+  let skillReal: string;
+  try {
+    const info = await lstat(skillPath);
+    if (!info.isDirectory() && !info.isSymbolicLink()) return null;
+    skillReal = await realpath(skillPath);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? null : "unreadable";
+  }
+  if (!isStrictlyInside(rootReal, skillReal)) return null;
+  const hashed = await hashTree(skillReal);
+  if (!hashed.ok) return hashed.reason === "unreadable" ? "unreadable" : null;
+  try {
+    const skillFile = join(skillPath, "SKILL.md");
+    if (!(await lstat(skillFile)).isFile()) return null;
+    if (!isStrictlyInside(skillReal, await realpath(skillFile))) return null;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? null : "unreadable";
+  }
+  return { name, real: skillReal };
+}
+
+async function loadPlugin(rootReal: string, name: string, pluginPath: string): Promise<LocalPlugin | "unreadable" | null> {
+  if (localSkillNameError(name)) return null;
+  let pluginReal: string;
+  try {
+    const info = await lstat(pluginPath);
+    if (!info.isDirectory() && !info.isSymbolicLink()) return null;
+    pluginReal = await realpath(pluginPath);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? null : "unreadable";
+  }
+  if (!isStrictlyInside(rootReal, pluginReal)) return null;
+  const hashed = await hashTree(pluginReal);
+  if (!hashed.ok) return hashed.reason === "unreadable" ? "unreadable" : null;
+  const manifests = await readManifests(pluginReal);
+  if (manifests.length === 0) return null;
+  let names: Set<string>;
+  try {
+    names = new Set(await readdir(pluginReal));
+  } catch {
+    return "unreadable";
+  }
+  const parts = partFlags(names, manifests);
+  const hasClaudeManifest = manifests.some((hit) => hit.rel === ".claude-plugin/plugin.json");
+  return {
+    name,
+    real: pluginReal,
+    contentHash: hashed.hash,
+    installedName: (await readInstalledName(pluginReal)) || name,
+    hasClaudeManifest,
+    skills: await listContainedSkills(pluginReal, join(pluginReal, "skills")),
+    claudeSkillsOnly: !hasClaudeManifest && parts.claude,
+    codexNeedsMarketplace: parts.codex,
+  };
+}
+
+async function readRoot(dir: string): Promise<{ real: string; entries: { name: string; path: string }[] }> {
+  let real: string;
+  try {
+    real = await realpath(dir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { real: dir, entries: [] };
+    throw new CatalogUnreadableError();
+  }
+  try {
+    const entries = await readdir(dir, { withFileTypes: true });
+    return {
+      real,
+      entries: entries.map((entry) => ({ name: entry.name, path: join(dir, entry.name) })),
+    };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { real, entries: [] };
+    throw new CatalogUnreadableError();
+  }
+}
+
+export async function loadLocalCatalog(skillsDir: string, pluginsDir: string): Promise<LocalCatalog> {
+  const skillsRoot = await readRoot(skillsDir);
+  const pluginsRoot = await readRoot(pluginsDir);
+  const skills: LocalSkill[] = [];
+  const plugins: LocalPlugin[] = [];
+  const unreadableSkills = new Set<string>();
+  const unreadablePlugins = new Set<string>();
+  for (const entry of skillsRoot.entries) {
+    const loaded = await loadSkill(skillsRoot.real, entry.name, entry.path);
+    if (loaded === "unreadable") unreadableSkills.add(entry.name);
+    else if (loaded) skills.push(loaded);
+  }
+  for (const entry of pluginsRoot.entries) {
+    const loaded = await loadPlugin(pluginsRoot.real, entry.name, entry.path);
+    if (loaded === "unreadable") unreadablePlugins.add(entry.name);
+    else if (loaded) plugins.push(loaded);
+  }
+  skills.sort((left, right) => left.name.localeCompare(right.name));
+  plugins.sort((left, right) => left.name.localeCompare(right.name));
+  return { skills, plugins, unreadableSkills, unreadablePlugins };
+}

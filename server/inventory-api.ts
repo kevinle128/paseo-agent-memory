@@ -1,6 +1,11 @@
 import { z } from "zod";
 import { HTTP_TIMEOUT_MS } from "../shared/constants";
-import { InventoryErrorCode, type LocalInventoryRow } from "../shared/inventory";
+import {
+  InventoryErrorCode,
+  InventoryHarnessId,
+  InventorySource,
+  type LocalInventoryRow,
+} from "../shared/inventory";
 import { buildReplacePayload, type ScannedSkill } from "./skill-scanner";
 
 /** Fixed text only: a key, header, path, or file body never reaches an error or a log. */
@@ -21,6 +26,50 @@ const Envelope = z.object({
   code: z.number(),
   data: z.unknown().optional(),
 });
+
+export const TeamCatalogItemSummary = z.object({
+  item_id: z.string(),
+  team_id: z.string(),
+  kind: z.enum(["skill", "plugin"]),
+  name: z.string(),
+  description: z.string(),
+  version: z.number(),
+  content_hash: z.string().regex(/^[0-9a-f]{64}$/i),
+  file_count: z.number(),
+  total_bytes: z.number(),
+  updated_by: z.string(),
+  created_at_ms: z.number(),
+  updated_at_ms: z.number(),
+});
+export type TeamCatalogItemSummary = z.infer<typeof TeamCatalogItemSummary>;
+
+export const TeamCatalogFile = z.object({
+  path: z.string(),
+  content: z.string(),
+  encoding: z.literal("base64"),
+  size_bytes: z.number(),
+  is_executable: z.boolean(),
+});
+export type TeamCatalogFile = z.infer<typeof TeamCatalogFile>;
+
+export const TeamCatalogPackage = z.object({
+  item: TeamCatalogItemSummary,
+  files: z.array(TeamCatalogFile),
+});
+export type TeamCatalogPackage = z.infer<typeof TeamCatalogPackage>;
+
+export const UsageEvent = z.object({
+  event_id: z.string().optional(),
+  machine_id: z.string(),
+  harness: InventoryHarnessId,
+  source: InventorySource,
+  skill_name: z.string(),
+  root_kind: z.string().optional(),
+  relative_path: z.string().optional(),
+  content_hash: z.string().optional(),
+  used_at_ms: z.number().optional(),
+});
+export type UsageEvent = z.infer<typeof UsageEvent>;
 
 function kindFor(status: number, json: unknown): InventoryErrorCode | "ok" {
   const parsed = Envelope.safeParse(json);
@@ -131,6 +180,57 @@ export function createInventoryApi(opts: InventoryApiOptions) {
         throw new InventoryApiError("bad_response");
       }
       return page.data.items;
+    },
+
+    async listTeamCatalog(origin: string, instanceId: string, key: string): Promise<TeamCatalogItemSummary[]> {
+      const { status, json } = await send(
+        "team-catalog/list",
+        `${origin}/api/v1/skill/team-catalog/list`,
+        instanceId,
+        key,
+        { user_key: key },
+      );
+      const envelope = interpret("team-catalog/list", status, json);
+      const page = z.object({ items: z.array(TeamCatalogItemSummary) }).safeParse(envelope.data);
+      if (!page.success) {
+        console.error("team-catalog/list failed (bad_response)");
+        throw new InventoryApiError("bad_response");
+      }
+      return page.data.items;
+    },
+
+    async getTeamCatalogItem(
+      origin: string,
+      instanceId: string,
+      key: string,
+      input: { teamId: string; kind: "skill" | "plugin"; name: string },
+    ): Promise<TeamCatalogPackage> {
+      const { status, json } = await send(
+        "team-catalog/get",
+        `${origin}/api/v1/skill/team-catalog/get`,
+        instanceId,
+        key,
+        { user_key: key, team_id: input.teamId, kind: input.kind, name: input.name },
+      );
+      const envelope = interpret("team-catalog/get", status, json);
+      const parsed = TeamCatalogPackage.safeParse(envelope.data);
+      if (!parsed.success) {
+        console.error("team-catalog/get failed (bad_response)");
+        throw new InventoryApiError("bad_response");
+      }
+      return parsed.data;
+    },
+
+    async recordUsage(origin: string, instanceId: string, key: string, events: readonly UsageEvent[]): Promise<void> {
+      const body = { user_key: key, events: events.map((event) => UsageEvent.parse(event)) };
+      const { status, json } = await send(
+        "usage/record",
+        `${origin}/api/v1/skill/usage/record`,
+        instanceId,
+        key,
+        body,
+      );
+      interpret("usage/record", status, json);
     },
   };
 }

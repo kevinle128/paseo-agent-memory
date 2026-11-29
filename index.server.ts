@@ -17,13 +17,17 @@ import { ensureDataDir, resolveDataDir } from "./server/data-dir";
 import { createDeviceApi } from "./server/device-api";
 import { createInventoryApi } from "./server/inventory-api";
 import { createInventorySync } from "./server/inventory-sync";
+import { createSkillUsageHook } from "./server/skill-usage";
+import { createTeamCatalogSync } from "./server/team-catalog";
 import { createLoginMachine, type MachineSettings } from "./server/login-machine";
 import { createHarnessSetup } from "./server/harness-setup";
 import { detectHarnesses, resolvePaths } from "./server/harness-paths";
+import { createManagedHome } from "./server/managed-home";
 import { createInstallerRunner } from "./server/hooks-installer";
 import { chainOpenSteps, createAgyGatewayEnvHook } from "./server/agy-gateway-env";
 import { createMcpAttachHook } from "./server/mcp-attach";
 import { createStore } from "./server/store";
+import { createWorkQueue } from "./server/work-queue";
 
 type SettingsRead = PluginSettingsState<typeof connection.schema>;
 
@@ -70,12 +74,36 @@ export default function contribute(server: PluginServerContext) {
   const store = createStore(dir);
   const paths = resolvePaths();
   const readSettings = async () => toMachineSettings(await settings.read());
+  const enqueue = createWorkQueue();
+  const managedHome = createManagedHome({
+    store,
+    paths,
+    env: process.env,
+    signal: lifetime.signal,
+    enqueue,
+  });
+  const api = createInventoryApi({ signal: lifetime.signal });
+  const teamCatalog = createTeamCatalogSync({
+    store,
+    paths,
+    readSettings,
+    api,
+    enqueue,
+  });
+  // One queue slot covers sync and reconcile, so a later publish cannot start during an earlier reconcile.
+  const publishLocal = () =>
+    enqueue(async () => {
+      await teamCatalog.syncOnce();
+      await managedHome.reconcileOnce();
+    });
   const inventory = createInventorySync({
     store,
     readSettings,
-    api: createInventoryApi({ signal: lifetime.signal }),
+    api,
     paths,
     env: process.env,
+    beforeScan: () => publishLocal().then(() => undefined),
+    whenSignedOut: () => managedHome.reconcile().then(() => undefined),
   });
   const harness = createHarnessSetup({
     store,
@@ -92,7 +120,10 @@ export default function contribute(server: PluginServerContext) {
     readSettings,
     // Login completion is not a handler context, so paseo.workspaces is unavailable.
     // The scan reports user roots only until the Account screen supplies directories.
-    onConnected: () => inventory.backgroundScan(),
+    onConnected: () => {
+      // New login and in-place renewal both publish once. A later list rescans real workspaces.
+      void inventory.noteConnected();
+    },
     now: Date.now,
     setTimer: (fn, ms) => {
       const timer = setTimeout(fn, ms);
@@ -109,10 +140,12 @@ export default function contribute(server: PluginServerContext) {
     .then(() => machine.init())
     .then(() => {
       // A folder scan must not decide whether the plugin becomes ready.
-      // PluginServerContext has no paseo handle, so this startup scan passes
+      // startup() reads the session once: a live session publishes once before
+      // the user-root scan, and a missing or expired session only reconciles.
+      // PluginServerContext has no paseo handle, so that scan passes
       // workspaces: []. Project skills already on Core stay absent until
       // inventoryListRpc calls context.paseo.workspaces.list().
-      void inventory.backgroundScan();
+      void inventory.startup();
     })
     .then(
       () => null,
@@ -125,7 +158,7 @@ export default function contribute(server: PluginServerContext) {
     if (await initError) throw new Error("Agent-Memory plugin could not start; see plugin logs");
   };
 
-  // The hooks read local files only. The MCP switch is read on every open, so a change applies to the next agent.
+  // The open hook reads local files only. The MCP switch is read on every open, so a change applies to the next agent.
   const attachMcp = createMcpAttachHook({
     readEnabled: async () => mcpEnabled(await mcpSettings.read()),
     readSettingsOrigin: async () => toMachineSettings(await settings.read()).origin,
@@ -143,6 +176,17 @@ export default function contribute(server: PluginServerContext) {
   });
   // One handler, so the second step sees the result of the first.
   server.addHook("agent.open.before", chainOpenSteps(attachMcp, injectAgyGateway));
+  server.addHook(
+    "agent.turn.after",
+    createSkillUsageHook({
+      store,
+      readSettings,
+      api,
+      paths,
+      env: process.env,
+      now: Date.now,
+    }),
+  );
 
   server.handle(statusRpc, async () => {
     await ready();

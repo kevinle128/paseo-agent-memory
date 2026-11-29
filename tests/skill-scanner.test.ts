@@ -1,11 +1,13 @@
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { isSafeInventoryRow } from "../client/local-skills-view";
+import { HarnessId, SetupView } from "../shared/harness";
 import { relativeSkillPathError } from "../shared/inventory";
 import { resolvePaths } from "../server/harness-paths";
+import { installDirMatchesPlugin } from "../server/local-tree";
 import { buildReplacePayload, scanLocalSkills, type ScannedSkill } from "../server/skill-scanner";
 
 const BODY = "SECRET_SKILL_BODY_9f3a";
@@ -64,6 +66,7 @@ describe("scanLocalSkills", () => {
     const items = await scanLocalSkills({
       paths,
       env: { PATH: "" },
+      systemDirs: [],
       workspaces: ["", home, workspace],
       thirdPartyRoots: [{ dir: third, harness: "claude" }],
     });
@@ -97,10 +100,10 @@ describe("scanLocalSkills", () => {
     expect(items.some((item) => item.source === "project" && item.name === "user-skill")).toBe(false);
 
     await writeFile(join(home, ".claude", "skills", "user-skill", "agent-memory-skill.json"), "{\"sidecar\":false}");
-    const afterSidecar = await scanLocalSkills({ paths, env: { PATH: "" } });
+    const afterSidecar = await scanLocalSkills({ paths, env: { PATH: "" }, systemDirs: [] });
     expect(afterSidecar.find((item) => item.name === "user-skill")?.content_hash).toBe(sha(BODY));
     await writeFile(join(home, ".claude", "skills", "user-skill", "SKILL.md"), `${BODY}-changed`);
-    const changed = await scanLocalSkills({ paths, env: { PATH: "" } });
+    const changed = await scanLocalSkills({ paths, env: { PATH: "" }, systemDirs: [] });
     expect(changed.find((item) => item.name === "user-skill")?.content_hash).toBe(sha(`${BODY}-changed`));
     expect(changed.find((item) => item.name === "user-skill")?.content_hash).not.toBe(sha(BODY));
 
@@ -159,6 +162,7 @@ describe("scanLocalSkills", () => {
     const items = await scanLocalSkills({
       paths,
       env: { PATH: "" },
+      systemDirs: [],
       workspaces: [repoA, `${repoA}/`, repoB, usersWorkspace, namedWorkspace, home, `${home}/`, homeLink],
     });
     const shared = items.filter((item) => item.source === "project" && item.name === "shared-skill");
@@ -209,5 +213,148 @@ describe("scanLocalSkills", () => {
     expect(json).not.toContain(bodyUsers);
     expect(json).not.toContain(bodyNamed);
     expect(json).not.toContain(bodyHome);
+  });
+
+  it("reports catalog symlinks and linked plugin skills without following foreign plugins", async () => {
+    tmp = await mkdtemp(join(tmpdir(), "skill-scan-"));
+    const home = join(tmp, "Users", MARKER);
+    const outside = join(tmp, "outside-secret");
+    const catalogSkill = join(home, ".agent-memory", "skills", "catalog-skill");
+    const pack = join(home, ".agent-memory", "plugins", "pack");
+    const quiet = join(home, ".agent-memory", "plugins", "quiet");
+    await writeSkill(catalogSkill, `${BODY}-catalog`);
+    await writeSkill(join(pack, "skills", "pack-skill"), `${BODY}-pack`);
+    await mkdir(join(pack, ".antigravity-plugin"), { recursive: true });
+    await writeFile(join(pack, ".antigravity-plugin", "plugin.json"), JSON.stringify({ name: "pack-installed" }));
+    await writeSkill(join(quiet, "skills", "quiet-skill"), `${BODY}-quiet`);
+    await mkdir(join(quiet, ".claude-plugin"), { recursive: true });
+    await writeFile(join(quiet, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "quiet" }));
+    await writeSkill(outside, OUTSIDE);
+    await symlink(outside, join(home, ".agent-memory", "skills", "escaped"));
+    const dotdot = join(home, ".agent-memory", "skills", "dotdot");
+    await symlink(join("..", "..", "..", "..", "outside-secret"), dotdot);
+    const linked = join(home, ".agent-memory", "skills", "linked-file");
+    await mkdir(linked, { recursive: true });
+    await writeFile(join(tmp, "external.md"), EXTERNAL);
+    await symlink(join(tmp, "external.md"), join(linked, "SKILL.md"));
+    await mkdir(join(home, ".claude", "skills"), { recursive: true });
+    await symlink(await realpath(catalogSkill), join(home, ".claude", "skills", "catalog-skill"));
+    await symlink(await realpath(pack), join(home, ".claude", "skills", "pack"));
+    await symlink(await realpath(linked), join(home, ".claude", "skills", "linked-file"));
+    await symlink(await realpath(dotdot), join(home, ".claude", "skills", "dotdot"));
+    const installed = join(home, ".gemini", "config", "plugins", "pack-installed");
+    await cp(pack, installed, { recursive: true });
+    await writeSkill(join(home, ".gemini", "config", "plugins", "other-pack", "skills", "foreign-skill"), `${BODY}-foreign`);
+    await writeSkill(join(home, ".cursor", "skills", "cursor-only"), `${BODY}-cursor`);
+
+    const items = await scanLocalSkills({
+      paths: resolvePaths({ PATH: "" }, home),
+      env: { PATH: "" },
+      systemDirs: [],
+    });
+    const catalog = items.find((item) => item.name === "catalog-skill");
+    expect(catalog).toMatchObject({
+      harness: "claude",
+      source: "user",
+      root_kind: "claude_user",
+      relative_path: "catalog-skill/SKILL.md",
+      content_hash: sha(`${BODY}-catalog`),
+    });
+    expect(items.find((item) => item.name === "pack-skill")).toMatchObject({
+      harness: "claude",
+      source: "third_party_plugin",
+      root_kind: "claude_third_party",
+      relative_path: "pack/skills/pack-skill/SKILL.md",
+      content_hash: sha(`${BODY}-pack`),
+    });
+    expect(items.find((item) => item.harness === "agy" && item.name === "pack-skill")).toMatchObject({
+      source: "third_party_plugin",
+      root_kind: "agy_third_party",
+      relative_path: "pack/skills/pack-skill/SKILL.md",
+    });
+    expect(items.some((item) => item.name === "quiet-skill" || item.name === "foreign-skill")).toBe(false);
+    expect(items.find((item) => item.name === "cursor-only")).toMatchObject({
+      harness: "cursor",
+      source: "user",
+      root_kind: "cursor_user",
+      relative_path: "cursor-only/SKILL.md",
+      content_hash: sha(`${BODY}-cursor`),
+    });
+    expect(items.some((item) => item.name === "escaped" || item.name === "dotdot" || item.name === "linked-file")).toBe(false);
+    const payload = JSON.stringify(buildReplacePayload({ userKey: "user-key", machineId: "machine-1", items }));
+    expect(payload).not.toContain(home);
+    expect(payload).not.toContain(BODY);
+    expect(payload).toContain("\"harness\":\"cursor\"");
+  });
+
+  it("rejects an Antigravity install that has a different set of child skills", async () => {
+    tmp = await mkdtemp(join(tmpdir(), "skill-scan-"));
+    const plugin = join(tmp, "catalog");
+    const installed = join(tmp, "installed");
+    await writeSkill(join(plugin, "skills", "one"), "one-body");
+    await mkdir(join(plugin, ".antigravity-plugin"), { recursive: true });
+    await writeFile(join(plugin, ".antigravity-plugin", "plugin.json"), JSON.stringify({ name: "same" }));
+    await cp(plugin, installed, { recursive: true });
+    await writeSkill(join(installed, "skills", "extra"), "extra-body");
+    const pluginReal = await realpath(plugin);
+    expect(await installDirMatchesPlugin(installed, pluginReal)).toBe(false);
+    await rm(join(installed, "skills", "extra"), { recursive: true });
+    expect(await installDirMatchesPlugin(installed, pluginReal)).toBe(true);
+  });
+
+  it("reports cursor user, project, and copied plugin skills and leaves hook setup on four harnesses", async () => {
+    tmp = await mkdtemp(join(tmpdir(), "skill-scan-"));
+    const home = join(tmp, "Users", MARKER);
+    const workspace = join(tmp, "proj-workspace");
+    const bodyUser = `${BODY}-cursor-user`;
+    const bodyProject = `${BODY}-cursor-project`;
+    const bodyPlugin = `${BODY}-cursor-plugin`;
+    await writeSkill(join(home, ".cursor", "skills", "cursor-user-skill"), bodyUser);
+    await writeSkill(join(workspace, ".cursor", "skills", "cursor-project-skill"), bodyProject);
+    const pack = join(home, ".agent-memory", "plugins", "pack");
+    await writeSkill(join(pack, "skills", "pack-skill"), bodyPlugin);
+    await mkdir(join(pack, ".cursor-plugin"), { recursive: true });
+    await writeFile(join(pack, ".cursor-plugin", "plugin.json"), JSON.stringify({ name: "pack" }));
+    await cp(pack, join(home, ".cursor", "plugins", "local", "pack"), { recursive: true });
+
+    const paths = resolvePaths({ PATH: "" }, home);
+    const canonical = await realpath(resolve(workspace));
+    const prefix = `ws-${sha(canonical).slice(0, 12)}`;
+    const items = await scanLocalSkills({
+      paths,
+      env: { PATH: "" },
+      systemDirs: [],
+      workspaces: [workspace],
+    });
+    expect(items.find((item) => item.name === "cursor-user-skill")).toMatchObject({
+      harness: "cursor",
+      source: "user",
+      root_kind: "cursor_user",
+      relative_path: "cursor-user-skill/SKILL.md",
+      content_hash: sha(bodyUser),
+    });
+    expect(items.find((item) => item.name === "cursor-project-skill")).toMatchObject({
+      harness: "cursor",
+      source: "project",
+      root_kind: "cursor_project",
+      relative_path: `${prefix}/cursor-project-skill/SKILL.md`,
+      content_hash: sha(bodyProject),
+    });
+    expect(items.find((item) => item.harness === "cursor" && item.name === "pack-skill")).toMatchObject({
+      source: "third_party_plugin",
+      root_kind: "cursor_third_party",
+      relative_path: "pack/skills/pack-skill/SKILL.md",
+      content_hash: sha(bodyPlugin),
+    });
+    const payload = JSON.stringify(buildReplacePayload({ userKey: "user-key", machineId: "machine-1", items }));
+    expect(payload).not.toContain(home);
+    expect(payload).not.toContain(BODY);
+    expect(HarnessId.options).toEqual(["claude", "codex", "omp", "agy"]);
+    expect(
+      SetupView.safeParse({
+        configuredAt: "2026-01-01T00:00:00.000Z",
+        harnesses: [{ id: "cursor", state: "configured" }],
+      }).success,
+    ).toBe(false);
   });
 });

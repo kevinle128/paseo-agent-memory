@@ -1,24 +1,31 @@
 import { createHash } from "node:crypto";
 import { lstat, readFile, readdir, realpath, stat } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
-import type { HarnessId } from "../shared/harness";
 import {
   LocalInventoryItem,
   localSkillNameError,
   relativeSkillPathError,
+  type InventoryHarnessId,
   type InventorySource,
 } from "../shared/inventory";
 import {
+  agentMemoryPluginsDir,
+  agentMemorySkillsDir,
   agyDataDir,
+  agyPluginsDir,
   codexDir,
+  cursorLocalPluginsDir,
+  cursorSkillsDir,
   detectHarnesses,
+  detectManagedTargets,
   ompAgentDir,
   type Paths,
 } from "./harness-paths";
+import { installDirMatchesPlugin, listContainedSkills, readInstalledName } from "./local-tree";
 
 /** One skill folder the walker accepted. The payload builder checks it again. */
 export interface ScannedSkill {
-  harness: HarnessId;
+  harness: InventoryHarnessId;
   source: InventorySource;
   name: string;
   root_kind: string;
@@ -26,10 +33,17 @@ export interface ScannedSkill {
   content_hash: string;
 }
 
+/** A scanned skill plus the file the walker opened. `fileReal` is not sent to the Panel. */
+export interface LocatedSkill {
+  skill: ScannedSkill;
+  fileReal: string;
+  openedFile: string;
+}
+
 /** Passed only by tests. Production leaves this empty so no live plugin cache is guessed. */
 export interface ThirdPartyRoot {
   dir: string;
-  harness: HarnessId;
+  harness: InventoryHarnessId;
   rootKind?: string;
 }
 
@@ -39,10 +53,12 @@ export interface ScanArgs {
   workspaces?: readonly string[];
   thirdPartyRoots?: readonly ThirdPartyRoot[];
   detect?: typeof detectHarnesses;
+  /** When set, replaces the built-in system directories used to detect harness CLIs. */
+  systemDirs?: readonly string[];
 }
 
 interface RootSpec {
-  harness: HarnessId;
+  harness: InventoryHarnessId;
   source: "user" | "project";
   rootKind: string;
   dir: string;
@@ -59,6 +75,7 @@ function userRoots(paths: Paths): RootSpec[] {
     { harness: "agy", source: "user", rootKind: "agy_config_user", dir: join(paths.home, ".gemini", "config", "skills") },
     { harness: "agy", source: "user", rootKind: "agy_cli_user", dir: join(agyDataDir(paths), "skills") },
     { harness: "agy", source: "user", rootKind: "agy_gemini_user", dir: join(paths.home, ".gemini", "skills") },
+    { harness: "cursor", source: "user", rootKind: "cursor_user", dir: cursorSkillsDir(paths) },
   ];
 }
 
@@ -76,6 +93,7 @@ function projectRoots(workspace: string, canonicalWorkspace: string): RootSpec[]
   return [
     { harness: "claude", source: "project", rootKind: "claude_project", dir: join(workspace, ".claude", "skills"), pathPrefix },
     { harness: "codex", source: "project", rootKind: "codex_project", dir: join(workspace, ".agents", "skills"), pathPrefix },
+    { harness: "cursor", source: "project", rootKind: "cursor_project", dir: join(workspace, ".cursor", "skills"), pathPrefix },
   ];
 }
 
@@ -132,7 +150,8 @@ async function hashContainedSkill(
   rootReal: string,
   skillDir: string,
   skillFile: string,
-): Promise<string | null> {
+  containers: readonly string[] = [],
+): Promise<{ hash: string; fileReal: string } | null> {
   let skillReal: string;
   let fileReal: string;
   try {
@@ -141,19 +160,39 @@ async function hashContainedSkill(
   } catch {
     return null;
   }
-  if (!isStrictlyInside(rootReal, skillReal) || !isStrictlyInside(rootReal, fileReal)) return null;
+  // A symlink published from ~/.agent-memory is still that user's skill. Anything else that
+  // leaves the root, including a linked SKILL.md, stays unread.
+  const allowed = (real: string) =>
+    isStrictlyInside(rootReal, real) || containers.some((container) => isStrictlyInside(container, real));
+  if (!allowed(skillReal) || !allowed(fileReal)) return null;
   if (!isStrictlyInside(skillReal, fileReal)) return null;
   try {
     const fileStat = await lstat(fileReal);
     if (!fileStat.isFile()) return null;
     const bytes = await readFile(fileReal);
-    return createHash("sha256").update(bytes).digest("hex");
+    return { hash: createHash("sha256").update(bytes).digest("hex"), fileReal };
   } catch {
     return null;
   }
 }
 
-async function scanFlatRoot(root: RootSpec, push: (item: ScannedSkill) => void): Promise<void> {
+async function memoryContainers(paths: Paths): Promise<string[]> {
+  const found: string[] = [];
+  for (const dir of [agentMemorySkillsDir(paths), agentMemoryPluginsDir(paths)]) {
+    try {
+      found.push(await realpath(dir));
+    } catch {
+      // The catalog directory is optional.
+    }
+  }
+  return found;
+}
+
+async function scanFlatRoot(
+  root: RootSpec,
+  containers: readonly string[],
+  push: (item: LocatedSkill) => void,
+): Promise<void> {
   if (!(await isDirectory(root.dir))) return;
   let rootReal: string;
   try {
@@ -180,20 +219,30 @@ async function scanFlatRoot(root: RootSpec, push: (item: ScannedSkill) => void):
       continue;
     }
     if (!dirStat.isDirectory()) continue;
-    const contentHash = await hashContainedSkill(rootReal, skillDir, join(skillDir, "SKILL.md"));
-    if (!contentHash) continue;
+    const openedFile = join(skillDir, "SKILL.md");
+    const hashed = await hashContainedSkill(
+      rootReal,
+      skillDir,
+      openedFile,
+      root.source === "user" ? containers : [],
+    );
+    if (!hashed) continue;
     push({
-      harness: root.harness,
-      source: root.source,
-      name: entry.name,
-      root_kind: root.rootKind,
-      relative_path: relativePath,
-      content_hash: contentHash,
+      skill: {
+        harness: root.harness,
+        source: root.source,
+        name: entry.name,
+        root_kind: root.rootKind,
+        relative_path: relativePath,
+        content_hash: hashed.hash,
+      },
+      fileReal: hashed.fileReal,
+      openedFile,
     });
   }
 }
 
-async function scanThirdParty(root: ThirdPartyRoot, push: (item: ScannedSkill) => void): Promise<void> {
+async function scanThirdParty(root: ThirdPartyRoot, push: (item: LocatedSkill) => void): Promise<void> {
   if (!(await isDirectory(root.dir))) return;
   let rootReal: string;
   try {
@@ -232,15 +281,20 @@ async function scanThirdParty(root: ThirdPartyRoot, push: (item: ScannedSkill) =
         continue;
       }
       if (!dirStat.isDirectory()) continue;
-      const contentHash = await hashContainedSkill(rootReal, skillDir, join(skillDir, "SKILL.md"));
-      if (!contentHash) continue;
+      const openedFile = join(skillDir, "SKILL.md");
+      const hashed = await hashContainedSkill(rootReal, skillDir, openedFile);
+      if (!hashed) continue;
       push({
-        harness: root.harness,
-        source: "third_party_plugin",
-        name: skill.name,
-        root_kind: rootKind,
-        relative_path: relativePath,
-        content_hash: contentHash,
+        skill: {
+          harness: root.harness,
+          source: "third_party_plugin",
+          name: skill.name,
+          root_kind: rootKind,
+          relative_path: relativePath,
+          content_hash: hashed.hash,
+        },
+        fileReal: hashed.fileReal,
+        openedFile,
       });
     }
   }
@@ -251,35 +305,43 @@ async function scanThirdParty(root: ThirdPartyRoot, push: (item: ScannedSkill) =
  * to choose directories and to skip a workspace that is the home directory.
  * It is not copied into the returned items.
  */
-export async function scanLocalSkills(args: ScanArgs): Promise<ScannedSkill[]> {
+export async function scanLocatedSkills(args: ScanArgs): Promise<LocatedSkill[]> {
   const env = args.env ?? process.env;
   const detect = args.detect ?? detectHarnesses;
-  let installed: HarnessId[] = [];
+  const search = args.systemDirs !== undefined ? { systemDirs: args.systemDirs } : undefined;
+  let installed: string[] = [];
   try {
-    installed = await detect(args.paths, env);
+    installed = await detect(args.paths, env, search);
   } catch {
     installed = [];
   }
+  let cursorInstalled = false;
+  try {
+    cursorInstalled = (await detectManagedTargets(args.paths, env, search)).includes("cursor");
+  } catch {
+    cursorInstalled = false;
+  }
   const installedSet = new Set(installed);
-  const items: ScannedSkill[] = [];
+  const located: LocatedSkill[] = [];
   const seen = new Set<string>();
-  const push = (item: ScannedSkill) => {
-    const key = `${item.harness}\0${item.root_kind}\0${item.relative_path}`;
+  const push = (item: LocatedSkill) => {
+    const key = `${item.skill.harness}\0${item.skill.root_kind}\0${item.skill.relative_path}`;
     if (seen.has(key)) return;
     seen.add(key);
-    items.push(item);
+    located.push(item);
   };
 
+  const containers = await memoryContainers(args.paths);
   const user = userRoots(args.paths);
-  const ordered = [
-    ...user.filter((root) => installedSet.has(root.harness)),
-    ...user.filter((root) => !installedSet.has(root.harness)),
-  ];
+  const admitted = (root: RootSpec) =>
+    installedSet.has(root.harness) || (root.harness === "cursor" && cursorInstalled);
+  const ordered = [...user.filter((root) => admitted(root)), ...user.filter((root) => !admitted(root))];
   for (const root of ordered) {
     // An installed client contributes its roots. A listed root is still walked
-    // when the directory exists and the client was not detected.
-    if (!installedSet.has(root.harness) && !(await isDirectory(root.dir))) continue;
-    await scanFlatRoot(root, push);
+    // when the directory exists and the client was not detected. Cursor counts
+    // as installed when detectManagedTargets finds it or ~/.cursor/skills exists.
+    if (!admitted(root) && !(await isDirectory(root.dir))) continue;
+    await scanFlatRoot(root, containers, push);
   }
 
   const homeIds = await pathIdentities(args.paths.home);
@@ -290,10 +352,98 @@ export async function scanLocalSkills(args: ScanArgs): Promise<ScannedSkill[]> {
     const canonical = await canonicalWorkspace(workspace);
     if (seenWorkspaces.has(canonical)) continue;
     seenWorkspaces.add(canonical);
-    for (const root of projectRoots(workspace, canonical)) await scanFlatRoot(root, push);
+    for (const root of projectRoots(workspace, canonical)) await scanFlatRoot(root, containers, push);
   }
+  await scanAgentMemoryPlugins(args.paths, push);
   for (const root of args.thirdPartyRoots ?? []) await scanThirdParty(root, push);
-  return items;
+  return located;
+}
+
+export async function scanLocalSkills(args: ScanArgs): Promise<ScannedSkill[]> {
+  return (await scanLocatedSkills(args)).map((item) => item.skill);
+}
+
+async function pointsAt(link: string, expectedReal: string): Promise<boolean> {
+  try {
+    if (!(await lstat(link)).isSymbolicLink()) return false;
+    return (await realpath(link)) === expectedReal;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Plugin skills are reported only when this catalog published them.
+ * Claude: `~/.claude/skills/<plugin>` is a symlink to the catalog plugin.
+ * Antigravity: `~/.gemini/config/plugins/<installedName>` matches that plugin.
+ * Cursor: `~/.cursor/plugins/local/<plugin>` matches that plugin.
+ * Other plugin directories are not walked.
+ */
+async function scanAgentMemoryPlugins(paths: Paths, push: (item: LocatedSkill) => void): Promise<void> {
+  const pluginsDir = agentMemoryPluginsDir(paths);
+  let pluginsRoot: string;
+  try {
+    pluginsRoot = await realpath(pluginsDir);
+  } catch {
+    return;
+  }
+  let entries;
+  try {
+    entries = await readdir(pluginsDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+    if (localSkillNameError(entry.name)) continue;
+    const pluginPath = join(pluginsDir, entry.name);
+    let pluginReal: string;
+    try {
+      pluginReal = await realpath(pluginPath);
+    } catch {
+      continue;
+    }
+    if (!isStrictlyInside(pluginsRoot, pluginReal)) continue;
+    const skills = await listContainedSkills(pluginReal, join(pluginReal, "skills"));
+    const emit = async (harness: InventoryHarnessId, publishRoot: string) => {
+      for (const skill of skills) {
+        const relativePath = `${entry.name}/skills/${skill.name}/SKILL.md`;
+        if (relativeSkillPathError(relativePath)) continue;
+        const catalogFile = join(skill.real, "SKILL.md");
+        const hashed = await hashContainedSkill(pluginsRoot, skill.real, catalogFile);
+        if (!hashed) continue;
+        const openedFile = join(publishRoot, "skills", skill.name, "SKILL.md");
+        let fileReal = hashed.fileReal;
+        try {
+          fileReal = await realpath(openedFile);
+        } catch {
+          fileReal = hashed.fileReal;
+        }
+        push({
+          skill: {
+            harness,
+            source: "third_party_plugin",
+            name: skill.name,
+            root_kind: `${harness}_third_party`,
+            relative_path: relativePath,
+            content_hash: hashed.hash,
+          },
+          fileReal,
+          openedFile,
+        });
+      }
+    };
+    if (await pointsAt(join(paths.home, ".claude", "skills", entry.name), pluginReal)) {
+      await emit("claude", join(paths.home, ".claude", "skills", entry.name));
+    }
+    const installedName = await readInstalledName(pluginReal);
+    if (await installDirMatchesPlugin(join(agyPluginsDir(paths), installedName), pluginReal)) {
+      await emit("agy", join(agyPluginsDir(paths), installedName));
+    }
+    if (await installDirMatchesPlugin(join(cursorLocalPluginsDir(paths), entry.name), pluginReal)) {
+      await emit("cursor", join(cursorLocalPluginsDir(paths), entry.name));
+    }
+  }
 }
 
 /**

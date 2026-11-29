@@ -74,12 +74,56 @@ const HarnessFile = z.object({
 });
 export type HarnessFile = z.infer<typeof HarnessFile>;
 
+const ManagedLink = z.object({
+  target: z.string().min(1),
+  source: z.string().min(1),
+});
+
+const ManagedAgyPlugin = z.object({
+  pluginName: z.string().min(1),
+  installedName: z.string().min(1),
+  contentHash: z.string().regex(/^[0-9a-f]{64}$/),
+});
+
+const ManagedCursorPlugin = z.object({
+  pluginName: z.string().min(1),
+  targetDir: z.string().min(1),
+  contentHash: z.string().regex(/^[0-9a-f]{64}$/),
+});
+
+/** One team-catalog directory this plugin installed under `~/.agent-memory`. No secrets. */
+const ManagedCatalogItem = z.object({
+  kind: z.enum(["skill", "plugin"]),
+  name: z.string().min(1),
+  teamId: z.string().min(1),
+  itemId: z.string().min(1),
+  version: z.number(),
+  contentHash: z.string().regex(/^[0-9a-f]{64}$/),
+  /**
+   * Hash of path and bytes only. The executable bit is omitted because win32 does not keep `0o111`,
+   * so a mode-only difference must not force another download.
+   */
+  diskHash: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+});
+export type ManagedCatalogItem = z.infer<typeof ManagedCatalogItem>;
+
+/** Symlinks, tool copies, and team-catalog ownership. No secrets. `catalogItems` defaults so a Phase 1 file still loads. */
+const ManagedFile = z.object({
+  version: z.literal(1),
+  symlinks: z.array(ManagedLink),
+  agyPlugins: z.array(ManagedAgyPlugin),
+  cursorPlugins: z.array(ManagedCursorPlugin),
+  catalogItems: z.array(ManagedCatalogItem).default([]),
+});
+export type ManagedFile = z.infer<typeof ManagedFile>;
+
 export type Store = ReturnType<typeof createStore>;
 
 const INSTALL_NAME = "install.json";
 const CREDENTIAL_NAME = "credential.json";
 const PENDING_NAME = "pending.json";
 const HARNESS_NAME = "harness.json";
+const MANAGED_NAME = "managed.json";
 
 export function createStore(dir: string) {
   // Temp file with mode 0600, fsync, then rename over the target: a reader never sees a partial file.
@@ -154,5 +198,8 @@ export function createStore(dir: string) {
     readHarness: () => readValidated(HARNESS_NAME, HarnessFile),
     writeHarness: (record: HarnessFile) => writePrivate(HARNESS_NAME, record),
     deleteHarness: () => rm(join(dir, HARNESS_NAME), { force: true }),
+    readManaged: () => readValidated(MANAGED_NAME, ManagedFile),
+    writeManaged: (record: ManagedFile) => writePrivate(MANAGED_NAME, record),
+    deleteManaged: () => rm(join(dir, MANAGED_NAME), { force: true }),
   };
 }

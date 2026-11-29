@@ -71,6 +71,17 @@ moment. It gives the same result as the Agent-Memory Guide page and `setup/hooks
   shown on the screen. Backups are not restored and are not deleted. If the installer cannot be
   reached at log out, the hook stays and the screen says so.
 
+## Local skills and plugins
+
+`~/.agent-memory/skills/<name>` and `~/.agent-memory/plugins/<name>` are the local catalog. On startup, when a login connects, and before each local inventory scan, the plugin publishes that catalog to the tools installed on the machine:
+
+- Claude Code reads a skill symlink in `~/.claude/skills`. A plugin with `.claude-plugin/plugin.json` is linked as one folder, so Claude loads it without a marketplace. Without that file, each child skill is linked on its own.
+- Codex reads skill symlinks in `$CODEX_HOME/skills` or `~/.codex/skills`. A plugin contributes its child skills only. Codex cannot install a local plugin without a marketplace, so hooks, MCP, commands, agents, and rules in that plugin are not installed.
+- Antigravity reads skill symlinks in `~/.gemini/config/skills`. A plugin is installed with `agy plugin install` when the `agy` command is available.
+- Cursor reads skill symlinks in `~/.cursor/skills`. A plugin is copied to `~/.cursor/plugins/local/<name>` because Cursor does not follow a plugin symlink that leaves that folder.
+
+A file or link that is already at one of those destinations and was not installed by this plugin is left in place. An Antigravity plugin directory that this catalog does not already own, including one whose install name is already used by another catalog plugin, is left in place and is not uninstalled later. Removing a skill or plugin from `~/.agent-memory` removes only the symlink, Cursor copy, or Antigravity plugin this catalog installed. While you are logged in, the same startup, login, and pre-scan pass pulls the team catalog into `~/.agent-memory` before that publish. The local-inventory report includes `cursor`. A Paseo turn that reads a local `SKILL.md` or calls the `Skill` tool sends a usage event through `agent.turn.after`. A CLI or IDE session outside Paseo has no file-read hook here, so it does not send usage unless it calls `/api/v1/skill/usage/record`.
+
 ## The agent-memory MCP
 
 The Panel serves a read-only MCP server at `<panel>/api/v1/mcp`. While you are logged in, the plugin

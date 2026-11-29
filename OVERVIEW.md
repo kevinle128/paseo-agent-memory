@@ -27,6 +27,8 @@ On a new login the plugin writes harness configuration for the tools installed o
 
 It copies each existing file to a backup before it changes the file. Other settings in those files are kept. Log out removes the entries the plugin added.
 
+`~/.agent-memory/skills` and `~/.agent-memory/plugins` are a local catalog. While you are logged in, on startup, on login, and before a local inventory scan, the plugin pulls the team catalog into that directory, then links or copies it into Claude Code, Codex, Antigravity, and Cursor when those tools are installed. An existing file the plugin does not own is left alone. Removing a team entry removes only the directory this sync installed and the link or copy this catalog created. The local-inventory report includes Cursor. A Paseo turn that reads a local `SKILL.md` or calls the `Skill` tool sends a usage event through `agent.turn.after`. A CLI or IDE session outside Paseo has no file-read hook here, so it does not send usage unless it calls `/api/v1/skill/usage/record`.
+
 A tool that did not finish setup shows the failed step and a short reason on the account screen. Install hook or Try again runs that tool again. A tool you install after logging in is not set up automatically.
 
 While an agent is open, the plugin sends the device key to the Panel MCP server as the `x-tdai-user-key` header. Claude, Codex, and omp receive that entry from the `agent.open.before` hook. Antigravity reads it from its own config file. The account screen has a switch, "Turn on the agent-memory MCP". It stays on until you turn it off, and a change applies the next time an agent opens.

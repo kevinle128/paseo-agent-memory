@@ -1,8 +1,23 @@
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, win32 } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { detectHarnesses, resolvePaths } from "../server/harness-paths";
+import {
+  agentMemoryDir,
+  agentMemoryPluginsDir,
+  agentMemorySkillsDir,
+  agyPluginsDir,
+  cursorDir,
+  cursorLocalPluginsDir,
+  cursorSkillsDir,
+  commandNames,
+  detectHarnesses,
+  detectManagedTargets,
+  findAgyBinary,
+  resolvePaths,
+  searchDirs,
+} from "../server/harness-paths";
+import { agyProcessEnv, agySpawnPlan } from "../server/managed-home";
 
 let home: string;
 beforeEach(async () => {
@@ -13,6 +28,7 @@ afterEach(async () => {
 });
 
 const noPath = { PATH: "/nonexistent-dir" };
+const isolated = { systemDirs: [] as const };
 
 describe("resolvePaths", () => {
   it("sets codexHome and ompDir only when the environment has them", () => {
@@ -28,7 +44,7 @@ describe("detectHarnesses", () => {
     await mkdir(join(home, ".claude"));
     await mkdir(join(home, ".omp", "agent"), { recursive: true });
     await mkdir(join(home, ".gemini", "antigravity-cli"), { recursive: true });
-    const found = await detectHarnesses(resolvePaths({ SHELL: "/bin/zsh" }, home), noPath);
+    const found = await detectHarnesses(resolvePaths({ SHELL: "/bin/zsh" }, home), noPath, isolated);
     expect(found).toEqual(expect.arrayContaining(["claude", "omp", "agy"]));
   });
 
@@ -36,7 +52,7 @@ describe("detectHarnesses", () => {
     const custom = join(home, "custom-codex");
     await mkdir(custom);
     const paths = resolvePaths({ SHELL: "/bin/zsh", CODEX_HOME: custom }, home);
-    expect(await detectHarnesses(paths, noPath)).toContain("codex");
+    expect(await detectHarnesses(paths, noPath, isolated)).toContain("codex");
   });
 
   it("counts a client whose CLI is an executable on PATH", async () => {
@@ -44,7 +60,7 @@ describe("detectHarnesses", () => {
     await mkdir(bin);
     await writeFile(join(bin, "codex"), "#!/bin/sh\n");
     await chmod(join(bin, "codex"), 0o755);
-    const found = await detectHarnesses(resolvePaths({ SHELL: "/bin/zsh" }, home), { PATH: bin });
+    const found = await detectHarnesses(resolvePaths({ SHELL: "/bin/zsh" }, home), { PATH: bin }, isolated);
     expect(found).toContain("codex");
   });
 });
@@ -52,7 +68,7 @@ describe("detectHarnesses", () => {
 describe("agy detection", () => {
   it("does not count the shared ~/.gemini/config directory", async () => {
     await mkdir(join(home, ".gemini", "config"), { recursive: true });
-    expect(await detectHarnesses(resolvePaths({ SHELL: "/bin/zsh" }, home), noPath)).not.toContain("agy");
+    expect(await detectHarnesses(resolvePaths({ SHELL: "/bin/zsh" }, home), noPath, isolated)).not.toContain("agy");
   });
 
   it("counts the agy CLI on PATH", async () => {
@@ -60,6 +76,108 @@ describe("agy detection", () => {
     await mkdir(bin);
     await writeFile(join(bin, "agy"), "#!/bin/sh\n");
     await chmod(join(bin, "agy"), 0o755);
-    expect(await detectHarnesses(resolvePaths({ SHELL: "/bin/zsh" }, home), { PATH: bin })).toContain("agy");
+    expect(await detectHarnesses(resolvePaths({ SHELL: "/bin/zsh" }, home), { PATH: bin }, isolated)).toContain("agy");
+  });
+});
+
+describe("managed catalog paths", () => {
+  it("keeps skill, plugin, and cursor paths under the given home", () => {
+    const paths = resolvePaths({ SHELL: "/bin/zsh" }, home);
+    expect(agentMemoryDir(paths)).toBe(join(home, ".agent-memory"));
+    expect(agentMemorySkillsDir(paths)).toBe(join(home, ".agent-memory", "skills"));
+    expect(agentMemoryPluginsDir(paths)).toBe(join(home, ".agent-memory", "plugins"));
+    expect(cursorDir(paths)).toBe(join(home, ".cursor"));
+    expect(cursorSkillsDir(paths)).toBe(join(home, ".cursor", "skills"));
+    expect(cursorLocalPluginsDir(paths)).toBe(join(home, ".cursor", "plugins", "local"));
+    expect(agyPluginsDir(paths)).toBe(join(home, ".gemini", "config", "plugins"));
+  });
+});
+
+describe("detectManagedTargets", () => {
+  it("does not treat the shared ~/.gemini/config directory as agy", async () => {
+    await mkdir(join(home, ".gemini", "config"), { recursive: true });
+    const found = await detectManagedTargets(resolvePaths({ SHELL: "/bin/zsh" }, home), noPath, isolated);
+    expect(found).not.toContain("agy");
+  });
+
+  it("counts a cursor directory without adding cursor to harness ids", async () => {
+    await mkdir(join(home, ".cursor"));
+    const paths = resolvePaths({ SHELL: "/bin/zsh" }, home);
+    expect(await detectManagedTargets(paths, noPath, isolated)).toContain("cursor");
+    const harnesses: string[] = await detectHarnesses(paths, noPath, isolated);
+    expect(harnesses).not.toContain("cursor");
+  });
+
+  it("counts a cursor-agent executable on PATH", async () => {
+    const bin = join(home, "bin");
+    await mkdir(bin);
+    await writeFile(join(bin, "cursor-agent"), "#!/bin/sh\n");
+    await chmod(join(bin, "cursor-agent"), 0o755);
+    expect(await detectManagedTargets(resolvePaths({ SHELL: "/bin/zsh" }, home), { PATH: bin }, isolated)).toContain("cursor");
+  });
+
+  it("returns the first agy executable on PATH and null when none is visible", async () => {
+    const bin = join(home, "bin");
+    await mkdir(bin);
+    const binary = join(bin, "agy");
+    await writeFile(binary, "#!/bin/sh\n");
+    await chmod(binary, 0o755);
+    const paths = resolvePaths({ SHELL: "/bin/zsh" }, home);
+    expect(await findAgyBinary({ PATH: bin }, paths, isolated)).toBe(binary);
+    expect(await findAgyBinary(noPath, paths, isolated)).toBeNull();
+  });
+
+  it("does not see host binaries when system directories are empty", async () => {
+    const paths = resolvePaths({ SHELL: "/bin/zsh" }, home);
+    expect(searchDirs(noPath, paths, isolated)).not.toEqual(expect.arrayContaining(["/usr/local/bin", "/opt/homebrew/bin"]));
+    expect(await detectManagedTargets(paths, noPath, isolated)).toEqual([]);
+    expect(await detectHarnesses(paths, noPath, isolated)).toEqual([]);
+    expect(await findAgyBinary(noPath, paths, isolated)).toBeNull();
+  });
+});
+
+describe("windows binary search", () => {
+  it("omits POSIX system directories and follows PATHEXT", async () => {
+    const paths = resolvePaths({ SHELL: "cmd.exe" }, home);
+    const env = { PATH: "C:\\Windows\\System32;D:\\tools", PATHEXT: ".COM;.EXE;.BAT;.CMD" };
+    const dirs = searchDirs(env, paths, { platform: "win32" });
+    expect(dirs).toContain("C:\\Windows\\System32");
+    expect(dirs).toContain("D:\\tools");
+    expect(dirs).toContain(win32.join(home, ".local", "bin"));
+    expect(dirs).not.toEqual(expect.arrayContaining(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]));
+    expect(commandNames("agy", env, "win32")).toEqual(["agy.COM", "agy.EXE", "agy.BAT", "agy.CMD"]);
+    const bin = join(home, "bin");
+    await mkdir(bin);
+    const command = join(bin, "agy.CMD");
+    await writeFile(command, "@echo off\r\n");
+    await chmod(command, 0o755);
+    expect(await findAgyBinary({ PATH: bin, PATHEXT: ".CMD" }, paths, { platform: "win32", systemDirs: [] })).toBe(command);
+    const child = agyProcessEnv(
+      { PATH: bin, SYSTEMROOT: "C:\\Windows", XDG_CONFIG_HOME: join(home, "xdg"), CANARY_SECRET_9f3a: "nope" },
+      paths,
+      "win32",
+      [],
+    );
+    expect(child.SYSTEMROOT).toBe("C:\\Windows");
+    expect(child.XDG_CONFIG_HOME).toBe(join(home, "xdg"));
+    expect(child.HOME).toBe(home);
+    expect(JSON.stringify(child)).not.toContain("CANARY_SECRET_9f3a");
+    expect(JSON.stringify(child)).not.toContain("nope");
+    const plan = agySpawnPlan("C:\\tools\\agy.cmd", ["plugin", "install", "C:\\plugins\\demo & co"], "win32", {
+      COMSPEC: "C:\\Windows\\System32\\cmd.exe",
+    });
+    expect(plan?.shell).toBe(false);
+    expect(plan?.file).toBe("C:\\Windows\\System32\\cmd.exe");
+    expect(plan?.args[0]).toBe("/d");
+    expect(plan?.args[1]).toBe("/s");
+    expect(plan?.args[2]).toBe("/c");
+    expect(plan?.args[3]).toContain("^&");
+    expect(plan?.args[3]?.includes("demo & co")).toBe(false);
+    expect(agySpawnPlan("C:\\tools\\agy.exe", ["plugin", "uninstall", "demo"], "win32", {})).toEqual({
+      file: "C:\\tools\\agy.exe",
+      args: ["plugin", "uninstall", "demo"],
+      shell: false,
+      verbatim: false,
+    });
   });
 });

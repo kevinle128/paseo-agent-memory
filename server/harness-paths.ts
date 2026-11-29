@@ -1,7 +1,7 @@
 import { constants } from "node:fs";
 import { access, stat } from "node:fs/promises";
 import { homedir, userInfo } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, join, win32 } from "node:path";
 import type { HarnessId } from "../shared/harness";
 
 /**
@@ -42,6 +42,23 @@ export const agyDataDir = (p: Paths) => join(p.home, ".gemini", "antigravity-cli
 /** The file `agy mcp add` writes; agy reads it for every launch. */
 export const agyMcpFile = (p: Paths) => join(p.home, ".gemini", "config", "mcp_config.json");
 export const agyUrlFile = (p: Paths) => join(p.home, ".agent-memory", "antigravity.url");
+export const agentMemoryDir = (p: Paths) => join(p.home, ".agent-memory");
+export const agentMemorySkillsDir = (p: Paths) => join(agentMemoryDir(p), "skills");
+export const agentMemoryPluginsDir = (p: Paths) => join(agentMemoryDir(p), "plugins");
+export const cursorDir = (p: Paths) => join(p.home, ".cursor");
+export const cursorSkillsDir = (p: Paths) => join(cursorDir(p), "skills");
+export const cursorLocalPluginsDir = (p: Paths) => join(cursorDir(p), "plugins", "local");
+export const agyPluginsDir = (p: Paths) => join(p.home, ".gemini", "config", "plugins");
+export const agyConfigSkillsDir = (p: Paths) => join(p.home, ".gemini", "config", "skills");
+
+/**
+ * Tools that can receive the local catalog. Cursor stays out of `HarnessId`
+ * because hook setup still covers Claude Code, Codex, omp, and Antigravity.
+ * Local inventory uses `InventoryHarnessId`, which includes cursor.
+ */
+export type ManagedTargetId = "claude" | "codex" | "agy" | "cursor";
+
+const MANAGED_TARGET_IDS: readonly ManagedTargetId[] = ["claude", "codex", "agy", "cursor"];
 
 const CLI_NAME: Record<HarnessId, string> = {
   claude: "claude",
@@ -50,20 +67,50 @@ const CLI_NAME: Record<HarnessId, string> = {
   agy: "agy",
 };
 
-/** A daemon started from an app often has a short PATH, so the usual install directories are added. */
-export function searchDirs(env: NodeJS.ProcessEnv, p: Paths): string[] {
-  const fromEnv = (env.PATH ?? "").split(delimiter).filter(Boolean);
-  const extra = [
-    join(p.home, ".local", "bin"),
-    join(p.home, ".bun", "bin"),
-    join(p.home, ".npm-global", "bin"),
-    join(p.home, ".claude", "local"),
-    "/opt/homebrew/bin",
-    "/usr/local/bin",
-    "/usr/bin",
-    "/bin",
-  ];
-  return [...new Set([...fromEnv, ...extra])];
+const POSIX_SYSTEM_DIRS = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"];
+const HOME_BIN_PARTS = [
+  [".local", "bin"],
+  [".bun", "bin"],
+  [".npm-global", "bin"],
+  [".claude", "local"],
+] as const;
+
+export interface PathSearchOptions {
+  /** Replaces the built-in system directories. An empty list keeps the search on PATH and the home bins. */
+  systemDirs?: readonly string[];
+  platform?: NodeJS.Platform;
+}
+
+/**
+ * A daemon started from an app often has a short PATH, so the usual install directories are added.
+ * Windows does not receive the POSIX directories. `systemDirs: []` leaves those out on every platform.
+ */
+export function searchDirs(env: NodeJS.ProcessEnv, p: Paths, options: PathSearchOptions = {}): string[] {
+  const platform = options.platform ?? process.platform;
+  const separator = platform === "win32" ? ";" : delimiter;
+  const pathJoin = platform === "win32" ? win32.join : join;
+  const fromEnv = (env.PATH ?? "").split(separator).filter(Boolean);
+  const homeBins = HOME_BIN_PARTS.map((parts) => pathJoin(p.home, ...parts));
+  const system = options.systemDirs ?? (platform === "win32" ? [] : POSIX_SYSTEM_DIRS);
+  return [...new Set([...fromEnv, ...homeBins, ...system])];
+}
+
+/** Names `base` may have on this platform. Windows follows PATHEXT (`.exe`, `.cmd`, `.bat`, …). */
+export function commandNames(base: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string[] {
+  if (platform !== "win32") return [base];
+  const extensions = (env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD")
+    .split(";")
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+    .map((entry) => (entry.startsWith(".") ? entry : `.${entry}`));
+  if (extensions.some((ext) => base.toLowerCase().endsWith(ext.toLowerCase()))) return [base];
+  return extensions.map((ext) => `${base}${ext}`);
+}
+
+/** Windows joins `C:\dir\agy.CMD`. A POSIX path keeps the host separator so a simulated win32 search can see it. */
+function joinCandidate(platform: NodeJS.Platform, dir: string, name: string): string {
+  const windowsDir = process.platform === "win32" || /^[A-Za-z]:[\\/]/.test(dir) || dir.includes("\\");
+  return platform === "win32" && windowsDir ? win32.join(dir, name) : join(dir, name);
 }
 
 async function isExecutableFile(file: string): Promise<boolean> {
@@ -91,8 +138,10 @@ async function isDirectory(dir: string): Promise<boolean> {
 export async function detectHarnesses(
   p: Paths,
   env: NodeJS.ProcessEnv = process.env,
+  options: PathSearchOptions = {},
 ): Promise<HarnessId[]> {
-  const dirs = searchDirs(env, p);
+  const platform = options.platform ?? process.platform;
+  const dirs = searchDirs(env, p, options);
   const configDir: Record<HarnessId, string> = {
     claude: claudeDir(p),
     codex: codexDir(p),
@@ -102,13 +151,68 @@ export async function detectHarnesses(
   const found: HarnessId[] = [];
   for (const id of Object.keys(CLI_NAME) as HarnessId[]) {
     let installed = await isDirectory(configDir[id]);
-    for (const dir of installed ? [] : dirs) {
-      if (await isExecutableFile(join(dir, CLI_NAME[id]))) {
-        installed = true;
-        break;
-      }
-    }
+    if (!installed && (await findNamedExecutable(dirs, CLI_NAME[id], env, platform))) installed = true;
     if (installed) found.push(id);
   }
   return found;
+}
+
+async function findNamedExecutable(
+  dirs: readonly string[],
+  base: string,
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+): Promise<string | null> {
+  for (const dir of dirs) {
+    for (const name of commandNames(base, env, platform)) {
+      const candidate = joinCandidate(platform, dir, name);
+      if (await isExecutableFile(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+async function installedTarget(
+  configDir: string,
+  bins: readonly string[],
+  dirs: readonly string[],
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+): Promise<boolean> {
+  if (await isDirectory(configDir)) return true;
+  for (const name of bins) {
+    if (await findNamedExecutable(dirs, name, env, platform)) return true;
+  }
+  return false;
+}
+
+/**
+ * Claude, Codex, Antigravity, and Cursor. Antigravity still ignores a bare
+ * `~/.gemini/config` directory; only its own data directory or the `agy` binary counts.
+ * Tests pass their own `detect` so a binary installed on the machine is not required.
+ */
+export async function detectManagedTargets(
+  p: Paths,
+  env: NodeJS.ProcessEnv = process.env,
+  options: PathSearchOptions = {},
+): Promise<ManagedTargetId[]> {
+  const platform = options.platform ?? process.platform;
+  const dirs = searchDirs(env, p, options);
+  const present: Record<ManagedTargetId, boolean> = {
+    claude: await installedTarget(claudeDir(p), ["claude"], dirs, env, platform),
+    codex: await installedTarget(codexDir(p), ["codex"], dirs, env, platform),
+    agy: await installedTarget(agyDataDir(p), ["agy"], dirs, env, platform),
+    cursor: await installedTarget(cursorDir(p), ["cursor", "cursor-agent"], dirs, env, platform),
+  };
+  return MANAGED_TARGET_IDS.filter((id) => present[id]);
+}
+
+/** First executable `agy` on the managed search path, or null when only data directories exist. */
+export async function findAgyBinary(
+  env: NodeJS.ProcessEnv,
+  p: Paths,
+  options: PathSearchOptions = {},
+): Promise<string | null> {
+  const platform = options.platform ?? process.platform;
+  return findNamedExecutable(searchDirs(env, p, options), "agy", env, platform);
 }

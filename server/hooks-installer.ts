@@ -11,7 +11,7 @@ const MAX_OUTPUT_BYTES = 8 * 1024;
 export const INSTALLER_TIMEOUT_MS = 90_000;
 
 /** System variables Git Bash and Windows tools need. Everything else stays out of the installer. */
-const WINDOWS_ENV = [
+export const WINDOWS_ENV = [
   "SYSTEMROOT",
   "WINDIR",
   "COMSPEC",

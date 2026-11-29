@@ -8,7 +8,10 @@ export type FakeRoute =
   | "logout"
   | "team-list"
   | "inventory-replace"
-  | "inventory-list";
+  | "inventory-list"
+  | "team-catalog-list"
+  | "team-catalog-get"
+  | "usage-record";
 
 const PATHS: Record<string, FakeRoute> = {
   "/api/v1/ext/vtc/device/start": "start",
@@ -18,6 +21,9 @@ const PATHS: Record<string, FakeRoute> = {
   "/api/v1/meta/team/list": "team-list",
   "/api/v1/skill/local-inventory/replace": "inventory-replace",
   "/api/v1/skill/local-inventory/list": "inventory-list",
+  "/api/v1/skill/team-catalog/list": "team-catalog-list",
+  "/api/v1/skill/team-catalog/get": "team-catalog-get",
+  "/api/v1/skill/usage/record": "usage-record",
 };
 
 export interface Scripted {
@@ -55,6 +61,9 @@ export async function startFakePanel(): Promise<FakePanel> {
     "team-list": [],
     "inventory-replace": [],
     "inventory-list": [],
+    "team-catalog-list": [],
+    "team-catalog-get": [],
+    "usage-record": [],
   };
   const requests: RecordedRequest[] = [];
   const sockets = new Set<import("node:net").Socket>();

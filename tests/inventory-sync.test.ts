@@ -99,6 +99,7 @@ async function fixture() {
     api: createInventoryApi({ signal: lifetime.signal }),
     paths,
     env: { PATH: "" },
+    systemDirs: [],
     thirdPartyRoots: [{ dir: third, harness: "claude" }],
     now: () => Date.parse("2026-06-01T00:00:00.000Z"),
   });
@@ -381,5 +382,120 @@ describe("inventory sync", () => {
     expect(panel.count("inventory-replace")).toBe(replacesBefore);
     expect(panel.count("inventory-list")).toBe(listsBefore);
     expect(await sync.list([workspace])).toEqual(initial);
+  });
+
+  it("runs beforeScan for list and rescan and keeps the result when it throws", async () => {
+    const { home, workspace, installId, store } = await fixture();
+    await store.writeCredential(credential(installId, "2099-01-01T00:00:00.000Z"));
+    let calls = 0;
+    const sync = createInventorySync({
+      store,
+      readSettings: async () => ({ origin: panel.origin, deviceName: "laptop", instanceId: "inst-1" }),
+      api: createInventoryApi({ signal: lifetime.signal }),
+      paths: resolvePaths({ PATH: "" }, home),
+      env: { PATH: "" },
+      systemDirs: [],
+      beforeScan: async () => {
+        calls += 1;
+        throw new Error(`boom ${home} ${SECRET_KEY}`);
+      },
+      now: () => Date.parse("2026-06-01T00:00:00.000Z"),
+    });
+    queueExchange([userRow(installId, "user-skill", 1)]);
+    const listed = await sync.list([workspace]);
+    expect(listed).toMatchObject({ state: "connected", items: [expect.objectContaining({ name: "user-skill" })] });
+    queueExchange([userRow(installId, "user-skill", 1)]);
+    const rescanned = await sync.rescan([workspace]);
+    expect(rescanned).toMatchObject({ state: "connected" });
+    expect(calls).toBe(2);
+    const logged = JSON.stringify(logs);
+    expect(logged).toContain("inventory beforeScan failed");
+    expect(logged).not.toContain(home);
+    expect(logged).not.toContain(SECRET_KEY);
+    expect(logged).not.toContain(MARKER);
+  });
+
+  it("publishes once on renewal and leaves project skills until the next workspace list", async () => {
+    const { home, workspace, installId, store } = await fixture();
+    await store.writeCredential(credential(installId, "2099-01-01T00:00:00.000Z"));
+    let publishes = 0;
+    const sync = createInventorySync({
+      store,
+      readSettings: async () => ({ origin: panel.origin, deviceName: "laptop", instanceId: "inst-1" }),
+      api: createInventoryApi({ signal: lifetime.signal }),
+      paths: resolvePaths({ PATH: "" }, home),
+      env: { PATH: "" },
+      systemDirs: [],
+      beforeScan: async () => {
+        publishes += 1;
+      },
+      now: () => Date.parse("2026-06-01T00:00:00.000Z"),
+    });
+    queueExchange([userRow(installId, "user-skill", 1)]);
+    await sync.list([workspace]);
+    const firstReplace = panel.requests.filter((request) => request.route === "inventory-replace").at(-1);
+    expect((firstReplace?.body.items as { source: string }[]).map((item) => item.source)).toContain("project");
+    const replaces = panel.count("inventory-replace");
+    expect(publishes).toBe(1);
+
+    await sync.noteConnected();
+    expect(publishes).toBe(2);
+    expect(panel.count("inventory-replace")).toBe(replaces);
+
+    queueExchange([userRow(installId, "user-skill", 1)]);
+    await sync.list([workspace]);
+    expect(publishes).toBe(3);
+    expect(panel.count("inventory-replace")).toBe(replaces + 1);
+    const again = panel.requests.filter((request) => request.route === "inventory-replace").at(-1);
+    expect((again?.body.items as { source: string }[]).map((item) => item.source)).toContain("project");
+  });
+
+  it("publishes once at startup when signed in, and only reconciles when signed out or expired", async () => {
+    const { home, installId, store } = await fixture();
+    let publishes = 0;
+    let reconciles = 0;
+    const sync = createInventorySync({
+      store,
+      readSettings: async () => ({ origin: panel.origin, deviceName: "laptop", instanceId: "inst-1" }),
+      api: createInventoryApi({ signal: lifetime.signal }),
+      paths: resolvePaths({ PATH: "" }, home),
+      env: { PATH: "" },
+      systemDirs: [],
+      beforeScan: async () => {
+        publishes += 1;
+      },
+      whenSignedOut: async () => {
+        reconciles += 1;
+      },
+      now: () => Date.parse("2026-06-01T00:00:00.000Z"),
+    });
+
+    await sync.startup();
+    expect(publishes).toBe(0);
+    expect(reconciles).toBe(1);
+    expect(panel.count("inventory-replace")).toBe(0);
+
+    await store.writeCredential(credential(installId, "2020-01-01T00:00:00.000Z"));
+    await sync.startup();
+    expect(publishes).toBe(0);
+    expect(reconciles).toBe(2);
+
+    await store.writeCredential(credential(installId, "2099-01-01T00:00:00.000Z"));
+    queueExchange([userRow(installId, "user-skill", 1)]);
+    await sync.startup();
+    expect(publishes).toBe(1);
+    expect(reconciles).toBe(2);
+    expect(panel.count("inventory-replace")).toBe(1);
+    const started = panel.requests.filter((request) => request.route === "inventory-replace").at(-1);
+    expect((started?.body.items as { source: string }[]).map((item) => item.source)).not.toContain("project");
+
+    queueExchange([userRow(installId, "user-skill", 2)]);
+    await sync.list([join(home, "proj")]);
+    expect(publishes).toBe(2);
+    const replaces = panel.count("inventory-replace");
+    await sync.startup();
+    expect(publishes).toBe(2);
+    expect(panel.count("inventory-replace")).toBe(replaces);
+    expect(reconciles).toBe(2);
   });
 });

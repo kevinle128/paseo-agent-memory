@@ -89,7 +89,8 @@
     "claude": "Claude Code",
     "codex": "Codex",
     "omp": "omp",
-    "agy": "Antigravity (agy)"
+    "agy": "Antigravity (agy)",
+    "cursor": "Cursor"
   },
   "harnessState": {
     "configured": "Set up",

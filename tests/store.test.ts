@@ -154,6 +154,35 @@ describe("store", () => {
     expect(JSON.stringify(read)).not.toContain("leaked-installer-line");
   });
 
+  it("stores managed links and plugin copies with mode 0600", async () => {
+    const record = {
+      version: 1 as const,
+      symlinks: [{ target: "/tmp/target", source: "/tmp/source" }],
+      agyPlugins: [{ pluginName: "demo", installedName: "demo-installed", contentHash: "a".repeat(64) }],
+      cursorPlugins: [{ pluginName: "demo", targetDir: "/tmp/cursor", contentHash: "b".repeat(64) }],
+      catalogItems: [],
+    };
+    const store = createStore(dir);
+    await store.writeManaged(record);
+    expect(await mode(join(dir, "managed.json"))).toBe(0o600);
+    expect(await store.readManaged()).toEqual(record);
+    await writeFile(
+      join(dir, "managed.json"),
+      JSON.stringify({ version: 1, symlinks: [], agyPlugins: [], cursorPlugins: [] }),
+      { mode: 0o600 },
+    );
+    expect(await store.readManaged()).toEqual({
+      version: 1,
+      symlinks: [],
+      agyPlugins: [],
+      cursorPlugins: [],
+      catalogItems: [],
+    });
+    await store.deleteManaged();
+    await store.deleteManaged();
+    expect(await store.readManaged()).toBeNull();
+  });
+
   it("returns null for a missing file and deletes idempotently", async () => {
     const store = createStore(dir);
     expect(await store.readCredential()).toBeNull();

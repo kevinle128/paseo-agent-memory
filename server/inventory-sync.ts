@@ -44,7 +44,12 @@ export interface InventorySyncDeps {
   scan?: (args: ScanArgs) => Promise<ScannedSkill[]>;
   paths: ScanArgs["paths"];
   env?: NodeJS.ProcessEnv;
+  systemDirs?: ScanArgs["systemDirs"];
   thirdPartyRoots?: ScanArgs["thirdPartyRoots"];
+  /** Runs before each scan. A failure is logged and does not fail list or rescan. */
+  beforeScan?: () => Promise<void>;
+  /** Local reconcile when startup has no usable session. It must not publish. */
+  whenSignedOut?: () => Promise<void>;
   now?: () => number;
 }
 
@@ -125,11 +130,27 @@ export function createInventorySync(deps: InventorySyncDeps) {
     return current;
   }
 
-  async function perform(current: Exclude<Session, { state: "signed_out" }>, workspaces: readonly string[], markWorkspaces: boolean): Promise<LocalInventoryView> {
+  async function runBeforeScan(): Promise<void> {
+    if (!deps.beforeScan) return;
     try {
+      await deps.beforeScan();
+    } catch (error) {
+      console.error(`inventory beforeScan failed (${error instanceof Error ? error.name : "unknown"})`);
+    }
+  }
+
+  async function perform(
+    current: Exclude<Session, { state: "signed_out" }>,
+    workspaces: readonly string[],
+    markWorkspaces: boolean,
+    options?: { skipBeforeScan?: boolean },
+  ): Promise<LocalInventoryView> {
+    try {
+      if (!options?.skipBeforeScan) await runBeforeScan();
       const items = await scan({
         paths: deps.paths,
         env: deps.env,
+        ...(deps.systemDirs !== undefined ? { systemDirs: deps.systemDirs } : {}),
         workspaces,
         thirdPartyRoots: deps.thirdPartyRoots,
       });
@@ -174,6 +195,55 @@ export function createInventorySync(deps: InventorySyncDeps) {
         if (!current) return;
         if (syncedWorkspacesKey !== null) return;
         await perform(current, [], false);
+      }).then(
+        () => undefined,
+        () => undefined,
+      );
+    },
+
+    /**
+     * Login and in-place key renewal. Publishes once. A session that already
+     * scanned real workspaces is not replaced with `workspaces: []`; the next
+     * list() scans those directories again.
+     */
+    noteConnected(): Promise<void> {
+      return enqueue(async () => {
+        const hadWorkspaces = syncedWorkspacesKey !== null;
+        const current = adopt(await session());
+        if (!current) return;
+        await runBeforeScan();
+        if (hadWorkspaces) {
+          syncedWorkspacesKey = null;
+          return;
+        }
+        await perform(current, [], false, { skipBeforeScan: true });
+      }).then(
+        () => undefined,
+        () => undefined,
+      );
+    },
+
+    /**
+     * Process start. One session read decides the branch: a live session
+     * publishes once and then scans user roots, unless a workspace list already
+     * published on this queue. A missing or expired session reconciles the
+     * local tree and does not publish.
+     */
+    startup(): Promise<void> {
+      return enqueue(async () => {
+        const current = adopt(await session());
+        if (!current) {
+          if (!deps.whenSignedOut) return;
+          try {
+            await deps.whenSignedOut();
+          } catch (error) {
+            console.error(`managed home reconcile failed (${error instanceof Error ? error.name : "unknown"})`);
+          }
+          return;
+        }
+        if (syncedWorkspacesKey !== null) return;
+        await runBeforeScan();
+        await perform(current, [], false, { skipBeforeScan: true });
       }).then(
         () => undefined,
         () => undefined,

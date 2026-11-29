@@ -1,5 +1,4 @@
 import { z } from "zod";
-import { HarnessId } from "./harness";
 
 /**
  * Letters (with combining marks), digits, one ASCII space, and `.` `_` `-`.
@@ -11,6 +10,13 @@ const RELATIVE_SEGMENT = /^[\p{L}\p{M}\p{N} ._-]+$/u;
 /** `cloud_install` is not emitted: a scan only reports folders it walked. */
 export const InventorySource = z.enum(["user", "project", "third_party_plugin"]);
 export type InventorySource = z.infer<typeof InventorySource>;
+
+/**
+ * Harnesses a local-inventory row may name. Hook setup stays on `HarnessId`
+ * (four proxy clients). Cursor is inventory-only.
+ */
+export const InventoryHarnessId = z.enum(["claude", "codex", "omp", "agy", "cursor"]);
+export type InventoryHarnessId = z.infer<typeof InventoryHarnessId>;
 
 /**
  * Return a reason when `value` is not one folder name. Any first word is
@@ -50,7 +56,7 @@ export function relativeSkillPathError(value: string): string | null {
 
 export const LocalInventoryItem = z
   .object({
-    harness: HarnessId,
+    harness: InventoryHarnessId,
     source: InventorySource,
     name: z.string(),
     root_kind: z.string().regex(/^[a-z0-9_]{1,64}$/),

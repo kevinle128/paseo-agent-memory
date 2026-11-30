@@ -56,7 +56,7 @@ export const PublishFile = z
   .strict();
 export type PublishFile = z.infer<typeof PublishFile>;
 
-export const PublishTeam = z.object({ teamId: z.string(), name: z.string() }).strict();
+export const PublishTeam = z.object({ teamId: z.string().min(1).max(128), name: z.string().max(128) }).strict();
 export type PublishTeam = z.infer<typeof PublishTeam>;
 
 export const PublishPreviewInput = z.object({ kind: PublishKind, source: PublishSource }).strict();

@@ -70,6 +70,14 @@ export function useStyles(theme: Theme, compact: boolean) {
         borderColor: theme.colors.border,
         backgroundColor: theme.colors.surface1,
       },
+      panel: {
+        gap: 8,
+        padding: 12,
+        borderRadius: 12,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface1,
+      },
       grid: { flexDirection: "row", flexWrap: "wrap", gap: 12 },
       gridCard: {
         flexGrow: 1,
@@ -193,6 +201,11 @@ export function SkillHubScreen({
   const inventoryKey = useMemo(() => [...INVENTORY_HUB_QUERY_KEY, sessionKey] as const, [sessionKey]);
   const sessionKeyRef = useRef(sessionKey);
   sessionKeyRef.current = sessionKey;
+  const publishSessionRef = useRef(sessionKey);
+  useEffect(() => {
+    setPublishOpen(false);
+    setPublishSkill(null);
+  }, [sessionKey]);
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
@@ -292,6 +305,11 @@ export function SkillHubScreen({
     }
   }, [hubData?.state, hubKey, inventoryKey, isConnected, isSameActiveSession, queryClient, rescanInventory]);
 
+  const onPublished = useCallback(() => {
+    if (!isSameActiveSession(publishSessionRef.current)) return;
+    void queryClient.invalidateQueries({ queryKey: hubKey });
+  }, [hubKey, isSameActiveSession, queryClient]);
+
   const harnessLabel = (id: InventoryHarnessId) => t(`hub.harness.${id}`);
   const scoreLabel = (value: ScoreView) => {
     if (value.kind === "insufficient") return t("hub.notEnough", { uses: value.uses });
@@ -365,7 +383,7 @@ export function SkillHubScreen({
             <Text style={styles.value}>{model.kpis.success}</Text>
           </View>
         </View>
-        <View style={styles.gridCard}>
+        <View style={styles.panel}>
           <Text style={styles.label}>{t("hub.connTitle")}</Text>
           <Text style={styles.text}>{t("hub.connAm")}</Text>
           {model.connection.connected ? (
@@ -504,7 +522,7 @@ export function SkillHubScreen({
             accessibilityRole="button"
             accessibilityLabel={t("publish.upload")}
             disabled={!isConnected}
-            onPress={() => { setPublishSkill(null); setPublishOpen(true); }}
+            onPress={() => { publishSessionRef.current = sessionKeyRef.current; setPublishSkill(null); setPublishOpen(true); }}
             style={styles.primary}
           >
             <Text style={styles.primaryText}>{t("publish.upload")}</Text>
@@ -548,12 +566,14 @@ export function SkillHubScreen({
             </View>
           ))}
         </View>
-        {[t("hub.helping"), t("hub.look"), t("hub.contributors")].map((label) => (
-          <View key={label} style={styles.gridCard}>
-            <Text style={styles.text}>{label}</Text>
-            <Text style={styles.muted}>{model.healthEmpty ? t("hub.healthEmpty") : t("hub.dash")}</Text>
-          </View>
-        ))}
+        <View style={styles.grid}>
+          {[t("hub.helping"), t("hub.look"), t("hub.contributors")].map((label) => (
+            <View key={label} style={styles.gridCard}>
+              <Text style={styles.text}>{label}</Text>
+              <Text style={styles.muted}>{model.healthEmpty ? t("hub.healthEmpty") : t("hub.dash")}</Text>
+            </View>
+          ))}
+        </View>
       </View>
     );
   }
@@ -640,12 +660,12 @@ export function SkillHubScreen({
               <Text style={styles.label}>{t("hub.kpiScore")}</Text>
               <Text style={styles.value}>{scoreLabel(selected.score)}</Text>
               <ScoreCopy score={selected.score} />
-              {isConnected ? (
+              {isConnected && selected.sources.some((source) => source !== "third_party_plugin") ? (
                 <Pressable
                   testID="hub-publish-skill"
                   accessibilityRole="button"
                   accessibilityLabel={t("publish.publishToTeam")}
-                  onPress={() => { const name = selected.name; setSkillName(null); setPublishSkill(name); setPublishOpen(true); }}
+                  onPress={() => { const name = selected.name; publishSessionRef.current = sessionKeyRef.current; setSkillName(null); setPublishSkill(name); setPublishOpen(true); }}
                   style={styles.ghost}
                 >
                   <Text style={styles.text}>{t("publish.publishToTeam")}</Text>
@@ -689,11 +709,12 @@ export function SkillHubScreen({
         </Modal.Content>
       </Modal>
       <PublishDialog
-        open={publishOpen}
+        key={sessionKey}
+        open={publishOpen && isConnected}
         skillName={publishSkill}
         styles={styles}
         onClose={() => setPublishOpen(false)}
-        onPublished={() => { void queryClient.invalidateQueries({ queryKey: hubKey }); }}
+        onPublished={onPublished}
       />
     </ScrollView>
   );

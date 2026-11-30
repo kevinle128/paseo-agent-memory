@@ -293,14 +293,35 @@ describe("SkillHubScreen", () => {
       home.press.find((item) => item.label === "alpha-skill")?.onPress?.();
       home.rerender();
       home.press.find((item) => item.testID === "hub-publish-skill")?.onPress?.();
-      await Promise.resolve();
       home.rerender();
       expect(preview).toHaveBeenCalledWith({ kind: "skill", source: { skillName: "alpha-skill" } });
       expect(home.texts.join("\n")).toContain("publish.fromSkill");
       // The detail dialog closes when the upload dialog opens.
       expect(home.texts.join("\n")).not.toContain("hub.detailUsage");
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      home.rerender();
+      expect(home.texts).toContain("publishErrors.not_found");
     } finally {
       rescanHandler = async () => ({ state: "signed_out" });
+    }
+  });
+
+  it("hides Publish to team for third_party_plugin skills and closes PublishDialog on sign-out", () => {
+    const skills = renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab: "skills" } } as unknown as PluginScreenProps));
+    skills.press.find((item) => item.label === "gamma-skill")?.onPress?.();
+    skills.rerender();
+    expect(skills.press.find((item) => item.testID === "hub-publish-skill")).toBeUndefined();
+
+    const team = renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab: "team" } } as unknown as PluginScreenProps));
+    team.press.find((item) => item.testID === "hub-upload")?.onPress?.();
+    team.rerender();
+    expect(team.texts.join("\n")).toContain("publish.lead");
+    statusData = { state: "signed_out", origin: "https://panel.example" };
+    try {
+      team.rerender();
+      expect(team.texts.join("\n")).not.toContain("publish.lead");
+    } finally {
+      statusData = connectedStatus;
     }
   });
 

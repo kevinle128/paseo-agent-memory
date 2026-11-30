@@ -258,6 +258,75 @@ describe("PublishDialog", () => {
     expect(surface.texts.join("\n")).toContain("SKILL.md");
     expect(surface.inputs.find((item) => item.value === "cocos-build-ios")).toBeDefined();
   });
+
+  it("lets a skill-name dialog retry a failed preview and re-check after a changed error", async () => {
+    let calls = 0;
+    previewHandler = vi.fn(async () => (++calls === 1 ? ({ state: "error", code: "network" } as PublishPreview) : READY));
+    publishHandler = vi.fn(async () => ({ state: "error", code: "changed" }) as PublishResult);
+    const { surface } = mount({ skillName: "cocos-build-ios" });
+    await flush();
+    surface.rerender();
+    expect(surface.texts).toContain("publishErrors.network");
+    press(surface, "publish-retry");
+    await flush();
+    surface.rerender();
+    expect(surface.texts.join("\n")).toContain("SKILL.md");
+
+    press(surface, "publish-submit");
+    await flush();
+    surface.rerender();
+    expect(surface.texts).toContain("publishErrors.changed");
+    press(surface, "publish-recheck");
+    await flush();
+    surface.rerender();
+    expect(previewHandler).toHaveBeenCalledTimes(3);
+  });
+
+  it("ignores Back pressed before busy re-renders during an in-flight publish", async () => {
+    previewHandler = vi.fn(async () => READY);
+    let release: (value: PublishResult) => void = () => {};
+    publishHandler = vi.fn(() => new Promise<PublishResult>((resolve) => { release = resolve; }));
+    const { surface } = mount();
+    surface.inputs.find((item) => item.placeholder === "publish.sourcePlaceholder")!.onChangeText("/folder-a");
+    surface.rerender();
+    press(surface, "publish-check");
+    await flush();
+    surface.rerender();
+    // Press submit and immediately press Back before a rerender disables Back.
+    press(surface, "publish-submit");
+    press(surface, "publish-back");
+    release({ state: "error", code: "forbidden" });
+    await flush();
+    surface.rerender();
+    // Dialog stayed in review and is no longer stuck busy: publish can run again.
+    expect(surface.press.find((item) => item.testID === "publish-submit")?.disabled).toBe(false);
+  });
+
+  it("switches to plugin kind and selects a non-default team when multiple teams exist", async () => {
+    const multiTeam: PublishPreview = {
+      ...READY,
+      teams: [
+        { teamId: "team-a", name: "game-studio" },
+        { teamId: "team-b", name: "tools" },
+      ],
+    };
+    previewHandler = vi.fn(async () => multiTeam);
+    publishHandler = vi.fn(async () => ({ state: "ok", version: 1, fileCount: 2, unchanged: false }) as PublishResult);
+    const { surface } = mount();
+    press(surface, "publish-kind-plugin");
+    surface.inputs.find((item) => item.placeholder === "publish.sourcePlaceholder")!.onChangeText("/plugins/my-plugin");
+    surface.rerender();
+    press(surface, "publish-check");
+    await flush();
+    surface.rerender();
+    expect(previewHandler).toHaveBeenCalledWith({ kind: "plugin", source: { path: "/plugins/my-plugin" } });
+
+    surface.selects.find((item) => item.label === "publish.teamLabel")?.onValueChange?.("team-b");
+    surface.rerender();
+    press(surface, "publish-submit");
+    await flush();
+    expect(publishHandler).toHaveBeenCalledWith(expect.objectContaining({ kind: "plugin", teamId: "team-b" }));
+  });
 });
 
 describe("formatBytes", () => {

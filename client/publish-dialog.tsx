@@ -52,8 +52,8 @@ export function PublishDialog({ open, onClose, skillName, styles, onPublished }:
   previewRef.current = previewRpc;
   const onPublishedRef = useRef(onPublished);
   onPublishedRef.current = onPublished;
-  // State updates lag a render, so a fast double press needs a flag that changes at once.
-  const inFlight = useRef(false);
+  // State updates lag a render, so a fast double press needs a token that changes at once.
+  const activePublish = useRef<number | null>(null);
 
   const source = useCallback(
     (): PublishSource => (skillName ? { skillName } : { path: path.trim() }),
@@ -86,7 +86,7 @@ export function PublishDialog({ open, onClose, skillName, styles, onPublished }:
   );
 
   useEffect(() => {
-    inFlight.current = false;
+    activePublish.current = null;
     if (!open) {
       round.current++;
       return;
@@ -105,9 +105,9 @@ export function PublishDialog({ open, onClose, skillName, styles, onPublished }:
   }, [open, skillName, runPreview]);
 
   const publish = useCallback(async () => {
-    if (phase.step !== "review" || inFlight.current) return;
-    inFlight.current = true;
+    if (phase.step !== "review" || activePublish.current !== null) return;
     const mine = ++round.current;
+    activePublish.current = mine;
     setBusy(true);
     setError(null);
     const offered = phase.preview.files.filter((file) => !file.skipped).map((file) => file.path);
@@ -125,10 +125,10 @@ export function PublishDialog({ open, onClose, skillName, styles, onPublished }:
     } catch {
       result = { state: "error", code: "bad_response" };
     }
+    if (activePublish.current === mine) activePublish.current = null;
     // The package may be live even when the dialog was closed meanwhile, so the hub reloads either way.
     if (result.state === "ok") onPublishedRef.current();
     if (mine !== round.current) return;
-    inFlight.current = false;
     setBusy(false);
     if (result.state === "error") {
       setError(result.code);
@@ -202,6 +202,17 @@ export function PublishDialog({ open, onClose, skillName, styles, onPublished }:
                     </>
                   )}
                   {skillName && phase.step === "loading" ? <Text style={styles.muted}>{t("publish.checking")}</Text> : null}
+                  {skillName && phase.step === "source" && error !== null ? (
+                    <Pressable
+                      testID="publish-retry"
+                      accessibilityRole="button"
+                      accessibilityLabel={t("publish.check")}
+                      onPress={() => void runPreview("skill", { skillName })}
+                      style={styles.primary}
+                    >
+                      <Text style={styles.primaryText}>{t("publish.check")}</Text>
+                    </Pressable>
+                  ) : null}
                 </View>
               ) : null}
 
@@ -258,8 +269,34 @@ export function PublishDialog({ open, onClose, skillName, styles, onPublished }:
                     >
                       <Text style={styles.primaryText}>{busy ? t("publish.publishing") : t("publish.publish")}</Text>
                     </Pressable>
-                    {skillName ? null : (
-                      <Pressable accessibilityRole="button" accessibilityLabel={t("publish.back")} disabled={busy} onPress={() => { round.current++; setError(null); setPhase({ step: "source" }); }} style={styles.ghost}>
+                    {skillName ? (
+                      <Pressable
+                        testID="publish-recheck"
+                        accessibilityRole="button"
+                        accessibilityLabel={t("publish.check")}
+                        disabled={busy}
+                        onPress={() => {
+                          if (activePublish.current !== null) return;
+                          void runPreview("skill", { skillName });
+                        }}
+                        style={styles.ghost}
+                      >
+                        <Text style={styles.text}>{t("publish.check")}</Text>
+                      </Pressable>
+                    ) : (
+                      <Pressable
+                        testID="publish-back"
+                        accessibilityRole="button"
+                        accessibilityLabel={t("publish.back")}
+                        disabled={busy}
+                        onPress={() => {
+                          if (activePublish.current !== null) return;
+                          round.current++;
+                          setError(null);
+                          setPhase({ step: "source" });
+                        }}
+                        style={styles.ghost}
+                      >
                         <Text style={styles.text}>{t("publish.back")}</Text>
                       </Pressable>
                     )}

@@ -80,14 +80,20 @@ describe("upsertTeamCatalog", () => {
     await expect(api(reply({ code: 50001 }, 503)).api.upsertTeamCatalog(ORIGIN, "inst-1", SECRET, INPUT)).rejects.toMatchObject({ kind: "server_unavailable" });
   });
 
-  it("maps a body over the limit of Core (413) to too large", async () => {
+  it("maps a body over the limit of Core (413 or 41301) to too large", async () => {
     await expect(api(reply({ code: 41301, message: "body too large" }, 413)).api.upsertTeamCatalog(ORIGIN, "inst-1", SECRET, INPUT)).rejects.toBeInstanceOf(CatalogWriteTooLarge);
+    await expect(api(reply({ code: 41301, message: "body too large" }, 200)).api.upsertTeamCatalog(ORIGIN, "inst-1", SECRET, INPUT)).rejects.toBeInstanceOf(CatalogWriteTooLarge);
   });
 
-  it("never logs the key, the path or the Core message", async () => {
-    await api(reply({ code: 40001, message: "bad path /Users/secret" }, 400)).api.upsertTeamCatalog(ORIGIN, "inst-1", SECRET, INPUT).catch(() => {});
-    await api(reply({ code: 40301, message: "no" }, 403)).api.upsertTeamCatalog(ORIGIN, "inst-1", SECRET, INPUT).catch(() => {});
-    const text = logs.join("\n");
+  it("never puts the key, the path or the Core message in errors or logs", async () => {
+    let first: unknown;
+    let second: unknown;
+    await api(reply({ code: 40001, message: "bad path /Users/secret" }, 400)).api.upsertTeamCatalog(ORIGIN, "inst-1", SECRET, INPUT).catch((e) => { first = e; });
+    await api(reply({ code: 40301, message: "no" }, 403)).api.upsertTeamCatalog(ORIGIN, "inst-1", SECRET, INPUT).catch((e) => { second = e; });
+    expect(first).toBeInstanceOf(CatalogWriteRejected);
+    expect(second).toBeInstanceOf(CatalogWriteForbidden);
+    expect(logs).toHaveLength(2);
+    const text = [(first as Error).message, (second as Error).message, ...logs].join("\n");
     expect(text).not.toContain(SECRET);
     expect(text).not.toContain("/Users/secret");
   });

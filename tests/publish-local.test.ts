@@ -133,6 +133,35 @@ describe("collectPublishFiles", () => {
     expect(await codeOf(() => collectPublishFiles(root, "plugin"))).toBe("not_a_plugin");
   });
 
+  it("refuses an empty SKILL.md and invalid plugin manifests", async () => {
+    await put("SKILL.md", "");
+    expect(await codeOf(() => collectPublishFiles(root, "skill"))).toBe("not_a_skill");
+    await put(".claude-plugin/plugin.json", "{not-json");
+    expect(await codeOf(() => collectPublishFiles(root, "plugin"))).toBe("not_a_plugin");
+    await put(".claude-plugin/plugin.json", "[]");
+    expect(await codeOf(() => collectPublishFiles(root, "plugin"))).toBe("not_a_plugin");
+  });
+
+  it("skips paths with bidi/control chars, catalog-unsafe chars, or length over 512", async () => {
+    await put("SKILL.md", "# s");
+    await put("safe\u202Etxt.md", "bidi");
+    await put("a%b.txt", "pct");
+    await put("full\uFF0Estop.txt", "dot");
+    await put("~tilde.txt", "tilde");
+    await put("bad%dir/inside.txt", "nested");
+    const longDir = `${"a".repeat(200)}/${"b".repeat(200)}/${"c".repeat(120)}`;
+    await put(`${longDir}/x.txt`, "long");
+    const files = await collectPublishFiles(root, "skill");
+    const byPath = Object.fromEntries(files.map((file) => [file.path, file.skipped ?? "sent"]));
+    expect(byPath["safe\u202Etxt.md"]).toBe("system");
+    expect(byPath["a%b.txt"]).toBe("system");
+    expect(byPath["full\uFF0Estop.txt"]).toBe("system");
+    expect(byPath["~tilde.txt"]).toBe("system");
+    expect(byPath["bad%dir/"]).toBe("system");
+    expect(files.some((file) => file.path === "bad%dir/inside.txt")).toBe(false);
+    expect(files.filter((file) => !file.skipped).every((file) => file.path.length <= 512)).toBe(true);
+  });
+
   it("accepts a plugin with a manifest", async () => {
     await put(".claude-plugin/plugin.json", "{}");
     await put("skills/a/SKILL.md", "# a");
@@ -162,6 +191,20 @@ describe("readPublishFiles", () => {
       await rm(outside, { recursive: true, force: true });
     }
   });
+  it("re-checks total bytes and executable mode when reading files", async () => {
+    await put("SKILL.md", "# s");
+    await put("a.bin", Buffer.alloc(100, 1));
+    await put("b.bin", Buffer.alloc(100, 1));
+    await put("run.sh", "#!/bin/sh\n", 0o644);
+    const files = await collectPublishFiles(root, "skill");
+    await chmod(join(root, "run.sh"), 0o755);
+    const payload = await readPublishFiles(root, files);
+    expect(payload.find((file) => file.path === "run.sh")?.is_executable).toBe(process.platform !== "win32");
+
+    await writeFile(join(root, "a.bin"), Buffer.alloc(400_000, 1));
+    await writeFile(join(root, "b.bin"), Buffer.alloc(400_000, 1));
+    expect(await codeOf(() => readPublishFiles(root, files))).toBe("too_large");
+  });
 });
 
 describe("readPublishFiles parent folder", () => {
@@ -185,8 +228,8 @@ describe("readPublishFiles parent folder", () => {
 describe("resolveSourceDir", () => {
   it("accepts an absolute folder and a ~/ path", async () => {
     await mkdir(join(root, "skills", "a"), { recursive: true });
-    expect(await resolveSourceDir(join(root, "skills", "a"))).toContain("a");
-    expect(await resolveSourceDir("~/skills/a", root)).toContain("a");
+    expect(await resolveSourceDir(join(root, "skills", "a"))).toBe(join(root, "skills", "a"));
+    expect(await resolveSourceDir("~/skills/a", root)).toBe(join(root, "skills", "a"));
   });
 
   it("refuses a zip, a relative path, a missing path and a file", async () => {

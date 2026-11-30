@@ -20,6 +20,7 @@ import {
 import {
   PublishLocalError,
   collectPublishFiles,
+  isValidManifestText,
   readPublishFiles,
   resolveSourceDir,
 } from "./publish-local";
@@ -50,6 +51,33 @@ class Refused extends Error {
   constructor(readonly code: PublishErrorCode) {
     super(`publish refused ${code}`);
   }
+}
+
+function hasSecret(value: string, secret: string): boolean {
+  return secret.length > 0 && value.includes(secret);
+}
+
+function safeTeamId(value: string, secret: string): boolean {
+  if (value.length < 1 || value.length > 128) return false;
+  if (hasSecret(value, secret)) return false;
+  if (/[\p{C}]/u.test(value) || value.includes("/") || value.includes("\\") || value.includes("..")) return false;
+  return true;
+}
+
+function cleanTeamName(value: string, secret: string): string {
+  if (hasSecret(value, secret)) return "";
+  const cleaned = value.replace(/[\p{C}]/gu, "").slice(0, 128);
+  return hasSecret(cleaned, secret) ? "" : cleaned;
+}
+
+function formatDisplayFolder(dir: string, rawHome: string): string {
+  const base = rawHome.replace(/[\\/]+$/, "");
+  if (!base) return dir;
+  if (dir === base) return "~";
+  if (dir.startsWith(`${base}/`) || dir.startsWith(`${base}\\`)) {
+    return `~${dir.slice(base.length).replace(/\\/g, "/")}`;
+  }
+  return dir;
 }
 
 function codeFor(error: unknown): PublishErrorCode {
@@ -95,7 +123,11 @@ export function createSkillPublish(deps: SkillPublishDeps) {
   }
 
   async function listTeams(s: Session) {
-    const teams = await deps.api.listTeams(s.origin, s.instanceId, s.key, s.userId);
+    const raw = await deps.api.listTeams(s.origin, s.instanceId, s.key, s.userId);
+    const teams = raw.flatMap((team) => {
+      if (!safeTeamId(team.teamId, s.key)) return [];
+      return [{ teamId: team.teamId, name: cleanTeamName(team.name, s.key) || team.teamId }];
+    });
     if (teams.length === 0) throw new Refused("no_team");
     return teams;
   }
@@ -110,10 +142,9 @@ export function createSkillPublish(deps: SkillPublishDeps) {
       const teams = await listTeams(s);
       const folder = basename(dir);
       const sent = files.filter((file) => !file.skipped);
-      const base = home();
       return PublishPreview.parse({
         state: "ok",
-        folder: dir === base || dir.startsWith(`${base}/`) ? `~${dir.slice(base.length)}` : dir,
+        folder: formatDisplayFolder(dir, home()),
         files: files.map((file) => ({ path: file.path, bytes: file.bytes, ...(file.skipped ? { skipped: file.skipped } : {}) })),
         sentBytes: sent.reduce((sum, file) => sum + file.bytes, 0),
         defaultName: localSkillNameError(folder) === null ? folder : "",
@@ -148,6 +179,18 @@ export function createSkillPublish(deps: SkillPublishDeps) {
       if (input.kind === "plugin" && !checked.some((file) => (MANIFEST_FILES as readonly string[]).includes(file.path))) throw new Refused("not_a_plugin");
       const files = await readPublishFiles(dir, kept);
       if (files.length === 0) throw new Refused(input.kind === "skill" ? "not_a_skill" : "not_a_plugin");
+      if (input.kind === "skill") {
+        const skillFile = files.find((file) => file.path === "SKILL.md");
+        if (!skillFile || skillFile.content.length === 0) throw new Refused("not_a_skill");
+      }
+      if (input.kind === "plugin") {
+        const manifestOk = files.some((file) => {
+          if (!(MANIFEST_FILES as readonly string[]).includes(file.path)) return false;
+          const text = file.encoding === "utf-8" ? file.content : Buffer.from(file.content, "base64").toString("utf8");
+          return isValidManifestText(text);
+        });
+        if (!manifestOk) throw new Refused("not_a_plugin");
+      }
       const result = await deps.api.upsertTeamCatalog(s.origin, s.instanceId, s.key, {
         teamId: input.teamId,
         kind: input.kind,

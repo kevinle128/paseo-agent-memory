@@ -245,7 +245,11 @@ export default function contribute(server: PluginServerContext) {
       store,
       readSettings,
       api,
-      locateSkills: async () => scanLocatedSkills({ paths, workspaces: (await workspaceDirs(context.paseo)) ?? [] }),
+      locateSkills: async () => {
+        const workspaces = await workspaceDirs(context.paseo);
+        if (workspaces === null) throw new Error("workspaces unavailable");
+        return scanLocatedSkills({ paths, env: process.env, workspaces });
+      },
     });
   server.handle(skillPublishPreviewRpc, async (input, context) => {
     await ready();

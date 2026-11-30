@@ -9,6 +9,7 @@ import {
   type PublishSkipReason,
 } from "../shared/publish";
 import { MANIFEST_FILES, isStrictlyInside } from "./local-tree";
+import { catalogPathError } from "./team-catalog";
 
 const MAX_DEPTH = 8;
 const MAX_VISITED = 5000;
@@ -40,7 +41,16 @@ const SKIP_NAMES: ReadonlyMap<string, PublishSkipReason> = new Map([
 const SECRET_NAMES = new Set([".npmrc", ".netrc", ".pypirc", ".htpasswd", "credentials", "credentials.json", "secrets.json"]);
 const SECRET_EXTENSION = /\.(key|pem|p12|pfx|jks|keystore|ppk)$/;
 const PRIVATE_KEY_NAME = /^id_/;
-const UNSAFE_NAME = /[\u0000-\u001f\u007f\\]/;
+const UNSAFE_NAME = /[\p{C}\\%\uFF0E]/u;
+
+export function isValidManifestText(text: string): boolean {
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed);
+  } catch {
+    return false;
+  }
+}
 
 /** Files that are never sent, whatever the admin ticks. */
 function skipReasonForFile(name: string): PublishSkipReason | null {
@@ -56,7 +66,8 @@ function skipReasonForFile(name: string): PublishSkipReason | null {
 /** An absolute path, or `~/...` from the home directory. A relative path has no base and is refused. */
 export async function resolveSourceDir(input: string, home: string = homedir()): Promise<string> {
   if (/\.zip$/i.test(input.trim())) throw new PublishLocalError("zip_unsupported");
-  const expanded = input === "~" ? home : input.startsWith("~/") ? join(home, input.slice(2)) : input;
+  const isTildeSubpath = input.startsWith("~/") || (process.platform === "win32" && input.startsWith("~\\"));
+  const expanded = input === "~" ? home : isTildeSubpath ? join(home, input.slice(2)) : input;
   if (!isAbsolute(expanded)) throw new PublishLocalError("not_found");
   let real: string;
   try {
@@ -93,8 +104,8 @@ export async function collectPublishFiles(rootReal: string, kind: PublishKind): 
     for (const entry of entries) {
       if (++visited > MAX_VISITED) throw new PublishLocalError("too_many_files");
       const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
-      if (UNSAFE_NAME.test(entry.name)) {
-        out.push({ path: rel, bytes: 0, executable: false, skipped: "system" });
+      if (catalogPathError(rel) !== null) {
+        out.push({ path: entry.isDirectory() ? `${rel}/` : rel, bytes: 0, executable: false, skipped: "system" });
         continue;
       }
       if (entry.isSymbolicLink()) {
@@ -130,8 +141,30 @@ export async function collectPublishFiles(rootReal: string, kind: PublishKind): 
   if (sent.length > PUBLISH_MAX_FILES) throw new PublishLocalError("too_many_files");
   if (sent.reduce((sum, file) => sum + file.bytes, 0) > PUBLISH_MAX_TOTAL_BYTES) throw new PublishLocalError("too_large");
   const paths = new Set(sent.map((file) => file.path));
-  if (kind === "skill" && !paths.has("SKILL.md")) throw new PublishLocalError("not_a_skill");
-  if (kind === "plugin" && !MANIFEST_FILES.some((manifest) => paths.has(manifest))) throw new PublishLocalError("not_a_plugin");
+  if (kind === "skill") {
+    const skillFile = sent.find((file) => file.path === "SKILL.md");
+    if (!skillFile || skillFile.bytes === 0) throw new PublishLocalError("not_a_skill");
+  }
+  if (kind === "plugin") {
+    let hasValidManifest = false;
+    for (const manifest of MANIFEST_FILES) {
+      if (!paths.has(manifest)) continue;
+      const abs = join(rootReal, ...manifest.split("/"));
+      try {
+        const info = await lstat(abs);
+        const real = await realpath(abs);
+        if (!info.isFile() || info.size > PUBLISH_MAX_FILE_BYTES || !isStrictlyInside(rootReal, real)) continue;
+        const bytes = await readFile(real);
+        if (bytes.length <= PUBLISH_MAX_FILE_BYTES && isValidManifestText(bytes.toString("utf8"))) {
+          hasValidManifest = true;
+          break;
+        }
+      } catch {
+        continue;
+      }
+    }
+    if (!hasValidManifest) throw new PublishLocalError("not_a_plugin");
+  }
   return out;
 }
 
@@ -157,6 +190,7 @@ function encode(bytes: Buffer): { content: string; encoding: "utf-8" | "base64" 
  */
 export async function readPublishFiles(rootReal: string, files: readonly CollectedFile[]): Promise<PublishPayloadFile[]> {
   const out: PublishPayloadFile[] = [];
+  let totalBytes = 0;
   for (const file of files) {
     if (file.skipped) continue;
     const abs = join(rootReal, ...file.path.split("/"));
@@ -178,7 +212,10 @@ export async function readPublishFiles(rootReal: string, files: readonly Collect
       throw new PublishLocalError("unreadable");
     }
     if (bytes.length > PUBLISH_MAX_FILE_BYTES) throw new PublishLocalError("too_large");
-    out.push({ path: file.path, ...encode(bytes), is_executable: file.executable });
+    totalBytes += bytes.length;
+    if (totalBytes > PUBLISH_MAX_TOTAL_BYTES) throw new PublishLocalError("too_large");
+    const executable = process.platform !== "win32" && (info.mode & 0o111) !== 0;
+    out.push({ path: file.path, ...encode(bytes), is_executable: executable });
   }
   return out;
 }

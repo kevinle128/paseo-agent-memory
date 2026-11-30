@@ -88,11 +88,44 @@ describe("preview", () => {
     expect(await setup({ locateSkills: async () => two }).svc.preview({ kind: "skill", source: { skillName: "cocos-build-ios" } })).toEqual({ state: "error", code: "ambiguous_skill" });
   });
 
-  it("finds an installed skill by name", async () => {
+  it("finds an installed skill by name and excludes third_party_plugin entries", async () => {
+    const other = join(root, "plugin-copy");
+    await mkdir(other, { recursive: true });
+    await writeFile(join(other, "SKILL.md"), "# plugin");
     const located = [{ skill: { name: "cocos-build-ios", source: "user" }, fileReal: join(dir, "SKILL.md"), openedFile: "" }] as unknown as LocatedSkill[];
     const { svc } = setup({ locateSkills: async () => located });
     expect(await svc.preview({ kind: "skill", source: { skillName: "cocos-build-ios" } })).toMatchObject({ state: "ok" });
     expect(await svc.preview({ kind: "skill", source: { skillName: "nope" } })).toEqual({ state: "error", code: "not_found" });
+
+    const pluginOnly = [{ skill: { name: "cocos-build-ios", source: "third_party_plugin" }, fileReal: join(other, "SKILL.md"), openedFile: "" }] as unknown as LocatedSkill[];
+    expect(await setup({ locateSkills: async () => pluginOnly }).svc.preview({ kind: "skill", source: { skillName: "cocos-build-ios" } })).toEqual({ state: "error", code: "not_found" });
+    const mixed = [...located, ...pluginOnly];
+    expect(await setup({ locateSkills: async () => mixed }).svc.preview({ kind: "skill", source: { skillName: "cocos-build-ios" } })).toMatchObject({ state: "ok" });
+  });
+
+  it("normalizes trailing slashes in home and filters unsafe team entries", async () => {
+    const { svc } = setup({
+      home: () => `${root}/`,
+      api: {
+        listTeams: async () => [
+          { teamId: "team-a", name: `good\u202Ename` },
+          { teamId: `leak-${SECRET}`, name: "bad-secret" },
+          { teamId: "x".repeat(129), name: "too-long" },
+          { teamId: "team-b", name: `has-${SECRET}` },
+        ],
+        upsertTeamCatalog: vi.fn(),
+      },
+    });
+    const result = await svc.preview({ kind: "skill", source: source() });
+    expect(result).toMatchObject({
+      state: "ok",
+      folder: "~/cocos-build-ios",
+      teams: [
+        { teamId: "team-a", name: "goodname" },
+        { teamId: "team-b", name: "team-b" },
+      ],
+    });
+    expect(JSON.stringify(result)).not.toContain(SECRET);
   });
 
   it("reports signed out, a zip and a user with no team", async () => {
@@ -136,6 +169,46 @@ describe("publish", () => {
     await svc.publish(input({ includePaths: ["SKILL.md"] }));
     expect((upsert.mock.calls[0] as unknown as [string, string, string, { files: { path: string }[] }])[3].files.map((file) => file.path)).toEqual(["SKILL.md"]);
     expect(await svc.publish(input({ includePaths: ["scripts/build.sh"] }))).toEqual({ state: "error", code: "not_a_skill" });
+    expect(upsert).toHaveBeenCalledTimes(1);
+  });
+
+  it("previews and publishes a plugin, and refuses when no valid manifest remains included", async () => {
+    const pluginDir = join(root, "my-plugin");
+    await mkdir(join(pluginDir, ".claude-plugin"), { recursive: true });
+    await writeFile(join(pluginDir, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "my-plugin" }));
+    await writeFile(join(pluginDir, "plugin.json"), "{invalid");
+    await writeFile(join(pluginDir, "README.md"), "# plugin\n");
+    const { svc, upsert } = setup();
+
+    const preview = await svc.preview({ kind: "plugin", source: { path: pluginDir } });
+    expect(preview).toMatchObject({ state: "ok", defaultName: "my-plugin" });
+
+    const reviewed = [".claude-plugin/plugin.json", "README.md", "plugin.json"];
+    expect(
+      await svc.publish({
+        kind: "plugin",
+        source: { path: pluginDir },
+        name: "my-plugin",
+        description: "desc",
+        teamId: "team-a",
+        reviewedPaths: reviewed,
+        includePaths: [".claude-plugin/plugin.json", "README.md"],
+      }),
+    ).toMatchObject({ state: "ok" });
+    expect(upsert).toHaveBeenCalledTimes(1);
+
+    // Unticking the only valid manifest (even if an invalid plugin.json stays ticked) is refused.
+    expect(
+      await svc.publish({
+        kind: "plugin",
+        source: { path: pluginDir },
+        name: "my-plugin",
+        description: "desc",
+        teamId: "team-a",
+        reviewedPaths: reviewed,
+        includePaths: ["README.md", "plugin.json"],
+      }),
+    ).toEqual({ state: "error", code: "not_a_plugin" });
     expect(upsert).toHaveBeenCalledTimes(1);
   });
 

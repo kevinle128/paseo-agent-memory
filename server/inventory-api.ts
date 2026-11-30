@@ -300,7 +300,7 @@ export function createInventoryApi(opts: InventoryApiOptions) {
         console.error("team-catalog/upsert failed (forbidden)");
         throw new CatalogWriteForbidden();
       }
-      if (status === 413) {
+      if (status === 413 || code === 41_301) {
         console.error("team-catalog/upsert failed (too_large)");
         throw new CatalogWriteTooLarge();
       }

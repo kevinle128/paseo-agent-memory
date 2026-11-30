@@ -26,8 +26,16 @@ export interface SelectHit {
   onValueChange?: (value: string) => void;
 }
 
+export interface InputHit {
+  placeholder?: string;
+  value?: string;
+  editable?: boolean;
+  onChangeText: (value: string) => void;
+}
+
 export interface Surface {
   texts: string[];
+  inputs: InputHit[];
   press: PressHit[];
   selects: SelectHit[];
   rerender: (node?: unknown) => void;
@@ -49,6 +57,7 @@ export function renderSurface(node: unknown): Surface {
   const texts: string[] = [];
   const press: PressHit[] = [];
   const selects: SelectHit[] = [];
+  const inputs: InputHit[] = [];
   let current = node;
   let active: Fiber | null = null;
   const pendingEffects: Array<{ frame: Fiber; index: number; deps?: readonly unknown[]; fn: () => void | (() => void) }> = [];
@@ -189,6 +198,14 @@ export function renderSurface(node: unknown): Surface {
         onPress: props.onPress as () => void,
       });
     }
+    if (typeof props.onChangeText === "function") {
+      inputs.push({
+        placeholder: typeof props.placeholder === "string" ? props.placeholder : undefined,
+        value: typeof props.value === "string" ? props.value : undefined,
+        editable: typeof props.editable === "boolean" ? props.editable : undefined,
+        onChangeText: props.onChangeText as (value: string) => void,
+      });
+    }
     if (typeof props.onValueChange === "function") {
       selects.push({
         label: typeof props.label === "string" ? props.label : undefined,
@@ -203,6 +220,7 @@ export function renderSurface(node: unknown): Surface {
     texts.length = 0;
     press.length = 0;
     selects.length = 0;
+    inputs.length = 0;
     root.childCursor = 0;
     root.cursor = 0;
     const previous = internals.H;
@@ -236,6 +254,7 @@ export function renderSurface(node: unknown): Surface {
     texts,
     press,
     selects,
+    inputs,
     rerender(next?: unknown) {
       if (arguments.length > 0) current = next;
       draw();

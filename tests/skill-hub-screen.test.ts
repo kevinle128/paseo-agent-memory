@@ -34,7 +34,7 @@ vi.mock("@getpaseo/plugin/client", () => ({
     locale: "en",
     t: (key: string, vars?: Record<string, unknown>) => (vars ? `${key} ${JSON.stringify(vars)}` : key),
   }),
-  useRpc: () => async () => rescanHandler(),
+  useRpc: () => async (input?: unknown) => rescanHandler(input),
   useSettings: () => ({
     status: "ready",
     values: { enabled: true },
@@ -88,7 +88,7 @@ import { ScoreCopy, SkillHubScreen } from "../client/skill-hub-screen";
 const seenQueryKeys: Array<{ queryKey: readonly unknown[]; enabled?: boolean }> = [];
 const setQueryDataCalls: Array<{ key: readonly unknown[]; value: unknown }> = [];
 const invalidateCalls: boolean[] = [];
-let rescanHandler: () => Promise<unknown> = async () => ({ state: "signed_out" });
+let rescanHandler: (input?: unknown) => Promise<unknown> = async () => ({ state: "signed_out" });
 const connectedStatus = {
   state: "connected" as const,
   origin: "https://panel.example",
@@ -247,6 +247,61 @@ describe("SkillHubScreen", () => {
     expect(health).toContain("hub.look");
     expect(health).toContain("hub.contributors");
     expect(health).toContain("hub.healthEmpty");
+  });
+
+  it("draws My skills a page at a time and shows more on request", () => {
+    const saved = inventoryData;
+    inventoryData = {
+      ...inventory,
+      items: Array.from({ length: 100 }, (_, i) => ({
+        inventory_id: i + 1,
+        machine_id: "machine-1",
+        harness: "claude" as const,
+        source: "user" as const,
+        name: `bulk-${String(i).padStart(3, "0")}`,
+        root_kind: "claude_user",
+        relative_path: `bulk-${String(i).padStart(3, "0")}/SKILL.md`,
+        content_hash: HASH,
+        reported_at_ms: NOW,
+        present: 1,
+      })),
+    };
+    try {
+      const rendered = renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab: "skills" } } as unknown as PluginScreenProps));
+      const names = () => [...new Set(rendered.texts.filter((text) => /^bulk-\d{3}$/.test(text)))];
+      expect(names()).toHaveLength(60);
+      rendered.press.find((item) => item.testID === "hub-skills-more")?.onPress?.();
+      rendered.rerender();
+      expect(names()).toHaveLength(100);
+    } finally {
+      inventoryData = saved;
+    }
+  });
+
+  it("opens the upload dialog from the Team's plugin tab and from a skill", async () => {
+    const preview = vi.fn(async () => ({ state: "error", code: "not_found" }));
+    rescanHandler = preview;
+    try {
+      const team = renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab: "team" } } as unknown as PluginScreenProps));
+      expect(team.texts.join("\n")).not.toContain("publish.lead");
+      team.press.find((item) => item.testID === "hub-upload")?.onPress?.();
+      team.rerender();
+      expect(team.texts.join("\n")).toContain("publish.lead");
+      expect(team.texts.join("\n")).toContain("publish.kindLabel");
+
+      const home = renderSurface(createElement(SkillHubScreen, screenProps as unknown as PluginScreenProps));
+      home.press.find((item) => item.label === "alpha-skill")?.onPress?.();
+      home.rerender();
+      home.press.find((item) => item.testID === "hub-publish-skill")?.onPress?.();
+      await Promise.resolve();
+      home.rerender();
+      expect(preview).toHaveBeenCalledWith({ kind: "skill", source: { skillName: "alpha-skill" } });
+      expect(home.texts.join("\n")).toContain("publish.fromSkill");
+      // The detail dialog closes when the upload dialog opens.
+      expect(home.texts.join("\n")).not.toContain("hub.detailUsage");
+    } finally {
+      rescanHandler = async () => ({ state: "signed_out" });
+    }
   });
 
   it("opens the hub screen from a tab press", () => {

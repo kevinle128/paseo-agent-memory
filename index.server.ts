@@ -10,6 +10,8 @@ import {
   loginRpc,
   pollRpc,
   skillHubRpc,
+  skillPublishPreviewRpc,
+  skillPublishRpc,
   statusRpc,
 } from "./shared/rpc";
 import { connection, mcp } from "./shared/settings";
@@ -28,6 +30,8 @@ import { createInstallerRunner } from "./server/hooks-installer";
 import { chainOpenSteps, createAgyGatewayEnvHook } from "./server/agy-gateway-env";
 import { createMcpAttachHook } from "./server/mcp-attach";
 import { createSkillHub } from "./server/skill-hub";
+import { createSkillPublish } from "./server/skill-publish";
+import { scanLocatedSkills } from "./server/skill-scanner";
 import { createStore } from "./server/store";
 import { createWorkQueue } from "./server/work-queue";
 
@@ -234,6 +238,22 @@ export default function contribute(server: PluginServerContext) {
   server.handle(skillHubRpc, async () => {
     await ready();
     return skillHub.read();
+  });
+  // The folder is read on this machine only. The workspaces are read per call, like the inventory scan.
+  const publisher = (context: PluginHandlerContext) =>
+    createSkillPublish({
+      store,
+      readSettings,
+      api,
+      locateSkills: async () => scanLocatedSkills({ paths, workspaces: (await workspaceDirs(context.paseo)) ?? [] }),
+    });
+  server.handle(skillPublishPreviewRpc, async (input, context) => {
+    await ready();
+    return publisher(context).preview(input);
+  });
+  server.handle(skillPublishRpc, async (input, context) => {
+    await ready();
+    return publisher(context).publish(input);
   });
 
   return () => {

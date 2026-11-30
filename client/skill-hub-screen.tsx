@@ -18,6 +18,7 @@ import {
 } from "@getpaseo/plugin/client/ui";
 import { INVENTORY_HUB_QUERY_KEY, SKILL_HUB_QUERY_KEY, STATUS_QUERY_KEY } from "./query-keys";
 import { messages } from "./messages";
+import { PublishDialog } from "./publish-dialog";
 import {
   HUB_TABS,
   buildHubScreen,
@@ -40,7 +41,10 @@ import { mcpEnabled } from "../shared/view";
 
 type Theme = PluginScreenProps["theme"];
 
-function useStyles(theme: Theme, compact: boolean) {
+/** Cards drawn per page in My skills; a machine can hold hundreds. */
+const SKILL_PAGE = 60;
+
+export function useStyles(theme: Theme, compact: boolean) {
   return useMemo(() => {
     const button = { paddingVertical: 8, paddingHorizontal: 12, borderRadius: 8 } as const;
     return StyleSheet.create({
@@ -55,7 +59,7 @@ function useStyles(theme: Theme, compact: boolean) {
       tabTextOn: { color: theme.colors.accentForeground, fontWeight: "600" },
       lead: { color: theme.colors.foregroundMuted },
       row: { flexDirection: "row", gap: 8, flexWrap: "wrap", alignItems: "center" },
-      kpis: { flexDirection: compact ? "column" : "row", gap: 8 },
+      kpis: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
       card: {
         flexGrow: 1,
         flexBasis: compact ? "100%" : "22%",
@@ -66,7 +70,7 @@ function useStyles(theme: Theme, compact: boolean) {
         borderColor: theme.colors.border,
         backgroundColor: theme.colors.surface1,
       },
-      grid: { flexDirection: compact ? "column" : "row", gap: 12 },
+      grid: { flexDirection: "row", flexWrap: "wrap", gap: 12 },
       gridCard: {
         flexGrow: 1,
         flexBasis: compact ? "100%" : "48%",
@@ -166,6 +170,7 @@ export function SkillHubScreen({
   const [scope, setScope] = useState<ScopeFilter>("mine");
   const [periodDays, setPeriodDays] = useState<PeriodDays>(30);
   const [skillQuery, setSkillQuery] = useState("");
+  const [skillLimit, setSkillLimit] = useState(SKILL_PAGE);
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>("all");
   const [teamQuery, setTeamQuery] = useState("");
   const [inboxOpen, setInboxOpen] = useState(false);
@@ -176,6 +181,9 @@ export function SkillHubScreen({
   const [teamId, setTeamId] = useState<string | null>(null);
   const [detailTab, setDetailTab] = useState<"usage" | "changes">("usage");
   const [busy, setBusy] = useState(false);
+  const [publishOpen, setPublishOpen] = useState(false);
+  // Set when the dialog opens from an installed skill; null when the admin types a folder.
+  const [publishSkill, setPublishSkill] = useState<string | null>(null);
   const now = Date.now();
 
   const statusQuery = useQuery({ queryKey: STATUS_QUERY_KEY, queryFn: () => readStatus({}) });
@@ -432,7 +440,7 @@ export function SkillHubScreen({
       <View style={{ gap: 12 }}>
         <Text style={styles.lead}>{t("hub.myLead")}</Text>
         <View style={styles.row}>
-          <TextInput value={skillQuery} onChangeText={setSkillQuery} placeholder={t("hub.searchSkills")} style={styles.input} />
+          <TextInput value={skillQuery} onChangeText={(value) => { setSkillQuery(value); setSkillLimit(SKILL_PAGE); }} placeholder={t("hub.searchSkills")} style={styles.input} />
           <SettingsSelect
             label={t("hub.sourceLabel")}
             value={sourceFilter}
@@ -449,7 +457,8 @@ export function SkillHubScreen({
           <Text style={styles.error}>{t(`inventoryErrors.${model.connection.inventoryError}`)}</Text>
         ) : null}
         {model.skills.length === 0 ? <Text style={styles.muted}>{t("hub.skillsEmpty")}</Text> : null}
-        {model.skills.map((card) => (
+        <View style={styles.grid}>
+        {model.skills.slice(0, skillLimit).map((card) => (
           <Pressable key={card.name} accessibilityRole="button" accessibilityLabel={card.name} onPress={() => { setDetailTab("usage"); setSkillName(card.name); }} style={styles.gridCard}>
             <Text style={styles.text}>{card.name}</Text>
             {chips(card.harnesses)}
@@ -466,8 +475,15 @@ export function SkillHubScreen({
             </View>
           </Pressable>
         ))}
+        </View>
+        {model.skills.length > skillLimit ? (
+          <Pressable testID="hub-skills-more" accessibilityRole="button" onPress={() => setSkillLimit((n) => n + SKILL_PAGE)} style={styles.ghost}>
+            <Text style={styles.tabText}>{t("hub.showMore", { count: model.skills.length - skillLimit })}</Text>
+          </Pressable>
+        ) : null}
         <Text style={styles.text}>{t("hub.pluginsTitle")}</Text>
         {model.plugins.length === 0 ? <Text style={styles.muted}>{t("hub.pluginsEmpty")}</Text> : null}
+        <View style={styles.grid}>
         {model.plugins.map((plugin) => (
           <View key={plugin.name} style={styles.gridCard}>
             <Text style={styles.text}>{plugin.name}</Text>
@@ -475,17 +491,31 @@ export function SkillHubScreen({
             <Text style={styles.muted}>{t("hub.synced")}</Text>
           </View>
         ))}
+        </View>
       </View>
     );
   } else if (model.tab === "team") {
     body = (
       <View style={{ gap: 12 }}>
-        <Text style={styles.lead}>{t("hub.teamLead")}</Text>
+        <View style={styles.row}>
+          <Text style={[styles.lead, { flexGrow: 1, flexShrink: 1 }]}>{t("hub.teamLead")}</Text>
+          <Pressable
+            testID="hub-upload"
+            accessibilityRole="button"
+            accessibilityLabel={t("publish.upload")}
+            disabled={!isConnected}
+            onPress={() => { setPublishSkill(null); setPublishOpen(true); }}
+            style={styles.primary}
+          >
+            <Text style={styles.primaryText}>{t("publish.upload")}</Text>
+          </Pressable>
+        </View>
         <TextInput value={teamQuery} onChangeText={setTeamQuery} placeholder={t("hub.teamSearch")} style={styles.input} />
         {model.connection.catalogError ? (
           <Text style={styles.error}>{t("hub.catalogUnavailable")} {branchLabel(t, model.connection.catalogError)}</Text>
         ) : null}
         {model.team.length === 0 ? <Text style={styles.muted}>{t("hub.teamEmpty")}</Text> : null}
+        <View style={styles.grid}>
         {model.team.map((item) => (
           <Pressable key={item.itemId} accessibilityRole="button" accessibilityLabel={item.name} onPress={() => setTeamId(item.itemId)} style={styles.gridCard}>
             <Text style={styles.text}>{item.name}</Text>
@@ -495,6 +525,7 @@ export function SkillHubScreen({
             <Text style={styles.muted}>{item.synced ? t("hub.synced") : t("hub.notSynced")}</Text>
           </Pressable>
         ))}
+        </View>
       </View>
     );
   } else if (model.tab === "review") {
@@ -609,6 +640,17 @@ export function SkillHubScreen({
               <Text style={styles.label}>{t("hub.kpiScore")}</Text>
               <Text style={styles.value}>{scoreLabel(selected.score)}</Text>
               <ScoreCopy score={selected.score} />
+              {isConnected ? (
+                <Pressable
+                  testID="hub-publish-skill"
+                  accessibilityRole="button"
+                  accessibilityLabel={t("publish.publishToTeam")}
+                  onPress={() => { const name = selected.name; setSkillName(null); setPublishSkill(name); setPublishOpen(true); }}
+                  style={styles.ghost}
+                >
+                  <Text style={styles.text}>{t("publish.publishToTeam")}</Text>
+                </Pressable>
+              ) : null}
               {chips(selected.harnesses)}
               {selected.sources.map((source) => (
                 <Text key={source} style={styles.muted}>{t(`inventorySources.${source}`)}</Text>
@@ -646,6 +688,13 @@ export function SkillHubScreen({
           ) : null}
         </Modal.Content>
       </Modal>
+      <PublishDialog
+        open={publishOpen}
+        skillName={publishSkill}
+        styles={styles}
+        onClose={() => setPublishOpen(false)}
+        onPublished={() => { void queryClient.invalidateQueries({ queryKey: hubKey }); }}
+      />
     </ScrollView>
   );
 }

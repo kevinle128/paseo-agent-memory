@@ -1,0 +1,353 @@
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createInventoryApi } from "../server/inventory-api";
+import { createSkillHub } from "../server/skill-hub";
+import { createStore, type CredentialFile } from "../server/store";
+
+const SECRET = "pam-test-key-9f3a/SECRET";
+const PATH = "/Users/secret/alpha-skill";
+const NOW = Date.parse("2026-06-01T00:00:00.000Z");
+
+let tmp = "";
+let logs: string[];
+
+beforeEach(async () => {
+  tmp = await mkdtemp(join(tmpdir(), "skill-hub-"));
+  logs = [];
+  for (const method of ["log", "error"] as const) {
+    vi.spyOn(console, method).mockImplementation((...args: unknown[]) => {
+      logs.push(args.map(String).join(" "));
+    });
+  }
+});
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await rm(tmp, { recursive: true, force: true });
+});
+
+function credential(overrides?: Partial<CredentialFile>): CredentialFile {
+  return {
+    version: 1,
+    origin: "https://panel.example",
+    instanceId: "inst-1",
+    installId: "install-1234",
+    keyId: "key-1234",
+    key: SECRET,
+    expiresAt: "2026-12-01T00:00:00.000Z",
+    account: { userId: "u1", username: "ada", email: "ada@example.com" },
+    teams: [{ name: "studio" }],
+    deviceName: "laptop",
+    savedAt: "2026-01-01T00:00:00.000Z",
+    ...overrides,
+  };
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+}
+
+async function fixture(fetchImpl: typeof fetch) {
+  const dir = join(tmp, "store");
+  await mkdir(dir, { recursive: true });
+  const store = createStore(dir);
+  await store.writeCredential(credential());
+  await store.writeManaged({
+    version: 1,
+    symlinks: [{ target: PATH, source: `${PATH}/link` }],
+    agyPlugins: [],
+    cursorPlugins: [],
+    catalogItems: [
+      {
+        kind: "skill",
+        name: "alpha-skill",
+        teamId: "team-1",
+        itemId: "item-1",
+        version: 3,
+        contentHash: "a".repeat(64),
+      },
+    ],
+  });
+  const lifetime = new AbortController();
+  const hub = createSkillHub({
+    store,
+    readSettings: async () => ({ origin: "https://panel.example", deviceName: "laptop", instanceId: "inst-1" }),
+    api: createInventoryApi({ fetch: fetchImpl, signal: lifetime.signal, timeoutMs: 1000 }),
+    readMcpEnabled: async () => true,
+    detectHarnesses: async () => ["cursor", "claude"],
+    now: () => NOW,
+  });
+  return { hub, lifetime };
+}
+
+describe("skill.hub read", () => {
+  it("returns signed_out without calling the panel when there is no credential", async () => {
+    const dir = join(tmp, "empty");
+    await mkdir(dir, { recursive: true });
+    const fetchImpl = vi.fn<typeof fetch>();
+    const hub = createSkillHub({
+      store: createStore(dir),
+      readSettings: async () => ({ origin: "https://panel.example", deviceName: "laptop", instanceId: "inst-1" }),
+      api: createInventoryApi({ fetch: fetchImpl, signal: new AbortController().signal }),
+      readMcpEnabled: async () => true,
+      detectHarnesses: async () => ["claude"],
+      now: () => NOW,
+    });
+    await expect(hub.read()).resolves.toEqual({ state: "signed_out" });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("returns signed_out without calling the panel when the credential is expired or invalid", async () => {
+    for (const expiresAt of [new Date(NOW).toISOString(), new Date(NOW - 60_000).toISOString(), "not-a-date"]) {
+      const dir = join(tmp, `expired-${expiresAt.replace(/[^a-z0-9]/gi, "_")}`);
+      await mkdir(dir, { recursive: true });
+      const store = createStore(dir);
+      await store.writeCredential(credential({ expiresAt }));
+      const fetchImpl = vi.fn<typeof fetch>();
+      const hub = createSkillHub({
+        store,
+        readSettings: async () => ({ origin: "https://panel.example", deviceName: "laptop", instanceId: "inst-1" }),
+        api: createInventoryApi({ fetch: fetchImpl, signal: new AbortController().signal }),
+        readMcpEnabled: async () => true,
+        detectHarnesses: async () => ["claude"],
+        now: () => NOW,
+      });
+      await expect(hub.read()).resolves.toEqual({ state: "signed_out" });
+      expect(fetchImpl).not.toHaveBeenCalled();
+    }
+  });
+
+  it("returns signed_out without calling the panel when the server origin changed", async () => {
+    const dir = join(tmp, "origin-mismatch");
+    await mkdir(dir, { recursive: true });
+    const store = createStore(dir);
+    await store.writeCredential(credential({ origin: "https://panel.example" }));
+    const fetchImpl = vi.fn<typeof fetch>();
+    const hub = createSkillHub({
+      store,
+      readSettings: async () => ({ origin: "https://other.example", deviceName: "laptop", instanceId: "inst-1" }),
+      api: createInventoryApi({ fetch: fetchImpl, signal: new AbortController().signal }),
+      readMcpEnabled: async () => true,
+      detectHarnesses: async () => ["claude"],
+      now: () => NOW,
+    });
+    await expect(hub.read()).resolves.toEqual({ state: "signed_out" });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("drops catalog items whose name contains the credential key", async () => {
+    const plainKey = "pam-test-key-9f3a-SECRET";
+    const dir = join(tmp, "catalog-secret-name");
+    await mkdir(dir, { recursive: true });
+    const store = createStore(dir);
+    await store.writeCredential(credential({ key: plainKey }));
+    const lifetime = new AbortController();
+    const hub = createSkillHub({
+      store,
+      readSettings: async () => ({ origin: "https://panel.example", deviceName: "laptop", instanceId: "inst-1" }),
+      api: createInventoryApi({
+        fetch: async (url) => {
+          if (String(url).endsWith("/api/v1/skill/team-catalog/list")) {
+            return jsonResponse({
+              code: 0,
+              data: {
+                items: [
+                  {
+                    item_id: "item-1",
+                    team_id: "team-1",
+                    kind: "skill",
+                    name: plainKey,
+                    description: "leaked in name",
+                    version: 1,
+                    content_hash: "a".repeat(64),
+                    file_count: 1,
+                    total_bytes: 10,
+                    updated_by: "ada",
+                    created_at_ms: NOW,
+                    updated_at_ms: NOW,
+                  },
+                ],
+              },
+            });
+          }
+          return jsonResponse({ code: 0, data: { items: [] } });
+        },
+        signal: lifetime.signal,
+        timeoutMs: 1000,
+      }),
+      readMcpEnabled: async () => true,
+      detectHarnesses: async () => ["claude"],
+      now: () => NOW,
+    });
+    try {
+      const snapshot = await hub.read();
+      expect(snapshot.state).toBe("connected");
+      if (snapshot.state !== "connected") return;
+      expect(snapshot.catalog).toEqual([]);
+      expect(JSON.stringify(snapshot)).not.toContain(plainKey);
+    } finally {
+      lifetime.abort();
+    }
+  });
+
+  it("reads catalog, usage and managed data without keeping a key or a local path", async () => {
+    const seen: string[] = [];
+    const { hub, lifetime } = await fixture(async (url, init) => {
+      const href = String(url);
+      seen.push(href);
+      const header = new Headers(init?.headers).get("x-tdai-user-key");
+      expect(header).toBe(SECRET);
+      if (href.endsWith("/api/v1/skill/team-catalog/list")) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            items: [
+              {
+                item_id: "item-1",
+                team_id: "team-1",
+                kind: "skill",
+                name: "alpha-skill",
+                description: `safe ${SECRET}`,
+                version: 3,
+                content_hash: "a".repeat(64),
+                file_count: 1,
+                total_bytes: 10,
+                updated_by: "ada",
+                created_at_ms: NOW,
+                updated_at_ms: NOW,
+              },
+              {
+                item_id: "item-2",
+                team_id: "team-1",
+                kind: "skill",
+                name: "../secret",
+                description: "nope",
+                version: 1,
+                content_hash: "b".repeat(64),
+                file_count: 1,
+                total_bytes: 10,
+                updated_by: "ada",
+                created_at_ms: NOW,
+                updated_at_ms: NOW,
+              },
+            ],
+          },
+        });
+      }
+      if (href.endsWith("/api/v1/skill/usage/list")) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            items: [
+              { skill_name: "alpha-skill", harness: "claude", used_at_ms: NOW, outcome: "completed", relative_path: "alpha-skill/SKILL.md" },
+              { skill_name: "alpha-skill", relative_path: PATH, token: SECRET },
+            ],
+          },
+        });
+      }
+      throw new Error(`unexpected ${href} ${SECRET}`);
+    });
+    try {
+      const snapshot = await hub.read();
+      expect(snapshot.state).toBe("connected");
+      if (snapshot.state !== "connected") return;
+      expect(snapshot.catalog.map((item) => item.name)).toEqual(["alpha-skill"]);
+      expect(snapshot.catalog[0]?.description).toBe("");
+      expect(snapshot.usage).toEqual([
+        expect.objectContaining({ skillName: "alpha-skill", outcome: "completed", relativePath: "alpha-skill/SKILL.md" }),
+      ]);
+      expect(snapshot.managed).toEqual([{ kind: "skill", name: "alpha-skill", teamId: "team-1", version: 3 }]);
+      expect(snapshot.harnesses).toEqual(["claude", "cursor"]);
+      expect(snapshot.mcpEnabled).toBe(true);
+      expect(snapshot.email).toBe("ada@example.com");
+      const encoded = JSON.stringify(snapshot);
+      expect(encoded).not.toContain(SECRET);
+      expect(encoded).not.toContain(PATH);
+      expect(logs.join("\n")).not.toContain(SECRET);
+      expect(logs.join("\n")).not.toContain(PATH);
+      expect(seen).toEqual(expect.arrayContaining([
+        "https://panel.example/api/v1/skill/team-catalog/list",
+        "https://panel.example/api/v1/skill/usage/list",
+      ]));
+      expect(seen).toHaveLength(2);
+    } finally {
+      lifetime.abort();
+    }
+  });
+
+  it("keeps the screen data when usage is unsupported and when the panel errors", async () => {
+    const cases: Array<{ status: number; body: unknown; error: string }> = [
+      { status: 404, body: { code: 404, token: SECRET, path: PATH }, error: "unsupported" },
+      { status: 500, body: { code: 50000, token: SECRET, path: PATH }, error: "server_unavailable" },
+      { status: 401, body: { code: 401, token: SECRET }, error: "auth_failed" },
+    ];
+    for (const item of cases) {
+      logs.length = 0;
+      const { hub, lifetime } = await fixture(async (url) => {
+        const href = String(url);
+        if (href.endsWith("/team-catalog/list")) {
+          return jsonResponse({ code: 0, data: { items: [] } });
+        }
+        return jsonResponse(item.body, item.status);
+      });
+      try {
+        const snapshot = await hub.read();
+        expect(snapshot.state).toBe("connected");
+        if (snapshot.state !== "connected") continue;
+        expect(snapshot.usage).toEqual([]);
+        expect(snapshot.usageError).toBe(item.error);
+        expect(snapshot.catalog).toEqual([]);
+        const encoded = JSON.stringify(snapshot) + logs.join("\n");
+        expect(encoded).not.toContain(SECRET);
+        expect(encoded).not.toContain(PATH);
+      } finally {
+        lifetime.abort();
+      }
+    }
+
+    logs.length = 0;
+    const { hub, lifetime } = await fixture(async (url) => {
+      const href = String(url);
+      if (href.endsWith("/team-catalog/list")) throw new Error(`catalog ${SECRET} ${PATH}`);
+      return jsonResponse({
+        code: 0,
+        data: { items: [{ skill_name: "alpha-skill", used_at_ms: NOW, outcome: "completed" }] },
+      });
+    });
+    try {
+      const snapshot = await hub.read();
+      expect(snapshot.state).toBe("connected");
+      if (snapshot.state !== "connected") return;
+      expect(snapshot.catalog).toEqual([]);
+      expect(snapshot.catalogError).toBe("network");
+      expect(snapshot.usage).toEqual([expect.objectContaining({ skillName: "alpha-skill", outcome: "completed" })]);
+      const encoded = JSON.stringify(snapshot) + logs.join("\n");
+      expect(encoded).not.toContain(SECRET);
+      expect(encoded).not.toContain(PATH);
+    } finally {
+      lifetime.abort();
+    }
+  });
+
+  it("reports a network failure without the key that the transport put in the error", async () => {
+    const { hub, lifetime } = await fixture(async (url) => {
+      const href = String(url);
+      if (href.endsWith("/team-catalog/list")) return jsonResponse({ code: 0, data: { items: [] } });
+      throw new Error(`connect ${SECRET} ${PATH}`);
+    });
+    try {
+      const snapshot = await hub.read();
+      expect(snapshot.state).toBe("connected");
+      if (snapshot.state !== "connected") return;
+      expect(snapshot.usageError).toBe("network");
+      expect(snapshot.usage).toEqual([]);
+      const encoded = JSON.stringify(snapshot) + logs.join("\n");
+      expect(encoded).not.toContain(SECRET);
+      expect(encoded).not.toContain(PATH);
+    } finally {
+      lifetime.abort();
+    }
+  });
+});

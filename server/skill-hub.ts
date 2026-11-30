@@ -1,0 +1,188 @@
+import { InventoryHarnessId, localSkillNameError, relativeSkillPathError } from "../shared/inventory";
+import {
+  HUB_HARNESS_ORDER,
+  SkillHubSnapshot,
+  type HubBranchCode,
+  type HubCatalogItem,
+  type HubManagedItem,
+  type HubUsageEvent,
+  type HubUsageOutcome,
+} from "../shared/skill-hub";
+import { credentialMatchesOrigin } from "../shared/view";
+import { InventoryApiError, UsageListUnsupported, type InventoryApi } from "./inventory-api";
+import type { MachineSettings } from "./login-machine";
+import type { Store } from "./store";
+
+export interface SkillHubDeps {
+  store: Pick<Store, "readCredential" | "readManaged">;
+  readSettings(): Promise<MachineSettings>;
+  api: Pick<InventoryApi, "listTeamCatalog" | "listUsage">;
+  readMcpEnabled(): Promise<boolean>;
+  detectHarnesses(): Promise<readonly string[]>;
+  now?: () => number;
+}
+
+interface Branch<T> {
+  value: T | null;
+  error?: HubBranchCode;
+}
+
+function branchCode(error: unknown): HubBranchCode {
+  if (error instanceof UsageListUnsupported) return "unsupported";
+  if (error instanceof InventoryApiError) return error.kind;
+  return "bad_response";
+}
+
+async function guard<T>(label: string, fn: () => Promise<T>): Promise<Branch<T>> {
+  try {
+    return { value: await fn() };
+  } catch (error) {
+    const code = branchCode(error);
+    if (!(error instanceof InventoryApiError) && !(error instanceof UsageListUnsupported)) {
+      console.error(`skill hub ${label} failed (${error instanceof Error ? error.name : "unknown"})`);
+    }
+    return { value: null, error: code };
+  }
+}
+
+function hasSecret(value: string, secret: string): boolean {
+  return secret.length > 0 && value.includes(secret);
+}
+
+function safeLabel(value: string, secret: string): boolean {
+  if (value.length < 1 || value.length > 128) return false;
+  if (hasSecret(value, secret)) return false;
+  if (/[\p{C}]/u.test(value) || value.includes("/") || value.includes("\\") || value.includes("..")) return false;
+  return true;
+}
+
+function publicText(value: string, secret: string, max: number): string {
+  if (hasSecret(value, secret)) return "";
+  const cleaned = value.replace(/[\p{C}]/gu, "").slice(0, max);
+  return hasSecret(cleaned, secret) ? "" : cleaned;
+}
+
+function acceptUsage(row: unknown, secret: string): HubUsageEvent | null {
+  if (!row || typeof row !== "object") return null;
+  const record = row as Record<string, unknown>;
+  const name = record.skill_name ?? record.skillName;
+  if (typeof name !== "string" || localSkillNameError(name) || hasSecret(name, secret)) return null;
+  const event: HubUsageEvent = { skillName: name };
+  const harness = InventoryHarnessId.safeParse(record.harness);
+  if (harness.success) event.harness = harness.data;
+  const sourceRaw = record.source;
+  if (sourceRaw === "user" || sourceRaw === "project" || sourceRaw === "third_party_plugin") event.source = sourceRaw;
+  const used = record.used_at_ms ?? record.usedAtMs;
+  if (typeof used === "number" && Number.isFinite(used)) event.usedAtMs = used;
+  const outcomeRaw = record.outcome === "done" ? "completed" : record.outcome;
+  if (outcomeRaw === "completed" || outcomeRaw === "abandoned" || outcomeRaw === "not_applied") {
+    event.outcome = outcomeRaw satisfies HubUsageOutcome;
+  }
+  const relative = record.relative_path ?? record.relativePath;
+  if (typeof relative === "string") {
+    if (relativeSkillPathError(relative) || hasSecret(relative, secret)) return null;
+    event.relativePath = relative;
+  }
+  return event;
+}
+
+function acceptCatalog(items: unknown, secret: string): HubCatalogItem[] {
+  if (!Array.isArray(items)) return [];
+  const out: HubCatalogItem[] = [];
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    const row = item as Record<string, unknown>;
+    const name = typeof row.name === "string" ? row.name : "";
+    const itemId = typeof row.item_id === "string" ? row.item_id : "";
+    const teamId = typeof row.team_id === "string" ? row.team_id : "";
+    if (localSkillNameError(name) || hasSecret(name, secret) || !safeLabel(itemId, secret) || !safeLabel(teamId, secret)) continue;
+    if (row.kind !== "skill" && row.kind !== "plugin") continue;
+    if (typeof row.version !== "number" || !Number.isFinite(row.version)) continue;
+    const updatedAt = typeof row.updated_at_ms === "number" && Number.isFinite(row.updated_at_ms) ? row.updated_at_ms : 0;
+    out.push({
+      itemId,
+      teamId,
+      kind: row.kind,
+      name,
+      description: publicText(typeof row.description === "string" ? row.description : "", secret, 400),
+      version: row.version,
+      updatedBy: publicText(typeof row.updated_by === "string" ? row.updated_by : "", secret, 128),
+      updatedAtMs: updatedAt,
+    });
+  }
+  return out;
+}
+
+function acceptManaged(file: Awaited<ReturnType<Store["readManaged"]>>, secret: string): HubManagedItem[] {
+  if (!file) return [];
+  const out: HubManagedItem[] = [];
+  for (const item of file.catalogItems) {
+    if (localSkillNameError(item.name) || !safeLabel(item.teamId, secret) || hasSecret(item.name, secret)) continue;
+    out.push({ kind: item.kind, name: item.name, teamId: item.teamId, version: item.version });
+  }
+  return out;
+}
+
+export function createSkillHub(deps: SkillHubDeps) {
+  const now = deps.now ?? Date.now;
+
+  async function read(): Promise<SkillHubSnapshot> {
+    let credential: Awaited<ReturnType<Store["readCredential"]>>;
+    let settings: MachineSettings;
+    try {
+      [credential, settings] = await Promise.all([deps.store.readCredential(), deps.readSettings()]);
+    } catch (error) {
+      console.error(`skill hub session failed (${error instanceof Error ? error.name : "unknown"})`);
+      return { state: "signed_out" };
+    }
+    if (!credential || !settings.origin) return { state: "signed_out" };
+    const origin = settings.origin;
+    if (!credentialMatchesOrigin(origin, credential.origin)) return { state: "signed_out" };
+    const expiresAt = Date.parse(credential.expiresAt);
+    if (!(expiresAt > now())) return { state: "signed_out" };
+
+    const secret = credential.key;
+    const [catalog, usage, managed, mcpFlag, harnesses] = await Promise.all([
+      guard("catalog", () => deps.api.listTeamCatalog(origin, settings.instanceId, secret)),
+      guard("usage", () => deps.api.listUsage(origin, settings.instanceId, secret)),
+      guard("managed", () => deps.store.readManaged()),
+      guard("mcp", () => deps.readMcpEnabled()),
+      guard("harnesses", () => deps.detectHarnesses()),
+    ]);
+
+    const harnessList = (harnesses.value ?? []).filter((id): id is (typeof HUB_HARNESS_ORDER)[number] =>
+      (HUB_HARNESS_ORDER as readonly string[]).includes(id),
+    );
+    const ordered = HUB_HARNESS_ORDER.filter((id) => harnessList.includes(id));
+    const username = safeLabel(credential.account.username, secret) ? credential.account.username : "account";
+    const email =
+      credential.account.email && safeLabel(credential.account.email, secret) ? credential.account.email : undefined;
+    const teams = credential.teams.flatMap((team) => {
+      if (!safeLabel(team.name, secret)) return [];
+      const next: { name: string; role?: string } = { name: team.name };
+      if (team.role && safeLabel(team.role, secret)) next.role = team.role;
+      return [next];
+    });
+
+    const snapshot: SkillHubSnapshot = {
+      state: "connected",
+      ...(email ? { email } : {}),
+      username,
+      teams,
+      mcpEnabled: mcpFlag.value === true,
+      harnesses: ordered,
+      catalog: acceptCatalog(catalog.value, secret),
+      ...(catalog.error ? { catalogError: catalog.error } : {}),
+      usage: (usage.value ?? []).flatMap((row) => {
+        const event = acceptUsage(row, secret);
+        return event ? [event] : [];
+      }),
+      ...(usage.error ? { usageError: usage.error } : {}),
+      managed: acceptManaged(managed.error ? null : managed.value, secret),
+      ...(managed.error ? { managedError: managed.error } : {}),
+    };
+    return SkillHubSnapshot.parse(snapshot);
+  }
+
+  return { read };
+}

@@ -65,6 +65,13 @@ describe("locale files", () => {
     for (const code of InventoryErrorCode.options) expect(english.has(`inventoryErrors.${code}`), code).toBe(true);
   });
 
+  it("covers every hub harness and usage outcome", async () => {
+    const { InventoryHarnessId } = await import("../shared/inventory");
+    const { HubUsageOutcome } = await import("../shared/skill-hub");
+    for (const id of InventoryHarnessId.options) expect(english.has(`hub.harness.${id}`), id).toBe(true);
+    for (const outcome of HubUsageOutcome.options) expect(english.has(`hub.outcome.${outcome}`), outcome).toBe(true);
+  });
+
   it("are accepted by the plugin translation runtime", async () => {
     // The client entry may need react-native; skip only this assertion when it cannot load in Node.
     let define: typeof import("@getpaseo/plugin/client").defineTranslations;

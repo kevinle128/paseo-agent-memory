@@ -19,16 +19,15 @@ import {
   copyText,
   useToast,
 } from "@getpaseo/plugin/client/ui";
-import { DEFAULT_INSTANCE_ID } from "../shared/constants";
 import type { HarnessId } from "../shared/harness";
 import { installHookRpc, loginRpc, logoutRpc, pollRpc, statusRpc } from "../shared/rpc";
 import { connection, mcp } from "../shared/settings";
 import type { AccountStatus } from "../shared/status";
 import { mcpEnabled, refetchIntervalFor } from "../shared/view";
+import { clearHubCaches, STATUS_QUERY_KEY } from "./query-keys";
 import { messages } from "./messages";
-import { LocalSkillsSection } from "./local-skills-section";
 
-const STATUS_KEY = ["account-status"];
+const STATUS_KEY = STATUS_QUERY_KEY;
 
 type Theme = PluginSurfaceProps["theme"];
 
@@ -449,21 +448,16 @@ function ConnectedCard({
   status,
   actions,
   styles,
-  theme,
 }: {
   status: Extract<AccountStatus, { state: "connected" }>;
   actions: Actions;
   styles: Styles;
-  theme: Theme;
 }) {
   const { t, locale } = useTranslation(messages);
   const date = new Date(status.expiresAt).toLocaleDateString(locale);
   const logout = useCallback(() => void actions.logout(), [actions]);
   const removeAnyway = useCallback(() => void actions.logout(true), [actions]);
   const teams = status.teams.map((team) => (team.role ? `${team.name} · ${team.role}` : team.name));
-  const conn = useSettings(connection);
-  const instanceId = conn.status === "ready" ? conn.values.instanceId : DEFAULT_INSTANCE_ID;
-  const sessionKey = `${status.origin}\0${instanceId}\0${status.account.username}\0${status.account.email ?? ""}\0${status.deviceName}\0${status.expiresAt}`;
   return (
     <View style={styles.card}>
       <Text style={styles.title}>{t("okTitle")}</Text>
@@ -497,7 +491,6 @@ function ConnectedCard({
       ) : null}
       <McpSwitch styles={styles} />
       {status.setup ? <SetupSummary setup={status.setup} actions={actions} styles={styles} /> : null}
-      {conn.status !== "loading" ? <LocalSkillsSection theme={theme} sessionKey={sessionKey} /> : null}
       <TextLink label={t("logout")} onPress={logout} styles={styles} />
     </View>
   );
@@ -689,7 +682,7 @@ export function AccountScreen({ theme, layout }: PluginSurfaceProps) {
         try {
           const next = await logout({ force });
           setBrowserFailed(false);
-          queryClient.removeQueries({ queryKey: ["local-inventory"] });
+          clearHubCaches(queryClient, "logout");
           await store(next);
         } catch {
           toast.error(t("errors.bad_response"));
@@ -702,9 +695,8 @@ export function AccountScreen({ theme, layout }: PluginSurfaceProps) {
   );
 
   const refresh = useCallback(() => {
-    queryClient.removeQueries({ queryKey: ["local-inventory"], type: "inactive" });
+    clearHubCaches(queryClient, "refresh");
     void queryClient.invalidateQueries({ queryKey: STATUS_KEY });
-    void queryClient.resetQueries({ queryKey: ["local-inventory"], type: "active" });
   }, [queryClient]);
 
   const status = query.data;
@@ -718,7 +710,7 @@ export function AccountScreen({ theme, layout }: PluginSurfaceProps) {
         card = <PendingCard status={status} actions={actions} styles={styles} />;
         break;
       case "connected":
-        card = <ConnectedCard status={status} actions={actions} styles={styles} theme={theme} />;
+        card = <ConnectedCard status={status} actions={actions} styles={styles} />;
         break;
       default:
         card = <LoginCard status={status} actions={actions} styles={styles} />;

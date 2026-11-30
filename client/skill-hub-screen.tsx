@@ -1,0 +1,651 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ActivityIndicator, Pressable, StyleSheet, Text, View } from "react-native";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  useRpc,
+  useSettings,
+  useTranslation,
+  type PluginOpenScreenInput,
+  type PluginScreenProps,
+} from "@getpaseo/plugin/client";
+import {
+  Icon,
+  Modal,
+  ScrollView,
+  SettingsSelect,
+  SettingsSwitch,
+  TextInput,
+} from "@getpaseo/plugin/client/ui";
+import { INVENTORY_HUB_QUERY_KEY, SKILL_HUB_QUERY_KEY, STATUS_QUERY_KEY } from "./query-keys";
+import { messages } from "./messages";
+import {
+  HUB_TABS,
+  buildHubScreen,
+  explanationFor,
+  inboxMessages,
+  skillHistory,
+  skillHubLocation,
+  type InboxFilter,
+  type PeriodDays,
+  type ScopeFilter,
+  type ScoreView,
+  type SourceFilter,
+} from "./skill-hub-view";
+import type { HubBranchCode, HubTab } from "../shared/skill-hub";
+import type { InventoryHarnessId } from "../shared/inventory";
+import type { AccountStatus } from "../shared/status";
+import { inventoryListRpc, inventoryRescanRpc, skillHubRpc, statusRpc } from "../shared/rpc";
+import { mcp } from "../shared/settings";
+import { mcpEnabled } from "../shared/view";
+
+type Theme = PluginScreenProps["theme"];
+
+function useStyles(theme: Theme, compact: boolean) {
+  return useMemo(() => {
+    const button = { paddingVertical: 8, paddingHorizontal: 12, borderRadius: 8 } as const;
+    return StyleSheet.create({
+      screen: { flex: 1, backgroundColor: theme.colors.surface0 },
+      content: { padding: compact ? 16 : 24, gap: 16, width: "100%", maxWidth: 960, alignSelf: "center" },
+      top: { flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" },
+      title: { color: theme.colors.foreground, fontSize: 22, fontWeight: "700", flexGrow: 1 },
+      tabs: { flexDirection: compact ? "column" : "row", gap: 8, flexWrap: "wrap" },
+      tab: { ...button, borderWidth: 1, borderColor: theme.colors.border },
+      tabOn: { ...button, backgroundColor: theme.colors.accent },
+      tabText: { color: theme.colors.foreground, fontWeight: "600" },
+      tabTextOn: { color: theme.colors.accentForeground, fontWeight: "600" },
+      lead: { color: theme.colors.foregroundMuted },
+      row: { flexDirection: "row", gap: 8, flexWrap: "wrap", alignItems: "center" },
+      kpis: { flexDirection: compact ? "column" : "row", gap: 8 },
+      card: {
+        flexGrow: 1,
+        flexBasis: compact ? "100%" : "22%",
+        gap: 4,
+        padding: 12,
+        borderRadius: 12,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface1,
+      },
+      grid: { flexDirection: compact ? "column" : "row", gap: 12 },
+      gridCard: {
+        flexGrow: 1,
+        flexBasis: compact ? "100%" : "48%",
+        gap: 8,
+        padding: 12,
+        borderRadius: 12,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface1,
+      },
+      label: { color: theme.colors.foregroundMuted, fontSize: 12 },
+      value: { color: theme.colors.foreground, fontSize: 22, fontWeight: "700" },
+      text: { color: theme.colors.foreground },
+      muted: { color: theme.colors.foregroundMuted },
+      error: { color: theme.colors.statusDanger },
+      link: { color: theme.colors.accent },
+      chip: {
+        paddingHorizontal: 8,
+        paddingVertical: 2,
+        borderRadius: 999,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface2,
+      },
+      chipText: { color: theme.colors.foreground, fontSize: 12 },
+      input: {
+        flexGrow: 1,
+        minWidth: 160,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        borderRadius: 8,
+        paddingHorizontal: 10,
+        paddingVertical: 8,
+        color: theme.colors.foreground,
+      },
+      press: { gap: 4, paddingVertical: 8 },
+      primary: { ...button, backgroundColor: theme.colors.accent },
+      primaryText: { color: theme.colors.accentForeground, fontWeight: "600" },
+      ghost: { ...button, borderWidth: 1, borderColor: theme.colors.border },
+    });
+  }, [theme, compact]);
+}
+
+type Styles = ReturnType<typeof useStyles>;
+
+function branchLabel(
+  t: (key: "hub.unsupported" | `inventoryErrors.${Exclude<HubBranchCode, "unsupported">}`) => string,
+  code: HubBranchCode,
+): string {
+  if (code === "unsupported") return t("hub.unsupported");
+  return t(`inventoryErrors.${code}`);
+}
+
+export function ScoreCopy({ score }: { score: ScoreView | "average" }) {
+  const { t } = useTranslation(messages);
+  const explained = explanationFor(score);
+  let line = t("hub.noScore");
+  if (explained.calcKey === "hub.scoreAvg") line = t("hub.scoreAvg");
+  else if (explained.calcKey === "hub.notEnough" && explained.vars && "uses" in explained.vars && !("completed" in explained.vars)) {
+    line = t("hub.notEnough", { uses: explained.vars.uses });
+  } else if (explained.calcKey === "hub.scoreCalc" && explained.vars && "completed" in explained.vars) {
+    line = t("hub.scoreCalc", explained.vars);
+  }
+  return (
+    <View>
+      <Text>{t("hub.scoreTitle")}</Text>
+      <Text>{t("hub.scoreBody")}</Text>
+      <Text>{line}</Text>
+    </View>
+  );
+}
+
+function sessionKeyFor(status: AccountStatus | undefined): string {
+  return status?.state === "connected"
+    ? `${status.origin}\0${status.account.username}\0${status.account.email ?? ""}\0${status.expiresAt}`
+    : "signed_out";
+}
+
+export function SkillHubScreen({
+  theme,
+  layout,
+  params,
+  openScreen,
+  openSettings,
+}: PluginScreenProps & {
+  openScreen?: (input: PluginOpenScreenInput) => void;
+  openSettings?: (id: string) => void;
+}) {
+  const { t, locale } = useTranslation(messages);
+  const styles = useStyles(theme, layout.compact);
+  const queryClient = useQueryClient();
+  const readHub = useRpc(skillHubRpc);
+  const readStatus = useRpc(statusRpc);
+  const listInventory = useRpc(inventoryListRpc);
+  const rescanInventory = useRpc(inventoryRescanRpc);
+  const mcpState = useSettings(mcp);
+  const [scope, setScope] = useState<ScopeFilter>("mine");
+  const [periodDays, setPeriodDays] = useState<PeriodDays>(30);
+  const [skillQuery, setSkillQuery] = useState("");
+  const [sourceFilter, setSourceFilter] = useState<SourceFilter>("all");
+  const [teamQuery, setTeamQuery] = useState("");
+  const [inboxOpen, setInboxOpen] = useState(false);
+  const [inboxFilter, setInboxFilter] = useState<InboxFilter>("action");
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [score, setScore] = useState<ScoreView | "average" | null>(null);
+  const [skillName, setSkillName] = useState<string | null>(null);
+  const [teamId, setTeamId] = useState<string | null>(null);
+  const [detailTab, setDetailTab] = useState<"usage" | "changes">("usage");
+  const [busy, setBusy] = useState(false);
+  const now = Date.now();
+
+  const statusQuery = useQuery({ queryKey: STATUS_QUERY_KEY, queryFn: () => readStatus({}) });
+  const isConnected = statusQuery.data?.state === "connected";
+  const sessionKey = sessionKeyFor(statusQuery.data);
+  const hubKey = useMemo(() => [...SKILL_HUB_QUERY_KEY, sessionKey] as const, [sessionKey]);
+  const inventoryKey = useMemo(() => [...INVENTORY_HUB_QUERY_KEY, sessionKey] as const, [sessionKey]);
+  const sessionKeyRef = useRef(sessionKey);
+  sessionKeyRef.current = sessionKey;
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const hubQuery = useQuery({
+    queryKey: hubKey,
+    queryFn: () => readHub({}),
+    enabled: isConnected,
+  });
+  const inventoryQuery = useQuery({
+    queryKey: inventoryKey,
+    queryFn: () => listInventory({}),
+    enabled: isConnected,
+  });
+
+  const hubData = isConnected
+    ? hubQuery.data
+    : statusQuery.data !== undefined
+      ? ({ state: "signed_out" } as const)
+      : undefined;
+  const inventory = isConnected
+    ? inventoryQuery.isError
+      ? { state: "connected" as const, scanning: false, items: [], error: "bad_response" as const }
+      : inventoryQuery.data
+    : undefined;
+  const model = buildHubScreen({
+    tab: params.tab,
+    inventory,
+    hub: hubData,
+    hubError: (isConnected && hubQuery.isError) || statusQuery.isError,
+    now,
+    periodDays,
+    scope,
+    skillQuery,
+    sourceFilter,
+    teamQuery,
+  });
+  const history = skillHistory(hubData, skillName ?? "", now, periodDays);
+  const selected = model.skills.find((card) => card.name === skillName) ?? model.top.find((card) => card.name === skillName) ?? null;
+  const selectedTeam = model.team.find((item) => item.itemId === teamId) ?? null;
+  const inbox = inboxMessages(inboxFilter);
+
+  const selectTab = useCallback(
+    (tab: HubTab) => {
+      openScreen?.(skillHubLocation(tab));
+    },
+    [openScreen],
+  );
+  const openAccount = useCallback(() => {
+    setSettingsOpen(false);
+    openSettings?.("account");
+  }, [openSettings]);
+  const toggleMcp = useCallback(
+    (value: boolean) => {
+      if (mcpState.status === "ready") void mcpState.save({ enabled: value }, mcpState.revision);
+    },
+    [mcpState],
+  );
+  const isSameActiveSession = useCallback(
+    (capturedSessionKey: string): boolean => {
+      if (!mountedRef.current || sessionKeyRef.current !== capturedSessionKey) return false;
+      if (typeof queryClient.getQueryData === "function") {
+        const cachedStatus = queryClient.getQueryData<AccountStatus>(STATUS_QUERY_KEY);
+        if (sessionKeyFor(cachedStatus) !== capturedSessionKey) return false;
+      }
+      return true;
+    },
+    [queryClient],
+  );
+  const onRescan = useCallback(async () => {
+    if (!isConnected) return;
+    const capturedSessionKey = sessionKeyRef.current;
+    if (capturedSessionKey === "signed_out") return;
+    setBusy(true);
+    try {
+      await queryClient.cancelQueries({ queryKey: inventoryKey });
+      if (!isSameActiveSession(capturedSessionKey)) return;
+      const next = await rescanInventory({});
+      if (!isSameActiveSession(capturedSessionKey)) return;
+      queryClient.setQueryData(inventoryKey, next);
+      await queryClient.invalidateQueries({ queryKey: hubKey });
+    } catch {
+      if (!isSameActiveSession(capturedSessionKey)) return;
+      if (hubData?.state === "connected") {
+        queryClient.setQueryData(inventoryKey, {
+          state: "connected",
+          scanning: false,
+          items: [],
+          error: "bad_response",
+        });
+      }
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  }, [hubData?.state, hubKey, inventoryKey, isConnected, isSameActiveSession, queryClient, rescanInventory]);
+
+  const harnessLabel = (id: InventoryHarnessId) => t(`hub.harness.${id}`);
+  const scoreLabel = (value: ScoreView) => {
+    if (value.kind === "insufficient") return t("hub.notEnough", { uses: value.uses });
+    if (value.kind === "unscored") return t("hub.noScore");
+    return value.score;
+  };
+  const mcpOn =
+    mcpState.status === "loading"
+      ? hubData?.state === "connected" && hubData.mcpEnabled
+      : mcpEnabled(mcpState);
+
+  const chips = (ids: readonly InventoryHarnessId[]) => (
+    <View style={styles.row}>
+      {ids.map((id) => (
+        <View key={id} style={styles.chip}>
+          <Text style={styles.chipText}>{harnessLabel(id)}</Text>
+        </View>
+      ))}
+    </View>
+  );
+
+  const question = (value: ScoreView | "average") => (
+    <Pressable accessibilityRole="button" accessibilityLabel={t("hub.whatIsScore")} onPress={() => setScore(value)}>
+      <Text style={styles.link}>?</Text>
+    </Pressable>
+  );
+
+  let body = null;
+  if (model.tab === "home") {
+    body = (
+      <View style={{ gap: 12 }}>
+        <View style={styles.row}>
+          <SettingsSelect
+            label={t("hub.scopeLabel")}
+            value={scope}
+            options={[
+              { label: t("hub.scopeMine"), value: "mine" },
+              { label: t("hub.scopeTeam"), value: "team" },
+            ]}
+            onValueChange={(value) => setScope(value === "team" ? "team" : "mine")}
+          />
+          <SettingsSelect
+            label={t("hub.periodLabel")}
+            value={String(periodDays)}
+            options={[
+              { label: t("hub.days30"), value: "30" },
+              { label: t("hub.days7"), value: "7" },
+            ]}
+            onValueChange={(value) => setPeriodDays(value === "7" ? 7 : 30)}
+          />
+        </View>
+        {model.kpis.teamNote ? <Text style={styles.muted}>{t("hub.teamScopeEmpty")}</Text> : null}
+        <View style={styles.kpis}>
+          <View style={styles.card}>
+            <Text style={styles.label}>{t("hub.kpiSkills")}</Text>
+            <Text style={styles.value}>{model.kpis.totalSkills}</Text>
+          </View>
+          <View style={styles.card}>
+            <View style={styles.row}>
+              <Text style={styles.label}>{t("hub.kpiScore")}</Text>
+              {question("average")}
+            </View>
+            <Text style={styles.value}>{model.kpis.averageScore}</Text>
+          </View>
+          <View style={styles.card}>
+            <Text style={styles.label}>{t("hub.kpiSessions")}</Text>
+            <Text style={styles.value}>{model.kpis.sessions}</Text>
+          </View>
+          <View style={styles.card}>
+            <Text style={styles.label}>{t("hub.kpiSuccess")}</Text>
+            <Text style={styles.value}>{model.kpis.success}</Text>
+          </View>
+        </View>
+        <View style={styles.gridCard}>
+          <Text style={styles.label}>{t("hub.connTitle")}</Text>
+          <Text style={styles.text}>{t("hub.connAm")}</Text>
+          {model.connection.connected ? (
+            <Text style={styles.text}>{model.connection.email ?? model.connection.username ?? t("hub.connected")}</Text>
+          ) : (
+            <Pressable accessibilityRole="button" accessibilityLabel={t("hub.openAccount")} onPress={openAccount}>
+              <Text style={styles.link}>{t("hub.openAccount")}</Text>
+            </Pressable>
+          )}
+          <Text style={styles.muted}>{t("hub.connSync")}</Text>
+          <Text style={styles.text}>
+            {model.connection.lastSync ? new Date(model.connection.lastSync).toLocaleString(locale) : t("hub.dash")}
+          </Text>
+          <Text style={styles.muted}>{t("hub.connHarness")}</Text>
+          {model.connection.harnesses.length > 0 ? chips(model.connection.harnesses) : <Text style={styles.text}>{t("hub.dash")}</Text>}
+          <View style={styles.row}>
+            <Text style={styles.muted}>{t("hub.connMcp")}</Text>
+            <Text style={styles.text}>{mcpOn ? t("hub.mcpOn") : t("hub.mcpOff")}</Text>
+            <Pressable accessibilityRole="button" accessibilityLabel={t("hub.change")} onPress={() => setSettingsOpen(true)}>
+              <Text style={styles.link}>{t("hub.change")}</Text>
+            </Pressable>
+          </View>
+          <Text style={styles.muted}>{t("hub.connTracked")}</Text>
+          <Text style={styles.text}>{model.connection.tracked}</Text>
+          {model.connection.usageError ? (
+            <Text style={styles.error}>{t("hub.usageUnavailable")} {branchLabel(t, model.connection.usageError)}</Text>
+          ) : null}
+          {model.connection.catalogError ? (
+            <Text style={styles.error}>{t("hub.catalogUnavailable")} {branchLabel(t, model.connection.catalogError)}</Text>
+          ) : null}
+          {model.connection.inventoryError ? (
+            <Text style={styles.error}>{t(`inventoryErrors.${model.connection.inventoryError}`)}</Text>
+          ) : null}
+        </View>
+        <View style={styles.grid}>
+          <View style={styles.gridCard}>
+            <View style={styles.row}>
+              <Text style={styles.text}>{t("hub.topTitle")}</Text>
+              {question("average")}
+            </View>
+            {model.top.length === 0 ? <Text style={styles.muted}>{t("hub.noScore")}</Text> : null}
+            {model.top.map((card) => (
+              <Pressable key={card.name} accessibilityRole="button" accessibilityLabel={card.name} onPress={() => { setDetailTab("usage"); setSkillName(card.name); }} style={styles.press}>
+                <Text style={styles.text}>{card.name}</Text>
+                {chips(card.harnesses)}
+                <View style={styles.row}>
+                  <Text style={styles.text}>{scoreLabel(card.score)}</Text>
+                  {question(card.score)}
+                </View>
+              </Pressable>
+            ))}
+            <Pressable accessibilityRole="link" accessibilityLabel={t("hub.allSkills")} onPress={() => selectTab("skills")}>
+              <Text style={styles.link}>{t("hub.allSkills")}</Text>
+            </Pressable>
+          </View>
+          <View style={styles.gridCard}>
+            <Text style={styles.text}>{t("hub.recentTitle")}</Text>
+            {model.recent.length === 0 ? <Text style={styles.muted}>{t("hub.noUsage")}</Text> : null}
+            {model.recent.map((item, index) => (
+              <View key={`${item.skillName}:${item.usedAtMs ?? "na"}:${index}`} style={styles.press}>
+                <Text style={styles.text}>{item.skillName}</Text>
+                <Text style={styles.muted}>{item.harness ? harnessLabel(item.harness) : t("hub.dash")}</Text>
+                <Text style={styles.text}>{item.outcome ? t(`hub.outcome.${item.outcome}`) : t("hub.dash")}</Text>
+              </View>
+            ))}
+          </View>
+        </View>
+      </View>
+    );
+  } else if (model.tab === "skills") {
+    body = (
+      <View style={{ gap: 12 }}>
+        <Text style={styles.lead}>{t("hub.myLead")}</Text>
+        <View style={styles.row}>
+          <TextInput value={skillQuery} onChangeText={setSkillQuery} placeholder={t("hub.searchSkills")} style={styles.input} />
+          <SettingsSelect
+            label={t("hub.sourceLabel")}
+            value={sourceFilter}
+            options={[
+              { label: t("hub.filterAll"), value: "all" },
+              { label: t("hub.filterMine"), value: "mine" },
+              { label: t("hub.filterExternal"), value: "external" },
+            ]}
+            onValueChange={(value) => setSourceFilter(value === "mine" || value === "external" ? value : "all")}
+          />
+        </View>
+        <Text style={styles.text}>{t("hub.skillsCount", { count: model.skillTotal })}</Text>
+        {model.connection.inventoryError ? (
+          <Text style={styles.error}>{t(`inventoryErrors.${model.connection.inventoryError}`)}</Text>
+        ) : null}
+        {model.skills.length === 0 ? <Text style={styles.muted}>{t("hub.skillsEmpty")}</Text> : null}
+        {model.skills.map((card) => (
+          <Pressable key={card.name} accessibilityRole="button" accessibilityLabel={card.name} onPress={() => { setDetailTab("usage"); setSkillName(card.name); }} style={styles.gridCard}>
+            <Text style={styles.text}>{card.name}</Text>
+            {chips(card.harnesses)}
+            {card.paths.map((path) => (
+              <Text key={path} style={styles.muted}>{path}</Text>
+            ))}
+            {card.sources.map((source) => (
+              <Text key={source} style={styles.muted}>{t("hub.source")}: {t(`inventorySources.${source}`)}</Text>
+            ))}
+            <View style={styles.row}>
+              <Text style={styles.text}>{scoreLabel(card.score)}</Text>
+              {card.uses > 0 ? <Text style={styles.text}>{t("hub.uses", { count: card.uses })}</Text> : null}
+              {question(card.score)}
+            </View>
+          </Pressable>
+        ))}
+        <Text style={styles.text}>{t("hub.pluginsTitle")}</Text>
+        {model.plugins.length === 0 ? <Text style={styles.muted}>{t("hub.pluginsEmpty")}</Text> : null}
+        {model.plugins.map((plugin) => (
+          <View key={plugin.name} style={styles.gridCard}>
+            <Text style={styles.text}>{plugin.name}</Text>
+            <Text style={styles.muted}>{t("hub.version", { version: plugin.version })}</Text>
+            <Text style={styles.muted}>{t("hub.synced")}</Text>
+          </View>
+        ))}
+      </View>
+    );
+  } else if (model.tab === "team") {
+    body = (
+      <View style={{ gap: 12 }}>
+        <Text style={styles.lead}>{t("hub.teamLead")}</Text>
+        <TextInput value={teamQuery} onChangeText={setTeamQuery} placeholder={t("hub.teamSearch")} style={styles.input} />
+        {model.connection.catalogError ? (
+          <Text style={styles.error}>{t("hub.catalogUnavailable")} {branchLabel(t, model.connection.catalogError)}</Text>
+        ) : null}
+        {model.team.length === 0 ? <Text style={styles.muted}>{t("hub.teamEmpty")}</Text> : null}
+        {model.team.map((item) => (
+          <Pressable key={item.itemId} accessibilityRole="button" accessibilityLabel={item.name} onPress={() => setTeamId(item.itemId)} style={styles.gridCard}>
+            <Text style={styles.text}>{item.name}</Text>
+            <Text style={styles.muted}>{item.description}</Text>
+            <Text style={styles.muted}>{t("hub.version", { version: item.version })}</Text>
+            <Text style={styles.muted}>{t("hub.updatedBy", { name: item.updatedBy || t("hub.dash") })}</Text>
+            <Text style={styles.muted}>{item.synced ? t("hub.synced") : t("hub.notSynced")}</Text>
+          </Pressable>
+        ))}
+      </View>
+    );
+  } else if (model.tab === "review") {
+    body = (
+      <View style={{ gap: 12 }}>
+        <Text style={styles.lead}>{t("hub.reviewLead")}</Text>
+        <Text style={styles.text}>{model.reviewPending === 0 ? t("hub.reviewEmpty") : String(model.reviewPending)}</Text>
+      </View>
+    );
+  } else {
+    body = (
+      <View style={{ gap: 12 }}>
+        <Text style={styles.title}>{t("hub.healthTitle")}</Text>
+        <Text style={styles.lead}>{t("hub.healthLead")}</Text>
+        <View style={styles.kpis}>
+          {[t("hub.kpiSkills"), t("hub.kpiScore"), t("hub.kpiSessions"), t("hub.kpiSuccess")].map((label) => (
+            <View key={label} style={styles.card}>
+              <Text style={styles.label}>{label}</Text>
+              <Text style={styles.value}>{t("hub.dash")}</Text>
+            </View>
+          ))}
+        </View>
+        {[t("hub.helping"), t("hub.look"), t("hub.contributors")].map((label) => (
+          <View key={label} style={styles.gridCard}>
+            <Text style={styles.text}>{label}</Text>
+            <Text style={styles.muted}>{model.healthEmpty ? t("hub.healthEmpty") : t("hub.dash")}</Text>
+          </View>
+        ))}
+      </View>
+    );
+  }
+
+  return (
+    <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
+      <View style={styles.top}>
+        <Icon name="Brain" />
+        <Text style={styles.title}>{t("hub.title")}</Text>
+        <Pressable accessibilityRole="button" accessibilityLabel={t("hub.rescan")} disabled={busy || !isConnected} onPress={() => void onRescan()} style={styles.ghost}>
+          <Text style={styles.text}>{t("hub.rescan")}</Text>
+        </Pressable>
+        <Pressable accessibilityRole="button" accessibilityLabel={t("hub.inbox")} onPress={() => { setInboxFilter("action"); setInboxOpen(true); }} style={styles.ghost}>
+          <Text style={styles.text}>{t("hub.inbox")}</Text>
+        </Pressable>
+        <Pressable accessibilityRole="button" accessibilityLabel={t("hub.settings")} onPress={() => setSettingsOpen(true)} style={styles.ghost}>
+          <Text style={styles.text}>{t("hub.settings")}</Text>
+        </Pressable>
+      </View>
+      <View style={styles.tabs}>
+        {HUB_TABS.map((tab) => {
+          const on = model.tab === tab;
+          return (
+            <Pressable key={tab} testID={`hub-tab-${tab}`} accessibilityRole="button" accessibilityLabel={t(`hub.nav.${tab}`)} onPress={() => selectTab(tab)} style={on ? styles.tabOn : styles.tab}>
+              <Text style={on ? styles.tabTextOn : styles.tabText}>{t(`hub.nav.${tab}`)}</Text>
+            </Pressable>
+          );
+        })}
+      </View>
+      {model.loading ? <ActivityIndicator /> : null}
+      {model.loadFailed ? <Text style={styles.error}>{t("hub.loadFailed")}</Text> : null}
+      {model.signedOut && !model.loading ? (
+        <View style={styles.row}>
+          <Text style={styles.muted}>{t("hub.signedOut")}</Text>
+          <Pressable accessibilityRole="button" accessibilityLabel={t("hub.openAccount")} onPress={openAccount}>
+            <Text style={styles.link}>{t("hub.openAccount")}</Text>
+          </Pressable>
+        </View>
+      ) : null}
+      {(isConnected && inventoryQuery.isFetching) || busy ? <Text style={styles.muted}>{t("localSkillsScanning")}</Text> : null}
+      {body}
+      <Modal open={inboxOpen} title={t("hub.inbox")} onOpenChange={setInboxOpen}>
+        <Modal.Content>
+          <View style={styles.row}>
+            <Pressable accessibilityRole="button" accessibilityLabel={t("hub.inboxNeeds")} onPress={() => setInboxFilter("action")}>
+              <Text style={styles.text}>{t("hub.inboxNeeds")}</Text>
+            </Pressable>
+            <Pressable accessibilityRole="button" accessibilityLabel={t("hub.inboxAll")} onPress={() => setInboxFilter("all")}>
+              <Text style={styles.text}>{t("hub.inboxAll")}</Text>
+            </Pressable>
+          </View>
+          {inbox.length === 0 ? <Text style={styles.muted}>{t("hub.inboxEmpty")}</Text> : null}
+        </Modal.Content>
+      </Modal>
+      <Modal open={settingsOpen} title={t("hub.settings")} onOpenChange={setSettingsOpen}>
+        <Modal.Content>
+          <Text style={styles.lead}>{t("hub.settingsLead")}</Text>
+          {mcpState.status === "loading" ? null : (
+            <SettingsSwitch
+              label={t("mcpSwitch")}
+              value={mcpEnabled(mcpState)}
+              onValueChange={toggleMcp}
+              disabled={mcpState.status !== "ready" || mcpState.saving}
+              error={mcpState.status === "ready" ? mcpState.saveError : mcpState.error}
+            />
+          )}
+          <Text style={styles.muted}>
+            {statusQuery.data?.state === "connected"
+              ? (statusQuery.data.account.email ?? statusQuery.data.account.username)
+              : t("hub.signedOut")}
+          </Text>
+          <Pressable accessibilityRole="button" accessibilityLabel={t("hub.openAccount")} onPress={openAccount} style={styles.primary}>
+            <Text style={styles.primaryText}>{t("hub.openAccount")}</Text>
+          </Pressable>
+        </Modal.Content>
+      </Modal>
+      <Modal open={score !== null} title={t("hub.scoreTitle")} onOpenChange={(open) => { if (!open) setScore(null); }}>
+        <Modal.Content>{score ? <ScoreCopy score={score} /> : null}</Modal.Content>
+      </Modal>
+      <Modal open={selected !== null} title={selected?.name ?? t("hub.nav.skills")} onOpenChange={(open) => { if (!open) setSkillName(null); }}>
+        <Modal.Content>
+          {selected ? (
+            <View style={{ gap: 8 }}>
+              <Text style={styles.label}>{t("hub.kpiScore")}</Text>
+              <Text style={styles.value}>{scoreLabel(selected.score)}</Text>
+              <ScoreCopy score={selected.score} />
+              {chips(selected.harnesses)}
+              {selected.sources.map((source) => (
+                <Text key={source} style={styles.muted}>{t(`inventorySources.${source}`)}</Text>
+              ))}
+              <View style={styles.row}>
+                <Pressable accessibilityRole="button" accessibilityLabel={t("hub.detailUsage")} onPress={() => setDetailTab("usage")}>
+                  <Text style={styles.text}>{t("hub.detailUsage")}</Text>
+                </Pressable>
+                <Pressable accessibilityRole="button" accessibilityLabel={t("hub.detailChanges")} onPress={() => setDetailTab("changes")}>
+                  <Text style={styles.text}>{t("hub.detailChanges")}</Text>
+                </Pressable>
+              </View>
+              {detailTab === "usage" ? (
+                history.length === 0 ? <Text style={styles.muted}>{t("hub.noUsage")}</Text> : history.map((item, index) => (
+                  <Text key={`${item.usedAtMs ?? "na"}:${index}`} style={styles.text}>
+                    {item.outcome ? t(`hub.outcome.${item.outcome}`) : t("hub.dash")}
+                  </Text>
+                ))
+              ) : (
+                <Text style={styles.muted}>{t("hub.noChanges")}</Text>
+              )}
+            </View>
+          ) : null}
+        </Modal.Content>
+      </Modal>
+      <Modal open={selectedTeam !== null} title={selectedTeam?.name ?? t("hub.nav.team")} onOpenChange={(open) => { if (!open) setTeamId(null); }}>
+        <Modal.Content>
+          {selectedTeam ? (
+            <View style={{ gap: 8 }}>
+              <Text style={styles.text}>{selectedTeam.description}</Text>
+              <Text style={styles.muted}>{t("hub.version", { version: selectedTeam.version })}</Text>
+              <Text style={styles.muted}>{t("hub.updatedBy", { name: selectedTeam.updatedBy || t("hub.dash") })}</Text>
+              <Text style={styles.muted}>{selectedTeam.synced ? t("hub.synced") : t("hub.notSynced")}</Text>
+            </View>
+          ) : null}
+        </Modal.Content>
+      </Modal>
+    </ScrollView>
+  );
+}

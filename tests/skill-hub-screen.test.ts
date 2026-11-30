@@ -1,0 +1,306 @@
+import { createElement } from "react";
+import { describe, expect, it, vi } from "vitest";
+import { scoreFromCounts } from "../client/skill-hub-view";
+import type { PluginScreenProps } from "@getpaseo/plugin/client";
+import type { SkillHubSnapshot } from "../shared/skill-hub";
+import { renderSurface } from "./render-surface";
+
+vi.mock("react-native", () => ({
+  ActivityIndicator: "ActivityIndicator",
+  Pressable: "Pressable",
+  StyleSheet: { create: (styles: unknown) => styles },
+  Text: "Text",
+  View: "View",
+}));
+
+vi.mock("@getpaseo/plugin/client/ui", () => ({
+  Icon: "Icon",
+  Modal: Object.assign(function Modal(props: { children?: unknown; open?: boolean }) {
+    return props.open ? props.children ?? null : null;
+  }, {
+    Content: function Content(props: { children?: unknown }) {
+      return props.children ?? null;
+    },
+  }),
+  ScrollView: "ScrollView",
+  SettingsSelect: "SettingsSelect",
+  SettingsSwitch: "SettingsSwitch",
+  TextInput: "TextInput",
+}));
+
+vi.mock("@getpaseo/plugin/client", () => ({
+  defineTranslations: () => ({ message: (key: string) => key, resources: { en: {} } }),
+  useTranslation: () => ({
+    locale: "en",
+    t: (key: string, vars?: Record<string, unknown>) => (vars ? `${key} ${JSON.stringify(vars)}` : key),
+  }),
+  useRpc: () => async () => ({ state: "signed_out" }),
+  useSettings: () => ({
+    status: "ready",
+    values: { enabled: true },
+    revision: 1,
+    saving: false,
+    saveError: null,
+    save: async () => true,
+  }),
+}));
+
+vi.mock("@tanstack/react-query", () => ({
+  useQuery: ({ queryKey }: { queryKey: readonly unknown[] }) => {
+    const root = queryKey[0];
+    if (root === "account-status") {
+      return {
+        data: {
+          state: "connected",
+          origin: "https://panel.example",
+          account: { username: "ada", email: "ada@example.com" },
+          teams: [],
+          deviceName: "laptop",
+          expiresAt: "2026-12-01T00:00:00.000Z",
+          renewDue: false,
+        },
+        isError: false,
+        isFetching: false,
+      };
+    }
+    if (root === "skill-hub") {
+      if (hub.state !== "connected") return { data: hub, isError: false, isFetching: false };
+      const usage = hubPhase === "fresh"
+        ? [...hub.usage, { skillName: "alpha-skill", harness: "claude" as const, usedAtMs: openedAt + 4_000, outcome: "completed" as const }]
+        : hub.usage;
+      return { data: { ...hub, usage }, isError: false, isFetching: false };
+    }
+    return { data: inventory, isError: false, isFetching: false };
+  },
+  useQueryClient: () => ({
+    setQueryData() {},
+    invalidateQueries: async () => {
+      hubPhase = "fresh";
+    },
+  }),
+}));
+
+import { ScoreCopy, SkillHubScreen } from "../client/skill-hub-screen";
+
+let hubPhase: "mount" | "fresh" = "mount";
+let openedAt = Date.now();
+const NOW = Date.now();
+const HASH = "c".repeat(64);
+
+const inventory = {
+  state: "connected" as const,
+  scanning: false,
+  syncedAt: new Date(NOW).toISOString(),
+  items: [
+    {
+      inventory_id: 1,
+      machine_id: "machine-1",
+      harness: "claude" as const,
+      source: "user" as const,
+      name: "alpha-skill",
+      root_kind: "claude_user",
+      relative_path: "alpha-skill/SKILL.md",
+      content_hash: HASH,
+      reported_at_ms: NOW,
+      present: 1,
+    },
+    {
+      inventory_id: 2,
+      machine_id: "machine-1",
+      harness: "codex" as const,
+      source: "third_party_plugin" as const,
+      name: "gamma-skill",
+      root_kind: "codex_plugin",
+      relative_path: "plugins/gamma-skill/SKILL.md",
+      content_hash: HASH,
+      reported_at_ms: NOW,
+      present: 1,
+    },
+    {
+      inventory_id: 3,
+      machine_id: "machine-1",
+      harness: "claude" as const,
+      source: "user" as const,
+      name: "hidden-skill",
+      root_kind: "claude_user",
+      relative_path: "/Users/secret/hidden-skill/SKILL.md",
+      content_hash: HASH,
+      reported_at_ms: NOW,
+      present: 1,
+    },
+  ],
+};
+
+const hub: SkillHubSnapshot = {
+  state: "connected",
+  username: "ada",
+  email: "ada@example.com",
+  teams: [],
+  mcpEnabled: true,
+  harnesses: ["claude", "codex", "agy", "cursor", "omp"],
+  catalog: [
+    {
+      itemId: "item-1",
+      teamId: "team-1",
+      kind: "plugin",
+      name: "alpha-plugin",
+      description: "alpha plugin text",
+      version: 2,
+      updatedBy: "ada",
+      updatedAtMs: NOW,
+    },
+  ],
+  usage: [
+    ...Array.from({ length: 8 }, () => ({
+      skillName: "alpha-skill",
+      harness: "claude" as const,
+      usedAtMs: NOW - 1000,
+      outcome: "completed" as const,
+    })),
+    { skillName: "alpha-skill", harness: "claude" as const, usedAtMs: NOW - 1000, outcome: "abandoned" as const },
+    { skillName: "alpha-skill", harness: "claude" as const, usedAtMs: NOW - 1000, outcome: "abandoned" as const },
+  ],
+  managed: [{ kind: "plugin", name: "alpha-plugin", teamId: "team-1", version: 2 }],
+};
+
+const theme = { colors: new Proxy({}, { get: () => "#111" }) };
+const screenProps = {
+  theme,
+  host: { id: "host", label: "Host" },
+  layout: { compact: false, platform: "web" as const },
+  params: { tab: "home" },
+  openScreen: vi.fn(),
+  openSettings: vi.fn(),
+};
+
+function textsFor(tab: string): string[] {
+  return renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab } } as unknown as PluginScreenProps)).texts;
+}
+
+describe("SkillHubScreen", () => {
+  it("shows the score formula from completed uses", () => {
+    const rendered = renderSurface(createElement(ScoreCopy, { score: scoreFromCounts(10, 8) }));
+    expect(rendered.texts.join("\n")).toContain("hub.scoreBody");
+    expect(rendered.texts.join("\n")).toContain("hub.scoreCalc");
+    expect(rendered.texts.join("\n")).toContain('"score":"80.0"');
+  });
+
+  it("renders all five tabs from inventory and catalog, and hides unsafe paths", () => {
+    const home = textsFor("home").join("\n");
+    expect(home).toContain("hub.nav.home");
+    expect(home).toContain("hub.nav.skills");
+    expect(home).toContain("hub.nav.team");
+    expect(home).toContain("hub.nav.review");
+    expect(home).toContain("hub.nav.health");
+    expect(home).toContain("hub.kpiScore");
+    expect(home).toContain("hub.whatIsScore");
+    expect(home).toContain("hub.connTitle");
+    expect(home).toContain("80.0");
+    expect(home).toContain("alpha-skill");
+    expect(home).not.toContain("/Users/secret");
+    expect(home).not.toContain("hidden-skill");
+
+    const skills = textsFor("skills").join("\n");
+    expect(skills).toContain("hub.myLead");
+    expect(skills).toContain("hub.filterMine");
+    expect(skills).toContain("hub.filterExternal");
+    expect(skills).toContain("alpha-skill");
+    expect(skills).toContain("gamma-skill");
+    expect(skills).toContain("hub.pluginsTitle");
+    expect(skills).toContain("alpha-plugin");
+    expect(skills).not.toContain("hidden-skill");
+
+    const team = textsFor("team").join("\n");
+    expect(team).toContain("hub.teamLead");
+    expect(team).toContain("alpha-plugin");
+    expect(team).toContain("hub.version");
+
+    const review = textsFor("review").join("\n");
+    expect(review).toContain("hub.reviewLead");
+    expect(review).toContain("hub.reviewEmpty");
+
+    const health = textsFor("health").join("\n");
+    expect(health).toContain("hub.healthTitle");
+    expect(health).toContain("hub.helping");
+    expect(health).toContain("hub.look");
+    expect(health).toContain("hub.contributors");
+    expect(health).toContain("hub.healthEmpty");
+  });
+
+  it("opens the hub screen from a tab press", () => {
+    const openScreen = vi.fn();
+    const rendered = renderSurface(
+      createElement(SkillHubScreen, { ...screenProps, openScreen } as unknown as PluginScreenProps),
+    );
+    rendered.press.find((item) => item.testID === "hub-tab-review")?.onPress?.();
+    expect(openScreen).toHaveBeenCalledWith({ screenId: "skill-hub", params: { tab: "review" } });
+  });
+
+  it("counts a use recorded after open when Rescan returns it", async () => {
+    hubPhase = "mount";
+    openedAt = NOW;
+    let clock = openedAt;
+    const spy = vi.spyOn(Date, "now").mockImplementation(() => clock);
+    try {
+      const surface = renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab: "skills" } } as unknown as PluginScreenProps));
+      expect(surface.texts.join("\n")).toContain("hub.uses {\"count\":10}");
+      expect(surface.texts.join("\n")).toContain("80.0");
+      expect(surface.texts.join("\n")).not.toContain("82.0");
+      surface.press.find((item) => item.label === "hub.rescan")?.onPress?.();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      clock = openedAt + 5_000;
+      surface.rerender();
+      const text = surface.texts.join("\n");
+      expect(text).toContain("82.0");
+      expect(text).toContain("hub.uses {\"count\":11}");
+      surface.press.find((item) => item.label === "alpha-skill")?.onPress?.();
+      surface.rerender();
+      expect(surface.texts.filter((item) => item === "hub.outcome.completed")).toHaveLength(9);
+    } finally {
+      spy.mockRestore();
+      hubPhase = "mount";
+    }
+  });
+
+  it("opens the score, skill, inbox and settings modals and changes the selects", () => {
+    const home = renderSurface(createElement(SkillHubScreen, screenProps as unknown as PluginScreenProps));
+    expect(home.texts.join("\n")).not.toContain("hub.scoreAvg");
+    home.press.find((item) => item.label === "hub.whatIsScore")?.onPress?.();
+    home.rerender();
+    expect(home.texts.join("\n")).toContain("hub.scoreBody");
+    expect(home.texts.join("\n")).toContain("hub.scoreAvg");
+
+    home.press.find((item) => item.label === "alpha-skill")?.onPress?.();
+    home.rerender();
+    expect(home.texts.join("\n")).toContain("hub.detailUsage");
+    home.press.find((item) => item.label === "hub.detailChanges")?.onPress?.();
+    home.rerender();
+    expect(home.texts.join("\n")).toContain("hub.noChanges");
+
+    expect(home.texts.join("\n")).not.toContain("hub.inboxEmpty");
+    home.press.find((item) => item.label === "hub.inbox")?.onPress?.();
+    home.rerender();
+    expect(home.texts.join("\n")).toContain("hub.inboxNeeds");
+    expect(home.texts.join("\n")).toContain("hub.inboxEmpty");
+
+    expect(home.texts.join("\n")).not.toContain("hub.settingsLead");
+    home.press.find((item) => item.label === "hub.settings")?.onPress?.();
+    home.rerender();
+    expect(home.texts.join("\n")).toContain("hub.settingsLead");
+    expect(home.texts.join("\n")).toContain("mcpSwitch");
+
+    home.selects.find((item) => item.label === "hub.scopeLabel")?.onValueChange?.("team");
+    home.rerender();
+    expect(home.texts.join("\n")).toContain("hub.teamScopeEmpty");
+    home.selects.find((item) => item.label === "hub.periodLabel")?.onValueChange?.("7");
+    home.rerender();
+    expect(home.texts.join("\n")).toContain("hub.days7");
+
+    const skills = renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab: "skills" } } as unknown as PluginScreenProps));
+    skills.selects.find((item) => item.label === "hub.sourceLabel")?.onValueChange?.("external");
+    skills.rerender();
+    const listed = skills.texts.join("\n");
+    expect(listed).toContain("gamma-skill");
+    expect(listed).not.toContain("alpha-skill");
+  });
+});

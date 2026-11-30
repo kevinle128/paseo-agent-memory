@@ -16,6 +16,14 @@ export class InventoryApiError extends Error {
   }
 }
 
+/** The Panel has no usage-list route yet. The message is fixed and carries no request data. */
+export class UsageListUnsupported extends Error {
+  constructor() {
+    super("usage list unsupported");
+    this.name = "UsageListUnsupported";
+  }
+}
+
 export interface InventoryApiOptions {
   fetch?: typeof fetch;
   timeoutMs?: number;
@@ -219,6 +227,29 @@ export function createInventoryApi(opts: InventoryApiOptions) {
         throw new InventoryApiError("bad_response");
       }
       return parsed.data;
+    },
+
+    async listUsage(origin: string, instanceId: string, key: string): Promise<unknown[]> {
+      const { status, json } = await send(
+        "usage/list",
+        `${origin}/api/v1/skill/usage/list`,
+        instanceId,
+        key,
+        { user_key: key },
+      );
+      const envelope = Envelope.safeParse(json);
+      if (status === 404 || (envelope.success && envelope.data.code === 404)) {
+        console.error("usage/list failed (unsupported)");
+        throw new UsageListUnsupported();
+      }
+      const parsed = interpret("usage/list", status, json);
+      if (Array.isArray(parsed.data)) return parsed.data;
+      const page = z.object({ items: z.array(z.unknown()) }).safeParse(parsed.data);
+      if (!page.success) {
+        console.error("usage/list failed (bad_response)");
+        throw new InventoryApiError("bad_response");
+      }
+      return page.data.items;
     },
 
     async recordUsage(origin: string, instanceId: string, key: string, events: readonly UsageEvent[]): Promise<void> {

@@ -2,6 +2,7 @@ import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { HarnessId } from "./harness";
 import { LocalInventoryView } from "./inventory";
+import { SkillHubSnapshot } from "./skill-hub";
 import { AccountStatus } from "./status";
 
 const empty = z.object({});
@@ -28,4 +29,9 @@ export const inventoryRescanRpc = defineRpc({
   name: "inventory.rescan",
   input: empty,
   output: LocalInventoryView,
+});
+export const skillHubRpc = defineRpc({
+  name: "skill.hub",
+  input: empty,
+  output: SkillHubSnapshot,
 });

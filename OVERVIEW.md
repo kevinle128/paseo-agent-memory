@@ -10,7 +10,11 @@ The plugin needs Paseo `>=0.16.0 <0.17.0`. The default Panel address is the VTC 
 
 ## Account
 
-Settings, then Plugins, then Agent-Memory, opens the `account` screen. Use it to log in, see the connection status, and log out.
+Settings, then Plugins, then Agent-Memory, opens the `account` screen. Use it to log in, see the connection status, turn the agent-memory MCP on or off, and log out. Local skills are not listed here.
+
+## Skill Hub
+
+The sidebar item `agent-memory` opens the Skill Hub (`skill-hub`) with Dashboard, My skills, Team's plugin, Approvals, and Team health. A score stays empty until the period has at least 5 uses that already have a result, including a completed or abandoned one. The score divides completed results by those judged uses. Uses with no result yet stay in the use count and out of the score. Session success uses the same judged set. The period is the latest 7 or 30 days at the time the screen draws, including a use recorded a short moment ahead of this clock.
 
 Log in once per machine in the browser with your VTC mail. The login lasts 7 days and renews when you log in again. If your account is not in a team yet, the screen waits for an admin and connects after approval.
 

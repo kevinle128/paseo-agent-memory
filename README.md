@@ -138,7 +138,7 @@ wikis and code graphs of your teams. It shows nothing that the Panel hides from 
 
 - Injecting instructions, or env for any provider other than `antigravity`, into agents at open time.
 - Adding the MCP to agents that you start outside Paseo.
-- Skills, Command Center and sidebar items, gallery publication, a language picker.
+- Command Center items, gallery publication, and a language picker. The `agent-memory` sidebar item opens the Skill Hub.
 - Any change to the Paseo fork or to Agent-Memory.
 
 ## Develop

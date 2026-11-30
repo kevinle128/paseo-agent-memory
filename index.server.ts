@@ -9,6 +9,7 @@ import {
   logoutRpc,
   loginRpc,
   pollRpc,
+  skillHubRpc,
   statusRpc,
 } from "./shared/rpc";
 import { connection, mcp } from "./shared/settings";
@@ -21,11 +22,12 @@ import { createSkillUsageHook } from "./server/skill-usage";
 import { createTeamCatalogSync } from "./server/team-catalog";
 import { createLoginMachine, type MachineSettings } from "./server/login-machine";
 import { createHarnessSetup } from "./server/harness-setup";
-import { detectHarnesses, resolvePaths } from "./server/harness-paths";
+import { detectHarnesses, detectManagedTargets, resolvePaths } from "./server/harness-paths";
 import { createManagedHome } from "./server/managed-home";
 import { createInstallerRunner } from "./server/hooks-installer";
 import { chainOpenSteps, createAgyGatewayEnvHook } from "./server/agy-gateway-env";
 import { createMcpAttachHook } from "./server/mcp-attach";
+import { createSkillHub } from "./server/skill-hub";
 import { createStore } from "./server/store";
 import { createWorkQueue } from "./server/work-queue";
 
@@ -212,9 +214,26 @@ export default function contribute(server: PluginServerContext) {
     await ready();
     return inventory.list(await workspaceDirs(context.paseo));
   });
+  const skillHub = createSkillHub({
+    store,
+    readSettings,
+    api,
+    readMcpEnabled: async () => mcpEnabled(await mcpSettings.read()),
+    detectHarnesses: async () => {
+      const [managed, hooks] = await Promise.all([
+        detectManagedTargets(paths, process.env),
+        detectHarnesses(paths, process.env),
+      ]);
+      return [...managed, ...hooks];
+    },
+  });
   server.handle(inventoryRescanRpc, async (_input, context) => {
     await ready();
     return inventory.rescan(await workspaceDirs(context.paseo));
+  });
+  server.handle(skillHubRpc, async () => {
+    await ready();
+    return skillHub.read();
   });
 
   return () => {

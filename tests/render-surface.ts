@@ -111,6 +111,9 @@ export function renderSurface(node: unknown): Surface {
       if (!active) throw new Error("hook outside component");
       const frame = active;
       const index = frame.cursor++;
+      // The effect runs after the draw. Its slot is held now, so a hook that comes later in the same
+      // first render gets its own index and not this one.
+      if (frame.hooks.length <= index) frame.hooks.push(undefined);
       const previous = frame.hooks[index] as { deps?: readonly unknown[]; cleanup?: () => void } | undefined;
       if (!previous || deps === undefined || !sameDeps(previous.deps, deps)) {
         pendingEffects.push({ frame, index, deps, fn });

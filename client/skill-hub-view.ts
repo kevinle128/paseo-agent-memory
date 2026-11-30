@@ -3,6 +3,7 @@ import {
   isSafeInventoryRow,
 } from "./local-skills-view";
 import {
+  InventoryErrorCode,
   relativeSkillPathError,
   type InventoryHarnessId,
   type InventorySource,
@@ -93,11 +94,12 @@ export function inventorySyncedAt(view: unknown): string | null {
   return record.syncedAt;
 }
 
-export function inventoryError(view: unknown): string | null {
+export function inventoryError(view: unknown): InventoryErrorCode | null {
   if (!view || typeof view !== "object") return null;
-  const record = view as { state?: string; error?: string };
-  if (record.state === "connected" && typeof record.error === "string") return record.error;
-  return null;
+  const record = view as { state?: string; error?: unknown };
+  if (record.state !== "connected") return null;
+  const parsed = InventoryErrorCode.safeParse(record.error);
+  return parsed.success ? parsed.data : null;
 }
 
 function inPeriod(usedAtMs: number | undefined, now: number, days: PeriodDays): boolean {
@@ -190,6 +192,7 @@ export interface HubScreenModel {
     lastSync: string | null;
     harnesses: InventoryHarnessId[];
     tracked: string;
+    inventoryError?: InventoryErrorCode;
     usageError?: HubBranchCode;
     catalogError?: HubBranchCode;
   };
@@ -230,6 +233,7 @@ export function buildSkillCards(
   usage: readonly HubUsageEvent[],
   now: number,
   periodDays: PeriodDays,
+  usageAvailable = true,
 ): SkillCard[] {
   const grouped = new Map<
     string,
@@ -249,14 +253,16 @@ export function buildSkillCards(
   }
   const cards: SkillCard[] = [];
   for (const [name, group] of grouped) {
-    const events = usage.filter((event) => event.skillName === name && inPeriod(event.usedAtMs, now, periodDays));
+    const events = usageAvailable
+      ? usage.filter((event) => event.skillName === name && inPeriod(event.usedAtMs, now, periodDays))
+      : [];
     cards.push({
       name,
       harnesses: orderedHarnesses(group.harnesses),
       sources: [...group.sources],
       paths: [...group.paths].sort(),
       uses: events.length,
-      score: scoreEvents(events),
+      score: usageAvailable ? scoreEvents(events) : { kind: "unscored", uses: 0 },
     });
   }
   return cards.sort((a, b) => a.name.localeCompare(b.name));
@@ -293,10 +299,14 @@ function teamSynced(item: HubCatalogItem, managed: readonly HubManagedItem[]): b
 export function buildHubScreen(input: HubScreenInput): HubScreenModel {
   const tab = hubTab(input.tab);
   const hub = input.hub?.state === "connected" ? input.hub : null;
+  const effectiveInventory = hub ? input.inventory : undefined;
+  const invErr = inventoryError(effectiveInventory);
+  const invReady = effectiveInventory !== undefined && !invErr;
+  const usageAvailable = Boolean(hub && !hub.usageError);
   const usage = hub ? visibleUsage(hub.usage) : [];
-  const cards = buildSkillCards(input.inventory, usage, input.now, input.periodDays);
+  const cards = buildSkillCards(effectiveInventory, usage, input.now, input.periodDays, usageAvailable);
   const skills = filterSkillCards(cards, input.skillQuery, input.sourceFilter);
-  const stats = hub && !hub.usageError ? sessionStats(usage, input.now, input.periodDays) : { sessions: DASH, success: DASH };
+  const stats = usageAvailable ? sessionStats(usage, input.now, input.periodDays) : { sessions: DASH, success: DASH };
   const catalog = hub ? hub.catalog : [];
   const managed = hub ? hub.managed : [];
   const teamSkills = catalog.filter((item) => item.kind === "skill").length;
@@ -310,8 +320,8 @@ export function buildHubScreen(input: HubScreenInput): HubScreenModel {
           teamNote: true,
         }
       : {
-          totalSkills: input.inventory === undefined && !hub ? DASH : String(cards.length),
-          averageScore: hub && !hub.usageError ? averageScore(cards) : DASH,
+          totalSkills: hub && invReady ? String(cards.length) : DASH,
+          averageScore: usageAvailable ? averageScore(cards) : DASH,
           sessions: stats.sessions,
           success: stats.success,
           teamNote: false,
@@ -350,26 +360,27 @@ export function buildHubScreen(input: HubScreenInput): HubScreenModel {
       ...(event.outcome ? { outcome: event.outcome } : {}),
       ...(event.usedAtMs !== undefined ? { usedAtMs: event.usedAtMs } : {}),
     }));
-  const tracked = hub ? String(cards.length) : DASH;
+  const tracked = hub && invReady ? String(cards.length) : DASH;
   return {
     tab,
     loading: input.hub === undefined && !input.hubError,
     loadFailed: input.hubError,
-    signedOut: !hub,
+    signedOut: input.hub?.state === "signed_out",
     kpis,
     skills,
     skillTotal: skills.length,
     plugins,
     team,
     top: input.scope === "team" ? [] : top,
-    recent: input.scope === "team" || !hub || hub.usageError ? [] : recent,
+    recent: input.scope === "team" || !usageAvailable ? [] : recent,
     connection: {
       connected: hub !== null,
       email: hub?.email ?? null,
       username: hub?.username ?? null,
-      lastSync: inventorySyncedAt(input.inventory),
+      lastSync: inventorySyncedAt(effectiveInventory),
       harnesses: hub ? orderedHarnesses(hub.harnesses) : [],
       tracked,
+      ...(invErr ? { inventoryError: invErr } : {}),
       ...(hub?.usageError ? { usageError: hub.usageError } : {}),
       ...(hub?.catalogError ? { catalogError: hub.catalogError } : {}),
     },

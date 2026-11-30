@@ -43,7 +43,6 @@ function host(fail?: "screen" | "sidebar" | "cleanup") {
       added.push({ kind: "settings", id: input.id, title: input.title });
       return () => {
         removed.push("account");
-        if (fail === "cleanup") throw new Error("cleanup");
       };
     },
     addScreen(input: { id: string; title: unknown; Component?: (props: unknown) => unknown }) {
@@ -54,7 +53,10 @@ function host(fail?: "screen" | "sidebar" | "cleanup") {
     addSidebarHeaderItem(input: { id: string; title: unknown }) {
       if (fail === "sidebar") throw new Error("sidebar failed");
       added.push({ kind: "sidebar", id: input.id, title: input.title });
-      return () => removed.push("sidebar");
+      return () => {
+        removed.push("sidebar");
+        if (fail === "cleanup") throw new Error("cleanup");
+      };
     },
     openScreen: vi.fn(),
     openSettings: vi.fn(),
@@ -103,11 +105,17 @@ describe("client registration", () => {
   });
 
   it("cleans up every registration once, even when one remover throws", () => {
-    const { client, removed } = host("cleanup");
-    const cleanup = contribute(client);
-    cleanup();
-    cleanup();
-    expect(removed).toEqual(["sidebar", "screen", "account"]);
+    const spy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const { client, removed } = host("cleanup");
+      const cleanup = contribute(client);
+      cleanup();
+      cleanup();
+      expect(removed).toEqual(["sidebar", "screen", "account"]);
+      expect(spy).toHaveBeenCalledTimes(1);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("keeps openScreen and openSettings stable and catches a rejected cleanup", async () => {

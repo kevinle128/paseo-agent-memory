@@ -265,6 +265,53 @@ describe("Skill Hub view", () => {
     expect(inboxMessages("action")).toEqual([]);
     expect(inboxMessages("all")).toEqual([]);
   });
+
+  it("hides inventory when signed out and shows dashes while inventory is loading or errored", () => {
+    const signedOut = buildHubScreen({
+      ...homeInput({ state: "signed_out" }),
+      inventory,
+    });
+    expect(signedOut.signedOut).toBe(true);
+    expect(signedOut.skills).toEqual([]);
+    expect(signedOut.top).toEqual([]);
+    expect(signedOut.kpis.totalSkills).toBe("—");
+    expect(signedOut.connection.tracked).toBe("—");
+    expect(signedOut.connection.lastSync).toBeNull();
+
+    const loadingInv = buildHubScreen({
+      ...homeInput(hub()),
+      inventory: undefined,
+    });
+    expect(loadingInv.kpis.totalSkills).toBe("—");
+    expect(loadingInv.connection.tracked).toBe("—");
+    expect(loadingInv.connection.inventoryError).toBeUndefined();
+
+    const failedInv = buildHubScreen({
+      ...homeInput(hub()),
+      inventory: { state: "connected", scanning: false, items: [], error: "bad_response" },
+    });
+    expect(failedInv.kpis.totalSkills).toBe("—");
+    expect(failedInv.connection.tracked).toBe("—");
+    expect(failedInv.connection.inventoryError).toBe("bad_response");
+  });
+
+  it("does not mark hub as signed out when the hub RPC fails", () => {
+    const failed = buildHubScreen({
+      ...homeInput(hub()),
+      hub: undefined,
+      hubError: true,
+    });
+    expect(failed.loading).toBe(false);
+    expect(failed.loadFailed).toBe(true);
+    expect(failed.signedOut).toBe(false);
+  });
+
+  it("marks skill cards unscored rather than insufficient when usage is unavailable", () => {
+    const unsupported = buildHubScreen(homeInput(hub({ usageError: "unsupported", usage: [] })));
+    const alpha = unsupported.skills.find((card) => card.name === "alpha-skill");
+    expect(alpha?.uses).toBe(0);
+    expect(alpha?.score).toEqual({ kind: "unscored", uses: 0 });
+  });
 });
 
 function homeInput(snapshot: SkillHubSnapshot) {

@@ -99,6 +99,99 @@ describe("skill.hub read", () => {
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
+  it("returns signed_out without calling the panel when the credential is expired or invalid", async () => {
+    for (const expiresAt of [new Date(NOW).toISOString(), new Date(NOW - 60_000).toISOString(), "not-a-date"]) {
+      const dir = join(tmp, `expired-${expiresAt.replace(/[^a-z0-9]/gi, "_")}`);
+      await mkdir(dir, { recursive: true });
+      const store = createStore(dir);
+      await store.writeCredential(credential({ expiresAt }));
+      const fetchImpl = vi.fn<typeof fetch>();
+      const hub = createSkillHub({
+        store,
+        readSettings: async () => ({ origin: "https://panel.example", deviceName: "laptop", instanceId: "inst-1" }),
+        api: createInventoryApi({ fetch: fetchImpl, signal: new AbortController().signal }),
+        readMcpEnabled: async () => true,
+        detectHarnesses: async () => ["claude"],
+        now: () => NOW,
+      });
+      await expect(hub.read()).resolves.toEqual({ state: "signed_out" });
+      expect(fetchImpl).not.toHaveBeenCalled();
+    }
+  });
+
+  it("returns signed_out without calling the panel when the server origin changed", async () => {
+    const dir = join(tmp, "origin-mismatch");
+    await mkdir(dir, { recursive: true });
+    const store = createStore(dir);
+    await store.writeCredential(credential({ origin: "https://panel.example" }));
+    const fetchImpl = vi.fn<typeof fetch>();
+    const hub = createSkillHub({
+      store,
+      readSettings: async () => ({ origin: "https://other.example", deviceName: "laptop", instanceId: "inst-1" }),
+      api: createInventoryApi({ fetch: fetchImpl, signal: new AbortController().signal }),
+      readMcpEnabled: async () => true,
+      detectHarnesses: async () => ["claude"],
+      now: () => NOW,
+    });
+    await expect(hub.read()).resolves.toEqual({ state: "signed_out" });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("drops catalog items whose name contains the credential key", async () => {
+    const plainKey = "pam-test-key-9f3a-SECRET";
+    const dir = join(tmp, "catalog-secret-name");
+    await mkdir(dir, { recursive: true });
+    const store = createStore(dir);
+    await store.writeCredential(credential({ key: plainKey }));
+    const lifetime = new AbortController();
+    const hub = createSkillHub({
+      store,
+      readSettings: async () => ({ origin: "https://panel.example", deviceName: "laptop", instanceId: "inst-1" }),
+      api: createInventoryApi({
+        fetch: async (url) => {
+          if (String(url).endsWith("/api/v1/skill/team-catalog/list")) {
+            return jsonResponse({
+              code: 0,
+              data: {
+                items: [
+                  {
+                    item_id: "item-1",
+                    team_id: "team-1",
+                    kind: "skill",
+                    name: plainKey,
+                    description: "leaked in name",
+                    version: 1,
+                    content_hash: "a".repeat(64),
+                    file_count: 1,
+                    total_bytes: 10,
+                    updated_by: "ada",
+                    created_at_ms: NOW,
+                    updated_at_ms: NOW,
+                  },
+                ],
+              },
+            });
+          }
+          return jsonResponse({ code: 0, data: { items: [] } });
+        },
+        signal: lifetime.signal,
+        timeoutMs: 1000,
+      }),
+      readMcpEnabled: async () => true,
+      detectHarnesses: async () => ["claude"],
+      now: () => NOW,
+    });
+    try {
+      const snapshot = await hub.read();
+      expect(snapshot.state).toBe("connected");
+      if (snapshot.state !== "connected") return;
+      expect(snapshot.catalog).toEqual([]);
+      expect(JSON.stringify(snapshot)).not.toContain(plainKey);
+    } finally {
+      lifetime.abort();
+    }
+  });
+
   it("reads catalog, usage and managed data without keeping a key or a local path", async () => {
     const seen: string[] = [];
     const { hub, lifetime } = await fixture(async (url, init) => {

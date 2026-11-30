@@ -95,7 +95,7 @@ function acceptCatalog(items: unknown, secret: string): HubCatalogItem[] {
     const name = typeof row.name === "string" ? row.name : "";
     const itemId = typeof row.item_id === "string" ? row.item_id : "";
     const teamId = typeof row.team_id === "string" ? row.team_id : "";
-    if (localSkillNameError(name) || !safeLabel(itemId, secret) || !safeLabel(teamId, secret)) continue;
+    if (localSkillNameError(name) || hasSecret(name, secret) || !safeLabel(itemId, secret) || !safeLabel(teamId, secret)) continue;
     if (row.kind !== "skill" && row.kind !== "plugin") continue;
     if (typeof row.version !== "number" || !Number.isFinite(row.version)) continue;
     const updatedAt = typeof row.updated_at_ms === "number" && Number.isFinite(row.updated_at_ms) ? row.updated_at_ms : 0;

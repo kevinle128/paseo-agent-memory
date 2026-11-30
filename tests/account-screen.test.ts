@@ -60,7 +60,9 @@ vi.mock("@tanstack/react-query", () => ({
   }),
   useQueryClient: () => ({
     getQueryData: () => undefined,
-    cancelQueries: async () => undefined,
+    cancelQueries: async (filters?: { queryKey: readonly unknown[] }) => {
+      if (filters) ops.push(`cancel:${filters.queryKey[0]}`);
+    },
     setQueryData() {},
     removeQueries(filters: { queryKey: readonly unknown[]; type?: string }) {
       ops.push(`remove:${filters.queryKey[0]}:${filters.type ?? "all"}`);
@@ -128,6 +130,8 @@ describe("AccountScreen", () => {
     rendered.press.find((item) => item.label === "logout")?.onPress?.();
     await Promise.resolve();
     await Promise.resolve();
+    expect(ops).toContain("cancel:local-inventory");
+    expect(ops).toContain("cancel:skill-hub");
     expect(ops).toContain("remove:local-inventory:all");
     expect(ops).toContain("remove:skill-hub:all");
 
@@ -135,6 +139,8 @@ describe("AccountScreen", () => {
     const again = renderSurface(createElement(AccountScreen, props));
     await again.press.find((item) => item.label === "save")?.onPress?.();
     expect(ops).toContain("save:connection");
+    expect(ops).toContain("cancel:local-inventory");
+    expect(ops).toContain("cancel:skill-hub");
     expect(ops).toContain("remove:local-inventory:inactive");
     expect(ops).toContain("remove:skill-hub:inactive");
     expect(ops).toContain("reset:local-inventory:active");

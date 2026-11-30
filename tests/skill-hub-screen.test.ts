@@ -46,34 +46,33 @@ vi.mock("@getpaseo/plugin/client", () => ({
 }));
 
 vi.mock("@tanstack/react-query", () => ({
-  useQuery: ({ queryKey }: { queryKey: readonly unknown[] }) => {
+  useQuery: ({ queryKey, enabled }: { queryKey: readonly unknown[]; enabled?: boolean }) => {
+    seenQueryKeys.push({ queryKey, enabled });
     const root = queryKey[0];
     if (root === "account-status") {
       return {
-        data: {
-          state: "connected",
-          origin: "https://panel.example",
-          account: { username: "ada", email: "ada@example.com" },
-          teams: [],
-          deviceName: "laptop",
-          expiresAt: "2026-12-01T00:00:00.000Z",
-          renewDue: false,
-        },
+        data: statusData,
         isError: false,
         isFetching: false,
       };
     }
+    if (enabled === false) {
+      return { data: undefined, isError: false, isFetching: false };
+    }
     if (root === "skill-hub") {
       if (hub.state !== "connected") return { data: hub, isError: false, isFetching: false };
       const usage = hubPhase === "fresh"
-        ? [...hub.usage, { skillName: "alpha-skill", harness: "claude" as const, usedAtMs: openedAt + 4_000, outcome: "completed" as const }]
+        ? [...hub.usage, { skillName: "alpha-skill", harness: "claude" as const, usedAtMs: openedAt + 120_000, outcome: "completed" as const }]
         : hub.usage;
       return { data: { ...hub, usage }, isError: false, isFetching: false };
     }
-    return { data: inventory, isError: false, isFetching: false };
+    return { data: inventoryData, isError: false, isFetching: false };
   },
   useQueryClient: () => ({
-    setQueryData() {},
+    cancelQueries: async () => undefined,
+    setQueryData(key: readonly unknown[], value: unknown) {
+      setQueryDataCalls.push({ key, value });
+    },
     invalidateQueries: async () => {
       hubPhase = "fresh";
     },
@@ -82,6 +81,18 @@ vi.mock("@tanstack/react-query", () => ({
 
 import { ScoreCopy, SkillHubScreen } from "../client/skill-hub-screen";
 
+const seenQueryKeys: Array<{ queryKey: readonly unknown[]; enabled?: boolean }> = [];
+const setQueryDataCalls: Array<{ key: readonly unknown[]; value: unknown }> = [];
+const connectedStatus = {
+  state: "connected" as const,
+  origin: "https://panel.example",
+  account: { username: "ada", email: "ada@example.com" },
+  teams: [],
+  deviceName: "laptop",
+  expiresAt: "2026-12-01T00:00:00.000Z",
+  renewDue: false,
+};
+let statusData: typeof connectedStatus | { state: "signed_out"; origin: string } | undefined = connectedStatus;
 let hubPhase: "mount" | "fresh" = "mount";
 let openedAt = Date.now();
 const NOW = Date.now();
@@ -130,6 +141,7 @@ const inventory = {
     },
   ],
 };
+let inventoryData: typeof inventory | { state: "connected"; scanning: false; items: []; error: "bad_response" } = inventory;
 
 const hub: SkillHubSnapshot = {
   state: "connected",
@@ -248,7 +260,7 @@ describe("SkillHubScreen", () => {
       expect(surface.texts.join("\n")).not.toContain("82.0");
       surface.press.find((item) => item.label === "hub.rescan")?.onPress?.();
       await new Promise((resolve) => setTimeout(resolve, 0));
-      clock = openedAt + 5_000;
+      clock = openedAt + 125_000;
       surface.rerender();
       const text = surface.texts.join("\n");
       expect(text).toContain("82.0");
@@ -294,7 +306,7 @@ describe("SkillHubScreen", () => {
     expect(home.texts.join("\n")).toContain("hub.teamScopeEmpty");
     home.selects.find((item) => item.label === "hub.periodLabel")?.onValueChange?.("7");
     home.rerender();
-    expect(home.texts.join("\n")).toContain("hub.days7");
+    expect(home.selects.find((item) => item.label === "hub.periodLabel")?.value).toBe("7");
 
     const skills = renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab: "skills" } } as unknown as PluginScreenProps));
     skills.selects.find((item) => item.label === "hub.sourceLabel")?.onValueChange?.("external");
@@ -302,5 +314,32 @@ describe("SkillHubScreen", () => {
     const listed = skills.texts.join("\n");
     expect(listed).toContain("gamma-skill");
     expect(listed).not.toContain("alpha-skill");
+  });
+
+  it("scopes hub queries by account session and surfaces inventory errors on Dashboard", () => {
+    seenQueryKeys.length = 0;
+    statusData = { state: "signed_out", origin: "https://panel.example" };
+    try {
+      const surface = renderSurface(createElement(SkillHubScreen, screenProps as unknown as PluginScreenProps));
+      const signedOutHubKey = seenQueryKeys.find((entry) => entry.queryKey[0] === "skill-hub")?.queryKey;
+      const signedOutInvKey = seenQueryKeys.find((entry) => entry.queryKey[0] === "local-inventory")?.queryKey;
+      expect(signedOutHubKey).toEqual(["skill-hub", "signed_out"]);
+      expect(signedOutInvKey).toEqual(["local-inventory", "hub", "signed_out"]);
+
+      seenQueryKeys.length = 0;
+      statusData = connectedStatus;
+      inventoryData = { state: "connected", scanning: false, items: [], error: "bad_response" };
+      surface.rerender();
+      const connectedHubKey = seenQueryKeys.find((entry) => entry.queryKey[0] === "skill-hub")?.queryKey;
+      const connectedInvKey = seenQueryKeys.find((entry) => entry.queryKey[0] === "local-inventory")?.queryKey;
+      expect(connectedHubKey?.[0]).toBe("skill-hub");
+      expect(connectedHubKey?.[1]).not.toBe("signed_out");
+      expect(connectedInvKey?.slice(0, 2)).toEqual(["local-inventory", "hub"]);
+      expect(connectedInvKey?.[2]).not.toBe("signed_out");
+      expect(surface.texts.join("\n")).toContain("inventoryErrors.bad_response");
+    } finally {
+      statusData = connectedStatus;
+      inventoryData = inventory;
+    }
   });
 });

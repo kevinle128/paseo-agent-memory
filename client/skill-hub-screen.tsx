@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, StyleSheet, Text, View } from "react-native";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -171,9 +171,25 @@ export function SkillHubScreen({
   const [busy, setBusy] = useState(false);
   const now = Date.now();
 
-  const hubQuery = useQuery({ queryKey: SKILL_HUB_QUERY_KEY, queryFn: () => readHub({}) });
   const statusQuery = useQuery({ queryKey: STATUS_QUERY_KEY, queryFn: () => readStatus({}) });
-  const inventoryQuery = useQuery({ queryKey: INVENTORY_HUB_QUERY_KEY, queryFn: () => listInventory({}) });
+  const sessionKey =
+    statusQuery.data?.state === "connected"
+      ? `${statusQuery.data.origin}\0${statusQuery.data.account.username}\0${statusQuery.data.account.email ?? ""}\0${statusQuery.data.expiresAt}`
+      : "signed_out";
+  const hubKey = useMemo(() => [...SKILL_HUB_QUERY_KEY, sessionKey] as const, [sessionKey]);
+  const inventoryKey = useMemo(() => [...INVENTORY_HUB_QUERY_KEY, sessionKey] as const, [sessionKey]);
+  const sessionKeyRef = useRef(sessionKey);
+  sessionKeyRef.current = sessionKey;
+  const hubQuery = useQuery({
+    queryKey: hubKey,
+    queryFn: () => readHub({}),
+    enabled: statusQuery.data !== undefined,
+  });
+  const inventoryQuery = useQuery({
+    queryKey: inventoryKey,
+    queryFn: () => listInventory({}),
+    enabled: statusQuery.data !== undefined,
+  });
 
   const inventory = inventoryQuery.isError
     ? { state: "connected" as const, scanning: false, items: [], error: "bad_response" as const }
@@ -182,7 +198,7 @@ export function SkillHubScreen({
     tab: params.tab,
     inventory,
     hub: hubQuery.data,
-    hubError: hubQuery.isError,
+    hubError: hubQuery.isError || statusQuery.isError,
     now,
     periodDays,
     scope,
@@ -212,14 +228,19 @@ export function SkillHubScreen({
     [mcpState],
   );
   const onRescan = useCallback(async () => {
+    const capturedSessionKey = sessionKeyRef.current;
     setBusy(true);
     try {
+      await queryClient.cancelQueries({ queryKey: inventoryKey });
+      if (sessionKeyRef.current !== capturedSessionKey) return;
       const next = await rescanInventory({});
-      queryClient.setQueryData(INVENTORY_HUB_QUERY_KEY, next);
-      await queryClient.invalidateQueries({ queryKey: SKILL_HUB_QUERY_KEY });
+      if (sessionKeyRef.current !== capturedSessionKey) return;
+      queryClient.setQueryData(inventoryKey, next);
+      await queryClient.invalidateQueries({ queryKey: hubKey });
     } catch {
+      if (sessionKeyRef.current !== capturedSessionKey) return;
       if (hubQuery.data?.state === "connected") {
-        queryClient.setQueryData(INVENTORY_HUB_QUERY_KEY, {
+        queryClient.setQueryData(inventoryKey, {
           state: "connected",
           scanning: false,
           items: [],
@@ -229,7 +250,7 @@ export function SkillHubScreen({
     } finally {
       setBusy(false);
     }
-  }, [hubQuery.data?.state, queryClient, rescanInventory]);
+  }, [hubKey, hubQuery.data?.state, inventoryKey, queryClient, rescanInventory]);
 
   const harnessLabel = (id: InventoryHarnessId) => t(`hub.harness.${id}`);
   const scoreLabel = (value: ScoreView) => {
@@ -335,6 +356,9 @@ export function SkillHubScreen({
           {model.connection.catalogError ? (
             <Text style={styles.error}>{t("hub.catalogUnavailable")} {branchLabel(t, model.connection.catalogError)}</Text>
           ) : null}
+          {model.connection.inventoryError ? (
+            <Text style={styles.error}>{t(`inventoryErrors.${model.connection.inventoryError}`)}</Text>
+          ) : null}
         </View>
         <View style={styles.grid}>
           <View style={styles.gridCard}>
@@ -361,7 +385,7 @@ export function SkillHubScreen({
             <Text style={styles.text}>{t("hub.recentTitle")}</Text>
             {model.recent.length === 0 ? <Text style={styles.muted}>{t("hub.noUsage")}</Text> : null}
             {model.recent.map((item, index) => (
-              <View key={`${item.skillName}:${item.usedAtMs ?? index}`} style={styles.press}>
+              <View key={`${item.skillName}:${item.usedAtMs ?? "na"}:${index}`} style={styles.press}>
                 <Text style={styles.text}>{item.skillName}</Text>
                 <Text style={styles.muted}>{item.harness ? harnessLabel(item.harness) : t("hub.dash")}</Text>
                 <Text style={styles.text}>{item.outcome ? t(`hub.outcome.${item.outcome}`) : t("hub.dash")}</Text>
@@ -389,8 +413,8 @@ export function SkillHubScreen({
           />
         </View>
         <Text style={styles.text}>{t("hub.skillsCount", { count: model.skillTotal })}</Text>
-        {inventory && "error" in inventory && inventory.error ? (
-          <Text style={styles.error}>{t(`inventoryErrors.${inventory.error}`)}</Text>
+        {model.connection.inventoryError ? (
+          <Text style={styles.error}>{t(`inventoryErrors.${model.connection.inventoryError}`)}</Text>
         ) : null}
         {model.skills.length === 0 ? <Text style={styles.muted}>{t("hub.skillsEmpty")}</Text> : null}
         {model.skills.map((card) => (
@@ -567,7 +591,7 @@ export function SkillHubScreen({
               </View>
               {detailTab === "usage" ? (
                 history.length === 0 ? <Text style={styles.muted}>{t("hub.noUsage")}</Text> : history.map((item, index) => (
-                  <Text key={`${item.usedAtMs ?? index}`} style={styles.text}>
+                  <Text key={`${item.usedAtMs ?? "na"}:${index}`} style={styles.text}>
                     {item.outcome ? t(`hub.outcome.${item.outcome}`) : t("hub.dash")}
                   </Text>
                 ))

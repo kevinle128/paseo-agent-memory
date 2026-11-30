@@ -5,11 +5,14 @@ export const INVENTORY_HUB_QUERY_KEY = ["local-inventory", "hub"] as const;
 export const SKILL_HUB_QUERY_KEY = ["skill-hub"] as const;
 
 export interface HubQueryCache {
+  cancelQueries(filters: { queryKey: readonly unknown[] }): Promise<void> | void;
   removeQueries(filters: { queryKey: readonly unknown[]; type?: "active" | "inactive" }): Promise<void> | void;
   resetQueries(filters: { queryKey: readonly unknown[]; type?: "active" | "inactive" }): Promise<void> | void;
 }
 
 export function clearHubCaches(queryClient: HubQueryCache, mode: "logout" | "refresh"): void {
+  void queryClient.cancelQueries({ queryKey: INVENTORY_QUERY_KEY });
+  void queryClient.cancelQueries({ queryKey: SKILL_HUB_QUERY_KEY });
   if (mode === "logout") {
     void queryClient.removeQueries({ queryKey: INVENTORY_QUERY_KEY });
     void queryClient.removeQueries({ queryKey: SKILL_HUB_QUERY_KEY });

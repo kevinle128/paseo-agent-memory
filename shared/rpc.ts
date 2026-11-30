@@ -2,6 +2,7 @@ import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { HarnessId } from "./harness";
 import { LocalInventoryView } from "./inventory";
+import { InstalledPlugins } from "./plugins";
 import { PublishInput, PublishPreview, PublishPreviewInput, PublishResult } from "./publish";
 import { SkillHubSnapshot } from "./skill-hub";
 import { AccountStatus } from "./status";
@@ -45,4 +46,9 @@ export const skillHubRpc = defineRpc({
   name: "skill.hub",
   input: empty,
   output: SkillHubSnapshot,
+});
+export const pluginsInstalledRpc = defineRpc({
+  name: "plugins.installed",
+  input: empty,
+  output: InstalledPlugins,
 });

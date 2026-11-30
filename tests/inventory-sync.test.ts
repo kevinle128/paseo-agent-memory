@@ -498,4 +498,42 @@ describe("inventory sync", () => {
     expect(panel.count("inventory-replace")).toBe(replaces);
     expect(reconciles).toBe(2);
   });
+
+  it("sends at most 2000 items and tells the screen how many skills were left out", async () => {
+    const { installId, store, settings, home } = await fixture();
+    await store.writeCredential(credential(installId, "2099-01-01T00:00:00.000Z"));
+    const items = Array.from({ length: 2003 }, (_, i) => ({
+      harness: "claude" as const,
+      source: i < 5 ? ("user" as const) : ("third_party_plugin" as const),
+      name: `s${i}`,
+      root_kind: i < 5 ? "claude_user" : "claude_plugin",
+      relative_path: i < 5 ? `s${i}/SKILL.md` : `p/skills/s${i}/SKILL.md`,
+      content_hash: sha(`s${i}`),
+    }));
+    const sync = createInventorySync({
+      store,
+      readSettings: async () => ({ ...settings }),
+      api: createInventoryApi({ signal: lifetime.signal }),
+      paths: resolvePaths({ PATH: "" }, home),
+      scan: async () => items,
+      now: () => Date.parse("2026-06-01T00:00:00.000Z"),
+    });
+    queueExchange([]);
+    const view = await sync.list([]);
+    expect(view).toMatchObject({ state: "connected", omitted: 3 });
+    const replace = panel.requests.find((request) => request.route === "inventory-replace");
+    expect((replace?.body.items as unknown[]).length).toBe(2000);
+
+    panel.requests.length = 0;
+    queueExchange([]);
+    const small = await createInventorySync({
+      store,
+      readSettings: async () => ({ ...settings }),
+      api: createInventoryApi({ signal: lifetime.signal }),
+      paths: resolvePaths({ PATH: "" }, home),
+      scan: async () => items.slice(0, 10),
+    }).list([]);
+    expect(small).not.toHaveProperty("omitted");
+  });
 });
+

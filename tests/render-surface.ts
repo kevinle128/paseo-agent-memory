@@ -38,6 +38,8 @@ export interface Surface {
   inputs: InputHit[];
   press: PressHit[];
   selects: SelectHit[];
+  /** Every `style` prop the last draw met, arrays flattened, so a test can assert on layout. */
+  styles: Record<string, unknown>[];
   rerender: (node?: unknown) => void;
   unmount: () => void;
 }
@@ -58,6 +60,7 @@ export function renderSurface(node: unknown): Surface {
   const press: PressHit[] = [];
   const selects: SelectHit[] = [];
   const inputs: InputHit[] = [];
+  const styles: Record<string, unknown>[] = [];
   let current = node;
   let active: Fiber | null = null;
   const pendingEffects: Array<{ frame: Fiber; index: number; deps?: readonly unknown[]; fn: () => void | (() => void) }> = [];
@@ -184,6 +187,9 @@ export function renderSurface(node: unknown): Surface {
       fiber.children.length = fiber.childCursor;
       return;
     }
+    for (const style of [props.style].flat(Infinity)) {
+      if (style && typeof style === "object") styles.push(style as Record<string, unknown>);
+    }
     if (typeof props.accessibilityLabel === "string") texts.push(props.accessibilityLabel);
     if (typeof props.label === "string") texts.push(props.label);
     if (typeof props.title === "string") texts.push(props.title);
@@ -224,6 +230,7 @@ export function renderSurface(node: unknown): Surface {
     press.length = 0;
     selects.length = 0;
     inputs.length = 0;
+    styles.length = 0;
     root.childCursor = 0;
     root.cursor = 0;
     const previous = internals.H;
@@ -258,6 +265,7 @@ export function renderSurface(node: unknown): Surface {
     press,
     selects,
     inputs,
+    styles,
     rerender(next?: unknown) {
       if (arguments.length > 0) current = next;
       draw();

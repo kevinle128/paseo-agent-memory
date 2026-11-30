@@ -3,20 +3,29 @@ import { z } from "zod";
 export const PublishKind = z.enum(["skill", "plugin"]);
 export type PublishKind = z.infer<typeof PublishKind>;
 
-// Core refuses a request body over 1 MiB by default (MEMORY_MAX_BODY_BYTES). A binary file grows by a
-// third as base64, so 700 KB of files plus the JSON around them stays under that default. Raise these
-// two limits only after the Core limit was raised.
+// Core refuses a request body over MEMORY_MAX_BODY_BYTES with 413 (default 1 MiB, 16 MiB once the
+// server was raised). A binary file grows by a third as base64, so 10 MB of files plus the JSON around
+// them stays under 16 MiB. These limits depend on that Core value: lower them again if Core is lowered.
 /** Files above this size are never sent. */
 export const PUBLISH_MAX_FILE_BYTES = 500_000;
 /** Total bytes of the files that are sent. */
-export const PUBLISH_MAX_TOTAL_BYTES = 700_000;
+export const PUBLISH_MAX_TOTAL_BYTES = 10_000_000;
 /** Number of files that are sent. */
-export const PUBLISH_MAX_FILES = 300;
+export const PUBLISH_MAX_FILES = 1000;
+/** A package of this size takes longer than the default request timeout. */
+export const PUBLISH_UPSERT_TIMEOUT_MS = 60_000;
 
-/** The folder or an installed skill: the server reads it, the client never sends file bytes. */
+/** `<name>@<marketplace>` as Claude Code writes it in installed_plugins.json. */
+export const CLAUDE_PLUGIN_KEY = /^[^@/\\\s]{1,128}@[^@/\\\s]{1,128}$/u;
+
+/**
+ * The folder, an installed skill, or a plugin Claude Code installed: the server reads it, the client
+ * never sends file bytes. A Claude plugin is named by key only, so the client never sends its path.
+ */
 export const PublishSource = z.union([
   z.object({ path: z.string().min(1).max(4096) }).strict(),
   z.object({ skillName: z.string().min(1).max(128) }).strict(),
+  z.object({ claudePlugin: z.string().regex(CLAUDE_PLUGIN_KEY) }).strict(),
 ]);
 export type PublishSource = z.infer<typeof PublishSource>;
 

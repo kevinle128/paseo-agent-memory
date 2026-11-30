@@ -2,6 +2,8 @@
 export const STATUS_QUERY_KEY = ["account-status"] as const;
 export const INVENTORY_QUERY_KEY = ["local-inventory"] as const;
 export const INVENTORY_HUB_QUERY_KEY = ["local-inventory", "hub"] as const;
+// Nested under the inventory key so Logout and a connection save clear it together with the inventory.
+export const INSTALLED_PLUGINS_QUERY_KEY = ["local-inventory", "plugins"] as const;
 export const SKILL_HUB_QUERY_KEY = ["skill-hub"] as const;
 
 export interface HubQueryCache {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { useRpc, useTranslation } from "@getpaseo/plugin/client";
 import { Modal, SettingsSelect, TextInput } from "@getpaseo/plugin/client/ui";
@@ -27,12 +27,14 @@ export interface PublishDialogProps {
   onClose: () => void;
   /** Set when the dialog opens from an installed skill: the folder is found by name, no path is typed. */
   skillName?: string | null;
+  /** Set when the dialog opens from a plugin Claude Code installed: `<name>@<marketplace>`, never a path. */
+  pluginKey?: string | null;
   styles: ReturnType<typeof useStyles>;
   /** Called after a package was accepted, so the hub reloads the team catalog. */
   onPublished: () => void;
 }
 
-export function PublishDialog({ open, onClose, skillName, styles, onPublished }: PublishDialogProps) {
+export function PublishDialog({ open, onClose, skillName, pluginKey, styles, onPublished }: PublishDialogProps) {
   const { t } = useTranslation(messages);
   const previewRpc = useRpc(skillPublishPreviewRpc);
   const publishRpc = useRpc(skillPublishRpc);
@@ -55,10 +57,19 @@ export function PublishDialog({ open, onClose, skillName, styles, onPublished }:
   // State updates lag a render, so a fast double press needs a token that changes at once.
   const activePublish = useRef<number | null>(null);
 
-  const source = useCallback(
-    (): PublishSource => (skillName ? { skillName } : { path: path.trim() }),
-    [skillName, path],
+  // An installed skill or plugin fixes both the kind and the source: nothing is typed.
+  const fixed = useMemo<{ kind: PublishKind; source: PublishSource } | null>(
+    () =>
+      pluginKey
+        ? { kind: "plugin", source: { claudePlugin: pluginKey } }
+        : skillName
+          ? { kind: "skill", source: { skillName } }
+          : null,
+    [pluginKey, skillName],
   );
+  const pluginName = pluginKey ? pluginKey.slice(0, pluginKey.indexOf("@")) : "";
+
+  const source = useCallback((): PublishSource => fixed?.source ?? { path: path.trim() }, [fixed, path]);
 
   const runPreview = useCallback(
     async (nextKind: PublishKind, nextSource: PublishSource) => {
@@ -98,11 +109,11 @@ export function PublishDialog({ open, onClose, skillName, styles, onPublished }:
     setError(null);
     setBusy(false);
     setPhase({ step: "source" });
-    if (skillName) void runPreview("skill", { skillName });
+    if (fixed) void runPreview(fixed.kind, fixed.source);
     return () => {
       round.current++;
     };
-  }, [open, skillName, runPreview]);
+  }, [open, fixed, runPreview]);
 
   const publish = useCallback(async () => {
     if (phase.step !== "review" || activePublish.current !== null) return;
@@ -166,8 +177,10 @@ export function PublishDialog({ open, onClose, skillName, styles, onPublished }:
               <Text style={styles.lead}>{t("publish.lead")}</Text>
               {phase.step === "source" || phase.step === "loading" ? (
                 <View style={{ gap: 8 }}>
-                  {skillName ? (
-                    <Text style={styles.text}>{t("publish.fromSkill", { name: skillName })}</Text>
+                  {fixed ? (
+                    <Text style={styles.text}>
+                      {fixed.kind === "plugin" ? t("publish.fromPlugin", { name: pluginName }) : t("publish.fromSkill", { name: skillName ?? "" })}
+                    </Text>
                   ) : (
                     <>
                       <Text style={styles.label}>{t("publish.kindLabel")}</Text>
@@ -201,13 +214,13 @@ export function PublishDialog({ open, onClose, skillName, styles, onPublished }:
                       </Pressable>
                     </>
                   )}
-                  {skillName && phase.step === "loading" ? <Text style={styles.muted}>{t("publish.checking")}</Text> : null}
-                  {skillName && phase.step === "source" && error !== null ? (
+                  {fixed && phase.step === "loading" ? <Text style={styles.muted}>{t("publish.checking")}</Text> : null}
+                  {fixed && phase.step === "source" && error !== null ? (
                     <Pressable
                       testID="publish-retry"
                       accessibilityRole="button"
                       accessibilityLabel={t("publish.check")}
-                      onPress={() => void runPreview("skill", { skillName })}
+                      onPress={() => void runPreview(fixed.kind, fixed.source)}
                       style={styles.primary}
                     >
                       <Text style={styles.primaryText}>{t("publish.check")}</Text>
@@ -258,6 +271,12 @@ export function PublishDialog({ open, onClose, skillName, styles, onPublished }:
                   </View>
                   <Text style={styles.muted}>{t("publish.skipNote")}</Text>
                   <Text style={styles.muted}>{t("publish.adminNote")}</Text>
+                  {fixed?.kind === "plugin" ? (
+                    <View style={{ gap: 4 }}>
+                      <Text style={styles.label}>{t("publish.afterTitle")}</Text>
+                      <Text style={styles.muted}>{t("publish.afterText")}</Text>
+                    </View>
+                  ) : null}
                   <View style={styles.row}>
                     <Pressable
                       testID="publish-submit"
@@ -269,7 +288,7 @@ export function PublishDialog({ open, onClose, skillName, styles, onPublished }:
                     >
                       <Text style={styles.primaryText}>{busy ? t("publish.publishing") : t("publish.publish")}</Text>
                     </Pressable>
-                    {skillName ? (
+                    {fixed ? (
                       <Pressable
                         testID="publish-recheck"
                         accessibilityRole="button"
@@ -277,7 +296,7 @@ export function PublishDialog({ open, onClose, skillName, styles, onPublished }:
                         disabled={busy}
                         onPress={() => {
                           if (activePublish.current !== null) return;
-                          void runPreview("skill", { skillName });
+                          void runPreview(fixed.kind, fixed.source);
                         }}
                         style={styles.ghost}
                       >

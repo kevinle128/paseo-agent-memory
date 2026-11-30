@@ -9,7 +9,7 @@ import {
 import { credentialMatchesOrigin } from "../shared/view";
 import type { MachineSettings } from "./login-machine";
 import { InventoryApiError, type InventoryApi } from "./inventory-api";
-import { scanLocalSkills, type ScanArgs, type ScannedSkill } from "./skill-scanner";
+import { omittedFromReplace, scanLocalSkills, type ScanArgs, type ScannedSkill } from "./skill-scanner";
 import type { Store } from "./store";
 
 type Session =
@@ -154,6 +154,7 @@ export function createInventorySync(deps: InventorySyncDeps) {
         workspaces,
         thirdPartyRoots: deps.thirdPartyRoots,
       });
+      const omitted = omittedFromReplace(items);
       await deps.api.replace(current.origin, current.instanceId, current.key, current.machineId, items);
       const listed = await deps.api.list(current.origin, current.instanceId, current.key, current.machineId);
       const view: LocalInventoryView = {
@@ -164,6 +165,7 @@ export function createInventorySync(deps: InventorySyncDeps) {
           return accepted ? [accepted] : [];
         }),
         syncedAt: new Date(now()).toISOString(),
+        ...(omitted > 0 ? { omitted } : {}),
       };
       cached = view;
       cachedSessionFingerprint = current.fingerprint;

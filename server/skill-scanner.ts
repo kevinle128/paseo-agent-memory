@@ -21,6 +21,7 @@ import {
   ompAgentDir,
   type Paths,
 } from "./harness-paths";
+import { listClaudePlugins } from "./claude-plugins";
 import { installDirMatchesPlugin, listContainedSkills, readInstalledName } from "./local-tree";
 
 /** One skill folder the walker accepted. The payload builder checks it again. */
@@ -40,7 +41,10 @@ export interface LocatedSkill {
   openedFile: string;
 }
 
-/** Passed only by tests. Production leaves this empty so no live plugin cache is guessed. */
+/**
+ * A folder of `<plugin>/skills/<skill>` trees. Production passes none: the plugins Claude Code installed
+ * come from its own installed_plugins.json (see scanClaudePlugins), so no plugin cache is guessed.
+ */
 export interface ThirdPartyRoot {
   dir: string;
   harness: InventoryHarnessId;
@@ -242,6 +246,61 @@ async function scanFlatRoot(
   }
 }
 
+/**
+ * Emit the skills of one plugin folder as `third_party_plugin` rows. A skill folder or `SKILL.md` that
+ * resolves outside `rootReal` is skipped unread, and a plugin or skill name that fails the name rule
+ * is skipped.
+ */
+async function scanPluginSkills(
+  rootReal: string,
+  pluginDir: string,
+  pluginName: string,
+  harness: InventoryHarnessId,
+  rootKind: string,
+  push: (item: LocatedSkill) => void,
+): Promise<void> {
+  if (localSkillNameError(pluginName)) return;
+  const skillsDir = join(pluginDir, "skills");
+  if (!(await isDirectory(skillsDir))) return;
+  let skills;
+  try {
+    skills = await readdir(skillsDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  // readdir order is not stable across file systems, and the 2000-item cut keeps the first rows.
+  skills.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
+  for (const skill of skills) {
+    if (!skill.isDirectory() && !skill.isSymbolicLink()) continue;
+    if (localSkillNameError(skill.name)) continue;
+    const relativePath = `${pluginName}/skills/${skill.name}/SKILL.md`;
+    if (relativeSkillPathError(relativePath)) continue;
+    const skillDir = join(skillsDir, skill.name);
+    let dirStat;
+    try {
+      dirStat = await stat(skillDir);
+    } catch {
+      continue;
+    }
+    if (!dirStat.isDirectory()) continue;
+    const openedFile = join(skillDir, "SKILL.md");
+    const hashed = await hashContainedSkill(rootReal, skillDir, openedFile);
+    if (!hashed) continue;
+    push({
+      skill: {
+        harness,
+        source: "third_party_plugin",
+        name: skill.name,
+        root_kind: rootKind,
+        relative_path: relativePath,
+        content_hash: hashed.hash,
+      },
+      fileReal: hashed.fileReal,
+      openedFile,
+    });
+  }
+}
+
 async function scanThirdParty(root: ThirdPartyRoot, push: (item: LocatedSkill) => void): Promise<void> {
   if (!(await isDirectory(root.dir))) return;
   let rootReal: string;
@@ -259,44 +318,21 @@ async function scanThirdParty(root: ThirdPartyRoot, push: (item: LocatedSkill) =
   const rootKind = root.rootKind ?? `${root.harness}_third_party`;
   for (const plugin of plugins) {
     if (!plugin.isDirectory() && !plugin.isSymbolicLink()) continue;
-    if (localSkillNameError(plugin.name)) continue;
-    const skillsDir = join(root.dir, plugin.name, "skills");
-    if (!(await isDirectory(skillsDir))) continue;
-    let skills;
-    try {
-      skills = await readdir(skillsDir, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const skill of skills) {
-      if (!skill.isDirectory() && !skill.isSymbolicLink()) continue;
-      if (localSkillNameError(skill.name)) continue;
-      const relativePath = `${plugin.name}/skills/${skill.name}/SKILL.md`;
-      if (relativeSkillPathError(relativePath)) continue;
-      const skillDir = join(skillsDir, skill.name);
-      let dirStat;
-      try {
-        dirStat = await stat(skillDir);
-      } catch {
-        continue;
-      }
-      if (!dirStat.isDirectory()) continue;
-      const openedFile = join(skillDir, "SKILL.md");
-      const hashed = await hashContainedSkill(rootReal, skillDir, openedFile);
-      if (!hashed) continue;
-      push({
-        skill: {
-          harness: root.harness,
-          source: "third_party_plugin",
-          name: skill.name,
-          root_kind: rootKind,
-          relative_path: relativePath,
-          content_hash: hashed.hash,
-        },
-        fileReal: hashed.fileReal,
-        openedFile,
-      });
-    }
+    await scanPluginSkills(rootReal, join(root.dir, plugin.name), plugin.name, root.harness, rootKind, push);
+  }
+}
+
+/** Root kind of the skills of plugins Claude Code installed. */
+export const CLAUDE_PLUGIN_ROOT_KIND = "claude_plugin";
+
+/** Each plugin is its own root, so a skill folder linked out of its install folder is not read. */
+async function scanClaudePlugins(
+  paths: Paths,
+  workspaces: readonly string[],
+  push: (item: LocatedSkill) => void,
+): Promise<void> {
+  for (const plugin of await listClaudePlugins({ paths, workspaces })) {
+    await scanPluginSkills(plugin.installReal, plugin.installReal, plugin.name, "claude", CLAUDE_PLUGIN_ROOT_KIND, push);
   }
 }
 
@@ -356,6 +392,8 @@ export async function scanLocatedSkills(args: ScanArgs): Promise<LocatedSkill[]>
   }
   await scanAgentMemoryPlugins(args.paths, push);
   for (const root of args.thirdPartyRoots ?? []) await scanThirdParty(root, push);
+  // Last, so Core's inventory limit drops these before the user's own skills (see buildReplacePayload).
+  await scanClaudePlugins(args.paths, args.workspaces ?? [], push);
   return located;
 }
 
@@ -446,21 +484,33 @@ async function scanAgentMemoryPlugins(paths: Paths, push: (item: LocatedSkill) =
   }
 }
 
+/** Core refuses a replace with more items than this, which would drop the whole inventory. */
+const INVENTORY_MAX_ITEMS = 2000;
+
 /**
  * The replace body. This function does not read the home directory or the
- * environment. Items that fail the folder allowlist or the item schema are dropped.
+ * environment. Items that fail the folder allowlist or the item schema are dropped, and the list is
+ * cut at Core's limit so the items scanned last (plugin skills) are the ones left out.
  */
 export function buildReplacePayload(args: {
   userKey: string;
   machineId: string;
   items: readonly ScannedSkill[];
 }): { user_key: string; machine_id: string; items: LocalInventoryItem[] } {
+  return { user_key: args.userKey, machine_id: args.machineId, items: acceptedItems(args.items).slice(0, INVENTORY_MAX_ITEMS) };
+}
+
+function acceptedItems(scanned: readonly ScannedSkill[]): LocalInventoryItem[] {
   const items: LocalInventoryItem[] = [];
-  for (const item of args.items) {
+  for (const item of scanned) {
     if (localSkillNameError(item.name) || relativeSkillPathError(item.relative_path)) continue;
     const parsed = LocalInventoryItem.safeParse(item);
-    if (!parsed.success) continue;
-    items.push(parsed.data);
+    if (parsed.success) items.push(parsed.data);
   }
-  return { user_key: args.userKey, machine_id: args.machineId, items };
+  return items;
+}
+
+/** How many valid items the replace body leaves out because of Core's limit. */
+export function omittedFromReplace(items: readonly ScannedSkill[]): number {
+  return Math.max(0, acceptedItems(items).length - INVENTORY_MAX_ITEMS);
 }

@@ -8,6 +8,7 @@ import {
   inventoryRescanRpc,
   logoutRpc,
   loginRpc,
+  pluginsInstalledRpc,
   pollRpc,
   skillHubRpc,
   skillPublishPreviewRpc,
@@ -29,6 +30,7 @@ import { createManagedHome } from "./server/managed-home";
 import { createInstallerRunner } from "./server/hooks-installer";
 import { chainOpenSteps, createAgyGatewayEnvHook } from "./server/agy-gateway-env";
 import { createMcpAttachHook } from "./server/mcp-attach";
+import { createPluginDescriber, listClaudePlugins } from "./server/claude-plugins";
 import { createSkillHub } from "./server/skill-hub";
 import { createSkillPublish } from "./server/skill-publish";
 import { scanLocatedSkills } from "./server/skill-scanner";
@@ -239,6 +241,13 @@ export default function contribute(server: PluginServerContext) {
     await ready();
     return skillHub.read();
   });
+  // Local only: the list names plugins and skills, never a folder, and nothing here goes to Agent-Memory.
+  const describePlugins = createPluginDescriber();
+  server.handle(pluginsInstalledRpc, async (_input, context) => {
+    await ready();
+    const workspaces = (await workspaceDirs(context.paseo)) ?? [];
+    return { plugins: await describePlugins(paths, await listClaudePlugins({ paths, workspaces })) };
+  });
   // The folder is read on this machine only. The workspaces are read per call, like the inventory scan.
   const publisher = (context: PluginHandlerContext) =>
     createSkillPublish({
@@ -249,6 +258,11 @@ export default function contribute(server: PluginServerContext) {
         const workspaces = await workspaceDirs(context.paseo);
         if (workspaces === null) throw new Error("workspaces unavailable");
         return scanLocatedSkills({ paths, env: process.env, workspaces });
+      },
+      claudePlugins: async () => {
+        const workspaces = await workspaceDirs(context.paseo);
+        if (workspaces === null) throw new Error("workspaces unavailable");
+        return listClaudePlugins({ paths, workspaces });
       },
     });
   server.handle(skillPublishPreviewRpc, async (input, context) => {

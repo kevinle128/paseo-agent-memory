@@ -12,7 +12,8 @@ import { MANIFEST_FILES, isStrictlyInside } from "./local-tree";
 import { catalogPathError } from "./team-catalog";
 
 const MAX_DEPTH = 8;
-const MAX_VISITED = 5000;
+// Skipped entries (dependencies, links) count too, so this sits well above PUBLISH_MAX_FILES.
+const MAX_VISITED = 10_000;
 
 export type PublishLocalCode = "not_found" | "not_a_folder" | "zip_unsupported" | "not_a_skill" | "not_a_plugin" | "too_many_files" | "too_large" | "unreadable";
 
@@ -87,9 +88,9 @@ export async function resolveSourceDir(input: string, home: string = homedir()):
 
 /**
  * Walk one folder and decide, for every entry, whether it can be sent. A symbolic link is never
- * followed. The result is sorted by path and checked against the limits and against the kind.
+ * followed. The result is sorted by path; the limits and the kind are checked by the callers.
  */
-export async function collectPublishFiles(rootReal: string, kind: PublishKind): Promise<CollectedFile[]> {
+async function walkPublishFiles(rootReal: string): Promise<CollectedFile[]> {
   const out: CollectedFile[] = [];
   let visited = 0;
 
@@ -136,36 +137,78 @@ export async function collectPublishFiles(rootReal: string, kind: PublishKind): 
 
   await walk(rootReal, "", 0);
   out.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  return out;
+}
 
+/** True when one of the plugin manifest files among `sentPaths` is a regular file inside the folder with valid JSON. */
+async function hasValidManifest(rootReal: string, sentPaths: ReadonlySet<string>): Promise<boolean> {
+  for (const manifest of MANIFEST_FILES) {
+    if (!sentPaths.has(manifest)) continue;
+    const abs = join(rootReal, ...manifest.split("/"));
+    try {
+      const info = await lstat(abs);
+      const real = await realpath(abs);
+      if (!info.isFile() || info.size > PUBLISH_MAX_FILE_BYTES || !isStrictlyInside(rootReal, real)) continue;
+      const bytes = await readFile(real);
+      if (bytes.length <= PUBLISH_MAX_FILE_BYTES && isValidManifestText(bytes.toString("utf8"))) return true;
+    } catch {
+      continue;
+    }
+  }
+  return false;
+}
+
+/**
+ * Walk one folder and check it against the limits and against the kind. Throws a PublishLocalError
+ * with the first failing rule: file count, total size, then the skill file or plugin manifest.
+ */
+export async function collectPublishFiles(rootReal: string, kind: PublishKind): Promise<CollectedFile[]> {
+  const out = await walkPublishFiles(rootReal);
   const sent = out.filter((file) => !file.skipped);
   if (sent.length > PUBLISH_MAX_FILES) throw new PublishLocalError("too_many_files");
   if (sent.reduce((sum, file) => sum + file.bytes, 0) > PUBLISH_MAX_TOTAL_BYTES) throw new PublishLocalError("too_large");
-  const paths = new Set(sent.map((file) => file.path));
   if (kind === "skill") {
     const skillFile = sent.find((file) => file.path === "SKILL.md");
     if (!skillFile || skillFile.bytes === 0) throw new PublishLocalError("not_a_skill");
   }
-  if (kind === "plugin") {
-    let hasValidManifest = false;
-    for (const manifest of MANIFEST_FILES) {
-      if (!paths.has(manifest)) continue;
-      const abs = join(rootReal, ...manifest.split("/"));
-      try {
-        const info = await lstat(abs);
-        const real = await realpath(abs);
-        if (!info.isFile() || info.size > PUBLISH_MAX_FILE_BYTES || !isStrictlyInside(rootReal, real)) continue;
-        const bytes = await readFile(real);
-        if (bytes.length <= PUBLISH_MAX_FILE_BYTES && isValidManifestText(bytes.toString("utf8"))) {
-          hasValidManifest = true;
-          break;
-        }
-      } catch {
-        continue;
-      }
-    }
-    if (!hasValidManifest) throw new PublishLocalError("not_a_plugin");
+  if (kind === "plugin" && !(await hasValidManifest(rootReal, new Set(sent.map((file) => file.path))))) {
+    throw new PublishLocalError("not_a_plugin");
   }
   return out;
+}
+
+export interface PublishMeasure {
+  sizeBytes: number;
+  fileCount: number;
+  /** Over the file or byte limit, or too deep to walk. */
+  tooLarge: boolean;
+  hasManifest: boolean;
+  /** False when the folder could not be read, so the other fields are not a real measurement. */
+  complete: boolean;
+}
+
+/**
+ * Size, file count and manifest of one folder with the same walk and skip rules as a publish, but
+ * without throwing for a limit: a screen lists the folder and explains why it cannot be published.
+ */
+export async function measurePublishFolder(rootReal: string): Promise<PublishMeasure> {
+  let out: CollectedFile[];
+  try {
+    out = await walkPublishFiles(rootReal);
+  } catch (error) {
+    const tooLarge = error instanceof PublishLocalError && error.code === "too_many_files";
+    // Too deep or too many entries is a real answer; an unreadable folder is not.
+    return { sizeBytes: 0, fileCount: 0, tooLarge, hasManifest: false, complete: tooLarge };
+  }
+  const sent = out.filter((file) => !file.skipped);
+  const sizeBytes = sent.reduce((sum, file) => sum + file.bytes, 0);
+  return {
+    sizeBytes,
+    fileCount: sent.length,
+    tooLarge: sent.length > PUBLISH_MAX_FILES || sizeBytes > PUBLISH_MAX_TOTAL_BYTES,
+    hasManifest: await hasValidManifest(rootReal, new Set(sent.map((file) => file.path))),
+    complete: true,
+  };
 }
 
 export interface PublishPayloadFile {

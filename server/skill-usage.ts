@@ -6,7 +6,7 @@ import { credentialMatchesOrigin } from "../shared/view";
 import type { InventoryHarnessId, InventorySource } from "../shared/inventory";
 import type { MachineSettings } from "./login-machine";
 import { InventoryApiError, type InventoryApi, type UsageEvent } from "./inventory-api";
-import { scanLocatedSkills, type LocatedSkill, type ScanArgs, type ScannedSkill } from "./skill-scanner";
+import { CLAUDE_PLUGIN_ROOT_KIND, scanLocatedSkills, type LocatedSkill, type ScanArgs, type ScannedSkill } from "./skill-scanner";
 import type { Store } from "./store";
 
 // shortcut: CLI and IDE sessions outside Paseo have no file-read hook, upgrade when they call /api/v1/skill/usage/record or expose their own read hook.
@@ -119,6 +119,21 @@ function chooseRead(
 }
 
 function chooseNamed(harness: InventoryHarnessId, name: string, skills: readonly ScannedSkill[]): ScannedSkill | null {
+  // Claude Code calls a plugin skill `<plugin>:<skill>`. No folder name holds a colon, so this form
+  // can only mean the plugin skill, and a plain name keeps matching by name alone.
+  const colon = name.indexOf(":");
+  if (colon > 0) {
+    const plugin = name.slice(0, colon);
+    const skill = name.slice(colon + 1);
+    return (
+      skills.find(
+        (item) =>
+          item.harness === harness &&
+          item.root_kind === CLAUDE_PLUGIN_ROOT_KIND &&
+          item.relative_path === `${plugin}/skills/${skill}/SKILL.md`,
+      ) ?? null
+    );
+  }
   const hits = skills.filter((skill) => skill.harness === harness && skill.name === name);
   hits.sort(byIdentity);
   return hits[0] ?? null;

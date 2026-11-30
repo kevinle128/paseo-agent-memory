@@ -259,6 +259,26 @@
       "completed": "Completed",
       "abandoned": "Abandoned",
       "not_applied": "Not applied"
+    },
+    "installed": {
+      "title": "Installed plugins · {{plugins}} plugins · {{skills}} skills",
+      "lead": "Skills that came with plugins you installed in Claude Code. Publish a plugin to the team and Agent-Memory installs and updates it for everyone.",
+      "skillsCount": "{{count}} skills",
+      "publish": "Publish to team",
+      "publishPlugin": "Publish plugin {{plugin}} to team",
+      "managed": "✓ Managed by Agent-Memory",
+      "alsoClaude": "Also installed by Claude Code",
+      "moreSkills": "+ {{count}} more skills",
+      "morePlugins": "Show {{count}} more plugins",
+      "claudeCode": "Claude Code",
+      "blocked": {
+        "no_manifest": "Cannot be published: it has no plugin manifest.",
+        "too_large": "Cannot be published: it is over the upload limit (10 MB or 1000 files).",
+        "unavailable": "Publish is off until the plugin list is read."
+      },
+      "loadFailed": "The list of installed plugins could not be read. These are the plugin skills the last scan found.",
+      "otherTeam": "Team {{team}} already has a different plugin named {{plugin}}, or this machine has not synced it yet.",
+      "omitted": "{{count}} plugin skills were not sent to Agent-Memory (limit 2000)."
     }
   },
   "publish": {
@@ -298,7 +318,10 @@
     "doneTitle": "Published",
     "done": "{{name}} is now version {{version}} in the team. Members get it on their next sync.",
     "doneSame": "No change: {{name}} already has these exact files (version {{version}}).",
-    "folder": "Folder: {{folder}}"
+    "folder": "Folder: {{folder}}",
+    "fromPlugin": "Plugin on this machine: {{name}}",
+    "afterTitle": "After you publish",
+    "afterText": "Agent-Memory installs this plugin from the team catalog into Claude Code, Codex, Antigravity and Cursor for everyone in the team, and keeps it up to date. It follows the version in the team catalog, not the version Claude Code downloads. The copy that Claude Code installed is not touched; you can remove it yourself so only one copy remains."
   },
   "publishErrors": {
     "signed_out": "Log in to Agent-Memory first.",
@@ -307,8 +330,8 @@
     "zip_unsupported": "A .zip file is not supported yet. Unzip it and pick the folder.",
     "not_a_skill": "This folder is not a skill: it needs a SKILL.md at its top.",
     "not_a_plugin": "This folder is not a plugin: it needs a plugin manifest.",
-    "too_many_files": "The folder has too many files (limit 300).",
-    "too_large": "The package is too large (limit 700 KB in total). Agent-Memory refuses a bigger request.",
+    "too_many_files": "The folder has too many files (limit 1000).",
+    "too_large": "The package is too large (limit 10 MB in total). Agent-Memory refuses a bigger request.",
     "unreadable": "A file could not be read, or it changed while it was read. Try again.",
     "no_team": "You are not in any team.",
     "team_unknown": "That team is not one of your teams.",

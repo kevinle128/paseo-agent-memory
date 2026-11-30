@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { LocalInventoryRow } from "../shared/inventory";
+import type { InstalledPlugin } from "../shared/plugins";
 import type { HubUsageEvent, SkillHubSnapshot } from "../shared/skill-hub";
 import en from "../client/locales/en.json";
 import {
@@ -12,6 +13,7 @@ import {
   inboxMessages,
   scoreFormula,
   scoreFromCounts,
+  skillHistory,
   skillHubLocation,
 } from "../client/skill-hub-view";
 
@@ -336,3 +338,249 @@ function homeInput(snapshot: SkillHubSnapshot) {
     teamQuery: "",
   };
 }
+
+describe("installed Claude Code plugins in the hub", () => {
+  const plugin = (name: string, skills: string[], extra: Partial<InstalledPlugin> = {}): InstalledPlugin => ({
+    key: `${name}@market`,
+    name,
+    version: "1.0.0",
+    skillCount: skills.length,
+    hasManifest: true,
+    sizeBytes: 100,
+    fileCount: 3,
+    tooLarge: false,
+    skills: skills.map((skill) => ({ name: skill, description: `${skill} does a thing` })),
+    ...extra,
+  });
+  const pluginRow = (id: number, pluginName: string, skill: string, extra: Partial<LocalInventoryRow> = {}) =>
+    row({
+      inventory_id: id,
+      name: skill,
+      source: "third_party_plugin",
+      root_kind: "claude_plugin",
+      relative_path: `${pluginName}/skills/${skill}/SKILL.md`,
+      ...extra,
+    });
+  const withRows = (...extra: LocalInventoryRow[]) => ({ ...inventory, items: [...inventory.items, ...extra] });
+  const input = (overrides: Record<string, unknown> = {}) => ({
+    ...homeInput(hub()),
+    tab: "skills",
+    ...overrides,
+  });
+
+  it("keeps a plugin skill and a user skill with the same name as two cards with their own uses", () => {
+    const sameName = row({ inventory_id: 9, name: "pengi", relative_path: "pengi/SKILL.md" });
+    const events: HubUsageEvent[] = [
+      ...Array.from({ length: 3 }, () => ({ skillName: "pengi", usedAtMs: NOW - 1000, outcome: "completed" as const, relativePath: "pengi/skills/pengi/SKILL.md" })),
+      { skillName: "pengi", usedAtMs: NOW - 1000, outcome: "completed" as const, relativePath: "pengi/SKILL.md" },
+      { skillName: "pengi", usedAtMs: NOW - 1000, outcome: "completed" as const },
+    ];
+    const model = buildHubScreen(
+      input({
+        inventory: withRows(sameName, pluginRow(10, "pengi", "pengi")),
+        hub: hub({ usage: events }),
+        installedPlugins: [plugin("pengi", ["pengi"])],
+      }),
+    );
+    const mine = model.cards.find((card) => card.key === "pengi");
+    const theirs = model.cards.find((card) => card.key === "pengi:pengi");
+    expect(mine).toMatchObject({ plugin: null, label: "pengi", uses: 2 });
+    expect(theirs).toMatchObject({ plugin: "pengi", label: "pengi:pengi", uses: 3, paths: ["pengi/skills/pengi/SKILL.md"] });
+    expect(model.skills.map((card) => card.key)).not.toContain("pengi:pengi");
+    expect(model.skills.map((card) => card.key)).toContain("pengi");
+    expect(model.installed.groups[0]?.skills[0]).toMatchObject({ key: "pengi:pengi", uses: 3, hasCard: true });
+    // The plugin skill counts in the totals like any other skill.
+    expect(model.kpis.totalSkills).toBe("5");
+
+    const detail = skillHistory(hub({ usage: events }), theirs!, NOW, 30);
+    expect(detail).toHaveLength(3);
+    expect(skillHistory(hub({ usage: events }), mine!, NOW, 30)).toHaveLength(2);
+  });
+
+  it("scores a plugin skill like a user skill once it has enough judged uses", () => {
+    const events: HubUsageEvent[] = Array.from({ length: 5 }, (_, i) => ({
+      skillName: "architect",
+      usedAtMs: NOW - 1000,
+      outcome: i < 4 ? ("completed" as const) : ("abandoned" as const),
+      relativePath: "pengi/skills/architect/SKILL.md",
+    }));
+    const model = buildHubScreen(
+      input({ inventory: withRows(pluginRow(10, "pengi", "architect")), hub: hub({ usage: events }), installedPlugins: [plugin("pengi", ["architect"])] }),
+    );
+    expect(model.installed.groups[0]?.skills[0]?.score).toMatchObject({ kind: "scored", score: "80.0" });
+    expect(model.kpis.averageScore).toBe("80.0");
+  });
+
+  it("lists a skill that is not in the inventory yet without a card and with no score", () => {
+    const model = buildHubScreen(input({ hub: hub(), installedPlugins: [plugin("pengi", ["new-skill"])] }));
+    expect(model.installed.groups[0]?.skills).toEqual([
+      expect.objectContaining({ key: "pengi:new-skill", hasCard: false, uses: 0, score: { kind: "insufficient", uses: 0 } }),
+    ]);
+  });
+
+  it("marks a plugin managed when the team holds it with the same skills, and folds the managed copy into the group", () => {
+    const catalogItem = { itemId: "i", teamId: "t", kind: "plugin" as const, name: "pengi", description: "", version: 3, updatedBy: "ada", updatedAtMs: NOW };
+    const managedCopy = row({
+      inventory_id: 11,
+      name: "pengi",
+      source: "third_party_plugin",
+      root_kind: "claude_third_party",
+      relative_path: "pengi/skills/pengi/SKILL.md",
+    });
+    const model = buildHubScreen(
+      input({
+        inventory: withRows(pluginRow(10, "pengi", "pengi"), managedCopy),
+        hub: hub({ catalog: [catalogItem], managed: [{ kind: "plugin", name: "pengi", teamId: "t", version: 3 }] }),
+        installedPlugins: [plugin("pengi", ["pengi"]), plugin("other", ["x"])],
+      }),
+    );
+    expect(model.installed.groups.map((group) => [group.name, group.managed])).toEqual([["other", false], ["pengi", true]]);
+    // One card holds both copies, and the managed plugin is not listed a second time under My plugins.
+    expect(model.cards.filter((card) => card.plugin === "pengi")).toHaveLength(1);
+    expect(model.cards.find((card) => card.key === "pengi:pengi")?.paths).toEqual(["pengi/skills/pengi/SKILL.md"]);
+    expect(model.plugins.map((item) => item.name)).not.toContain("pengi");
+    expect(model.skills.map((card) => card.key)).not.toContain("pengi");
+    // A catalog entry with no copy on this machine cannot be compared, so the name alone does not make it managed.
+    const catalogOnly = buildHubScreen(input({ hub: hub({ catalog: [catalogItem] }), installedPlugins: [plugin("pengi", ["pengi"])] }));
+    expect(catalogOnly.installed.groups[0]?.managed).toBe(false);
+  });
+
+  it("says why a plugin cannot be published", () => {
+    const model = buildHubScreen(
+      input({
+        installedPlugins: [
+          plugin("bare", ["a"], { hasManifest: false }),
+          plugin("big", ["a"], { tooLarge: true }),
+          plugin("both", ["a"], { hasManifest: false, tooLarge: true }),
+          plugin("fine", ["a"]),
+        ],
+      }),
+    );
+    expect(Object.fromEntries(model.installed.groups.map((group) => [group.name, group.block]))).toEqual({
+      bare: "no_manifest",
+      big: "too_large",
+      both: "no_manifest",
+      fine: null,
+    });
+  });
+
+  it("filters the installed plugins by the search and hides them for Mine", () => {
+    const installedPlugins = [plugin("pengi", ["architect", "pengi"]), plugin("figma", ["design"])];
+    const byPlugin = buildHubScreen(input({ installedPlugins, skillQuery: "fig" }));
+    expect(byPlugin.installed.groups.map((group) => group.name)).toEqual(["figma"]);
+    expect(byPlugin.installed.groups[0]?.skills).toHaveLength(1);
+    const bySkill = buildHubScreen(input({ installedPlugins, skillQuery: "archi" }));
+    expect(bySkill.installed.groups.map((group) => [group.name, group.skills.map((skill) => skill.name)])).toEqual([["pengi", ["architect"]]]);
+    expect(bySkill.installed.all).toHaveLength(2);
+    expect(bySkill.installed).toMatchObject({ pluginTotal: 1, skillTotal: 1 });
+    const mine = buildHubScreen(input({ installedPlugins, sourceFilter: "mine" }));
+    expect(mine.installed.groups).toEqual([]);
+    expect(mine.installed.all).toHaveLength(2);
+    expect(buildHubScreen(input({ installedPlugins, sourceFilter: "external" })).installed.groups).toHaveLength(2);
+  });
+
+  it("shows no installed plugin while signed out", () => {
+    const model = buildHubScreen({ ...input({ installedPlugins: [plugin("pengi", ["a"])] }), hub: { state: "signed_out" } });
+    expect(model.installed.groups).toEqual([]);
+  });
+
+  it("gives a plugin use to no user skill, even when that plugin is not on this machine", () => {
+    const review = row({ inventory_id: 40, name: "review", relative_path: "review/SKILL.md" });
+    const events: HubUsageEvent[] = [
+      { skillName: "review", usedAtMs: NOW - 1000, outcome: "completed", relativePath: "foo/skills/review/SKILL.md" },
+      { skillName: "review", usedAtMs: NOW - 1000, outcome: "completed", relativePath: "review/SKILL.md" },
+    ];
+    const model = buildHubScreen(input({ inventory: withRows(review), hub: hub({ usage: events }) }));
+    expect(model.cards.find((card) => card.key === "review")?.uses).toBe(1);
+    const copy = row({ inventory_id: 41, name: "kept", root_kind: "claude_third_party", source: "third_party_plugin", relative_path: "foo/skills/kept/SKILL.md" });
+    const own = buildHubScreen(
+      input({ inventory: withRows(copy), hub: hub({ usage: [{ skillName: "kept", usedAtMs: NOW - 1000, relativePath: "foo/skills/kept/SKILL.md" }] }) }),
+    );
+    // A copy that is not folded into a plugin group keeps the uses at its own path.
+    expect(own.cards.find((card) => card.key === "kept")?.uses).toBe(1);
+  });
+
+  describe("while the installed list is missing", () => {
+    const rows = [pluginRow(50, "pengi", "b"), pluginRow(51, "pengi", "a")];
+
+    it("builds the groups from the inventory with Publish off, so My skills and Home count the same skills", () => {
+      const loading = buildHubScreen(input({ inventory: withRows(...rows) }));
+      expect(loading.installed.error).toBe(false);
+      expect(loading.installed.groups).toHaveLength(1);
+      expect(loading.installed.groups[0]).toMatchObject({ name: "pengi", key: "pengi", version: "", skillCount: 2, block: "unavailable", managed: false });
+      expect(loading.installed.groups[0]?.skills.map((skill) => [skill.name, skill.hasCard])).toEqual([["a", true], ["b", true]]);
+      expect(loading.installed.skillTotal).toBe(2);
+      expect(loading.kpis.totalSkills).toBe("5");
+      const home = buildHubScreen({ ...input({ inventory: withRows(...rows) }), tab: "home" });
+      expect(home.kpis.totalSkills).toBe(loading.kpis.totalSkills);
+    });
+
+    it("reports a failed read once, and still shows the groups from the inventory", () => {
+      const failed = buildHubScreen(input({ inventory: withRows(...rows), installedError: true }));
+      expect(failed.installed.error).toBe(true);
+      expect(failed.installed.groups[0]?.block).toBe("unavailable");
+      const recovered = buildHubScreen(input({ inventory: withRows(...rows), installedError: true, installedPlugins: [plugin("pengi", ["a", "b"])] }));
+      expect(recovered.installed.error).toBe(false);
+      expect(recovered.installed.groups[0]?.block).toBeNull();
+    });
+  });
+
+  describe("a plugin name that the team also holds", () => {
+    const catalogItem = { itemId: "i", teamId: "t1", teamName: "game-studio", kind: "plugin" as const, name: "pengi", description: "", version: 3, updatedBy: "ada", updatedAtMs: NOW };
+    const managedRow = (id: number, skill: string) =>
+      row({ inventory_id: id, name: skill, source: "third_party_plugin", root_kind: "claude_third_party", relative_path: `pengi/skills/${skill}/SKILL.md` });
+
+    it("is managed when the team's copy has the same skills as the local plugin", () => {
+      const model = buildHubScreen(
+        input({
+          inventory: withRows(pluginRow(60, "pengi", "a"), pluginRow(61, "pengi", "b"), managedRow(62, "a"), managedRow(63, "b")),
+          hub: hub({ catalog: [catalogItem] }),
+          installedPlugins: [plugin("pengi", ["a", "b"])],
+        }),
+      );
+      expect(model.installed.groups[0]).toMatchObject({ managed: true, otherTeam: null });
+      expect(model.cards.filter((card) => card.plugin === "pengi").map((card) => card.key)).toEqual(["pengi:a", "pengi:b"]);
+    });
+
+    it("is not managed when the skills differ: Publish stays, the rows are not merged, and the team is named", () => {
+      const model = buildHubScreen(
+        input({
+          inventory: withRows(pluginRow(60, "pengi", "a"), managedRow(62, "a"), managedRow(63, "other")),
+          hub: hub({ catalog: [catalogItem], managed: [{ kind: "plugin", name: "pengi", teamId: "t1", version: 3 }] }),
+          installedPlugins: [plugin("pengi", ["a"])],
+        }),
+      );
+      expect(model.installed.groups[0]).toMatchObject({ managed: false, otherTeam: "game-studio", block: null });
+      // The team's copy stays its own cards and its own entry under My plugins.
+      expect(model.skills.map((card) => card.key)).toEqual(expect.arrayContaining(["a", "other"]));
+      expect(model.cards.find((card) => card.key === "pengi:a")?.paths).toEqual(["pengi/skills/a/SKILL.md"]);
+      expect(model.plugins.map((item) => item.name)).toEqual(["pengi"]);
+    });
+
+    it("never treats a plugin with no skills as managed, and keeps the team's plugin in My plugins", () => {
+      const noSkills = buildHubScreen(
+        input({ hub: hub({ catalog: [catalogItem], managed: [{ kind: "plugin", name: "pengi", teamId: "t1", version: 3 }] }), installedPlugins: [plugin("pengi", [])] }),
+      );
+      expect(noSkills.installed.groups[0]).toMatchObject({ managed: false, block: null, otherTeam: "game-studio" });
+      expect(noSkills.plugins.map((item) => item.name)).toEqual(["pengi"]);
+      // The inventory fallback applies the same rule.
+      const copyOnly = buildHubScreen(
+        input({ inventory: withRows(managedRow(70, "a")), hub: hub({ catalog: [catalogItem] }), installedPlugins: [plugin("pengi", [])] }),
+      );
+      expect(copyOnly.installed.groups[0]?.managed).toBe(false);
+    });
+
+    it("names the team by id when its name is unknown, and is not managed with no copy here to compare", () => {
+      const noName = { ...catalogItem, teamName: undefined };
+      delete (noName as { teamName?: string }).teamName;
+      const model = buildHubScreen(input({ hub: hub({ catalog: [noName] }), installedPlugins: [plugin("pengi", ["a"])] }));
+      expect(model.installed.groups[0]).toMatchObject({ managed: false, otherTeam: "t1" });
+    });
+  });
+
+  it("reports how many skills were left out of the report", () => {
+    expect(buildHubScreen(input({ inventory: { ...inventory, omitted: 7 } })).omittedSkills).toBe(7);
+    expect(buildHubScreen(input()).omittedSkills).toBe(0);
+  });
+});
+

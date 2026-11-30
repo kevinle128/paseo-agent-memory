@@ -24,6 +24,30 @@ export class UsageListUnsupported extends Error {
   }
 }
 
+/** Core refuses a catalog write from a user who is not an admin of the team. */
+export class CatalogWriteForbidden extends Error {
+  constructor() {
+    super("catalog write forbidden");
+    this.name = "CatalogWriteForbidden";
+  }
+}
+
+/** The request body was over the limit of Core (HTTP 413). */
+export class CatalogWriteTooLarge extends Error {
+  constructor() {
+    super("catalog write too large");
+    this.name = "CatalogWriteTooLarge";
+  }
+}
+
+/** Core refused the package itself (name, path or size). The message is fixed and carries no request data. */
+export class CatalogWriteRejected extends Error {
+  constructor() {
+    super("catalog write rejected");
+    this.name = "CatalogWriteRejected";
+  }
+}
+
 export interface InventoryApiOptions {
   fetch?: typeof fetch;
   timeoutMs?: number;
@@ -50,6 +74,23 @@ export const TeamCatalogItemSummary = z.object({
   updated_at_ms: z.number(),
 });
 export type TeamCatalogItemSummary = z.infer<typeof TeamCatalogItemSummary>;
+
+const TeamListPage = z.object({
+  items: z.array(z.object({ team_id: z.string().min(1), name: z.string(), status: z.string().optional() }).loose()),
+});
+
+const UpsertResult = z.object({
+  item: z.object({ version: z.number(), file_count: z.number() }).loose(),
+  unchanged: z.boolean().optional(),
+});
+
+export interface CatalogUpsertInput {
+  teamId: string;
+  kind: "skill" | "plugin";
+  name: string;
+  description: string;
+  files: readonly { path: string; content: string; encoding: "utf-8" | "base64"; is_executable: boolean }[];
+}
 
 export const TeamCatalogFile = z.object({
   path: z.string(),
@@ -205,6 +246,79 @@ export function createInventoryApi(opts: InventoryApiOptions) {
         throw new InventoryApiError("bad_response");
       }
       return page.data.items;
+    },
+
+    /** The active teams of the user, with their ids. Used to pick the team an upload goes to. */
+    async listTeams(
+      origin: string,
+      instanceId: string,
+      key: string,
+      userId: string,
+    ): Promise<{ teamId: string; name: string }[]> {
+      const { status, json } = await send(
+        "team/list",
+        `${origin}/api/v1/meta/team/list`,
+        instanceId,
+        key,
+        { user_id: userId, limit: 100 },
+      );
+      const envelope = interpret("team/list", status, json);
+      const page = TeamListPage.safeParse(envelope.data);
+      if (!page.success) {
+        console.error("team/list failed (bad_response)");
+        throw new InventoryApiError("bad_response");
+      }
+      return page.data.items
+        .filter((item) => item.status === undefined || item.status === "active")
+        .map((item) => ({ teamId: item.team_id, name: item.name }));
+    },
+
+    /** Publish a skill or plugin to the team catalog. Core accepts the write from a team admin only. */
+    async upsertTeamCatalog(
+      origin: string,
+      instanceId: string,
+      key: string,
+      input: CatalogUpsertInput,
+    ): Promise<{ version: number; fileCount: number; unchanged: boolean }> {
+      const { status, json } = await send(
+        "team-catalog/upsert",
+        `${origin}/api/v1/skill/team-catalog/upsert`,
+        instanceId,
+        key,
+        {
+          user_key: key,
+          team_id: input.teamId,
+          kind: input.kind,
+          name: input.name,
+          description: input.description,
+          files: input.files,
+        },
+      );
+      const envelope = Envelope.safeParse(json);
+      const code = envelope.success ? envelope.data.code : undefined;
+      if (status === 403 || code === 40_301) {
+        console.error("team-catalog/upsert failed (forbidden)");
+        throw new CatalogWriteForbidden();
+      }
+      if (status === 413 || code === 41_301) {
+        console.error("team-catalog/upsert failed (too_large)");
+        throw new CatalogWriteTooLarge();
+      }
+      if (status !== 401 && code !== 401 && ((status >= 400 && status < 500) || (code !== undefined && code >= 40_000 && code < 50_000))) {
+        console.error("team-catalog/upsert failed (rejected)");
+        throw new CatalogWriteRejected();
+      }
+      const parsed = interpret("team-catalog/upsert", status, json);
+      const result = UpsertResult.safeParse(parsed.data);
+      if (!result.success) {
+        console.error("team-catalog/upsert failed (bad_response)");
+        throw new InventoryApiError("bad_response");
+      }
+      return {
+        version: result.data.item.version,
+        fileCount: result.data.item.file_count,
+        unchanged: result.data.unchanged === true,
+      };
     },
 
     async getTeamCatalogItem(

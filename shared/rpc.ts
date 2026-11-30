@@ -2,6 +2,7 @@ import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { HarnessId } from "./harness";
 import { LocalInventoryView } from "./inventory";
+import { PublishInput, PublishPreview, PublishPreviewInput, PublishResult } from "./publish";
 import { SkillHubSnapshot } from "./skill-hub";
 import { AccountStatus } from "./status";
 
@@ -29,6 +30,16 @@ export const inventoryRescanRpc = defineRpc({
   name: "inventory.rescan",
   input: empty,
   output: LocalInventoryView,
+});
+export const skillPublishPreviewRpc = defineRpc({
+  name: "skill.publish-preview",
+  input: PublishPreviewInput,
+  output: PublishPreview,
+});
+export const skillPublishRpc = defineRpc({
+  name: "skill.publish",
+  input: PublishInput,
+  output: PublishResult,
 });
 export const skillHubRpc = defineRpc({
   name: "skill.hub",

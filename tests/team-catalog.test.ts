@@ -321,7 +321,7 @@ describe("team catalog sync", () => {
       { kind: "skill", name: "alpha", team_id: "team-a" },
     );
     expect(verifyTeamPackage(withinCapItem, { item: withinCapItem, files: withinCap.map((file) => file.wire) })).toHaveLength(501);
-    const many = Array.from({ length: PUBLISH_MAX_FILES + 1 }, (_, index) => textFile(`notes/f${index}.txt`, "x"));
+    const many = [skill, ...Array.from({ length: PUBLISH_MAX_FILES }, (_, index) => textFile(`notes/f${index}.txt`, "x"))];
     const manyItem = summary(
       many.map((file) => file.prepared),
       { kind: "skill", name: "alpha", team_id: "team-a" },

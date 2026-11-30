@@ -336,6 +336,7 @@ export function createInventoryApi(opts: InventoryApiOptions) {
         instanceId,
         key,
         { user_key: key, team_id: input.teamId, kind: input.kind, name: input.name },
+        PUBLISH_UPSERT_TIMEOUT_MS,
       );
       const envelope = interpret("team-catalog/get", status, json);
       const parsed = TeamCatalogPackage.safeParse(envelope.data);

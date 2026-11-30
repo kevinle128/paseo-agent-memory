@@ -253,10 +253,16 @@ describe("createPluginDescriber", () => {
 
   it("measures at most four plugins at once and keeps the order of the list", async () => {
     let running = 0;
+    let entered = 0;
     let peak = 0;
+    let release!: () => void;
+    const allFourRunning = new Promise<void>((resolve) => {
+      release = resolve;
+    });
     const measure = async () => {
       peak = Math.max(peak, ++running);
-      await new Promise((resolve) => setTimeout(resolve, 5));
+      if (++entered === 4) setTimeout(release, 10);
+      if (entered <= 4) await allFourRunning;
       running--;
       return measured;
     };

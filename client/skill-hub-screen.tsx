@@ -566,16 +566,16 @@ export function SkillHubScreen({
             {model.installed.error ? <Text style={styles.muted}>{t("hub.installed.loadFailed")}</Text> : null}
             <View style={styles.list}>
               {model.installed.groups.slice(0, pluginLimit).map((group) => {
-                const open = openPlugins.includes(group.key);
-                const shown = skillLimits[group.key] ?? PLUGIN_SKILL_PAGE;
+                const open = openPlugins.includes(group.name);
+                const shown = skillLimits[group.name] ?? PLUGIN_SKILL_PAGE;
                 return (
-                  <View key={group.key}>
+                  <View key={group.name}>
                     <View style={styles.listHead}>
                       <Pressable
                         testID={`hub-plugin-${group.name}`}
                         accessibilityRole="button"
                         accessibilityLabel={group.name}
-                        onPress={() => setOpenPlugins((current) => (current.includes(group.key) ? current.filter((key) => key !== group.key) : [...current, group.key]))}
+                        onPress={() => setOpenPlugins((current) => (current.includes(group.name) ? current.filter((name) => name !== group.name) : [...current, group.name]))}
                         style={styles.listHeadMain}
                       >
                         <Text style={styles.muted}>{open ? "▾" : "▸"}</Text>
@@ -644,7 +644,7 @@ export function SkillHubScreen({
                       <Pressable
                         testID={`hub-plugin-more-skills-${group.name}`}
                         accessibilityRole="button"
-                        onPress={() => setSkillLimits((current) => ({ ...current, [group.key]: group.skills.length }))}
+                        onPress={() => setSkillLimits((current) => ({ ...current, [group.name]: group.skills.length }))}
                         style={styles.listRow}
                       >
                         <Text style={styles.link}>{t("hub.installed.moreSkills", { count: group.skills.length - shown })}</Text>

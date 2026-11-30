@@ -113,7 +113,7 @@ describe("request timeouts", () => {
     return { state, impl };
   }
 
-  it("gives an upload 60 seconds and every other route the default timeout", async () => {
+  it("gives catalog upload and download 60 seconds and every other route the default timeout", async () => {
     vi.useFakeTimers();
     try {
       const upload = hanging();
@@ -124,6 +124,17 @@ describe("request timeouts", () => {
       await vi.advanceTimersByTimeAsync(2_000);
       expect(upload.state.aborted).toBe(true);
       expect(await uploading).toMatchObject({ kind: "network" });
+
+      const download = hanging();
+      const downloadClient = createInventoryApi({ fetch: download.impl, signal: new AbortController().signal });
+      const downloading = downloadClient
+        .getTeamCatalogItem(ORIGIN, "inst-1", SECRET, { teamId: "team-a", kind: "plugin", name: "pengi" })
+        .catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(59_000);
+      expect(download.state.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(download.state.aborted).toBe(true);
+      expect(await downloading).toMatchObject({ kind: "network" });
 
       const list = hanging();
       const listClient = createInventoryApi({ fetch: list.impl, signal: new AbortController().signal });

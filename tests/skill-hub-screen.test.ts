@@ -678,6 +678,13 @@ describe("SkillHubScreen installed plugins", () => {
     expect(text).toContain("hub.installed.blocked.unavailable");
     expect(text).not.toContain("hub.installed.loadFailed");
     expect(surface.press.find((item) => item.testID === "hub-publish-plugin-pengi")?.disabled).toBe(true);
+
+    // Expanding while installed plugins are still loading stays open once the list resolves.
+    pressed(surface, "hub-plugin-pengi");
+    expect(rowIds(surface)).toContain("pengi:pengi");
+    installedData = { plugins: [installed("pengi", ["pengi"])] };
+    surface.rerender();
+    expect(rowIds(surface)).toContain("pengi:pengi");
   });
 
   it("says once that the plugin list could not be read, and still shows what the scan found", () => {

@@ -182,12 +182,10 @@ async function hashContainedSkill(
 
 async function memoryContainers(paths: Paths): Promise<string[]> {
   const found: string[] = [];
-  for (const dir of [agentMemorySkillsDir(paths), agentMemoryPluginsDir(paths)]) {
-    try {
-      found.push(await realpath(dir));
-    } catch {
-      // The catalog directory is optional.
-    }
+  try {
+    found.push(await realpath(agentMemorySkillsDir(paths)));
+  } catch {
+    // The catalog directory is optional.
   }
   return found;
 }
@@ -412,7 +410,9 @@ async function pointsAt(link: string, expectedReal: string): Promise<boolean> {
 
 /**
  * Plugin skills are reported only when this catalog published them.
- * Claude: `~/.claude/skills/<plugin>` is a symlink to the catalog plugin.
+ * Claude: `~/.claude/skills/<plugin>` is a symlink to the catalog plugin, or `~/.claude/skills/<skill>`
+ *   is a symlink to a child skill when the plugin has no Claude manifest.
+ * Codex: `$CODEX_HOME/skills/<skill>` is a symlink to a child skill.
  * Antigravity: `~/.gemini/config/plugins/<installedName>` matches that plugin.
  * Cursor: `~/.cursor/plugins/local/<plugin>` matches that plugin.
  * Other plugin directories are not walked.
@@ -443,37 +443,51 @@ async function scanAgentMemoryPlugins(paths: Paths, push: (item: LocatedSkill) =
     }
     if (!isStrictlyInside(pluginsRoot, pluginReal)) continue;
     const skills = await listContainedSkills(pluginReal, join(pluginReal, "skills"));
+    const emitSkill = async (harness: InventoryHarnessId, skill: { name: string; real: string }, openedFile: string) => {
+      const relativePath = `${entry.name}/skills/${skill.name}/SKILL.md`;
+      if (relativeSkillPathError(relativePath)) return;
+      const catalogFile = join(skill.real, "SKILL.md");
+      const hashed = await hashContainedSkill(pluginsRoot, skill.real, catalogFile);
+      if (!hashed) return;
+      let fileReal = hashed.fileReal;
+      try {
+        fileReal = await realpath(openedFile);
+      } catch {
+        fileReal = hashed.fileReal;
+      }
+      push({
+        skill: {
+          harness,
+          source: "third_party_plugin",
+          name: skill.name,
+          root_kind: `${harness}_third_party`,
+          relative_path: relativePath,
+          content_hash: hashed.hash,
+        },
+        fileReal,
+        openedFile,
+      });
+    };
     const emit = async (harness: InventoryHarnessId, publishRoot: string) => {
       for (const skill of skills) {
-        const relativePath = `${entry.name}/skills/${skill.name}/SKILL.md`;
-        if (relativeSkillPathError(relativePath)) continue;
-        const catalogFile = join(skill.real, "SKILL.md");
-        const hashed = await hashContainedSkill(pluginsRoot, skill.real, catalogFile);
-        if (!hashed) continue;
-        const openedFile = join(publishRoot, "skills", skill.name, "SKILL.md");
-        let fileReal = hashed.fileReal;
-        try {
-          fileReal = await realpath(openedFile);
-        } catch {
-          fileReal = hashed.fileReal;
-        }
-        push({
-          skill: {
-            harness,
-            source: "third_party_plugin",
-            name: skill.name,
-            root_kind: `${harness}_third_party`,
-            relative_path: relativePath,
-            content_hash: hashed.hash,
-          },
-          fileReal,
-          openedFile,
-        });
+        await emitSkill(harness, skill, join(publishRoot, "skills", skill.name, "SKILL.md"));
       }
     };
-    if (await pointsAt(join(paths.home, ".claude", "skills", entry.name), pluginReal)) {
-      await emit("claude", join(paths.home, ".claude", "skills", entry.name));
+    const emitLinkedSkills = async (harness: InventoryHarnessId, skillsRoot: string) => {
+      for (const skill of skills) {
+        const link = join(skillsRoot, skill.name);
+        if (await pointsAt(link, skill.real)) {
+          await emitSkill(harness, skill, join(link, "SKILL.md"));
+        }
+      }
+    };
+    const claudeSkills = join(paths.home, ".claude", "skills");
+    if (await pointsAt(join(claudeSkills, entry.name), pluginReal)) {
+      await emit("claude", join(claudeSkills, entry.name));
+    } else {
+      await emitLinkedSkills("claude", claudeSkills);
     }
+    await emitLinkedSkills("codex", join(codexDir(paths), "skills"));
     const installedName = await readInstalledName(pluginReal);
     if (await installDirMatchesPlugin(join(agyPluginsDir(paths), installedName), pluginReal)) {
       await emit("agy", join(agyPluginsDir(paths), installedName));

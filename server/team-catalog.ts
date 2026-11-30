@@ -3,6 +3,7 @@ import { chmod, lstat, mkdir, readFile, readdir, realpath, rename, rm, writeFile
 import { dirname, join, relative, sep } from "node:path";
 import { credentialMatchesOrigin } from "../shared/view";
 import { localSkillNameError } from "../shared/inventory";
+import { PUBLISH_MAX_FILES } from "../shared/publish";
 import { agentMemoryPluginsDir, agentMemorySkillsDir, type Paths } from "./harness-paths";
 import { isStrictlyInside, MANIFEST_FILES } from "./local-tree";
 import type { MachineSettings } from "./login-machine";
@@ -16,7 +17,7 @@ import type { ManagedCatalogItem, ManagedFile, Store } from "./store";
 import type { WorkQueue } from "./work-queue";
 import { createWorkQueue } from "./work-queue";
 
-const MAX_FILES = 500;
+const MAX_FILES = PUBLISH_MAX_FILES;
 const MAX_BYTES = 50_000_000;
 const HIDDEN = /[\p{C}]/u;
 

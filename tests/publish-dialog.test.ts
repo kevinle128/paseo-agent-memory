@@ -396,5 +396,16 @@ describe("PublishDialog for a plugin Claude Code installed", () => {
     await flush();
     surface.rerender();
     expect(surface.texts.join("\n")).not.toContain("publish.afterText");
+
+    previewHandler = vi.fn(async () => PLUGIN_READY);
+    const typed = mount();
+    press(typed.surface, "publish-kind-plugin");
+    typed.surface.inputs.find((item) => item.placeholder === "publish.sourcePlaceholder")!.onChangeText("/plugins/pengi");
+    typed.surface.rerender();
+    press(typed.surface, "publish-check");
+    await flush();
+    typed.surface.rerender();
+    expect(typed.surface.texts.join("\n")).toContain(".claude-plugin/plugin.json");
+    expect(typed.surface.texts.join("\n")).not.toContain("publish.afterText");
   });
 });

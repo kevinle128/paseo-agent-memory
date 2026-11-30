@@ -287,6 +287,43 @@ describe("scanLocalSkills", () => {
     expect(payload).toContain("\"harness\":\"cursor\"");
   });
 
+  it("reports child-skill symlinks from managed plugins as third_party_plugin instead of user skills", async () => {
+    tmp = await mkdtemp(join(tmpdir(), "skill-scan-"));
+    const home = join(tmp, "Users", MARKER);
+    const pack = join(home, ".agent-memory", "plugins", "pack");
+    const child = join(pack, "skills", "pack-skill");
+    await writeSkill(child, `${BODY}-pack`);
+    await writeFile(join(pack, "plugin.json"), JSON.stringify({ name: "pack" }));
+    await mkdir(join(home, ".claude", "skills"), { recursive: true });
+    await mkdir(join(home, ".codex", "skills"), { recursive: true });
+    await symlink(await realpath(child), join(home, ".claude", "skills", "pack-skill"));
+    await symlink(await realpath(child), join(home, ".codex", "skills", "pack-skill"));
+
+    const items = await scanLocalSkills({
+      paths: resolvePaths({ PATH: "" }, home),
+      env: { PATH: "" },
+      systemDirs: [],
+    });
+    expect(items).toEqual([
+      {
+        harness: "claude",
+        source: "third_party_plugin",
+        name: "pack-skill",
+        root_kind: "claude_third_party",
+        relative_path: "pack/skills/pack-skill/SKILL.md",
+        content_hash: sha(`${BODY}-pack`),
+      },
+      {
+        harness: "codex",
+        source: "third_party_plugin",
+        name: "pack-skill",
+        root_kind: "codex_third_party",
+        relative_path: "pack/skills/pack-skill/SKILL.md",
+        content_hash: sha(`${BODY}-pack`),
+      },
+    ]);
+  });
+
   it("rejects an Antigravity install that has a different set of child skills", async () => {
     tmp = await mkdtemp(join(tmpdir(), "skill-scan-"));
     const plugin = join(tmp, "catalog");

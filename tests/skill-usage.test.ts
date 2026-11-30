@@ -399,17 +399,22 @@ describe("agent.turn.after plugin skill calls", () => {
     hook({ agent: agent(), turnId: "turn-1", outcome: { kind: "completed" } }, context([skillCall(skill, callId)]).ctx);
   const lastEvents = () => panel.requests.filter((request) => request.route === "usage-record").at(-1)?.body.events;
 
-  it("counts <plugin>:<skill> for the plugin skill with that plugin and skill name", async () => {
-    const { hook } = await pluginFixture();
-    await run(hook, "pengi:pengi", "call-a");
+  it("counts <plugin>:<skill> for the plugin skill even when a user skill shares the skill name", async () => {
+    const { home, hook } = await pluginFixture();
+    const pluginSkill = join(home, ".claude", "plugins", "cache", "market", "pengi", "5.3.3", "skills", "architect");
+    await mkdir(pluginSkill, { recursive: true });
+    await writeFile(join(pluginSkill, "SKILL.md"), `${BODY}-architect`);
+    await mkdir(join(home, ".claude", "skills", "architect"), { recursive: true });
+    await writeFile(join(home, ".claude", "skills", "architect", "SKILL.md"), BODY);
+    await run(hook, "pengi:architect", "call-a");
     expect(lastEvents()).toEqual([
       expect.objectContaining({
         harness: "claude",
         source: "third_party_plugin",
-        skill_name: "pengi",
+        skill_name: "architect",
         root_kind: "claude_plugin",
-        relative_path: "pengi/skills/pengi/SKILL.md",
-        content_hash: sha(`${BODY}-plugin`),
+        relative_path: "pengi/skills/architect/SKILL.md",
+        content_hash: sha(`${BODY}-architect`),
       }),
     ]);
   });

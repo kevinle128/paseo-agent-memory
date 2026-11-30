@@ -276,7 +276,9 @@ describe("measurePublishFolder", () => {
   it("marks a folder it could not read as incomplete, and a folder that is too deep as a real answer", async () => {
     expect(await measurePublishFolder(join(root, "missing"))).toMatchObject({ complete: false, tooLarge: false, hasManifest: false });
     await put(`${"d/".repeat(12)}deep.txt`, "x");
-    expect(await measurePublishFolder(root)).toMatchObject({ complete: true, tooLarge: true });
+    expect(await measurePublishFolder(root)).toMatchObject({ complete: true, tooLarge: true, hasManifest: false });
+    await put(".claude-plugin/plugin.json", "{}");
+    expect(await measurePublishFolder(root)).toMatchObject({ complete: true, tooLarge: true, hasManifest: true });
   });
 });
 

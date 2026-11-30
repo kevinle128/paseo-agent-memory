@@ -198,7 +198,8 @@ export async function measurePublishFolder(rootReal: string): Promise<PublishMea
   } catch (error) {
     const tooLarge = error instanceof PublishLocalError && error.code === "too_many_files";
     // Too deep or too many entries is a real answer; an unreadable folder is not.
-    return { sizeBytes: 0, fileCount: 0, tooLarge, hasManifest: false, complete: tooLarge };
+    const hasManifest = tooLarge ? await hasValidManifest(rootReal, new Set(MANIFEST_FILES)) : false;
+    return { sizeBytes: 0, fileCount: 0, tooLarge, hasManifest, complete: tooLarge };
   }
   const sent = out.filter((file) => !file.skipped);
   const sizeBytes = sent.reduce((sum, file) => sum + file.bytes, 0);

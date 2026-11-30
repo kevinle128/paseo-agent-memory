@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createInventoryApi, type TeamCatalogFile, type TeamCatalogItemSummary } from "../server/inventory-api";
+import { PUBLISH_MAX_FILES } from "../shared/publish";
 import { createManagedHome, type AgyRunner } from "../server/managed-home";
 import { resolvePaths } from "../server/harness-paths";
 import { createStore, type CredentialFile } from "../server/store";
@@ -314,7 +315,13 @@ describe("team catalog sync", () => {
     };
     const hugeItem = summary([skill.prepared], { kind: "skill", name: "alpha", team_id: "team-a", total_bytes: 50_000_001, file_count: 1 });
     expect(verifyTeamPackage(hugeItem, { item: hugeItem, files: [huge] })).toBeNull();
-    const many = Array.from({ length: 501 }, (_, index) => textFile(`notes/f${index}.txt`, "x"));
+    const withinCap = [skill, ...Array.from({ length: 500 }, (_, index) => textFile(`notes/f${index}.txt`, "x"))];
+    const withinCapItem = summary(
+      withinCap.map((file) => file.prepared),
+      { kind: "skill", name: "alpha", team_id: "team-a" },
+    );
+    expect(verifyTeamPackage(withinCapItem, { item: withinCapItem, files: withinCap.map((file) => file.wire) })).toHaveLength(501);
+    const many = Array.from({ length: PUBLISH_MAX_FILES + 1 }, (_, index) => textFile(`notes/f${index}.txt`, "x"));
     const manyItem = summary(
       many.map((file) => file.prepared),
       { kind: "skill", name: "alpha", team_id: "team-a" },

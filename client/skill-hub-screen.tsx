@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, StyleSheet, Text, View } from "react-native";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -33,6 +33,7 @@ import {
 } from "./skill-hub-view";
 import type { HubBranchCode, HubTab } from "../shared/skill-hub";
 import type { InventoryHarnessId } from "../shared/inventory";
+import type { AccountStatus } from "../shared/status";
 import { inventoryListRpc, inventoryRescanRpc, skillHubRpc, statusRpc } from "../shared/rpc";
 import { mcp } from "../shared/settings";
 import { mcpEnabled } from "../shared/view";
@@ -138,6 +139,12 @@ export function ScoreCopy({ score }: { score: ScoreView | "average" }) {
   );
 }
 
+function sessionKeyFor(status: AccountStatus | undefined): string {
+  return status?.state === "connected"
+    ? `${status.origin}\0${status.account.username}\0${status.account.email ?? ""}\0${status.expiresAt}`
+    : "signed_out";
+}
+
 export function SkillHubScreen({
   theme,
   layout,
@@ -172,33 +179,45 @@ export function SkillHubScreen({
   const now = Date.now();
 
   const statusQuery = useQuery({ queryKey: STATUS_QUERY_KEY, queryFn: () => readStatus({}) });
-  const sessionKey =
-    statusQuery.data?.state === "connected"
-      ? `${statusQuery.data.origin}\0${statusQuery.data.account.username}\0${statusQuery.data.account.email ?? ""}\0${statusQuery.data.expiresAt}`
-      : "signed_out";
+  const isConnected = statusQuery.data?.state === "connected";
+  const sessionKey = sessionKeyFor(statusQuery.data);
   const hubKey = useMemo(() => [...SKILL_HUB_QUERY_KEY, sessionKey] as const, [sessionKey]);
   const inventoryKey = useMemo(() => [...INVENTORY_HUB_QUERY_KEY, sessionKey] as const, [sessionKey]);
   const sessionKeyRef = useRef(sessionKey);
   sessionKeyRef.current = sessionKey;
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const hubQuery = useQuery({
     queryKey: hubKey,
     queryFn: () => readHub({}),
-    enabled: statusQuery.data !== undefined,
+    enabled: isConnected,
   });
   const inventoryQuery = useQuery({
     queryKey: inventoryKey,
     queryFn: () => listInventory({}),
-    enabled: statusQuery.data !== undefined,
+    enabled: isConnected,
   });
 
-  const inventory = inventoryQuery.isError
-    ? { state: "connected" as const, scanning: false, items: [], error: "bad_response" as const }
-    : inventoryQuery.data;
+  const hubData = isConnected
+    ? hubQuery.data
+    : statusQuery.data !== undefined
+      ? ({ state: "signed_out" } as const)
+      : undefined;
+  const inventory = isConnected
+    ? inventoryQuery.isError
+      ? { state: "connected" as const, scanning: false, items: [], error: "bad_response" as const }
+      : inventoryQuery.data
+    : undefined;
   const model = buildHubScreen({
     tab: params.tab,
     inventory,
-    hub: hubQuery.data,
-    hubError: hubQuery.isError || statusQuery.isError,
+    hub: hubData,
+    hubError: (isConnected && hubQuery.isError) || statusQuery.isError,
     now,
     periodDays,
     scope,
@@ -206,7 +225,7 @@ export function SkillHubScreen({
     sourceFilter,
     teamQuery,
   });
-  const history = skillHistory(hubQuery.data, skillName ?? "", now, periodDays);
+  const history = skillHistory(hubData, skillName ?? "", now, periodDays);
   const selected = model.skills.find((card) => card.name === skillName) ?? model.top.find((card) => card.name === skillName) ?? null;
   const selectedTeam = model.team.find((item) => item.itemId === teamId) ?? null;
   const inbox = inboxMessages(inboxFilter);
@@ -227,19 +246,32 @@ export function SkillHubScreen({
     },
     [mcpState],
   );
+  const isSameActiveSession = useCallback(
+    (capturedSessionKey: string): boolean => {
+      if (!mountedRef.current || sessionKeyRef.current !== capturedSessionKey) return false;
+      if (typeof queryClient.getQueryData === "function") {
+        const cachedStatus = queryClient.getQueryData<AccountStatus>(STATUS_QUERY_KEY);
+        if (sessionKeyFor(cachedStatus) !== capturedSessionKey) return false;
+      }
+      return true;
+    },
+    [queryClient],
+  );
   const onRescan = useCallback(async () => {
+    if (!isConnected) return;
     const capturedSessionKey = sessionKeyRef.current;
+    if (capturedSessionKey === "signed_out") return;
     setBusy(true);
     try {
       await queryClient.cancelQueries({ queryKey: inventoryKey });
-      if (sessionKeyRef.current !== capturedSessionKey) return;
+      if (!isSameActiveSession(capturedSessionKey)) return;
       const next = await rescanInventory({});
-      if (sessionKeyRef.current !== capturedSessionKey) return;
+      if (!isSameActiveSession(capturedSessionKey)) return;
       queryClient.setQueryData(inventoryKey, next);
       await queryClient.invalidateQueries({ queryKey: hubKey });
     } catch {
-      if (sessionKeyRef.current !== capturedSessionKey) return;
-      if (hubQuery.data?.state === "connected") {
+      if (!isSameActiveSession(capturedSessionKey)) return;
+      if (hubData?.state === "connected") {
         queryClient.setQueryData(inventoryKey, {
           state: "connected",
           scanning: false,
@@ -248,9 +280,9 @@ export function SkillHubScreen({
         });
       }
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
     }
-  }, [hubKey, hubQuery.data?.state, inventoryKey, queryClient, rescanInventory]);
+  }, [hubData?.state, hubKey, inventoryKey, isConnected, isSameActiveSession, queryClient, rescanInventory]);
 
   const harnessLabel = (id: InventoryHarnessId) => t(`hub.harness.${id}`);
   const scoreLabel = (value: ScoreView) => {
@@ -260,7 +292,7 @@ export function SkillHubScreen({
   };
   const mcpOn =
     mcpState.status === "loading"
-      ? hubQuery.data?.state === "connected" && hubQuery.data.mcpEnabled
+      ? hubData?.state === "connected" && hubData.mcpEnabled
       : mcpEnabled(mcpState);
 
   const chips = (ids: readonly InventoryHarnessId[]) => (
@@ -500,7 +532,7 @@ export function SkillHubScreen({
       <View style={styles.top}>
         <Icon name="Brain" />
         <Text style={styles.title}>{t("hub.title")}</Text>
-        <Pressable accessibilityRole="button" accessibilityLabel={t("hub.rescan")} disabled={busy} onPress={() => void onRescan()} style={styles.ghost}>
+        <Pressable accessibilityRole="button" accessibilityLabel={t("hub.rescan")} disabled={busy || !isConnected} onPress={() => void onRescan()} style={styles.ghost}>
           <Text style={styles.text}>{t("hub.rescan")}</Text>
         </Pressable>
         <Pressable accessibilityRole="button" accessibilityLabel={t("hub.inbox")} onPress={() => { setInboxFilter("action"); setInboxOpen(true); }} style={styles.ghost}>
@@ -530,7 +562,7 @@ export function SkillHubScreen({
           </Pressable>
         </View>
       ) : null}
-      {inventoryQuery.isFetching || busy ? <Text style={styles.muted}>{t("localSkillsScanning")}</Text> : null}
+      {(isConnected && inventoryQuery.isFetching) || busy ? <Text style={styles.muted}>{t("localSkillsScanning")}</Text> : null}
       {body}
       <Modal open={inboxOpen} title={t("hub.inbox")} onOpenChange={setInboxOpen}>
         <Modal.Content>

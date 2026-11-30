@@ -296,12 +296,18 @@ function teamSynced(item: HubCatalogItem, managed: readonly HubManagedItem[]): b
   return managed.some((entry) => entry.kind === item.kind && entry.name === item.name && entry.teamId === item.teamId);
 }
 
+function isConnectedInventory(view: unknown): boolean {
+  if (Array.isArray(view)) return true;
+  if (!view || typeof view !== "object") return false;
+  return (view as { state?: unknown }).state === "connected";
+}
+
 export function buildHubScreen(input: HubScreenInput): HubScreenModel {
   const tab = hubTab(input.tab);
   const hub = input.hub?.state === "connected" ? input.hub : null;
   const effectiveInventory = hub ? input.inventory : undefined;
   const invErr = inventoryError(effectiveInventory);
-  const invReady = effectiveInventory !== undefined && !invErr;
+  const invReady = isConnectedInventory(effectiveInventory) && !invErr;
   const usageAvailable = Boolean(hub && !hub.usageError);
   const usage = hub ? visibleUsage(hub.usage) : [];
   const cards = buildSkillCards(effectiveInventory, usage, input.now, input.periodDays, usageAvailable);

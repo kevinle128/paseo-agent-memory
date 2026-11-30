@@ -34,7 +34,7 @@ vi.mock("@getpaseo/plugin/client", () => ({
     locale: "en",
     t: (key: string, vars?: Record<string, unknown>) => (vars ? `${key} ${JSON.stringify(vars)}` : key),
   }),
-  useRpc: () => async () => ({ state: "signed_out" }),
+  useRpc: () => async () => rescanHandler(),
   useSettings: () => ({
     status: "ready",
     values: { enabled: true },
@@ -70,10 +70,14 @@ vi.mock("@tanstack/react-query", () => ({
   },
   useQueryClient: () => ({
     cancelQueries: async () => undefined,
+    getQueryData(key: readonly unknown[]) {
+      return key[0] === "account-status" ? statusData : undefined;
+    },
     setQueryData(key: readonly unknown[], value: unknown) {
       setQueryDataCalls.push({ key, value });
     },
     invalidateQueries: async () => {
+      invalidateCalls.push(true);
       hubPhase = "fresh";
     },
   }),
@@ -83,6 +87,8 @@ import { ScoreCopy, SkillHubScreen } from "../client/skill-hub-screen";
 
 const seenQueryKeys: Array<{ queryKey: readonly unknown[]; enabled?: boolean }> = [];
 const setQueryDataCalls: Array<{ key: readonly unknown[]; value: unknown }> = [];
+const invalidateCalls: boolean[] = [];
+let rescanHandler: () => Promise<unknown> = async () => ({ state: "signed_out" });
 const connectedStatus = {
   state: "connected" as const,
   origin: "https://panel.example",
@@ -92,7 +98,11 @@ const connectedStatus = {
   expiresAt: "2026-12-01T00:00:00.000Z",
   renewDue: false,
 };
-let statusData: typeof connectedStatus | { state: "signed_out"; origin: string } | undefined = connectedStatus;
+let statusData:
+  | typeof connectedStatus
+  | { state: "signed_out"; origin: string }
+  | { state: "waiting_browser"; origin: string; verificationUri: string; expiresAt: string }
+  | undefined = connectedStatus;
 let hubPhase: "mount" | "fresh" = "mount";
 let openedAt = Date.now();
 const NOW = Date.now();
@@ -249,6 +259,7 @@ describe("SkillHubScreen", () => {
   });
 
   it("counts a use recorded after open when Rescan returns it", async () => {
+    setQueryDataCalls.length = 0;
     hubPhase = "mount";
     openedAt = NOW;
     let clock = openedAt;
@@ -260,6 +271,9 @@ describe("SkillHubScreen", () => {
       expect(surface.texts.join("\n")).not.toContain("82.0");
       surface.press.find((item) => item.label === "hub.rescan")?.onPress?.();
       await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(setQueryDataCalls).toHaveLength(1);
+      expect(setQueryDataCalls[0]?.key.slice(0, 2)).toEqual(["local-inventory", "hub"]);
+      expect(setQueryDataCalls[0]?.key[2]).not.toBe("signed_out");
       clock = openedAt + 125_000;
       surface.rerender();
       const text = surface.texts.join("\n");
@@ -321,25 +335,89 @@ describe("SkillHubScreen", () => {
     statusData = { state: "signed_out", origin: "https://panel.example" };
     try {
       const surface = renderSurface(createElement(SkillHubScreen, screenProps as unknown as PluginScreenProps));
-      const signedOutHubKey = seenQueryKeys.find((entry) => entry.queryKey[0] === "skill-hub")?.queryKey;
-      const signedOutInvKey = seenQueryKeys.find((entry) => entry.queryKey[0] === "local-inventory")?.queryKey;
-      expect(signedOutHubKey).toEqual(["skill-hub", "signed_out"]);
-      expect(signedOutInvKey).toEqual(["local-inventory", "hub", "signed_out"]);
+      const signedOutHub = seenQueryKeys.find((entry) => entry.queryKey[0] === "skill-hub");
+      const signedOutInv = seenQueryKeys.find((entry) => entry.queryKey[0] === "local-inventory");
+      expect(signedOutHub).toEqual({ queryKey: ["skill-hub", "signed_out"], enabled: false });
+      expect(signedOutInv).toEqual({ queryKey: ["local-inventory", "hub", "signed_out"], enabled: false });
+      expect(surface.texts.join("\n")).toContain("hub.signedOut");
+      expect(surface.press.find((item) => item.label === "hub.rescan")?.disabled).toBe(true);
+
+      seenQueryKeys.length = 0;
+      statusData = {
+        state: "waiting_browser",
+        origin: "https://panel.example",
+        verificationUri: "https://panel.example/verify",
+        expiresAt: "2026-12-01T00:00:00.000Z",
+      };
+      surface.rerender();
+      const waitingHub = seenQueryKeys.find((entry) => entry.queryKey[0] === "skill-hub");
+      const waitingInv = seenQueryKeys.find((entry) => entry.queryKey[0] === "local-inventory");
+      expect(waitingHub).toEqual({ queryKey: ["skill-hub", "signed_out"], enabled: false });
+      expect(waitingInv).toEqual({ queryKey: ["local-inventory", "hub", "signed_out"], enabled: false });
+      expect(surface.texts.join("\n")).toContain("hub.signedOut");
+      expect(surface.texts.join("\n")).not.toContain("alpha-skill");
+      expect(surface.press.find((item) => item.label === "hub.rescan")?.disabled).toBe(true);
 
       seenQueryKeys.length = 0;
       statusData = connectedStatus;
       inventoryData = { state: "connected", scanning: false, items: [], error: "bad_response" };
       surface.rerender();
-      const connectedHubKey = seenQueryKeys.find((entry) => entry.queryKey[0] === "skill-hub")?.queryKey;
-      const connectedInvKey = seenQueryKeys.find((entry) => entry.queryKey[0] === "local-inventory")?.queryKey;
-      expect(connectedHubKey?.[0]).toBe("skill-hub");
-      expect(connectedHubKey?.[1]).not.toBe("signed_out");
-      expect(connectedInvKey?.slice(0, 2)).toEqual(["local-inventory", "hub"]);
-      expect(connectedInvKey?.[2]).not.toBe("signed_out");
+      const connectedHub = seenQueryKeys.find((entry) => entry.queryKey[0] === "skill-hub");
+      const connectedInv = seenQueryKeys.find((entry) => entry.queryKey[0] === "local-inventory");
+      expect(connectedHub?.enabled).toBe(true);
+      expect(connectedHub?.queryKey[0]).toBe("skill-hub");
+      expect(connectedHub?.queryKey[1]).not.toBe("signed_out");
+      expect(connectedInv?.enabled).toBe(true);
+      expect(connectedInv?.queryKey.slice(0, 2)).toEqual(["local-inventory", "hub"]);
+      expect(connectedInv?.queryKey[2]).not.toBe("signed_out");
+      expect(surface.press.find((item) => item.label === "hub.rescan")?.disabled).toBe(false);
       expect(surface.texts.join("\n")).toContain("inventoryErrors.bad_response");
     } finally {
       statusData = connectedStatus;
       inventoryData = inventory;
+    }
+  });
+
+  it("skips rescan writes when disconnected, logged out, or unmounted", async () => {
+    setQueryDataCalls.length = 0;
+    invalidateCalls.length = 0;
+    const rpcSpy = vi.fn(async () => inventory);
+    rescanHandler = rpcSpy;
+    try {
+      statusData = {
+        state: "waiting_browser",
+        origin: "https://panel.example",
+        verificationUri: "https://panel.example/verify",
+        expiresAt: "2026-12-01T00:00:00.000Z",
+      };
+      const waitingSurface = renderSurface(createElement(SkillHubScreen, screenProps as unknown as PluginScreenProps));
+      const waitingButton = waitingSurface.press.find((item) => item.label === "hub.rescan");
+      expect(waitingButton?.disabled).toBe(true);
+      waitingButton?.onPress?.();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(rpcSpy).not.toHaveBeenCalled();
+      expect(setQueryDataCalls).toEqual([]);
+
+      let resolveRescan!: (value: unknown) => void;
+      rescanHandler = () =>
+        new Promise((resolve) => {
+          resolveRescan = resolve;
+        });
+      statusData = connectedStatus;
+      const connectedSurface = renderSurface(createElement(SkillHubScreen, screenProps as unknown as PluginScreenProps));
+      connectedSurface.press.find((item) => item.label === "hub.rescan")?.onPress?.();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      connectedSurface.unmount();
+      statusData = { state: "signed_out", origin: "https://panel.example" };
+      resolveRescan(inventory);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(setQueryDataCalls).toEqual([]);
+      expect(invalidateCalls).toEqual([]);
+    } finally {
+      statusData = connectedStatus;
+      rescanHandler = async () => ({ state: "signed_out" });
+      setQueryDataCalls.length = 0;
+      invalidateCalls.length = 0;
     }
   });
 });

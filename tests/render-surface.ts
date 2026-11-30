@@ -16,6 +16,7 @@ interface Fiber {
 export interface PressHit {
   label?: string;
   testID?: string;
+  disabled?: boolean;
   onPress?: () => void;
 }
 
@@ -30,6 +31,7 @@ export interface Surface {
   press: PressHit[];
   selects: SelectHit[];
   rerender: (node?: unknown) => void;
+  unmount: () => void;
 }
 
 function createFiber(): Fiber {
@@ -49,6 +51,16 @@ export function renderSurface(node: unknown): Surface {
   const selects: SelectHit[] = [];
   let current = node;
   let active: Fiber | null = null;
+  const pendingEffects: Array<{ frame: Fiber; index: number; deps?: readonly unknown[]; fn: () => void | (() => void) }> = [];
+
+  const runCleanups = (fiber: Fiber): void => {
+    for (const hook of fiber.hooks) {
+      if (hook && typeof hook === "object" && "cleanup" in hook && typeof (hook as { cleanup?: unknown }).cleanup === "function") {
+        (hook as { cleanup: () => void }).cleanup();
+      }
+    }
+    for (const child of fiber.children) runCleanups(child);
+  };
 
   const dispatcher = {
     useState(initial: unknown) {
@@ -86,7 +98,15 @@ export function renderSurface(node: unknown): Surface {
       }
       return previous.value;
     },
-    useEffect() {},
+    useEffect(fn: () => void | (() => void), deps?: readonly unknown[]) {
+      if (!active) throw new Error("hook outside component");
+      const frame = active;
+      const index = frame.cursor++;
+      const previous = frame.hooks[index] as { deps?: readonly unknown[]; cleanup?: () => void } | undefined;
+      if (!previous || deps === undefined || !sameDeps(previous.deps, deps)) {
+        pendingEffects.push({ frame, index, deps, fn });
+      }
+    },
     useLayoutEffect() {},
     useInsertionEffect() {},
     useRef(value: unknown) {
@@ -165,6 +185,7 @@ export function renderSurface(node: unknown): Surface {
       press.push({
         label: typeof props.accessibilityLabel === "string" ? props.accessibilityLabel : typeof props.label === "string" ? props.label : undefined,
         testID: typeof props.testID === "string" ? props.testID : undefined,
+        disabled: typeof props.disabled === "boolean" ? props.disabled : undefined,
         onPress: props.onPress as () => void,
       });
     }
@@ -192,11 +213,22 @@ export function renderSurface(node: unknown): Surface {
       },
     });
     try {
+      pendingEffects.length = 0;
       walk(current, root);
       root.children.length = root.childCursor;
     } finally {
       internals.H = previous;
     }
+    for (const effect of pendingEffects) {
+      const prev = effect.frame.hooks[effect.index] as { cleanup?: () => void } | undefined;
+      prev?.cleanup?.();
+      const cleanup = effect.fn();
+      effect.frame.hooks[effect.index] = {
+        deps: effect.deps,
+        cleanup: typeof cleanup === "function" ? cleanup : undefined,
+      };
+    }
+    pendingEffects.length = 0;
   };
 
   draw();
@@ -207,6 +239,9 @@ export function renderSurface(node: unknown): Surface {
     rerender(next?: unknown) {
       if (arguments.length > 0) current = next;
       draw();
+    },
+    unmount() {
+      runCleanups(root);
     },
   };
 }

@@ -293,6 +293,14 @@ describe("Skill Hub view", () => {
     expect(failedInv.kpis.totalSkills).toBe("—");
     expect(failedInv.connection.tracked).toBe("—");
     expect(failedInv.connection.inventoryError).toBe("bad_response");
+
+    const signedOutInv = buildHubScreen({
+      ...homeInput(hub()),
+      inventory: { state: "signed_out" },
+    });
+    expect(signedOutInv.kpis.totalSkills).toBe("—");
+    expect(signedOutInv.connection.tracked).toBe("—");
+    expect(signedOutInv.connection.inventoryError).toBeUndefined();
   });
 
   it("does not mark hub as signed out when the hub RPC fails", () => {

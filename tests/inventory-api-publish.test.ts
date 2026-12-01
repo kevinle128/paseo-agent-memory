@@ -98,3 +98,66 @@ describe("upsertTeamCatalog", () => {
     expect(text).not.toContain("/Users/secret");
   });
 });
+
+describe("request timeouts", () => {
+  /** A fetch that never answers and reports whether its request was aborted. */
+  function hanging() {
+    const state = { aborted: false };
+    const impl = ((_url: string, init: RequestInit) =>
+      new Promise((_resolve, reject) => {
+        init.signal?.addEventListener("abort", () => {
+          state.aborted = true;
+          reject(new Error("aborted"));
+        });
+      })) as unknown as typeof fetch;
+    return { state, impl };
+  }
+
+  it("gives catalog upload and download 60 seconds and every other route the default timeout", async () => {
+    vi.useFakeTimers();
+    try {
+      const upload = hanging();
+      const uploadClient = createInventoryApi({ fetch: upload.impl, signal: new AbortController().signal });
+      const uploading = uploadClient.upsertTeamCatalog(ORIGIN, "inst-1", SECRET, INPUT).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(59_000);
+      expect(upload.state.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(upload.state.aborted).toBe(true);
+      expect(await uploading).toMatchObject({ kind: "network" });
+
+      const download = hanging();
+      const downloadClient = createInventoryApi({ fetch: download.impl, signal: new AbortController().signal });
+      const downloading = downloadClient
+        .getTeamCatalogItem(ORIGIN, "inst-1", SECRET, { teamId: "team-a", kind: "plugin", name: "pengi" })
+        .catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(59_000);
+      expect(download.state.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(download.state.aborted).toBe(true);
+      expect(await downloading).toMatchObject({ kind: "network" });
+
+      const list = hanging();
+      const listClient = createInventoryApi({ fetch: list.impl, signal: new AbortController().signal });
+      const listing = listClient.listTeams(ORIGIN, "inst-1", SECRET, "u1").catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(list.state.aborted).toBe(true);
+      expect(await listing).toMatchObject({ kind: "network" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("lets an injected timeout win over the upload timeout", async () => {
+    vi.useFakeTimers();
+    try {
+      const upload = hanging();
+      const client = createInventoryApi({ fetch: upload.impl, signal: new AbortController().signal, timeoutMs: 1_000 });
+      const uploading = client.upsertTeamCatalog(ORIGIN, "inst-1", SECRET, INPUT).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(upload.state.aborted).toBe(true);
+      await uploading;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   PublishLocalError,
   collectPublishFiles,
+  measurePublishFolder,
   readPublishFiles,
   resolveSourceDir,
 } from "../server/publish-local";
@@ -97,12 +98,13 @@ describe("collectPublishFiles", () => {
     expect(payload.map((file) => file.path)).toContain("constructor/notes.txt");
   });
 
-  it("skips a file over 500 KB and refuses a folder over 700 KB in total", async () => {
+  it("skips a file over 500 KB and refuses a folder over 10 MB in total", async () => {
     await put("SKILL.md", "# s");
     await put("a.bin", Buffer.alloc(500_001, 1));
     expect((await collectPublishFiles(root, "skill")).find((file) => file.path === "a.bin")?.skipped).toBe("too_large");
-    await put("b.bin", Buffer.alloc(400_000, 1));
-    await put("c.bin", Buffer.alloc(400_000, 1));
+    for (let i = 0; i < 20; i++) await put(`part-${i}.bin`, Buffer.alloc(499_000, 1));
+    expect((await collectPublishFiles(root, "skill")).filter((file) => !file.skipped)).toHaveLength(21);
+    await put("part-20.bin", Buffer.alloc(499_000, 1));
     expect(await codeOf(() => collectPublishFiles(root, "skill"))).toBe("too_large");
   });
 
@@ -171,7 +173,9 @@ describe("collectPublishFiles", () => {
 
   it("refuses a folder with too many files", async () => {
     await put("SKILL.md", "# s");
-    for (let i = 0; i < 300; i++) await put(`f/${i}.txt`, "x");
+    for (let i = 0; i < 999; i++) await put(`f/${i}.txt`, "x");
+    expect(await collectPublishFiles(root, "skill")).toHaveLength(1000);
+    await put("f/last.txt", "x");
     expect(await codeOf(() => collectPublishFiles(root, "skill"))).toBe("too_many_files");
   });
 });
@@ -201,9 +205,10 @@ describe("readPublishFiles", () => {
     const payload = await readPublishFiles(root, files);
     expect(payload.find((file) => file.path === "run.sh")?.is_executable).toBe(process.platform !== "win32");
 
-    await writeFile(join(root, "a.bin"), Buffer.alloc(400_000, 1));
-    await writeFile(join(root, "b.bin"), Buffer.alloc(400_000, 1));
-    expect(await codeOf(() => readPublishFiles(root, files))).toBe("too_large");
+    // Files that grow after the walk must not pass the total limit when they are read.
+    const grown = [...files, ...Array.from({ length: 21 }, (_, i) => ({ path: `big-${i}.bin`, bytes: 1, executable: false }))];
+    for (let i = 0; i < 21; i++) await writeFile(join(root, `big-${i}.bin`), Buffer.alloc(499_000, 1));
+    expect(await codeOf(() => readPublishFiles(root, grown))).toBe("too_large");
   });
 });
 
@@ -240,3 +245,40 @@ describe("resolveSourceDir", () => {
     expect(await codeOf(() => resolveSourceDir(join(root, "f.txt")))).toBe("not_a_folder");
   });
 });
+
+describe("measurePublishFolder", () => {
+  it("counts only the files that would be sent and finds the manifest", async () => {
+    await put(".claude-plugin/plugin.json", "{}");
+    await put("skills/a/SKILL.md", "# a");
+    await put(".env", "SECRET=1");
+    await put("node_modules/x/index.js", "x");
+    await put("big.bin", Buffer.alloc(500_001, 1));
+    expect(await measurePublishFolder(root)).toEqual({ sizeBytes: 5, fileCount: 2, tooLarge: false, hasManifest: true, complete: true });
+  });
+
+  it("reports a missing or invalid manifest without throwing", async () => {
+    await put("skills/a/SKILL.md", "# a");
+    expect(await measurePublishFolder(root)).toMatchObject({ hasManifest: false });
+    await put(".claude-plugin/plugin.json", "not json");
+    expect(await measurePublishFolder(root)).toMatchObject({ hasManifest: false });
+  });
+
+  it("flags a folder over the byte or file limit as too large and does not throw for a folder that is too deep", async () => {
+    await put(".claude-plugin/plugin.json", "{}");
+    for (let i = 0; i < 21; i++) await put(`part-${i}.bin`, Buffer.alloc(499_000, 1));
+    expect(await measurePublishFolder(root)).toMatchObject({ tooLarge: true, hasManifest: true });
+    await rm(root, { recursive: true, force: true });
+    await mkdir(root, { recursive: true });
+    await put(`${"d/".repeat(12)}deep.txt`, "x");
+    expect(await measurePublishFolder(root)).toMatchObject({ tooLarge: true, fileCount: 0 });
+  });
+
+  it("marks a folder it could not read as incomplete, and a folder that is too deep as a real answer", async () => {
+    expect(await measurePublishFolder(join(root, "missing"))).toMatchObject({ complete: false, tooLarge: false, hasManifest: false });
+    await put(`${"d/".repeat(12)}deep.txt`, "x");
+    expect(await measurePublishFolder(root)).toMatchObject({ complete: true, tooLarge: true, hasManifest: false });
+    await put(".claude-plugin/plugin.json", "{}");
+    expect(await measurePublishFolder(root)).toMatchObject({ complete: true, tooLarge: true, hasManifest: true });
+  });
+});
+

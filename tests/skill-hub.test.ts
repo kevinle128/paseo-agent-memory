@@ -236,6 +236,9 @@ describe("skill.hub read", () => {
           },
         });
       }
+      if (href.endsWith("/api/v1/meta/team/list")) {
+        return jsonResponse({ code: 0, data: { items: [{ team_id: "team-1", name: `game-studio ${SECRET}`, status: "active" }, { team_id: "team-2", name: "tools" }] } });
+      }
       if (href.endsWith("/api/v1/skill/usage/list")) {
         return jsonResponse({
           code: 0,
@@ -270,10 +273,35 @@ describe("skill.hub read", () => {
       expect(seen).toEqual(expect.arrayContaining([
         "https://panel.example/api/v1/skill/team-catalog/list",
         "https://panel.example/api/v1/skill/usage/list",
+        "https://panel.example/api/v1/meta/team/list",
       ]));
-      expect(seen).toHaveLength(2);
+      expect(seen).toHaveLength(3);
+      // The team name only labels a note, and a name that holds the key is dropped.
+      expect(snapshot.catalog[0]?.teamName).toBeUndefined();
     } finally {
       lifetime.abort();
+    }
+  });
+
+  it("names the team of a catalog item, and leaves the name out when the team list fails", async () => {
+    const item = { item_id: "item-1", team_id: "team-1", kind: "plugin", name: "pengi", description: "", version: 1, content_hash: "a".repeat(64), file_count: 1, total_bytes: 1, updated_by: "ada", created_at_ms: NOW, updated_at_ms: NOW };
+    for (const teamsWork of [true, false]) {
+      const { hub, lifetime } = await fixture(async (url) => {
+        const href = String(url);
+        if (href.endsWith("/api/v1/skill/team-catalog/list")) return jsonResponse({ code: 0, data: { items: [item] } });
+        if (href.endsWith("/api/v1/meta/team/list")) {
+          return teamsWork ? jsonResponse({ code: 0, data: { items: [{ team_id: "team-1", name: "game-studio" }] } }) : jsonResponse({ code: 50000 }, 500);
+        }
+        return jsonResponse({ code: 0, data: { items: [] } });
+      });
+      try {
+        const snapshot = await hub.read();
+        if (snapshot.state !== "connected") throw new Error("expected connected");
+        expect(snapshot.catalog[0]?.teamName).toBe(teamsWork ? "game-studio" : undefined);
+        expect(snapshot.catalog).toHaveLength(1);
+      } finally {
+        lifetime.abort();
+      }
     }
   });
 

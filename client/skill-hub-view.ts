@@ -9,6 +9,7 @@ import {
   type InventorySource,
   type LocalInventoryView,
 } from "../shared/inventory";
+import type { InstalledPlugin } from "../shared/plugins";
 import {
   HUB_HARNESS_ORDER,
   SKILL_HUB_SCREEN_ID,
@@ -94,6 +95,12 @@ export function inventorySyncedAt(view: unknown): string | null {
   return record.syncedAt;
 }
 
+export function inventoryOmitted(view: unknown): number {
+  if (!view || typeof view !== "object") return 0;
+  const record = view as { state?: string; omitted?: unknown };
+  return record.state === "connected" && typeof record.omitted === "number" && record.omitted > 0 ? record.omitted : 0;
+}
+
 export function inventoryError(view: unknown): InventoryErrorCode | null {
   if (!view || typeof view !== "object") return null;
   const record = view as { state?: string; error?: unknown };
@@ -134,6 +141,12 @@ function orderedHarnesses(ids: Iterable<InventoryHarnessId>): InventoryHarnessId
 }
 
 export interface SkillCard {
+  /** Unique per card. A plugin skill is `<plugin>:<skill>`, so it never merges with a user skill of the same name. */
+  key: string;
+  /** What the card is called on screen: the skill name, or `<plugin>:<skill>` for a plugin skill. */
+  label: string;
+  /** The Claude Code plugin this skill belongs to, or null for a skill that is not part of one. */
+  plugin: string | null;
   name: string;
   harnesses: InventoryHarnessId[];
   sources: InventorySource[];
@@ -165,6 +178,43 @@ export interface PluginCard {
   synced: true;
 }
 
+/** Why a plugin cannot be published from this machine. */
+export type PluginBlock = "no_manifest" | "too_large" | "unavailable";
+
+export interface InstalledSkillRow {
+  /** Matches `SkillCard.key` when the skill is in the inventory. A row without a card is not selectable. */
+  key: string;
+  name: string;
+  description: string;
+  uses: number;
+  score: ScoreView;
+  hasCard: boolean;
+}
+
+export interface InstalledPluginGroup {
+  key: string;
+  name: string;
+  version: string;
+  skillCount: number;
+  /** A team catalog copy exists, so Agent-Memory installs and updates it. */
+  managed: boolean;
+  block: PluginBlock | null;
+  /** Team that holds a different plugin with this name, so Publish would add a version to that one. */
+  otherTeam: string | null;
+  skills: InstalledSkillRow[];
+}
+
+export interface InstalledPluginsModel {
+  /** The groups the search and the source select leave visible. */
+  groups: InstalledPluginGroup[];
+  /** Every installed plugin, for a button that must not vanish when the search hides its group. */
+  all: InstalledPluginGroup[];
+  pluginTotal: number;
+  skillTotal: number;
+  /** The plugin list could not be read, so the groups come from the inventory and cannot be published. */
+  error: boolean;
+}
+
 export interface HubKpis {
   totalSkills: string;
   averageScore: string;
@@ -179,8 +229,14 @@ export interface HubScreenModel {
   loadFailed: boolean;
   signedOut: boolean;
   kpis: HubKpis;
+  /** Every card, plugin skills included: KPIs, the top list and the detail dialog read this. */
+  cards: SkillCard[];
+  /** The cards of My skills: skills that are not part of an installed plugin, after the search and the source select. */
   skills: SkillCard[];
   skillTotal: number;
+  installed: InstalledPluginsModel;
+  /** Skills left out of the report to Agent-Memory because of its item limit. */
+  omittedSkills: number;
   plugins: PluginCard[];
   team: TeamCard[];
   top: SkillCard[];
@@ -205,6 +261,10 @@ export interface HubScreenInput {
   inventory: unknown;
   hub: SkillHubSnapshot | undefined;
   hubError: boolean;
+  /** Plugins Claude Code installed. Undefined until the list is read. */
+  installedPlugins?: readonly InstalledPlugin[];
+  /** The installed plugin list failed to load. */
+  installedError?: boolean;
   now: number;
   periodDays: PeriodDays;
   scope: ScopeFilter;
@@ -228,20 +288,56 @@ function matchesQuery(card: SkillCard, query: string): boolean {
   return card.paths.some((path) => path.toLowerCase().includes(needle));
 }
 
+const PLUGIN_SKILL_PATH = /^([^/]+)\/skills\/([^/]+)\/SKILL\.md$/;
+
+/**
+ * The plugin and skill an inventory row belongs to. A row counts when it was scanned in a Claude Code
+ * plugin, or when a copy that Agent-Memory installed sits at the path of a plugin that is the same
+ * plugin as the one Claude Code installed (`foldNames`), so a plugin held in both places is one group.
+ */
+function pluginSkillOf(
+  row: { root_kind: string; relative_path: string },
+  foldNames: ReadonlySet<string>,
+): { plugin: string; skill: string } | null {
+  const match = PLUGIN_SKILL_PATH.exec(row.relative_path);
+  if (!match) return null;
+  if (row.root_kind !== "claude_plugin" && !foldNames.has(match[1]!)) return null;
+  return { plugin: match[1]!, skill: match[2]! };
+}
+
+/**
+ * Usage events of one card. A user skill's path is always `<name>/SKILL.md` (or under a workspace), so
+ * an event at a plugin skill path is a use of that plugin skill, whether or not this machine has the
+ * plugin. A card keeps the events at its own paths, which covers a managed copy that is not folded.
+ */
+function eventsFor(card: Pick<SkillCard, "name" | "plugin" | "paths">, usage: readonly HubUsageEvent[]): HubUsageEvent[] {
+  return usage.filter((event) => {
+    if (event.skillName !== card.name) return false;
+    if (card.plugin !== null) return event.relativePath !== undefined && card.paths.includes(event.relativePath);
+    if (event.relativePath === undefined || card.paths.includes(event.relativePath)) return true;
+    return !PLUGIN_SKILL_PATH.test(event.relativePath);
+  });
+}
+
 export function buildSkillCards(
   inventory: unknown,
   usage: readonly HubUsageEvent[],
   now: number,
   periodDays: PeriodDays,
   usageAvailable = true,
+  foldNames: ReadonlySet<string> = new Set(),
 ): SkillCard[] {
   const grouped = new Map<
     string,
-    { harnesses: Set<InventoryHarnessId>; sources: Set<InventorySource>; paths: Set<string> }
+    { name: string; plugin: string | null; harnesses: Set<InventoryHarnessId>; sources: Set<InventorySource>; paths: Set<string> }
   >();
   for (const row of inventoryItems(inventory)) {
     if (!isSafeInventoryRow(row)) continue;
-    const current = grouped.get(row.name) ?? {
+    const inPlugin = pluginSkillOf(row, foldNames);
+    const key = inPlugin ? `${inPlugin.plugin}:${inPlugin.skill}` : row.name;
+    const current = grouped.get(key) ?? {
+      name: row.name,
+      plugin: inPlugin?.plugin ?? null,
       harnesses: new Set<InventoryHarnessId>(),
       sources: new Set<InventorySource>(),
       paths: new Set<string>(),
@@ -249,23 +345,26 @@ export function buildSkillCards(
     current.harnesses.add(row.harness);
     current.sources.add(row.source);
     current.paths.add(row.relative_path);
-    grouped.set(row.name, current);
+    grouped.set(key, current);
   }
+  const inPeriodUsage = usageAvailable ? usage.filter((event) => inPeriod(event.usedAtMs, now, periodDays)) : [];
   const cards: SkillCard[] = [];
-  for (const [name, group] of grouped) {
-    const events = usageAvailable
-      ? usage.filter((event) => event.skillName === name && inPeriod(event.usedAtMs, now, periodDays))
-      : [];
+  for (const [key, group] of grouped) {
+    const card = { name: group.name, plugin: group.plugin, paths: [...group.paths].sort() };
+    const events = eventsFor(card, inPeriodUsage);
     cards.push({
-      name,
+      key,
+      label: key,
+      plugin: group.plugin,
+      name: group.name,
       harnesses: orderedHarnesses(group.harnesses),
       sources: [...group.sources],
-      paths: [...group.paths].sort(),
+      paths: card.paths,
       uses: events.length,
       score: usageAvailable ? scoreEvents(events) : { kind: "unscored", uses: 0 },
     });
   }
-  return cards.sort((a, b) => a.name.localeCompare(b.name));
+  return cards.sort((a, b) => a.key.localeCompare(b.key));
 }
 
 export function filterSkillCards(cards: readonly SkillCard[], query: string, source: SourceFilter): SkillCard[] {
@@ -302,6 +401,122 @@ function isConnectedInventory(view: unknown): boolean {
   return (view as { state?: unknown }).state === "connected";
 }
 
+/** A plugin on this machine, from the installed list or, while that list is missing, from the inventory. */
+interface LocalPlugin {
+  key: string;
+  name: string;
+  version: string;
+  skillCount: number;
+  block: PluginBlock | null;
+  skills: { name: string; description: string }[];
+}
+
+function localPlugins(installed: readonly InstalledPlugin[] | undefined, inventory: unknown): LocalPlugin[] {
+  if (installed) {
+    return installed.map((plugin) => ({
+      key: plugin.key,
+      name: plugin.name,
+      version: plugin.version,
+      skillCount: plugin.skillCount,
+      block: !plugin.hasManifest ? "no_manifest" : plugin.tooLarge ? "too_large" : null,
+      skills: plugin.skills,
+    }));
+  }
+  // The list is loading or failed: what the scan already reported still shows, but it cannot be published.
+  const byPlugin = new Map<string, Set<string>>();
+  for (const row of inventoryItems(inventory)) {
+    if (!isSafeInventoryRow(row) || row.root_kind !== "claude_plugin") continue;
+    const match = PLUGIN_SKILL_PATH.exec(row.relative_path);
+    if (match) byPlugin.set(match[1]!, (byPlugin.get(match[1]!) ?? new Set()).add(match[2]!));
+  }
+  return [...byPlugin].map(([name, skills]) => ({
+    key: name,
+    name,
+    version: "",
+    skillCount: skills.size,
+    block: "unavailable" as const,
+    skills: [...skills].sort().map((skill) => ({ name: skill, description: "" })),
+  }));
+}
+
+interface TeamState {
+  managed: boolean;
+  otherTeam: string | null;
+}
+
+/**
+ * Whether the team holds this very plugin. A name alone does not say so: another plugin can share it.
+ * It is the same plugin when the copy Agent-Memory installed here has exactly the skills of the local
+ * one. With no copy here to compare, or a copy with no skills, the plugin is not treated as managed.
+ */
+function teamState(
+  plugin: LocalPlugin,
+  inventory: unknown,
+  hub: Extract<SkillHubSnapshot, { state: "connected" }> | null,
+): TeamState {
+  if (!hub) return { managed: false, otherTeam: null };
+  const teamNames = new Map(hub.catalog.flatMap((item) => (item.teamName ? [[item.teamId, item.teamName] as const] : [])));
+  const holders = [
+    ...hub.catalog.filter((item) => item.kind === "plugin" && item.name === plugin.name).map((item) => item.teamId),
+    ...hub.managed.filter((item) => item.kind === "plugin" && item.name === plugin.name).map((item) => item.teamId),
+  ];
+  if (holders.length === 0) return { managed: false, otherTeam: null };
+  const copy = new Set<string>();
+  for (const row of inventoryItems(inventory)) {
+    if (!isSafeInventoryRow(row) || row.root_kind === "claude_plugin") continue;
+    const match = PLUGIN_SKILL_PATH.exec(row.relative_path);
+    if (match?.[1] === plugin.name) copy.add(match[2]!);
+  }
+  const local = new Set(plugin.skills.map((skill) => skill.name));
+  // Two plugins with no skills at all are not shown to be the same plugin, so an empty copy never counts.
+  const same = copy.size > 0 && copy.size === local.size && [...local].every((name) => copy.has(name));
+  if (same) return { managed: true, otherTeam: null };
+  return { managed: false, otherTeam: teamNames.get(holders[0]!) ?? holders[0]! };
+}
+
+function buildInstalledGroups(
+  plugins: readonly LocalPlugin[],
+  states: ReadonlyMap<string, TeamState>,
+  cards: readonly SkillCard[],
+): InstalledPluginGroup[] {
+  const byKey = new Map(cards.filter((card) => card.plugin !== null).map((card) => [card.key, card]));
+  return plugins
+    .map((plugin) => ({
+      key: plugin.key,
+      name: plugin.name,
+      version: plugin.version,
+      skillCount: plugin.skillCount,
+      managed: states.get(plugin.name)?.managed ?? false,
+      otherTeam: states.get(plugin.name)?.otherTeam ?? null,
+      block: plugin.block,
+      skills: plugin.skills.map((skill) => {
+        const key = `${plugin.name}:${skill.name}`;
+        const card = byKey.get(key);
+        return {
+          key,
+          name: skill.name,
+          description: skill.description,
+          uses: card?.uses ?? 0,
+          score: card?.score ?? ({ kind: "insufficient", uses: 0 } as const),
+          hasCard: card !== undefined,
+        };
+      }),
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/** A plugin shows when its name matches, or one of its skills does; a name match keeps all its skills. */
+function filterInstalledGroups(groups: readonly InstalledPluginGroup[], query: string, source: SourceFilter): InstalledPluginGroup[] {
+  if (source === "mine") return [];
+  const needle = query.trim().toLowerCase();
+  if (!needle) return [...groups];
+  return groups.flatMap((group) => {
+    if (group.name.toLowerCase().includes(needle)) return [group];
+    const skills = group.skills.filter((skill) => skill.name.toLowerCase().includes(needle) || skill.description.toLowerCase().includes(needle));
+    return skills.length > 0 ? [{ ...group, skills }] : [];
+  });
+}
+
 export function buildHubScreen(input: HubScreenInput): HubScreenModel {
   const tab = hubTab(input.tab);
   const hub = input.hub?.state === "connected" ? input.hub : null;
@@ -310,8 +525,13 @@ export function buildHubScreen(input: HubScreenInput): HubScreenModel {
   const invReady = isConnectedInventory(effectiveInventory) && !invErr;
   const usageAvailable = Boolean(hub && !hub.usageError);
   const usage = hub ? visibleUsage(hub.usage) : [];
-  const cards = buildSkillCards(effectiveInventory, usage, input.now, input.periodDays, usageAvailable);
-  const skills = filterSkillCards(cards, input.skillQuery, input.sourceFilter);
+  const local = hub ? localPlugins(input.installedPlugins, effectiveInventory) : [];
+  const states = new Map(local.map((plugin) => [plugin.name, teamState(plugin, effectiveInventory, hub)] as const));
+  const foldNames = new Set(local.filter((plugin) => states.get(plugin.name)?.managed).map((plugin) => plugin.name));
+  const cards = buildSkillCards(effectiveInventory, usage, input.now, input.periodDays, usageAvailable, foldNames);
+  const skills = filterSkillCards(cards.filter((card) => card.plugin === null), input.skillQuery, input.sourceFilter);
+  const allGroups = buildInstalledGroups(local, states, cards);
+  const groups = filterInstalledGroups(allGroups, input.skillQuery, input.sourceFilter);
   const stats = usageAvailable ? sessionStats(usage, input.now, input.periodDays) : { sessions: DASH, success: DASH };
   const catalog = hub ? hub.catalog : [];
   const managed = hub ? hub.managed : [];
@@ -347,8 +567,9 @@ export function buildHubScreen(input: HubScreenInput): HubScreenModel {
       updatedBy: item.updatedBy,
       synced: teamSynced(item, managed),
     }));
+  // A managed plugin that Claude Code also installed is one group in the installed section, not two.
   const plugins: PluginCard[] = managed
-    .filter((item) => item.kind === "plugin")
+    .filter((item) => item.kind === "plugin" && !foldNames.has(item.name))
     .map((item) => ({ name: item.name, version: item.version, synced: true as const }));
   const top = [...cards].sort((a, b) => {
     const as = a.score.kind === "scored" ? Number(a.score.score) : -1;
@@ -373,8 +594,17 @@ export function buildHubScreen(input: HubScreenInput): HubScreenModel {
     loadFailed: input.hubError,
     signedOut: input.hub?.state === "signed_out",
     kpis,
+    cards,
     skills,
     skillTotal: skills.length,
+    installed: {
+      groups,
+      all: allGroups,
+      pluginTotal: groups.length,
+      skillTotal: groups.reduce((sum, group) => sum + group.skills.length, 0),
+      error: Boolean(hub && input.installedError && input.installedPlugins === undefined),
+    },
+    omittedSkills: inventoryOmitted(effectiveInventory),
     plugins,
     team,
     top: input.scope === "team" ? [] : top,
@@ -402,13 +632,12 @@ export function inboxMessages(_filter: InboxFilter): readonly [] {
 
 export function skillHistory(
   hub: SkillHubSnapshot | undefined,
-  name: string,
+  card: Pick<SkillCard, "name" | "plugin" | "paths"> | null,
   now: number,
   periodDays: PeriodDays,
 ): RecentUse[] {
-  if (hub?.state !== "connected") return [];
-  return visibleUsage(hub.usage)
-    .filter((event) => event.skillName === name && inPeriod(event.usedAtMs, now, periodDays))
+  if (hub?.state !== "connected" || card === null) return [];
+  return eventsFor(card, visibleUsage(hub.usage).filter((event) => inPeriod(event.usedAtMs, now, periodDays)))
     .sort((a, b) => (b.usedAtMs ?? 0) - (a.usedAtMs ?? 0))
     .map((event) => ({
       skillName: event.skillName,

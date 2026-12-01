@@ -16,7 +16,7 @@ import {
   SettingsSwitch,
   TextInput,
 } from "@getpaseo/plugin/client/ui";
-import { INVENTORY_HUB_QUERY_KEY, SKILL_HUB_QUERY_KEY, STATUS_QUERY_KEY } from "./query-keys";
+import { INSTALLED_PLUGINS_QUERY_KEY, INVENTORY_HUB_QUERY_KEY, SKILL_HUB_QUERY_KEY, STATUS_QUERY_KEY } from "./query-keys";
 import { messages } from "./messages";
 import { PublishDialog } from "./publish-dialog";
 import {
@@ -35,14 +35,18 @@ import {
 import type { HubBranchCode, HubTab } from "../shared/skill-hub";
 import type { InventoryHarnessId } from "../shared/inventory";
 import type { AccountStatus } from "../shared/status";
-import { inventoryListRpc, inventoryRescanRpc, skillHubRpc, statusRpc } from "../shared/rpc";
+import { inventoryListRpc, inventoryRescanRpc, pluginsInstalledRpc, skillHubRpc, statusRpc } from "../shared/rpc";
 import { mcp } from "../shared/settings";
 import { mcpEnabled } from "../shared/view";
 
 type Theme = PluginScreenProps["theme"];
 
-/** Cards drawn per page in My skills; a machine can hold hundreds. */
+/** Rows drawn per page in My skills; a machine can hold hundreds. */
 const SKILL_PAGE = 60;
+/** Installed plugins shown before "Show more plugins", and skills shown inside an open plugin. */
+const PLUGIN_PAGE = 10;
+const PLUGIN_SKILL_PAGE = 10;
+const INSTALLED_STALE_MS = 5 * 60_000;
 
 export function useStyles(theme: Theme, compact: boolean) {
   return useMemo(() => {
@@ -115,6 +119,27 @@ export function useStyles(theme: Theme, compact: boolean) {
         color: theme.colors.foreground,
       },
       press: { gap: 4, paddingVertical: 8 },
+      list: {
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        borderRadius: 12,
+        backgroundColor: theme.colors.surface1,
+        overflow: "hidden",
+      },
+      listRow: {
+        flexDirection: "row",
+        flexWrap: "wrap",
+        alignItems: "center",
+        gap: 8,
+        paddingVertical: 8,
+        paddingHorizontal: 12,
+        borderBottomWidth: 1,
+        borderBottomColor: theme.colors.border,
+      },
+      listMain: { flexGrow: 1, flexShrink: 1, minWidth: 160, gap: 2 },
+      listHead: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, padding: 10 },
+      listHeadMain: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, flexGrow: 1, flexShrink: 1 },
+      tagGood: { color: theme.colors.statusSuccess, fontWeight: "600" },
       primary: { ...button, backgroundColor: theme.colors.accent },
       primaryText: { color: theme.colors.accentForeground, fontWeight: "600" },
       ghost: { ...button, borderWidth: 1, borderColor: theme.colors.border },
@@ -174,6 +199,7 @@ export function SkillHubScreen({
   const readStatus = useRpc(statusRpc);
   const listInventory = useRpc(inventoryListRpc);
   const rescanInventory = useRpc(inventoryRescanRpc);
+  const listInstalled = useRpc(pluginsInstalledRpc);
   const mcpState = useSettings(mcp);
   const [scope, setScope] = useState<ScopeFilter>("mine");
   const [periodDays, setPeriodDays] = useState<PeriodDays>(30);
@@ -185,13 +211,19 @@ export function SkillHubScreen({
   const [inboxFilter, setInboxFilter] = useState<InboxFilter>("action");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [score, setScore] = useState<ScoreView | "average" | null>(null);
-  const [skillName, setSkillName] = useState<string | null>(null);
+  // The key of the card whose detail is open. A plugin skill's key is `<plugin>:<skill>`.
+  const [skillKey, setSkillKey] = useState<string | null>(null);
+  const [pluginLimit, setPluginLimit] = useState(PLUGIN_PAGE);
+  const [openPlugins, setOpenPlugins] = useState<readonly string[]>([]);
+  const [skillLimits, setSkillLimits] = useState<Readonly<Record<string, number>>>({});
   const [teamId, setTeamId] = useState<string | null>(null);
   const [detailTab, setDetailTab] = useState<"usage" | "changes">("usage");
   const [busy, setBusy] = useState(false);
   const [publishOpen, setPublishOpen] = useState(false);
   // Set when the dialog opens from an installed skill; null when the admin types a folder.
   const [publishSkill, setPublishSkill] = useState<string | null>(null);
+  // Set when the dialog opens from a plugin Claude Code installed: its `<name>@<marketplace>` key.
+  const [publishPlugin, setPublishPlugin] = useState<string | null>(null);
   const now = Date.now();
 
   const statusQuery = useQuery({ queryKey: STATUS_QUERY_KEY, queryFn: () => readStatus({}) });
@@ -199,12 +231,14 @@ export function SkillHubScreen({
   const sessionKey = sessionKeyFor(statusQuery.data);
   const hubKey = useMemo(() => [...SKILL_HUB_QUERY_KEY, sessionKey] as const, [sessionKey]);
   const inventoryKey = useMemo(() => [...INVENTORY_HUB_QUERY_KEY, sessionKey] as const, [sessionKey]);
+  const installedKey = useMemo(() => [...INSTALLED_PLUGINS_QUERY_KEY, sessionKey] as const, [sessionKey]);
   const sessionKeyRef = useRef(sessionKey);
   sessionKeyRef.current = sessionKey;
   const publishSessionRef = useRef(sessionKey);
   useEffect(() => {
     setPublishOpen(false);
     setPublishSkill(null);
+    setPublishPlugin(null);
   }, [sessionKey]);
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -224,6 +258,16 @@ export function SkillHubScreen({
     enabled: isConnected,
   });
 
+  // Read on every tab: the totals on Home count plugin skills too, and the list tells which copies fold into one plugin.
+  const installedQuery = useQuery({
+    queryKey: installedKey,
+    queryFn: () => listInstalled({}),
+    enabled: isConnected,
+    // A fetched list is reused for 5 minutes, so switching tabs does not ask the daemon again. Rescan
+    // refetches at once; the daemon measures a plugin again only when its folder, version or list changed.
+    staleTime: INSTALLED_STALE_MS,
+  });
+
   const hubData = isConnected
     ? hubQuery.data
     : statusQuery.data !== undefined
@@ -239,6 +283,8 @@ export function SkillHubScreen({
     inventory,
     hub: hubData,
     hubError: (isConnected && hubQuery.isError) || statusQuery.isError,
+    installedPlugins: installedQuery.data?.plugins,
+    installedError: installedQuery.isError,
     now,
     periodDays,
     scope,
@@ -246,8 +292,9 @@ export function SkillHubScreen({
     sourceFilter,
     teamQuery,
   });
-  const history = skillHistory(hubData, skillName ?? "", now, periodDays);
-  const selected = model.skills.find((card) => card.name === skillName) ?? model.top.find((card) => card.name === skillName) ?? null;
+  const selected = model.cards.find((card) => card.key === skillKey) ?? null;
+  const history = skillHistory(hubData, selected, now, periodDays);
+  const selectedGroup = selected?.plugin ? (model.installed.all.find((group) => group.name === selected.plugin) ?? null) : null;
   const selectedTeam = model.team.find((item) => item.itemId === teamId) ?? null;
   const inbox = inboxMessages(inboxFilter);
 
@@ -289,7 +336,10 @@ export function SkillHubScreen({
       const next = await rescanInventory({});
       if (!isSameActiveSession(capturedSessionKey)) return;
       queryClient.setQueryData(inventoryKey, next);
-      await queryClient.invalidateQueries({ queryKey: hubKey });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: hubKey }),
+        queryClient.invalidateQueries({ queryKey: installedKey }),
+      ]);
     } catch {
       if (!isSameActiveSession(capturedSessionKey)) return;
       if (hubData?.state === "connected") {
@@ -303,7 +353,7 @@ export function SkillHubScreen({
     } finally {
       if (mountedRef.current) setBusy(false);
     }
-  }, [hubData?.state, hubKey, inventoryKey, isConnected, isSameActiveSession, queryClient, rescanInventory]);
+  }, [hubData?.state, hubKey, installedKey, inventoryKey, isConnected, isSameActiveSession, queryClient, rescanInventory]);
 
   const onPublished = useCallback(() => {
     if (!isSameActiveSession(publishSessionRef.current)) return;
@@ -426,8 +476,8 @@ export function SkillHubScreen({
             </View>
             {model.top.length === 0 ? <Text style={styles.muted}>{t("hub.noScore")}</Text> : null}
             {model.top.map((card) => (
-              <Pressable key={card.name} accessibilityRole="button" accessibilityLabel={card.name} onPress={() => { setDetailTab("usage"); setSkillName(card.name); }} style={styles.press}>
-                <Text style={styles.text}>{card.name}</Text>
+              <Pressable key={card.key} accessibilityRole="button" accessibilityLabel={card.label} onPress={() => { setDetailTab("usage"); setSkillKey(card.key); }} style={styles.press}>
+                <Text style={styles.text}>{card.label}</Text>
                 {chips(card.harnesses)}
                 <View style={styles.row}>
                   <Text style={styles.text}>{scoreLabel(card.score)}</Text>
@@ -458,7 +508,7 @@ export function SkillHubScreen({
       <View style={{ gap: 12 }}>
         <Text style={styles.lead}>{t("hub.myLead")}</Text>
         <View style={styles.row}>
-          <TextInput value={skillQuery} onChangeText={(value) => { setSkillQuery(value); setSkillLimit(SKILL_PAGE); }} placeholder={t("hub.searchSkills")} style={styles.input} />
+          <TextInput value={skillQuery} onChangeText={(value) => { setSkillQuery(value); setSkillLimit(SKILL_PAGE); setPluginLimit(PLUGIN_PAGE); }} placeholder={t("hub.searchSkills")} style={styles.input} />
           <SettingsSelect
             label={t("hub.sourceLabel")}
             value={sourceFilter}
@@ -475,41 +525,163 @@ export function SkillHubScreen({
           <Text style={styles.error}>{t(`inventoryErrors.${model.connection.inventoryError}`)}</Text>
         ) : null}
         {model.skills.length === 0 ? <Text style={styles.muted}>{t("hub.skillsEmpty")}</Text> : null}
-        <View style={styles.grid}>
-        {model.skills.slice(0, skillLimit).map((card) => (
-          <Pressable key={card.name} accessibilityRole="button" accessibilityLabel={card.name} onPress={() => { setDetailTab("usage"); setSkillName(card.name); }} style={styles.gridCard}>
-            <Text style={styles.text}>{card.name}</Text>
-            {chips(card.harnesses)}
-            {card.paths.map((path) => (
-              <Text key={path} style={styles.muted}>{path}</Text>
+        {model.skills.length > 0 ? (
+          <View style={styles.list}>
+            {model.skills.slice(0, skillLimit).map((card) => (
+              <Pressable
+                key={card.key}
+                testID={`hub-skill-row-${card.key}`}
+                accessibilityRole="button"
+                accessibilityLabel={card.label}
+                onPress={() => { setDetailTab("usage"); setSkillKey(card.key); }}
+                style={styles.listRow}
+              >
+                <View style={styles.listMain}>
+                  <Text style={styles.text}>{card.name}</Text>
+                  <Text numberOfLines={1} style={styles.muted}>
+                    {t("hub.source")}: {card.sources.map((source) => t(`inventorySources.${source}`)).join(" · ")}
+                  </Text>
+                </View>
+                {chips(card.harnesses)}
+                <Text style={styles.text}>{scoreLabel(card.score)}</Text>
+                {card.uses > 0 ? <Text style={styles.text}>{t("hub.uses", { count: card.uses })}</Text> : null}
+                {question(card.score)}
+              </Pressable>
             ))}
-            {card.sources.map((source) => (
-              <Text key={source} style={styles.muted}>{t("hub.source")}: {t(`inventorySources.${source}`)}</Text>
-            ))}
-            <View style={styles.row}>
-              <Text style={styles.text}>{scoreLabel(card.score)}</Text>
-              {card.uses > 0 ? <Text style={styles.text}>{t("hub.uses", { count: card.uses })}</Text> : null}
-              {question(card.score)}
-            </View>
-          </Pressable>
-        ))}
-        </View>
+          </View>
+
+        ) : null}
         {model.skills.length > skillLimit ? (
           <Pressable testID="hub-skills-more" accessibilityRole="button" onPress={() => setSkillLimit((n) => n + SKILL_PAGE)} style={styles.ghost}>
             <Text style={styles.tabText}>{t("hub.showMore", { count: model.skills.length - skillLimit })}</Text>
           </Pressable>
         ) : null}
-        <Text style={styles.text}>{t("hub.pluginsTitle")}</Text>
-        {model.plugins.length === 0 ? <Text style={styles.muted}>{t("hub.pluginsEmpty")}</Text> : null}
-        <View style={styles.grid}>
-        {model.plugins.map((plugin) => (
-          <View key={plugin.name} style={styles.gridCard}>
-            <Text style={styles.text}>{plugin.name}</Text>
-            <Text style={styles.muted}>{t("hub.version", { version: plugin.version })}</Text>
-            <Text style={styles.muted}>{t("hub.synced")}</Text>
+        {model.omittedSkills > 0 ? <Text style={styles.muted}>{t("hub.installed.omitted", { count: model.omittedSkills })}</Text> : null}
+        {model.installed.groups.length > 0 || model.installed.error ? (
+          <View style={{ gap: 8 }}>
+            <Text style={styles.text}>
+              {t("hub.installed.title", { plugins: model.installed.pluginTotal, skills: model.installed.skillTotal })}
+            </Text>
+            <Text style={styles.lead}>{t("hub.installed.lead")}</Text>
+            {model.installed.error ? <Text style={styles.muted}>{t("hub.installed.loadFailed")}</Text> : null}
+            <View style={styles.list}>
+              {model.installed.groups.slice(0, pluginLimit).map((group) => {
+                const open = openPlugins.includes(group.name);
+                const shown = skillLimits[group.name] ?? PLUGIN_SKILL_PAGE;
+                return (
+                  <View key={group.name}>
+                    <View style={styles.listHead}>
+                      <Pressable
+                        testID={`hub-plugin-${group.name}`}
+                        accessibilityRole="button"
+                        accessibilityLabel={group.name}
+                        onPress={() => setOpenPlugins((current) => (current.includes(group.name) ? current.filter((name) => name !== group.name) : [...current, group.name]))}
+                        style={styles.listHeadMain}
+                      >
+                        <Text style={styles.muted}>{open ? "▾" : "▸"}</Text>
+                        <Text style={styles.text}>{group.name}</Text>
+                        {group.version ? <Text style={styles.muted}>{t("hub.version", { version: group.version })}</Text> : null}
+                        <View style={styles.chip}>
+                          <Text style={styles.chipText}>{t("hub.installed.claudeCode")}</Text>
+                        </View>
+                        <Text style={styles.muted}>{t("hub.installed.skillsCount", { count: group.skillCount })}</Text>
+                      </Pressable>
+                      {group.managed ? (
+                        <Text style={styles.tagGood}>{t("hub.installed.managed")}</Text>
+                      ) : (
+                        <Pressable
+                          testID={`hub-publish-plugin-${group.name}`}
+                          accessibilityRole="button"
+                          accessibilityLabel={t("hub.installed.publish")}
+                          disabled={!isConnected || group.block !== null}
+                          onPress={() => { publishSessionRef.current = sessionKeyRef.current; setPublishSkill(null); setPublishPlugin(group.key); setPublishOpen(true); }}
+                          style={styles.primary}
+                        >
+                          <Text style={styles.primaryText}>{t("hub.installed.publish")}</Text>
+                        </Pressable>
+                      )}
+                    </View>
+                    {group.managed ? <Text style={[styles.muted, { paddingHorizontal: 10, paddingBottom: 8 }]}>{t("hub.installed.alsoClaude")}</Text> : null}
+                    {!group.managed && group.otherTeam ? (
+                      <Text style={[styles.muted, { paddingHorizontal: 10, paddingBottom: 8 }]}>
+                        {t("hub.installed.otherTeam", { team: group.otherTeam, plugin: group.name })}
+                      </Text>
+                    ) : null}
+                    {!group.managed && group.block ? (
+                      <Text style={[styles.muted, { paddingHorizontal: 10, paddingBottom: 8 }]}>{t(`hub.installed.blocked.${group.block}`)}</Text>
+                    ) : null}
+                    {open
+                      ? group.skills.slice(0, shown).map((skill) => {
+                          const row = (
+                            <>
+                              <View style={styles.listMain}>
+                                <Text style={styles.text}>{skill.name}</Text>
+                                {skill.description ? <Text numberOfLines={1} style={styles.muted}>{skill.description}</Text> : null}
+                              </View>
+                              <Text style={styles.text}>{scoreLabel(skill.score)}</Text>
+                              {skill.uses > 0 ? <Text style={styles.text}>{t("hub.uses", { count: skill.uses })}</Text> : null}
+                            </>
+                          );
+                          return skill.hasCard ? (
+                            <Pressable
+                              key={skill.key}
+                              testID={`hub-skill-row-${skill.key}`}
+                              accessibilityRole="button"
+                              accessibilityLabel={skill.key}
+                              onPress={() => { setDetailTab("usage"); setSkillKey(skill.key); }}
+                              style={styles.listRow}
+                            >
+                              {row}
+                            </Pressable>
+                          ) : (
+                            <View key={skill.key} testID={`hub-skill-row-${skill.key}`} style={styles.listRow}>
+                              {row}
+                            </View>
+                          );
+                        })
+                      : null}
+                    {open && group.skills.length > shown ? (
+                      <Pressable
+                        testID={`hub-plugin-more-skills-${group.name}`}
+                        accessibilityRole="button"
+                        onPress={() => setSkillLimits((current) => ({ ...current, [group.name]: group.skills.length }))}
+                        style={styles.listRow}
+                      >
+                        <Text style={styles.link}>{t("hub.installed.moreSkills", { count: group.skills.length - shown })}</Text>
+                      </Pressable>
+                    ) : null}
+                  </View>
+                );
+              })}
+            </View>
+            {model.installed.groups.length > pluginLimit ? (
+              <Pressable testID="hub-plugins-more" accessibilityRole="button" onPress={() => setPluginLimit(model.installed.groups.length)} style={styles.ghost}>
+                <Text style={styles.tabText}>{t("hub.installed.morePlugins", { count: model.installed.groups.length - pluginLimit })}</Text>
+              </Pressable>
+            ) : null}
           </View>
-        ))}
-        </View>
+        ) : null}
+        {model.plugins.length > 0 ? (
+          <View style={{ gap: 8 }}>
+            <Text style={styles.text}>{t("hub.pluginsTitle")}</Text>
+            <View style={styles.list}>
+              {model.plugins.map((plugin) => (
+                <View key={plugin.name} style={styles.listRow}>
+                  <View style={styles.listMain}>
+                    <Text style={styles.text}>{plugin.name}</Text>
+                    <Text style={styles.muted}>{t("hub.version", { version: plugin.version })}</Text>
+                  </View>
+                  <Text style={styles.muted}>{t("hub.synced")}</Text>
+                </View>
+              ))}
+            </View>
+          </View>
+        ) : model.installed.all.length === 0 ? (
+          <View style={{ gap: 8 }}>
+            <Text style={styles.text}>{t("hub.pluginsTitle")}</Text>
+            <Text style={styles.muted}>{t("hub.pluginsEmpty")}</Text>
+          </View>
+        ) : null}
       </View>
     );
   } else if (model.tab === "team") {
@@ -522,7 +694,7 @@ export function SkillHubScreen({
             accessibilityRole="button"
             accessibilityLabel={t("publish.upload")}
             disabled={!isConnected}
-            onPress={() => { publishSessionRef.current = sessionKeyRef.current; setPublishSkill(null); setPublishOpen(true); }}
+            onPress={() => { publishSessionRef.current = sessionKeyRef.current; setPublishSkill(null); setPublishPlugin(null); setPublishOpen(true); }}
             style={styles.primary}
           >
             <Text style={styles.primaryText}>{t("publish.upload")}</Text>
@@ -653,23 +825,40 @@ export function SkillHubScreen({
       <Modal open={score !== null} title={t("hub.scoreTitle")} onOpenChange={(open) => { if (!open) setScore(null); }}>
         <Modal.Content>{score ? <ScoreCopy score={score} /> : null}</Modal.Content>
       </Modal>
-      <Modal open={selected !== null} title={selected?.name ?? t("hub.nav.skills")} onOpenChange={(open) => { if (!open) setSkillName(null); }}>
+      <Modal open={selected !== null} title={selected?.label ?? t("hub.nav.skills")} onOpenChange={(open) => { if (!open) setSkillKey(null); }}>
         <Modal.Content>
           {selected ? (
             <View style={{ gap: 8 }}>
               <Text style={styles.label}>{t("hub.kpiScore")}</Text>
               <Text style={styles.value}>{scoreLabel(selected.score)}</Text>
               <ScoreCopy score={selected.score} />
-              {isConnected && selected.sources.some((source) => source !== "third_party_plugin") ? (
+              {isConnected && selected.plugin === null && selected.sources.some((source) => source !== "third_party_plugin") ? (
                 <Pressable
                   testID="hub-publish-skill"
                   accessibilityRole="button"
                   accessibilityLabel={t("publish.publishToTeam")}
-                  onPress={() => { const name = selected.name; publishSessionRef.current = sessionKeyRef.current; setSkillName(null); setPublishSkill(name); setPublishOpen(true); }}
+                  onPress={() => { const name = selected.name; publishSessionRef.current = sessionKeyRef.current; setSkillKey(null); setPublishPlugin(null); setPublishSkill(name); setPublishOpen(true); }}
                   style={styles.ghost}
                 >
                   <Text style={styles.text}>{t("publish.publishToTeam")}</Text>
                 </Pressable>
+              ) : null}
+              {selectedGroup ? (
+                selectedGroup.managed ? (
+                  <Text style={styles.tagGood}>{t("hub.installed.managed")}</Text>
+                ) : selectedGroup.block ? (
+                  <Text style={styles.muted}>{t(`hub.installed.blocked.${selectedGroup.block}`)}</Text>
+                ) : isConnected ? (
+                  <Pressable
+                    testID="hub-publish-plugin"
+                    accessibilityRole="button"
+                    accessibilityLabel={t("hub.installed.publishPlugin", { plugin: selectedGroup.name })}
+                    onPress={() => { publishSessionRef.current = sessionKeyRef.current; setSkillKey(null); setPublishSkill(null); setPublishPlugin(selectedGroup.key); setPublishOpen(true); }}
+                    style={styles.ghost}
+                  >
+                    <Text style={styles.text}>{t("hub.installed.publishPlugin", { plugin: selectedGroup.name })}</Text>
+                  </Pressable>
+                ) : null
               ) : null}
               {chips(selected.harnesses)}
               {selected.sources.map((source) => (
@@ -712,6 +901,7 @@ export function SkillHubScreen({
         key={sessionKey}
         open={publishOpen && isConnected}
         skillName={publishSkill}
+        pluginKey={publishPlugin}
         styles={styles}
         onClose={() => setPublishOpen(false)}
         onPublished={onPublished}

@@ -7,6 +7,7 @@ import {
   PublishPreviewInput,
   PublishResult,
   type PublishErrorCode,
+  type PublishKind,
   type PublishSource,
 } from "../shared/publish";
 import { credentialMatchesOrigin } from "../shared/view";
@@ -24,6 +25,7 @@ import {
   readPublishFiles,
   resolveSourceDir,
 } from "./publish-local";
+import type { ClaudePlugin } from "./claude-plugins";
 import { MANIFEST_FILES } from "./local-tree";
 import type { MachineSettings } from "./login-machine";
 import type { LocatedSkill } from "./skill-scanner";
@@ -35,6 +37,8 @@ export interface SkillPublishDeps {
   api: Pick<InventoryApi, "listTeams" | "upsertTeamCatalog">;
   /** Every skill folder this machine can see, to find an installed skill by name. */
   locateSkills(): Promise<readonly LocatedSkill[]>;
+  /** The plugins Claude Code installed. A `claudePlugin` source resolves only through this list. */
+  claudePlugins?(): Promise<readonly ClaudePlugin[]>;
   now?: () => number;
   /** Shown as `~` in the folder the preview reports. */
   home?: () => string;
@@ -108,9 +112,23 @@ export function createSkillPublish(deps: SkillPublishDeps) {
     return { origin: settings.origin, instanceId: settings.instanceId, key: credential.key, userId: credential.account.userId };
   }
 
-  /** A typed path, or the folder of an installed skill found by name. */
-  async function sourceDir(source: PublishSource): Promise<string> {
-    if ("path" in source) return resolveSourceDir(source.path);
+  /**
+   * A typed path, the folder of an installed skill found by name, or the install folder of a Claude
+   * plugin found by key. `name` is what the package is called unless the admin types another name.
+   */
+  async function resolveSource(source: PublishSource, kind: PublishKind): Promise<{ dir: string; name: string }> {
+    if ("path" in source) {
+      const dir = await resolveSourceDir(source.path);
+      return { dir, name: basename(dir) };
+    }
+    if ("claudePlugin" in source) {
+      // The key is only a lookup: the folder always comes from the installed list, never from the client.
+      if (kind !== "plugin") throw new Refused("not_a_plugin");
+      const plugin = (await (deps.claudePlugins?.() ?? [])).find((item) => item.key === source.claudePlugin);
+      if (!plugin) throw new Refused("not_found");
+      // The install folder is named after the version, so the package takes the plugin's name instead.
+      return { dir: await resolveSourceDir(plugin.installReal), name: plugin.name };
+    }
     const folders = new Set(
       (await deps.locateSkills())
         .filter((item) => item.skill.name === source.skillName && item.skill.source !== "third_party_plugin")
@@ -119,7 +137,8 @@ export function createSkillPublish(deps: SkillPublishDeps) {
     if (folders.size === 0) throw new Refused("not_found");
     // Two folders with the same name can hold different versions. The admin types the path of the right one.
     if (folders.size > 1) throw new Refused("ambiguous_skill");
-    return resolveSourceDir([...folders][0]!);
+    const dir = await resolveSourceDir([...folders][0]!);
+    return { dir, name: basename(dir) };
   }
 
   async function listTeams(s: Session) {
@@ -137,10 +156,9 @@ export function createSkillPublish(deps: SkillPublishDeps) {
     if (!parsed.success) return { state: "error", code: "bad_response" };
     try {
       const s = await session();
-      const dir = await sourceDir(parsed.data.source);
+      const { dir, name: folder } = await resolveSource(parsed.data.source, parsed.data.kind);
       const files = await collectPublishFiles(dir, parsed.data.kind);
       const teams = await listTeams(s);
-      const folder = basename(dir);
       const sent = files.filter((file) => !file.skipped);
       return PublishPreview.parse({
         state: "ok",
@@ -165,7 +183,7 @@ export function createSkillPublish(deps: SkillPublishDeps) {
       // The team must be one of the user's own teams; Core still decides whether the user may write to it.
       const teams = await listTeams(s);
       if (!teams.some((team) => team.teamId === input.teamId)) throw new Refused("team_unknown");
-      const dir = await sourceDir(input.source);
+      const { dir } = await resolveSource(input.source, input.kind);
       const collected = await collectPublishFiles(dir, input.kind);
       // The folder may have changed since the admin looked at the list. A file that was not on the
       // list is never sent: the admin checks the files again instead.

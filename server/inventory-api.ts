@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { HTTP_TIMEOUT_MS } from "../shared/constants";
+import { PUBLISH_UPSERT_TIMEOUT_MS } from "../shared/publish";
 import {
   InventoryErrorCode,
   InventoryHarnessId,
@@ -131,7 +132,6 @@ function kindFor(status: number, json: unknown): InventoryErrorCode | "ok" {
 
 export function createInventoryApi(opts: InventoryApiOptions) {
   const doFetch = opts.fetch ?? fetch;
-  const timeoutMs = opts.timeoutMs ?? HTTP_TIMEOUT_MS;
 
   async function send(
     route: string,
@@ -139,10 +139,12 @@ export function createInventoryApi(opts: InventoryApiOptions) {
     instanceId: string,
     key: string,
     body: unknown,
+    routeTimeoutMs?: number,
   ): Promise<{ status: number; json: unknown }> {
     const controller = new AbortController();
     const abort = () => controller.abort();
-    const timer = setTimeout(abort, timeoutMs);
+    // An injected timeout still wins, so a test can shorten every route.
+    const timer = setTimeout(abort, opts.timeoutMs ?? routeTimeoutMs ?? HTTP_TIMEOUT_MS);
     if (opts.signal.aborted) abort();
     else opts.signal.addEventListener("abort", abort, { once: true });
     try {
@@ -293,6 +295,7 @@ export function createInventoryApi(opts: InventoryApiOptions) {
           description: input.description,
           files: input.files,
         },
+        PUBLISH_UPSERT_TIMEOUT_MS,
       );
       const envelope = Envelope.safeParse(json);
       const code = envelope.success ? envelope.data.code : undefined;
@@ -333,6 +336,7 @@ export function createInventoryApi(opts: InventoryApiOptions) {
         instanceId,
         key,
         { user_key: key, team_id: input.teamId, kind: input.kind, name: input.name },
+        PUBLISH_UPSERT_TIMEOUT_MS,
       );
       const envelope = interpret("team-catalog/get", status, json);
       const parsed = TeamCatalogPackage.safeParse(envelope.data);

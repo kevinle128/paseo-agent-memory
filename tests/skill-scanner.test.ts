@@ -8,7 +8,7 @@ import { HarnessId, SetupView } from "../shared/harness";
 import { relativeSkillPathError } from "../shared/inventory";
 import { resolvePaths } from "../server/harness-paths";
 import { installDirMatchesPlugin } from "../server/local-tree";
-import { buildReplacePayload, scanLocalSkills, type ScannedSkill } from "../server/skill-scanner";
+import { buildReplacePayload, omittedFromReplace, scanLocalSkills, type ScannedSkill } from "../server/skill-scanner";
 
 const BODY = "SECRET_SKILL_BODY_9f3a";
 const NESTED = "NESTED_SECRET_BODY_9f3a";
@@ -287,6 +287,43 @@ describe("scanLocalSkills", () => {
     expect(payload).toContain("\"harness\":\"cursor\"");
   });
 
+  it("reports child-skill symlinks from managed plugins as third_party_plugin instead of user skills", async () => {
+    tmp = await mkdtemp(join(tmpdir(), "skill-scan-"));
+    const home = join(tmp, "Users", MARKER);
+    const pack = join(home, ".agent-memory", "plugins", "pack");
+    const child = join(pack, "skills", "pack-skill");
+    await writeSkill(child, `${BODY}-pack`);
+    await writeFile(join(pack, "plugin.json"), JSON.stringify({ name: "pack" }));
+    await mkdir(join(home, ".claude", "skills"), { recursive: true });
+    await mkdir(join(home, ".codex", "skills"), { recursive: true });
+    await symlink(await realpath(child), join(home, ".claude", "skills", "pack-skill"));
+    await symlink(await realpath(child), join(home, ".codex", "skills", "pack-skill"));
+
+    const items = await scanLocalSkills({
+      paths: resolvePaths({ PATH: "" }, home),
+      env: { PATH: "" },
+      systemDirs: [],
+    });
+    expect(items).toEqual([
+      {
+        harness: "claude",
+        source: "third_party_plugin",
+        name: "pack-skill",
+        root_kind: "claude_third_party",
+        relative_path: "pack/skills/pack-skill/SKILL.md",
+        content_hash: sha(`${BODY}-pack`),
+      },
+      {
+        harness: "codex",
+        source: "third_party_plugin",
+        name: "pack-skill",
+        root_kind: "codex_third_party",
+        relative_path: "pack/skills/pack-skill/SKILL.md",
+        content_hash: sha(`${BODY}-pack`),
+      },
+    ]);
+  });
+
   it("rejects an Antigravity install that has a different set of child skills", async () => {
     tmp = await mkdtemp(join(tmpdir(), "skill-scan-"));
     const plugin = join(tmp, "catalog");
@@ -356,5 +393,124 @@ describe("scanLocalSkills", () => {
         harnesses: [{ id: "cursor", state: "configured" }],
       }).success,
     ).toBe(false);
+  });
+});
+
+describe("scanLocalSkills for plugins Claude Code installed", () => {
+  const PLUGIN_BODY = "PLUGIN_SKILL_BODY_9f3a";
+
+  async function claudePluginFixture() {
+    tmp = await mkdtemp(join(tmpdir(), "skill-scan-plugin-"));
+    const home = join(tmp, "home");
+    const plugins = join(home, ".claude", "plugins");
+    const install = join(plugins, "cache", "market", "pengi", "5.3.3");
+    await mkdir(join(install, "skills", "pengi"), { recursive: true });
+    await writeFile(join(install, "skills", "pengi", "SKILL.md"), PLUGIN_BODY);
+    await mkdir(join(install, "skills", "bad%name"), { recursive: true });
+    await writeFile(join(install, "skills", "bad%name", "SKILL.md"), "x");
+    const outside = join(tmp, "outside-skill");
+    await mkdir(outside, { recursive: true });
+    await writeFile(join(outside, "SKILL.md"), OUTSIDE);
+    await symlink(outside, join(install, "skills", "linked"));
+    await writeFile(
+      join(plugins, "installed_plugins.json"),
+      JSON.stringify({ version: 2, plugins: { "pengi@market": [{ scope: "user", installPath: install, version: "5.3.3" }] } }),
+    );
+    return { home, install, paths: resolvePaths({ PATH: "" }, home) };
+  }
+
+  it("reports each plugin skill as a claude_plugin row without a path or a body", async () => {
+    const { home, paths } = await claudePluginFixture();
+    const items = await scanLocalSkills({ paths, env: { PATH: "" }, systemDirs: [] });
+    expect(items).toEqual([
+      {
+        harness: "claude",
+        source: "third_party_plugin",
+        name: "pengi",
+        root_kind: "claude_plugin",
+        relative_path: "pengi/skills/pengi/SKILL.md",
+        content_hash: sha(PLUGIN_BODY),
+      },
+    ]);
+    const payload = JSON.stringify(buildReplacePayload({ userKey: "user-key", machineId: "machine-1", items }));
+    expect(payload).not.toContain(home);
+    expect(payload).not.toContain(PLUGIN_BODY);
+    expect(payload).not.toContain(OUTSIDE);
+  });
+
+  it("keeps a plugin skill apart from a user skill that has the same name", async () => {
+    const { home, paths } = await claudePluginFixture();
+    await writeSkill(join(home, ".claude", "skills", "pengi"), BODY);
+    const items = await scanLocalSkills({ paths, env: { PATH: "" }, systemDirs: [] });
+    expect(items.map((item) => `${item.root_kind}:${item.relative_path}`)).toEqual([
+      "claude_user:pengi/SKILL.md",
+      "claude_plugin:pengi/skills/pengi/SKILL.md",
+    ]);
+  });
+
+  it("scans no plugin that the installed list does not name", async () => {
+    const { home, paths } = await claudePluginFixture();
+    const stray = join(home, ".claude", "plugins", "cache", "market", "stray", "1.0.0", "skills", "s");
+    await mkdir(stray, { recursive: true });
+    await writeFile(join(stray, "SKILL.md"), "stray");
+    const items = await scanLocalSkills({ paths, env: { PATH: "" }, systemDirs: [] });
+    expect(items.some((item) => item.name === "s")).toBe(false);
+  });
+});
+
+describe("plugin skill order", () => {
+  it("emits the skills of a plugin sorted by folder name, so the item cut is the same every scan", async () => {
+    const { install, paths } = await (async () => {
+      tmp = await mkdtemp(join(tmpdir(), "skill-scan-order-"));
+      const home = join(tmp, "home");
+      const install = join(home, ".claude", "plugins", "cache", "market", "pengi", "1.0.0");
+      for (const name of ["zeta", "alpha", "Mid", "beta"]) {
+        await mkdir(join(install, "skills", name), { recursive: true });
+        await writeFile(join(install, "skills", name, "SKILL.md"), name);
+      }
+      await writeFile(
+        join(home, ".claude", "plugins", "installed_plugins.json"),
+        JSON.stringify({ version: 2, plugins: { "pengi@market": [{ scope: "user", installPath: install }] } }),
+      );
+      return { install, paths: resolvePaths({ PATH: "" }, home) };
+    })();
+    expect(install).toContain("pengi");
+    const items = await scanLocalSkills({ paths, env: { PATH: "" }, systemDirs: [] });
+    expect(items.map((item) => item.name)).toEqual(["Mid", "alpha", "beta", "zeta"]);
+  });
+});
+
+describe("omittedFromReplace", () => {
+  const item = (i: number, path = `s${i}/SKILL.md`): ScannedSkill => ({
+    harness: "claude",
+    source: "user",
+    name: `s${i}`,
+    root_kind: "claude_user",
+    relative_path: path,
+    content_hash: "a".repeat(64),
+  });
+
+  it("counts only valid items over Core's limit", () => {
+    expect(omittedFromReplace(Array.from({ length: 2000 }, (_, i) => item(i)))).toBe(0);
+    expect(omittedFromReplace(Array.from({ length: 2004 }, (_, i) => item(i)))).toBe(4);
+    const withInvalid = [...Array.from({ length: 2001 }, (_, i) => item(i)), item(9999, "/Users/x/SKILL.md")];
+    expect(omittedFromReplace(withInvalid)).toBe(1);
+  });
+});
+
+describe("buildReplacePayload limit", () => {
+  it("cuts the list at Core's limit and keeps the items scanned first", () => {
+    const items: ScannedSkill[] = Array.from({ length: 2005 }, (_, i) => ({
+      harness: "claude",
+      source: i < 3 ? "user" : "third_party_plugin",
+      name: `s${i}`,
+      root_kind: i < 3 ? "claude_user" : "claude_plugin",
+      relative_path: i < 3 ? `s${i}/SKILL.md` : `p/skills/s${i}/SKILL.md`,
+      content_hash: "a".repeat(64),
+    }));
+    const payload = buildReplacePayload({ userKey: "k", machineId: "m", items });
+    expect(payload.items).toHaveLength(2000);
+    expect(payload.items.slice(0, 3).map((item) => item.source)).toEqual(["user", "user", "user"]);
+    expect(payload.items.at(-1)?.name).toBe("s1999");
   });
 });

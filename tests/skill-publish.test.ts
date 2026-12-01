@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -255,5 +255,89 @@ describe("publish", () => {
     const { svc } = setup();
     expect(await svc.publish({ kind: "skill" })).toEqual({ state: "error", code: "bad_response" });
     expect(await svc.preview({ kind: "skill", source: { path: "/a", skillName: "b" } })).toEqual({ state: "error", code: "bad_response" });
+  });
+});
+
+describe("a plugin Claude Code installed", () => {
+  let installDir = "";
+
+  const plugin = () => ({ key: "pengi@market", name: "pengi", marketplace: "market", version: "5.3.3", installReal: installDir, scope: "user" });
+  const withPlugin = (extra: Partial<SkillPublishDeps> = {}) => setup({ claudePlugins: async () => [plugin()], ...extra });
+  const claudeSource = { claudePlugin: "pengi@market" };
+
+  beforeEach(async () => {
+    installDir = join(root, "cache", "market", "pengi", "5.3.3");
+    await mkdir(join(installDir, ".claude-plugin"), { recursive: true });
+    await mkdir(join(installDir, "skills", "pengi"), { recursive: true });
+    await writeFile(join(installDir, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "pengi" }));
+    await writeFile(join(installDir, "skills", "pengi", "SKILL.md"), "# pengi");
+  });
+
+  const input = (extra: Record<string, unknown> = {}) => ({
+    kind: "plugin",
+    source: claudeSource,
+    name: "pengi",
+    description: "",
+    teamId: "team-a",
+    reviewedPaths: [".claude-plugin/plugin.json", "skills/pengi/SKILL.md"],
+    includePaths: [".claude-plugin/plugin.json", "skills/pengi/SKILL.md"],
+    ...extra,
+  });
+
+  it("previews it under the plugin's name, not the version folder, and shows no absolute path", async () => {
+    const result = await withPlugin().svc.preview({ kind: "plugin", source: claudeSource });
+    expect(result).toMatchObject({ state: "ok", defaultName: "pengi", folder: "~/cache/market/pengi/5.3.3" });
+    if (result.state !== "ok") throw new Error("expected ok");
+    expect(result.files.map((file) => file.path)).toEqual([".claude-plugin/plugin.json", "skills/pengi/SKILL.md"]);
+    expect(JSON.stringify(result)).not.toContain(root);
+  });
+
+  it("finds it only through the installed list: an unknown key or no list is not_found", async () => {
+    expect(await withPlugin().svc.preview({ kind: "plugin", source: { claudePlugin: "other@market" } })).toEqual({ state: "error", code: "not_found" });
+    expect(await setup().svc.preview({ kind: "plugin", source: claudeSource })).toEqual({ state: "error", code: "not_found" });
+    const { svc, upsert } = withPlugin();
+    expect(await svc.publish(input({ source: { claudePlugin: "other@market" } }))).toEqual({ state: "error", code: "not_found" });
+    expect(upsert).not.toHaveBeenCalled();
+  });
+
+  it("refuses a Claude plugin source for a skill and a source that also names a path", async () => {
+    const { svc, upsert } = withPlugin();
+    expect(await svc.preview({ kind: "skill", source: claudeSource })).toEqual({ state: "error", code: "not_a_plugin" });
+    expect(await svc.publish(input({ kind: "skill" }))).toEqual({ state: "error", code: "not_a_plugin" });
+    expect(await svc.preview({ kind: "plugin", source: { claudePlugin: "pengi@market", path: dir } } as never)).toEqual({ state: "error", code: "bad_response" });
+    expect(await svc.preview({ kind: "plugin", source: { claudePlugin: "../../etc@x" } } as never)).toEqual({ state: "error", code: "bad_response" });
+    expect(upsert).not.toHaveBeenCalled();
+  });
+
+  it("says not_a_plugin when the install folder has no manifest", async () => {
+    await rm(join(installDir, ".claude-plugin"), { recursive: true });
+    expect(await withPlugin().svc.preview({ kind: "plugin", source: claudeSource })).toEqual({ state: "error", code: "not_a_plugin" });
+  });
+
+  it("says too_large in the preview when the plugin is over 10 MB", async () => {
+    for (let i = 0; i < 21; i++) await writeFile(join(installDir, `blob-${i}.bin`), Buffer.alloc(499_000, 1));
+    expect(await withPlugin().svc.preview({ kind: "plugin", source: claudeSource })).toEqual({ state: "error", code: "too_large" });
+  });
+
+  it("publishes the whole plugin as kind plugin, and still refuses a file that was not in the reviewed list", async () => {
+    const { svc, upsert } = withPlugin();
+    expect(await svc.publish(input())).toEqual({ state: "ok", version: 2, fileCount: 2, unchanged: false });
+    const sent = (upsert.mock.calls[0] as unknown as [string, string, string, { kind: string; name: string; files: { path: string }[] }])[3];
+    expect(sent).toMatchObject({ kind: "plugin", name: "pengi" });
+    expect(sent.files.map((file) => file.path).sort()).toEqual([".claude-plugin/plugin.json", "skills/pengi/SKILL.md"]);
+    await writeFile(join(installDir, "skills", "pengi", "extra.md"), "new");
+    expect(await svc.publish(input())).toEqual({ state: "error", code: "changed" });
+    expect(upsert).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not send a link inside the plugin that points out of it", async () => {
+    await writeFile(join(root, "outside.txt"), "outside-secret");
+    await symlink(join(root, "outside.txt"), join(installDir, "skills", "pengi", "leak.md"));
+    const { svc, upsert } = withPlugin();
+    const preview = await svc.preview({ kind: "plugin", source: claudeSource });
+    if (preview.state !== "ok") throw new Error("expected ok");
+    expect(preview.files.find((file) => file.path === "skills/pengi/leak.md")?.skipped).toBe("symlink");
+    await svc.publish(input());
+    expect(JSON.stringify(upsert.mock.calls)).not.toContain("outside-secret");
   });
 });

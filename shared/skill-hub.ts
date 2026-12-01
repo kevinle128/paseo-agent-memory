@@ -38,6 +38,8 @@ export const HubCatalogItem = z
   .object({
     itemId: z.string(),
     teamId: z.string(),
+    /** Name of the team, when the team list was readable. */
+    teamName: z.string().optional(),
     kind: z.enum(["skill", "plugin"]),
     name: z.string(),
     description: z.string(),

@@ -53,11 +53,11 @@ const READY: PublishPreview = {
 
 const styles = new Proxy({}, { get: () => ({}) }) as never;
 
-function mount(props: { open?: boolean; skillName?: string | null; onPublished?: () => void; onClose?: () => void } = {}) {
+function mount(props: { open?: boolean; skillName?: string | null; pluginKey?: string | null; onPublished?: () => void; onClose?: () => void } = {}) {
   const onPublished = props.onPublished ?? vi.fn();
   const onClose = props.onClose ?? vi.fn();
   const element = (open: boolean) =>
-    createElement(PublishDialog, { open, skillName: props.skillName ?? null, styles, onClose, onPublished });
+    createElement(PublishDialog, { open, skillName: props.skillName ?? null, pluginKey: props.pluginKey ?? null, styles, onClose, onPublished });
   const surface = renderSurface(element(props.open ?? true));
   return { surface, onPublished, onClose, element };
 }
@@ -334,5 +334,78 @@ describe("formatBytes", () => {
     expect(formatBytes(512)).toBe("512 B");
     expect(formatBytes(4500)).toBe("4.4 KB");
     expect(formatBytes(2_500_000)).toBe("2.4 MB");
+  });
+});
+
+describe("PublishDialog for a plugin Claude Code installed", () => {
+  const PLUGIN_READY: PublishPreview = {
+    ...READY,
+    folder: "~/.claude/plugins/cache/market/pengi/5.3.3",
+    files: [
+      { path: ".claude-plugin/plugin.json", bytes: 600 },
+      { path: "skills/pengi/SKILL.md", bytes: 9800 },
+    ],
+    defaultName: "pengi",
+  };
+
+  it("checks the plugin by key alone, explains what happens after approval, and publishes the same source", async () => {
+    previewHandler = vi.fn(async () => PLUGIN_READY);
+    publishHandler = vi.fn(async () => ({ state: "ok", version: 1, fileCount: 2, unchanged: false }) as PublishResult);
+    const { surface, onPublished } = mount({ pluginKey: "pengi@market" });
+    surface.rerender();
+    expect(surface.texts.join("\n")).toContain('publish.fromPlugin {"name":"pengi"}');
+    await flush();
+    surface.rerender();
+
+    expect(previewHandler).toHaveBeenCalledWith({ kind: "plugin", source: { claudePlugin: "pengi@market" } });
+    const shown = surface.texts.join("\n");
+    expect(shown).toContain("publish.afterTitle");
+    expect(shown).toContain("publish.afterText");
+    expect(surface.inputs.find((item) => item.placeholder === "publish.sourcePlaceholder")).toBeUndefined();
+    expect(surface.inputs.find((item) => item.value === "pengi")).toBeDefined();
+
+    press(surface, "publish-submit");
+    await flush();
+    surface.rerender();
+    expect(publishHandler).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "plugin", source: { claudePlugin: "pengi@market" }, name: "pengi", reviewedPaths: [".claude-plugin/plugin.json", "skills/pengi/SKILL.md"] }),
+    );
+    expect(onPublished).toHaveBeenCalledTimes(1);
+  });
+
+  it("checks the same plugin again from the review and from an error", async () => {
+    previewHandler = vi.fn(async () => ({ state: "error", code: "too_large" }) as PublishPreview);
+    const { surface } = mount({ pluginKey: "pengi@market" });
+    await flush();
+    surface.rerender();
+    expect(surface.texts).toContain("publishErrors.too_large");
+    previewHandler = vi.fn(async () => PLUGIN_READY);
+    press(surface, "publish-retry");
+    await flush();
+    surface.rerender();
+    expect(previewHandler).toHaveBeenCalledWith({ kind: "plugin", source: { claudePlugin: "pengi@market" } });
+    previewHandler = vi.fn(async () => PLUGIN_READY);
+    press(surface, "publish-recheck");
+    await flush();
+    expect(previewHandler).toHaveBeenCalledWith({ kind: "plugin", source: { claudePlugin: "pengi@market" } });
+  });
+
+  it("does not show the approval note for a skill or a typed folder", async () => {
+    previewHandler = vi.fn(async () => READY);
+    const { surface } = mount({ skillName: "cocos-build-ios" });
+    await flush();
+    surface.rerender();
+    expect(surface.texts.join("\n")).not.toContain("publish.afterText");
+
+    previewHandler = vi.fn(async () => PLUGIN_READY);
+    const typed = mount();
+    press(typed.surface, "publish-kind-plugin");
+    typed.surface.inputs.find((item) => item.placeholder === "publish.sourcePlaceholder")!.onChangeText("/plugins/pengi");
+    typed.surface.rerender();
+    press(typed.surface, "publish-check");
+    await flush();
+    typed.surface.rerender();
+    expect(typed.surface.texts.join("\n")).toContain(".claude-plugin/plugin.json");
+    expect(typed.surface.texts.join("\n")).not.toContain("publish.afterText");
   });
 });

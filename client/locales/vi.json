@@ -259,6 +259,26 @@
       "completed": "Hoàn thành",
       "abandoned": "Bỏ dở",
       "not_applied": "Chưa áp dụng"
+    },
+    "installed": {
+      "title": "Plugin đã cài · {{plugins}} plugin · {{skills}} skill",
+      "lead": "Các skill đi kèm plugin bạn đã cài trong Claude Code. Đăng một plugin lên team thì Agent-Memory cài và cập nhật nó cho mọi người.",
+      "skillsCount": "{{count}} skill",
+      "publish": "Đăng lên team",
+      "publishPlugin": "Đăng plugin {{plugin}} lên team",
+      "managed": "✓ Agent-Memory quản lý",
+      "alsoClaude": "Cũng do Claude Code cài",
+      "moreSkills": "+ {{count}} skill nữa",
+      "morePlugins": "Xem thêm {{count}} plugin",
+      "claudeCode": "Claude Code",
+      "blocked": {
+        "no_manifest": "Không thể đăng: plugin không có manifest.",
+        "too_large": "Không thể đăng: vượt giới hạn tải lên (10 MB hoặc 1000 file).",
+        "unavailable": "Chưa thể đăng cho đến khi đọc được danh sách plugin."
+      },
+      "loadFailed": "Không đọc được danh sách plugin đã cài. Đây là các skill plugin mà lần quét gần nhất tìm thấy.",
+      "otherTeam": "Team {{team}} đã có một plugin khác tên {{plugin}}, hoặc máy này chưa đồng bộ nó.",
+      "omitted": "{{count}} skill plugin chưa được gửi lên Agent-Memory (giới hạn 2000)."
     }
   },
   "publish": {
@@ -298,7 +318,10 @@
     "doneTitle": "Đã đăng",
     "done": "{{name}} giờ là phiên bản {{version}} trong team. Thành viên nhận ở lần đồng bộ tiếp theo.",
     "doneSame": "Không đổi: {{name}} đã có đúng các file này (phiên bản {{version}}).",
-    "folder": "Thư mục: {{folder}}"
+    "folder": "Thư mục: {{folder}}",
+    "fromPlugin": "Plugin trên máy này: {{name}}",
+    "afterTitle": "Sau khi đăng",
+    "afterText": "Agent-Memory cài plugin này từ catalog của team vào Claude Code, Codex, Antigravity và Cursor cho mọi người trong team, và giữ nó luôn mới. Nó theo phiên bản trong catalog của team, không theo phiên bản Claude Code tải về. Bản do Claude Code cài không bị đụng tới; bạn có thể tự gỡ để chỉ còn một bản."
   },
   "publishErrors": {
     "signed_out": "Hãy đăng nhập Agent-Memory trước.",
@@ -307,8 +330,8 @@
     "zip_unsupported": "Chưa hỗ trợ file .zip. Hãy giải nén rồi chọn thư mục.",
     "not_a_skill": "Thư mục này không phải skill: cần có SKILL.md ở ngay trong thư mục.",
     "not_a_plugin": "Thư mục này không phải plugin: cần có file manifest của plugin.",
-    "too_many_files": "Thư mục có quá nhiều file (tối đa 300).",
-    "too_large": "Gói quá lớn (tối đa 700 KB tổng cộng). Agent-Memory từ chối request lớn hơn.",
+    "too_many_files": "Thư mục có quá nhiều file (tối đa 1000).",
+    "too_large": "Gói quá lớn (tối đa 10 MB tổng cộng). Agent-Memory từ chối request lớn hơn.",
     "unreadable": "Không đọc được một file, hoặc file đổi trong lúc đọc. Hãy thử lại.",
     "no_team": "Bạn chưa thuộc team nào.",
     "team_unknown": "Team đó không nằm trong các team của bạn.",

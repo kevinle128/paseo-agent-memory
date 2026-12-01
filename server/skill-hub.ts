@@ -16,7 +16,7 @@ import type { Store } from "./store";
 export interface SkillHubDeps {
   store: Pick<Store, "readCredential" | "readManaged">;
   readSettings(): Promise<MachineSettings>;
-  api: Pick<InventoryApi, "listTeamCatalog" | "listUsage">;
+  api: Pick<InventoryApi, "listTeamCatalog" | "listUsage"> & Partial<Pick<InventoryApi, "listTeams">>;
   readMcpEnabled(): Promise<boolean>;
   detectHarnesses(): Promise<readonly string[]>;
   now?: () => number;
@@ -86,7 +86,7 @@ function acceptUsage(row: unknown, secret: string): HubUsageEvent | null {
   return event;
 }
 
-function acceptCatalog(items: unknown, secret: string): HubCatalogItem[] {
+function acceptCatalog(items: unknown, secret: string, teamNames: ReadonlyMap<string, string>): HubCatalogItem[] {
   if (!Array.isArray(items)) return [];
   const out: HubCatalogItem[] = [];
   for (const item of items) {
@@ -102,6 +102,7 @@ function acceptCatalog(items: unknown, secret: string): HubCatalogItem[] {
     out.push({
       itemId,
       teamId,
+      ...(teamNames.has(teamId) ? { teamName: teamNames.get(teamId) } : {}),
       kind: row.kind,
       name,
       description: publicText(typeof row.description === "string" ? row.description : "", secret, 400),
@@ -142,13 +143,20 @@ export function createSkillHub(deps: SkillHubDeps) {
     if (!(expiresAt > now())) return { state: "signed_out" };
 
     const secret = credential.key;
-    const [catalog, usage, managed, mcpFlag, harnesses] = await Promise.all([
+    const [catalog, usage, managed, mcpFlag, harnesses, teamList] = await Promise.all([
       guard("catalog", () => deps.api.listTeamCatalog(origin, settings.instanceId, secret)),
       guard("usage", () => deps.api.listUsage(origin, settings.instanceId, secret)),
       guard("managed", () => deps.store.readManaged()),
       guard("mcp", () => deps.readMcpEnabled()),
       guard("harnesses", () => deps.detectHarnesses()),
+      // Only names a team in a note, so a failure leaves the id to show instead.
+      guard("teams", async () => (await deps.api.listTeams?.(origin, settings.instanceId, secret, credential.account.userId)) ?? []),
     ]);
+    const teamNames = new Map<string, string>();
+    for (const team of teamList.value ?? []) {
+      const name = publicText(team.name, secret, 128);
+      if (name && safeLabel(team.teamId, secret)) teamNames.set(team.teamId, name);
+    }
 
     const harnessList = (harnesses.value ?? []).filter((id): id is (typeof HUB_HARNESS_ORDER)[number] =>
       (HUB_HARNESS_ORDER as readonly string[]).includes(id),
@@ -171,7 +179,7 @@ export function createSkillHub(deps: SkillHubDeps) {
       teams,
       mcpEnabled: mcpFlag.value === true,
       harnesses: ordered,
-      catalog: acceptCatalog(catalog.value, secret),
+      catalog: acceptCatalog(catalog.value, secret, teamNames),
       ...(catalog.error ? { catalogError: catalog.error } : {}),
       usage: (usage.value ?? []).flatMap((row) => {
         const event = acceptUsage(row, secret);

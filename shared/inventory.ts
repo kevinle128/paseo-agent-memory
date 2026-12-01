@@ -90,6 +90,8 @@ export const LocalInventoryView = z.discriminatedUnion("state", [
     scanning: z.boolean(),
     items: z.array(LocalInventoryRow),
     syncedAt: z.string().optional(),
+    /** Skills found on this machine but left out of the report because of Core's item limit. */
+    omitted: z.number().optional(),
     error: InventoryErrorCode.optional(),
   }),
 ]);

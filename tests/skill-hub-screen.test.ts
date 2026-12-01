@@ -1,7 +1,8 @@
 import { createElement } from "react";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { scoreFromCounts } from "../client/skill-hub-view";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
+import type { InstalledPlugin } from "../shared/plugins";
 import type { SkillHubSnapshot } from "../shared/skill-hub";
 import { renderSurface } from "./render-surface";
 
@@ -58,6 +59,9 @@ vi.mock("@tanstack/react-query", () => ({
     }
     if (enabled === false) {
       return { data: undefined, isError: false, isFetching: false };
+    }
+    if (root === "local-inventory" && queryKey[1] === "plugins") {
+      return { data: installedData, isError: installedError, isFetching: false };
     }
     if (root === "skill-hub") {
       if (hub.state !== "connected") return { data: hub, isError: false, isFetching: false };
@@ -151,6 +155,8 @@ const inventory = {
     },
   ],
 };
+let installedData: { plugins: InstalledPlugin[] } | undefined;
+let installedError = false;
 let inventoryData: typeof inventory | { state: "connected"; scanning: false; items: []; error: "bad_response" } = inventory;
 
 const hub: SkillHubSnapshot = {
@@ -495,5 +501,204 @@ describe("SkillHubScreen", () => {
       setQueryDataCalls.length = 0;
       invalidateCalls.length = 0;
     }
+  });
+});
+
+describe("SkillHubScreen installed plugins", () => {
+  const installed = (name: string, skills: string[], extra: Partial<InstalledPlugin> = {}): InstalledPlugin => ({
+    key: `${name}@market`,
+    name,
+    version: "1.2.3",
+    skillCount: skills.length,
+    hasManifest: true,
+    sizeBytes: 10,
+    fileCount: 2,
+    tooLarge: false,
+    skills: skills.map((skill) => ({ name: skill, description: `${skill} description` })),
+    ...extra,
+  });
+  const pluginInventoryRow = (id: number, plugin: string, skill: string) => ({
+    inventory_id: id,
+    machine_id: "machine-1",
+    harness: "claude" as const,
+    source: "third_party_plugin" as const,
+    name: skill,
+    root_kind: "claude_plugin",
+    relative_path: `${plugin}/skills/${skill}/SKILL.md`,
+    content_hash: HASH,
+    reported_at_ms: NOW,
+    present: 1,
+  });
+  const managedCopy = (id: number, plugin: string, skill: string) => ({
+    ...pluginInventoryRow(id, plugin, skill),
+    root_kind: "claude_third_party",
+  });
+  const skillsTab = () => renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab: "skills" } } as unknown as PluginScreenProps));
+  const pressed = (surface: ReturnType<typeof renderSurface>, testID: string) => {
+    const hit = surface.press.find((item) => item.testID === testID);
+    expect(hit, `no button ${testID}`).toBeDefined();
+    hit!.onPress?.();
+    surface.rerender();
+  };
+  const rowIds = (surface: ReturnType<typeof renderSurface>) =>
+    surface.press.filter((item) => item.testID?.startsWith("hub-skill-row-")).map((item) => item.testID!.slice("hub-skill-row-".length));
+
+  afterEach(() => {
+    installedData = undefined;
+    installedError = false;
+    inventoryData = inventory;
+  });
+
+  it("draws every skill as a list row and no grid card", () => {
+    const surface = skillsTab();
+    expect(rowIds(surface)).toEqual(["alpha-skill", "gamma-skill"]);
+    // The grid card is the only layout with a flex basis.
+    expect(surface.styles.some((style) => "flexBasis" in style)).toBe(false);
+    expect(surface.styles.some((style) => style.flexWrap === "wrap" && style.gap === 12)).toBe(false);
+  });
+
+  it("groups the installed plugins, collapsed, and pages plugins and skills", () => {
+    installedData = {
+      plugins: [
+        installed("p00", Array.from({ length: 13 }, (_, i) => `s${String(i).padStart(2, "0")}`)),
+        ...Array.from({ length: 11 }, (_, i) => installed(`p${String(i + 1).padStart(2, "0")}`, ["only"])),
+      ],
+    };
+    inventoryData = {
+      ...inventory,
+      items: [...inventory.items, ...Array.from({ length: 13 }, (_, i) => pluginInventoryRow(100 + i, "p00", `s${String(i).padStart(2, "0")}`))],
+    } as typeof inventory;
+    const surface = skillsTab();
+    const text = () => surface.texts.join("\n");
+    expect(text()).toContain('hub.installed.title {"plugins":12,"skills":24}');
+    expect(surface.press.filter((item) => /^hub-plugin-p\d+$/.test(item.testID ?? ""))).toHaveLength(10);
+    expect(rowIds(surface)).not.toContain("p00:s00");
+
+    pressed(surface, "hub-plugins-more");
+    expect(surface.press.filter((item) => /^hub-plugin-p\d+$/.test(item.testID ?? ""))).toHaveLength(12);
+    expect(surface.press.find((item) => item.testID === "hub-plugins-more")).toBeUndefined();
+
+    pressed(surface, "hub-plugin-p00");
+    expect(rowIds(surface).filter((id) => id.startsWith("p00:"))).toHaveLength(10);
+    expect(text()).toContain("s00 description");
+    pressed(surface, "hub-plugin-more-skills-p00");
+    expect(rowIds(surface).filter((id) => id.startsWith("p00:"))).toHaveLength(13);
+    pressed(surface, "hub-plugin-p00");
+    expect(rowIds(surface).filter((id) => id.startsWith("p00:"))).toHaveLength(0);
+  });
+
+  it("shows the managed tag and no Publish button for a plugin the team already holds", () => {
+    installedData = { plugins: [installed("alpha-plugin", ["a"]), installed("pengi", ["pengi"])] };
+    inventoryData = { ...inventory, items: [...inventory.items, managedCopy(70, "alpha-plugin", "a")] } as typeof inventory;
+    const surface = skillsTab();
+    const text = surface.texts.join("\n");
+    expect(text).toContain("hub.installed.managed");
+    expect(text).toContain("hub.installed.alsoClaude");
+    expect(surface.press.find((item) => item.testID === "hub-publish-plugin-alpha-plugin")).toBeUndefined();
+    expect(surface.press.find((item) => item.testID === "hub-publish-plugin-pengi")?.disabled).toBe(false);
+    // The managed copy is one group, so it is not listed again under My plugins, and the section
+    // does not claim there are no plugins while the installed ones are shown above it.
+    expect(text).not.toContain("hub.synced");
+    expect(text).not.toContain("hub.pluginsTitle");
+    expect(text).not.toContain("hub.pluginsEmpty");
+  });
+
+  it("turns Publish off and says why when a plugin has no manifest or is over the limits", () => {
+    installedData = { plugins: [installed("bare", ["a"], { hasManifest: false }), installed("big", ["a"], { tooLarge: true })] };
+    const surface = skillsTab();
+    expect(surface.press.find((item) => item.testID === "hub-publish-plugin-bare")?.disabled).toBe(true);
+    expect(surface.press.find((item) => item.testID === "hub-publish-plugin-big")?.disabled).toBe(true);
+    const text = surface.texts.join("\n");
+    expect(text).toContain("hub.installed.blocked.no_manifest");
+    expect(text).toContain("hub.installed.blocked.too_large");
+  });
+
+  it("opens the publish dialog with the plugin key from the plugin row", async () => {
+    installedData = { plugins: [installed("pengi", ["pengi"])] };
+    const preview = vi.fn(async () => ({ state: "error", code: "not_found" }));
+    rescanHandler = preview;
+    try {
+      const surface = skillsTab();
+      pressed(surface, "hub-publish-plugin-pengi");
+      expect(preview).toHaveBeenCalledWith({ kind: "plugin", source: { claudePlugin: "pengi@market" } });
+      expect(surface.texts.join("\n")).toContain('publish.fromPlugin {"name":"pengi"}');
+    } finally {
+      rescanHandler = async () => ({ state: "signed_out" });
+    }
+  });
+
+  it("opens a plugin skill's detail with one button that publishes the whole plugin", async () => {
+    installedData = { plugins: [installed("pengi", ["pengi"])] };
+    inventoryData = {
+      ...inventory,
+      items: [...inventory.items, { ...pluginInventoryRow(20, "pengi", "pengi") }, { ...pluginInventoryRow(21, "pengi", "other") }],
+    } as typeof inventory;
+    const preview = vi.fn(async () => ({ state: "error", code: "not_found" }));
+    rescanHandler = preview;
+    try {
+      const surface = skillsTab();
+      pressed(surface, "hub-plugin-pengi");
+      pressed(surface, "hub-skill-row-pengi:pengi");
+      expect(surface.texts.join("\n")).toContain('hub.installed.publishPlugin {"plugin":"pengi"}');
+      expect(surface.press.find((item) => item.testID === "hub-publish-skill")).toBeUndefined();
+      pressed(surface, "hub-publish-plugin");
+      expect(preview).toHaveBeenCalledWith({ kind: "plugin", source: { claudePlugin: "pengi@market" } });
+      // The detail dialog closes when the upload dialog opens.
+      expect(surface.press.find((item) => item.testID === "hub-publish-plugin")).toBeUndefined();
+    } finally {
+      rescanHandler = async () => ({ state: "signed_out" });
+    }
+  });
+
+  it("shows a managed plugin skill's detail with the tag and no publish button", () => {
+    installedData = { plugins: [installed("alpha-plugin", ["a"])] };
+    inventoryData = { ...inventory, items: [...inventory.items, pluginInventoryRow(30, "alpha-plugin", "a"), managedCopy(31, "alpha-plugin", "a")] } as typeof inventory;
+    const surface = skillsTab();
+    pressed(surface, "hub-plugin-alpha-plugin");
+    pressed(surface, "hub-skill-row-alpha-plugin:a");
+    expect(surface.press.find((item) => item.testID === "hub-publish-plugin")).toBeUndefined();
+    expect(surface.texts.filter((text) => text === "hub.installed.managed").length).toBeGreaterThan(1);
+  });
+
+  it("names the team that holds a different plugin of the same name and keeps Publish on", () => {
+    installedData = { plugins: [installed("alpha-plugin", ["a"])] };
+    inventoryData = { ...inventory, items: [...inventory.items, managedCopy(70, "alpha-plugin", "other")] } as typeof inventory;
+    const surface = skillsTab();
+    const text = surface.texts.join("\n");
+    expect(text).toContain('hub.installed.otherTeam {"team":"team-1","plugin":"alpha-plugin"}');
+    expect(text).not.toContain("hub.installed.managed");
+    expect(surface.press.find((item) => item.testID === "hub-publish-plugin-alpha-plugin")?.disabled).toBe(false);
+  });
+
+  it("keeps showing plugin skills from the scan while the list loads, with Publish off", () => {
+    inventoryData = { ...inventory, items: [...inventory.items, pluginInventoryRow(80, "pengi", "pengi")] } as typeof inventory;
+    const surface = skillsTab();
+    const text = surface.texts.join("\n");
+    expect(text).toContain('hub.installed.title {"plugins":1,"skills":1}');
+    expect(text).toContain("hub.installed.blocked.unavailable");
+    expect(text).not.toContain("hub.installed.loadFailed");
+    expect(surface.press.find((item) => item.testID === "hub-publish-plugin-pengi")?.disabled).toBe(true);
+
+    // Expanding while installed plugins are still loading stays open once the list resolves.
+    pressed(surface, "hub-plugin-pengi");
+    expect(rowIds(surface)).toContain("pengi:pengi");
+    installedData = { plugins: [installed("pengi", ["pengi"])] };
+    surface.rerender();
+    expect(rowIds(surface)).toContain("pengi:pengi");
+  });
+
+  it("says once that the plugin list could not be read, and still shows what the scan found", () => {
+    installedError = true;
+    inventoryData = { ...inventory, items: [...inventory.items, pluginInventoryRow(80, "pengi", "pengi")] } as typeof inventory;
+    const surface = skillsTab();
+    expect(surface.texts.filter((text) => text === "hub.installed.loadFailed")).toHaveLength(1);
+    expect(surface.press.find((item) => item.testID === "hub-plugin-pengi")).toBeDefined();
+  });
+
+  it("says how many plugin skills were not sent to Agent-Memory", () => {
+    inventoryData = { ...inventory, omitted: 12 } as unknown as typeof inventory;
+    expect(skillsTab().texts.join("\n")).toContain('hub.installed.omitted {"count":12}');
+    inventoryData = inventory;
+    expect(skillsTab().texts.join("\n")).not.toContain("hub.installed.omitted");
   });
 });

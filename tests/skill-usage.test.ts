@@ -374,3 +374,65 @@ describe("agent.turn.after skill usage", () => {
     ]);
   });
 });
+
+describe("agent.turn.after plugin skill calls", () => {
+  async function pluginFixture() {
+    const base = await fixture();
+    const install = join(base.home, ".claude", "plugins", "cache", "market", "pengi", "5.3.3");
+    await mkdir(join(install, "skills", "pengi"), { recursive: true });
+    await writeFile(join(install, "skills", "pengi", "SKILL.md"), `${BODY}-plugin`);
+    await writeFile(
+      join(base.home, ".claude", "plugins", "installed_plugins.json"),
+      JSON.stringify({ version: 2, plugins: { "pengi@market": [{ scope: "user", installPath: install, version: "5.3.3" }] } }),
+    );
+    base.scan.mockImplementation(async () => {
+      const { scanLocatedSkills } = await import("../server/skill-scanner");
+      return scanLocatedSkills({ paths: resolvePaths({ PATH: "" }, base.home), env: { PATH: "" }, systemDirs: [] });
+    });
+    panel.queue("usage-record", { body: { code: 0 } }, { body: { code: 0 } }, { body: { code: 0 } });
+    return base;
+  }
+
+  const skillCall = (skill: string, callId: string) =>
+    tool({ seqStart: 9, callId, name: "Skill", detail: { type: "unknown", input: { skill } } });
+  const run = (hook: Awaited<ReturnType<typeof fixture>>["hook"], skill: string, callId: string) =>
+    hook({ agent: agent(), turnId: "turn-1", outcome: { kind: "completed" } }, context([skillCall(skill, callId)]).ctx);
+  const lastEvents = () => panel.requests.filter((request) => request.route === "usage-record").at(-1)?.body.events;
+
+  it("counts <plugin>:<skill> for the plugin skill even when a user skill shares the skill name", async () => {
+    const { home, hook } = await pluginFixture();
+    const pluginSkill = join(home, ".claude", "plugins", "cache", "market", "pengi", "5.3.3", "skills", "architect");
+    await mkdir(pluginSkill, { recursive: true });
+    await writeFile(join(pluginSkill, "SKILL.md"), `${BODY}-architect`);
+    await mkdir(join(home, ".claude", "skills", "architect"), { recursive: true });
+    await writeFile(join(home, ".claude", "skills", "architect", "SKILL.md"), BODY);
+    await run(hook, "pengi:architect", "call-a");
+    expect(lastEvents()).toEqual([
+      expect.objectContaining({
+        harness: "claude",
+        source: "third_party_plugin",
+        skill_name: "architect",
+        root_kind: "claude_plugin",
+        relative_path: "pengi/skills/architect/SKILL.md",
+        content_hash: sha(`${BODY}-architect`),
+      }),
+    ]);
+  });
+
+  it("records nothing for a plugin or skill that is not installed", async () => {
+    const { hook } = await pluginFixture();
+    await run(hook, "pengi:missing", "call-b");
+    await run(hook, "other:pengi", "call-c");
+    expect(panel.count("usage-record")).toBe(0);
+  });
+
+  it("matches a plain name to a user skill first and to the plugin skill only when no user skill has it", async () => {
+    const { home, hook } = await pluginFixture();
+    await run(hook, "pengi", "call-d");
+    expect(lastEvents()).toEqual([expect.objectContaining({ source: "third_party_plugin", root_kind: "claude_plugin" })]);
+    await mkdir(join(home, ".claude", "skills", "pengi"), { recursive: true });
+    await writeFile(join(home, ".claude", "skills", "pengi", "SKILL.md"), BODY);
+    await run(hook, "pengi", "call-e");
+    expect(lastEvents()).toEqual([expect.objectContaining({ source: "user", root_kind: "claude_user", relative_path: "pengi/SKILL.md" })]);
+  });
+});

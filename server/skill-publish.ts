@@ -41,7 +41,7 @@ import { hashDiskTree, hashTeamCatalogFiles, skillFolderRel } from "./team-catal
 import type { ClaudePlugin } from "./claude-plugins";
 import { agentMemoryPluginsDir, agentMemorySkillsDir, agyPluginsDir, cursorLocalPluginsDir, type Paths } from "./harness-paths";
 import { MANIFEST_FILES, isStrictlyInside } from "./local-tree";
-import { moveToBackup } from "./backup";
+import { moveToBackup, ownParentInside } from "./backup";
 import type { MachineSettings } from "./login-machine";
 import type { LocatedSkill } from "./skill-scanner";
 import type { Store } from "./store";
@@ -186,20 +186,22 @@ export function createSkillPublish(deps: SkillPublishDeps) {
     // Two folders with the same name can hold different versions, and the plugin cannot tell which one is meant.
     if (folders.size > 1) throw new Refused("ambiguous_skill");
     const [dir, found] = [...folders][0]!;
-    let moveDir = found.entries[0]!;
-    for (const entry of found.entries) {
-      if (entry === dir) {
-        moveDir = entry;
-        break;
-      }
-      try {
-        if (!(await lstat(entry)).isSymbolicLink()) {
-          moveDir = entry;
-          break;
+    let moveDir = found.entries.find((entry) => entry === dir);
+    if (!moveDir) {
+      let nonSymlink: string | undefined;
+      for (const entry of found.entries) {
+        try {
+          if ((await lstat(entry)).isSymbolicLink()) continue;
+          nonSymlink ??= entry;
+          if (await ownParentInside(entry, undefined, false, deps.paths)) {
+            moveDir = entry;
+            break;
+          }
+        } catch {
+          // Unreadable entry: try the next one.
         }
-      } catch {
-        // Unreadable entry: try the next one.
       }
+      moveDir ??= nonSymlink ?? found.entries[0]!;
     }
     try {
       const skillsDir = agentMemorySkillsDir(deps.paths);

@@ -833,4 +833,53 @@ describe("adding a skill to a team plugin", () => {
     expect(backups).toHaveLength(1);
     expect(await readFile(join(linkedHome, ".agent-memory", "backups", "personal", backups[0]!, "SKILL.md"), "utf8")).toBe("# cocos build ios\n");
   });
+
+  it("skips an entry under a symlinked parent directory when another entry has an unlinked parent", async () => {
+    const realHome = join(root, "var-home", "bob");
+    const linkedParent = join(root, "bob-home-link");
+    await mkdir(realHome, { recursive: true });
+    await symlink(join(root, "var-home"), linkedParent);
+    const linkedHome = join(linkedParent, "bob");
+    const linkedPaths = resolvePaths({ SHELL: "/bin/zsh" }, linkedHome);
+
+    const teamDir = join(linkedHome, ".agent-memory", "plugins", "pack");
+    await mkdir(join(teamDir, ".claude-plugin"), { recursive: true });
+    await mkdir(join(teamDir, "skills", "keep"), { recursive: true });
+    await writeFile(join(teamDir, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "pack" }));
+    await writeFile(join(teamDir, "skills", "keep", "SKILL.md"), "# keep");
+    const teamSeal = await sealTree(teamDir);
+
+    const cursorSkills = join(linkedHome, ".cursor", "skills");
+    const realSkill = join(cursorSkills, "cocos-build-ios");
+    await mkdir(join(realSkill, "scripts"), { recursive: true });
+    await writeFile(join(realSkill, "SKILL.md"), "# cocos build ios\n");
+    await writeFile(join(realSkill, "scripts", "build.sh"), "#!/bin/sh\n");
+    await mkdir(join(linkedHome, ".claude"), { recursive: true });
+    await symlink(cursorSkills, join(linkedHome, ".claude", "skills"));
+    const viaLinkedParent = join(linkedHome, ".claude", "skills", "cocos-build-ios");
+    const realFile = await realpath(join(realSkill, "SKILL.md"));
+
+    const { svc } = team({
+      paths: linkedPaths,
+      home: () => linkedHome,
+      store: {
+        readManaged: async () => ({
+          version: 1,
+          symlinks: [],
+          agyPlugins: [],
+          cursorPlugins: [],
+          catalogItems: [{ kind: "plugin", name: "pack", teamId: "team-a", itemId: "item-pack", version: 3, ...teamSeal, executables: [] }],
+        }),
+      },
+      locateSkills: async () => [
+        { skill: { name: "cocos-build-ios", source: "user", harness: "claude" }, fileReal: realFile, openedFile: join(viaLinkedParent, "SKILL.md") } as unknown as LocatedSkill,
+        { skill: { name: "cocos-build-ios", source: "user", harness: "cursor" }, fileReal: realFile, openedFile: join(realSkill, "SKILL.md") } as unknown as LocatedSkill,
+      ],
+    });
+    expect(await svc.publish(input())).toMatchObject({ state: "ok", personalCopy: "moved" });
+    expect(await stat(realSkill).catch(() => null)).toBeNull();
+    const backups = await readdir(join(linkedHome, ".agent-memory", "backups", "personal"));
+    expect(backups).toHaveLength(1);
+    expect(await readFile(join(linkedHome, ".agent-memory", "backups", "personal", backups[0]!, "SKILL.md"), "utf8")).toBe("# cocos build ios\n");
+  });
 });

@@ -413,13 +413,19 @@ function visibleUsage(events: readonly HubUsageEvent[]): HubUsageEvent[] {
 }
 
 function localTeamVersion(item: HubCatalogItem, managed: readonly HubManagedItem[]): number | null {
-  const entry = managed.find((row) => row.kind === item.kind && row.name === item.name && row.teamId === item.teamId);
+  const entry = managed.find(
+    (row) =>
+      row.kind === item.kind &&
+      row.name === item.name &&
+      row.teamId === item.teamId &&
+      (row.itemId === undefined || row.itemId === item.itemId),
+  );
   return entry ? entry.version : null;
 }
 
 function teamSyncStatus(serverVersion: number, localVersion: number | null): TeamSyncStatus {
   if (localVersion === null) return "missing";
-  return localVersion < serverVersion ? "outdated" : "current";
+  return localVersion !== serverVersion ? "outdated" : "current";
 }
 
 function sameItem(row: { kind: string; name: string; teamId: string }, item: HubCatalogItem): boolean {
@@ -427,9 +433,15 @@ function sameItem(row: { kind: string; name: string; teamId: string }, item: Hub
 }
 
 function teamIssues(item: HubCatalogItem, managed: readonly HubManagedItem[], sync: HubSyncReport | undefined): TeamIssue[] {
-  const issues: TeamIssue[] = (sync?.issues ?? [])
-    .filter((issue) => sameItem(issue, item))
-    .map((issue) => (issue.targetId ? { code: issue.code, targetId: issue.targetId } : { code: issue.code }));
+  const seen = new Set<string>();
+  const issues: TeamIssue[] = [];
+  for (const issue of sync?.issues ?? []) {
+    if (!sameItem(issue, item)) continue;
+    const key = `${issue.code}\0${issue.targetId ?? ""}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    issues.push(issue.targetId ? { code: issue.code, targetId: issue.targetId } : { code: issue.code });
+  }
   if (managed.some((row) => row.kind === item.kind && row.name === item.name && row.teamId !== item.teamId)) {
     issues.push({ code: "other_team" });
   }

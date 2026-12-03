@@ -121,8 +121,8 @@ function acceptManaged(file: Awaited<ReturnType<Store["readManaged"]>>, secret: 
   if (!file) return [];
   const out: HubManagedItem[] = [];
   for (const item of file.catalogItems) {
-    if (localSkillNameError(item.name) || !safeLabel(item.teamId, secret) || hasSecret(item.name, secret)) continue;
-    out.push({ kind: item.kind, name: item.name, teamId: item.teamId, version: item.version });
+    if (localSkillNameError(item.name) || !safeLabel(item.teamId, secret) || !safeLabel(item.itemId, secret) || hasSecret(item.name, secret)) continue;
+    out.push({ kind: item.kind, name: item.name, teamId: item.teamId, itemId: item.itemId, version: item.version });
   }
   return out;
 }
@@ -207,11 +207,13 @@ function acceptSync(
 ): { sync?: HubSyncReport } {
   if (!entry || entry.userId !== userId) return {};
   const { report } = entry;
+  const valid = (row: { name: string; teamId: string }) =>
+    !localSkillNameError(row.name) && !hasSecret(row.name, secret) && safeLabel(row.teamId, secret);
   return {
     sync: {
       listFailed: report.listFailed,
-      delivered: report.delivered.filter((row) => safeLabel(row.name, secret) && safeLabel(row.teamId, secret)),
-      issues: report.issues.filter((issue) => safeLabel(issue.name, secret) && safeLabel(issue.teamId, secret)),
+      delivered: report.delivered.filter(valid),
+      issues: report.issues.filter(valid),
     },
   };
 }

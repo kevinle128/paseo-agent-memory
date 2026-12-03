@@ -55,6 +55,7 @@ export const HubManagedItem = z
     kind: z.enum(["skill", "plugin"]),
     name: z.string(),
     teamId: z.string(),
+    itemId: z.string().optional(),
     version: z.number(),
   })
   .strict();

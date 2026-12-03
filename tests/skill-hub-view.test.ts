@@ -238,6 +238,39 @@ describe("Skill Hub view", () => {
     });
     expect(listFailed.teamPullListFailed).toBe(true);
 
+    // Rolled-back version (local > server) is outdated; a replaced item with a different itemId is missing.
+    const rolledBack = buildHubScreen({
+      ...homeInput(hub({ catalog: [{ ...teamCatalog[0]!, version: 1 }], managed: [{ kind: "plugin", name: "alpha-plugin", teamId: "team-1", itemId: "item-1", version: 3 }] })),
+      tab: "team",
+    });
+    expect(rolledBack.team[0]).toMatchObject({ version: 1, localVersion: 3, status: "outdated" });
+
+    const replaced = buildHubScreen({
+      ...homeInput(hub({ catalog: [{ ...teamCatalog[0]!, itemId: "item-new", version: 1 }], managed: [{ kind: "plugin", name: "alpha-plugin", teamId: "team-1", itemId: "item-1", version: 1 }] })),
+      tab: "team",
+    });
+    expect(replaced.team[0]).toMatchObject({ version: 1, localVersion: null, status: "missing" });
+
+    // Duplicate tool issues for the same item and tool are collapsed so UI keys stay unique.
+    const dupIssues = buildHubScreen({
+      ...homeInput(
+        hub({
+          catalog: teamCatalog,
+          managed: [{ kind: "plugin", name: "alpha-plugin", teamId: "team-1", itemId: "item-1", version: 4 }],
+          sync: {
+            listFailed: false,
+            delivered: [],
+            issues: [
+              { kind: "plugin", name: "alpha-plugin", teamId: "team-1", code: "tool_folder_taken", targetId: "codex" },
+              { kind: "plugin", name: "alpha-plugin", teamId: "team-1", code: "tool_folder_taken", targetId: "codex" },
+            ],
+          },
+        }),
+      ),
+      tab: "team",
+    });
+    expect(dupIssues.team[0]?.issues).toEqual([{ code: "tool_folder_taken", targetId: "codex" }]);
+
     const review = buildHubScreen({ ...homeInput(connected), tab: "review" });
     expect(review.reviewPending).toBe(0);
     const health = buildHubScreen({ ...homeInput(connected), tab: "health" });

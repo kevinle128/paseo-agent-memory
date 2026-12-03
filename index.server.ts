@@ -104,31 +104,45 @@ export default function contribute(server: PluginServerContext) {
   // One queue slot covers sync and reconcile, so a later publish cannot start during an earlier reconcile.
   const publishLocal = () =>
     enqueue(async () => {
-      // Cleared first, so a pull that throws does not leave an older report on screen.
-      lastSync = undefined;
-      const pulled = await teamCatalog.syncOnce();
-      const report = await managedHome.reconcileOnce();
-      // The account the pull itself used, not one read before or after it.
-      const userId = pulled.userId;
-      if (!userId) return;
-      // Reconcile knows names only; the installed record says which team's copy is on disk.
-      const owners = new Map(((await store.readManaged())?.catalogItems ?? []).map((row) => [`${row.kind}\0${row.name}`, row.teamId]));
-      const owned = <T extends { kind: "skill" | "plugin"; name: string }>(row: T): (T & { teamId: string })[] => {
-        const teamId = owners.get(`${row.kind}\0${row.name}`);
-        return teamId ? [{ ...row, teamId }] : [];
-      };
-      lastSync = {
-        userId,
-        report: {
-          listFailed: pulled.listFailed,
-          delivered: report.delivered.flatMap(owned),
-          issues: [
-            ...pulled.issues,
-            ...report.limitations.flatMap((row) => owned({ kind: "plugin" as const, name: row.name, code: row.code, targetId: row.targetId })),
-            ...report.conflicts.flatMap((row) => owned({ kind: row.kind, name: row.item, code: "tool_folder_taken" as const, targetId: row.targetId })),
-          ],
-        },
-      };
+      try {
+        const pulled = await teamCatalog.syncOnce();
+        const report = await managedHome.reconcileOnce();
+        // The account the pull itself used, not one read before or after it.
+        const userId = pulled.userId;
+        if (!userId) {
+          lastSync = undefined;
+          return;
+        }
+        // Reconcile knows names only; the installed record says which team's copy is on disk.
+        const owners = new Map(((await store.readManaged())?.catalogItems ?? []).map((row) => [`${row.kind}\0${row.name}`, row.teamId]));
+        const owned = <T extends { kind: "skill" | "plugin"; name: string }>(row: T): (T & { teamId: string })[] => {
+          const teamId = owners.get(`${row.kind}\0${row.name}`);
+          return teamId ? [{ ...row, teamId }] : [];
+        };
+        const seenIssues = new Set<string>();
+        const issues = [
+          ...pulled.issues,
+          ...report.limitations.flatMap((row) => owned({ kind: "plugin" as const, name: row.name, code: row.code, targetId: row.targetId })),
+          ...report.conflicts.flatMap((row) => owned({ kind: row.kind, name: row.item, code: "tool_folder_taken" as const, targetId: row.targetId })),
+        ].filter((issue) => {
+          const key = `${issue.kind}\0${issue.name}\0${issue.teamId}\0${issue.code}\0${"targetId" in issue ? issue.targetId : ""}`;
+          if (seenIssues.has(key)) return false;
+          seenIssues.add(key);
+          return true;
+        });
+        lastSync = {
+          userId,
+          report: {
+            listFailed: pulled.listFailed,
+            delivered: report.delivered.flatMap(owned),
+            issues,
+          },
+        };
+      } catch (error) {
+        // Cleared on failure, so a pull that throws does not leave an older report on screen.
+        lastSync = undefined;
+        throw error;
+      }
     });
   const inventory = createInventorySync({
     store,

@@ -16,6 +16,9 @@ import {
   type HubBranchCode,
   type HubCatalogItem,
   type HubManagedItem,
+  type HubSyncIssueCode,
+  type HubSyncReport,
+  type HubSyncTarget,
   type HubTab,
   type HubUsageEvent,
   type HubUsageOutcome,
@@ -169,8 +172,24 @@ export interface TeamCard {
   description: string;
   version: number;
   updatedBy: string;
-  synced: boolean;
+  /** Version of the copy Agent-Memory installed on this machine, or null when there is none. */
+  localVersion: number | null;
+  /** `outdated` also covers a failed download: sync keeps the previous copy in place. */
+  status: TeamSyncStatus;
+  /** Tools the last pull set this item up in. Empty before the first pull or when the item is missing. */
+  tools: HubSyncTarget[];
+  /** Why the item is missing, behind, or only partly set up, from the last pull. */
+  issues: TeamIssue[];
 }
+
+/** `other_team`: another team's item with the same name is the copy on this machine. */
+export interface TeamIssue {
+  code: HubSyncIssueCode | "other_team";
+  targetId?: HubSyncTarget;
+}
+
+
+export type TeamSyncStatus = "current" | "outdated" | "missing";
 
 export interface PluginCard {
   name: string;
@@ -239,6 +258,8 @@ export interface HubScreenModel {
   omittedSkills: number;
   plugins: PluginCard[];
   team: TeamCard[];
+  /** The last pull could not list the team catalog. */
+  teamPullListFailed: boolean;
   top: SkillCard[];
   recent: RecentUse[];
   connection: {
@@ -391,8 +412,34 @@ function visibleUsage(events: readonly HubUsageEvent[]): HubUsageEvent[] {
   return events.filter((event) => !event.relativePath || relativeSkillPathError(event.relativePath) === null);
 }
 
-function teamSynced(item: HubCatalogItem, managed: readonly HubManagedItem[]): boolean {
-  return managed.some((entry) => entry.kind === item.kind && entry.name === item.name && entry.teamId === item.teamId);
+function localTeamVersion(item: HubCatalogItem, managed: readonly HubManagedItem[]): number | null {
+  const entry = managed.find((row) => row.kind === item.kind && row.name === item.name && row.teamId === item.teamId);
+  return entry ? entry.version : null;
+}
+
+function teamSyncStatus(serverVersion: number, localVersion: number | null): TeamSyncStatus {
+  if (localVersion === null) return "missing";
+  return localVersion < serverVersion ? "outdated" : "current";
+}
+
+function sameItem(row: { kind: string; name: string; teamId: string }, item: HubCatalogItem): boolean {
+  return row.kind === item.kind && row.name === item.name && row.teamId === item.teamId;
+}
+
+function teamIssues(item: HubCatalogItem, managed: readonly HubManagedItem[], sync: HubSyncReport | undefined): TeamIssue[] {
+  const issues: TeamIssue[] = (sync?.issues ?? [])
+    .filter((issue) => sameItem(issue, item))
+    .map((issue) => (issue.targetId ? { code: issue.code, targetId: issue.targetId } : { code: issue.code }));
+  if (managed.some((row) => row.kind === item.kind && row.name === item.name && row.teamId !== item.teamId)) {
+    issues.push({ code: "other_team" });
+  }
+  return issues;
+}
+
+function teamTools(item: HubCatalogItem, status: TeamSyncStatus, sync: HubSyncReport | undefined): HubSyncTarget[] {
+  if (status === "missing" || !sync) return [];
+  const targets = new Set(sync.delivered.filter((row) => sameItem(row, item)).map((row) => row.targetId));
+  return HUB_HARNESS_ORDER.filter((id): id is HubSyncTarget => (targets as Set<string>).has(id));
 }
 
 function isConnectedInventory(view: unknown): boolean {
@@ -535,6 +582,7 @@ export function buildHubScreen(input: HubScreenInput): HubScreenModel {
   const stats = usageAvailable ? sessionStats(usage, input.now, input.periodDays) : { sessions: DASH, success: DASH };
   const catalog = hub ? hub.catalog : [];
   const managed = hub ? hub.managed : [];
+  const sync = hub ? hub.sync : undefined;
   const teamSkills = catalog.filter((item) => item.kind === "skill").length;
   const kpis: HubKpis =
     input.scope === "team"
@@ -558,15 +606,23 @@ export function buildHubScreen(input: HubScreenInput): HubScreenModel {
       if (!needle) return true;
       return item.name.toLowerCase().includes(needle) || item.description.toLowerCase().includes(needle);
     })
-    .map((item) => ({
-      itemId: item.itemId,
-      kind: item.kind,
-      name: item.name,
-      description: item.description,
-      version: item.version,
-      updatedBy: item.updatedBy,
-      synced: teamSynced(item, managed),
-    }));
+    .map((item) => {
+      const localVersion = localTeamVersion(item, managed);
+      const status = teamSyncStatus(item.version, localVersion);
+      const issues = teamIssues(item, managed, sync);
+      return {
+        itemId: item.itemId,
+        kind: item.kind,
+        name: item.name,
+        description: item.description,
+        version: item.version,
+        updatedBy: item.updatedBy,
+        localVersion,
+        status,
+        tools: teamTools(item, status, sync),
+        issues,
+      };
+    });
   // A managed plugin that Claude Code also installed is one group in the installed section, not two.
   const plugins: PluginCard[] = managed
     .filter((item) => item.kind === "plugin" && !foldNames.has(item.name))
@@ -607,6 +663,7 @@ export function buildHubScreen(input: HubScreenInput): HubScreenModel {
     omittedSkills: inventoryOmitted(effectiveInventory),
     plugins,
     team,
+    teamPullListFailed: sync?.listFailed === true,
     top: input.scope === "team" ? [] : top,
     recent: input.scope === "team" || !usageAvailable ? [] : recent,
     connection: {

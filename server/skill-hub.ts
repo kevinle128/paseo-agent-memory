@@ -5,6 +5,7 @@ import {
   type HubBranchCode,
   type HubCatalogItem,
   type HubManagedItem,
+  type HubSyncReport,
   type HubUsageEvent,
   type HubUsageOutcome,
 } from "../shared/skill-hub";
@@ -19,6 +20,8 @@ export interface SkillHubDeps {
   api: Pick<InventoryApi, "listTeamCatalog" | "listUsage"> & Partial<Pick<InventoryApi, "listTeams">>;
   readMcpEnabled(): Promise<boolean>;
   detectHarnesses(): Promise<readonly string[]>;
+  /** The last team catalog pull in this daemon and the user it ran for, or undefined before the first one. */
+  readSyncReport?(): { userId: string; report: HubSyncReport } | undefined;
   now?: () => number;
 }
 
@@ -188,9 +191,27 @@ export function createSkillHub(deps: SkillHubDeps) {
       ...(usage.error ? { usageError: usage.error } : {}),
       managed: acceptManaged(managed.error ? null : managed.value, secret),
       ...(managed.error ? { managedError: managed.error } : {}),
+      ...acceptSync(deps.readSyncReport?.(), credential.account.userId, secret),
     };
     return SkillHubSnapshot.parse(snapshot);
   }
 
   return { read };
+}
+
+/** A report from another account, or from before a sign-in, is never shown. */
+function acceptSync(
+  entry: { userId: string; report: HubSyncReport } | undefined,
+  userId: string,
+  secret: string,
+): { sync?: HubSyncReport } {
+  if (!entry || entry.userId !== userId) return {};
+  const { report } = entry;
+  return {
+    sync: {
+      listFailed: report.listFailed,
+      delivered: report.delivered.filter((row) => safeLabel(row.name, secret) && safeLabel(row.teamId, secret)),
+      issues: report.issues.filter((issue) => safeLabel(issue.name, secret) && safeLabel(issue.teamId, secret)),
+    },
+  };
 }

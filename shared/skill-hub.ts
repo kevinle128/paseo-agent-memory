@@ -60,6 +60,56 @@ export const HubManagedItem = z
   .strict();
 export type HubManagedItem = z.infer<typeof HubManagedItem>;
 
+export const HubSyncTarget = z.enum(["claude", "codex", "agy", "cursor"]);
+export type HubSyncTarget = z.infer<typeof HubSyncTarget>;
+
+/** Why a team item is not, or only partly, set up on this machine after the last pull. */
+export const HubSyncIssueCode = z.enum([
+  "package_rejected",
+  "download_failed",
+  "write_failed",
+  "folder_taken",
+  "tool_folder_taken",
+  "agy_cli_missing",
+  "agy_plugin_command_failed",
+  "codex_plugin_requires_marketplace",
+  "claude_plugin_skills_only",
+  "cursor_plugin_copy_failed",
+]);
+export type HubSyncIssueCode = z.infer<typeof HubSyncIssueCode>;
+
+export const HubSyncIssue = z
+  .object({
+    kind: z.enum(["skill", "plugin"]),
+    name: z.string(),
+    teamId: z.string(),
+    code: HubSyncIssueCode,
+    targetId: HubSyncTarget.optional(),
+  })
+  .strict();
+export type HubSyncIssue = z.infer<typeof HubSyncIssue>;
+
+/** A team item that the last pull left set up in one tool. */
+export const HubSyncDelivery = z
+  .object({
+    kind: z.enum(["skill", "plugin"]),
+    name: z.string(),
+    teamId: z.string(),
+    targetId: HubSyncTarget,
+  })
+  .strict();
+export type HubSyncDelivery = z.infer<typeof HubSyncDelivery>;
+
+/** The last pull of the team catalog for the signed-in user in this daemon. Absent until one has run. */
+export const HubSyncReport = z
+  .object({
+    listFailed: z.boolean(),
+    delivered: z.array(HubSyncDelivery),
+    issues: z.array(HubSyncIssue),
+  })
+  .strict();
+export type HubSyncReport = z.infer<typeof HubSyncReport>;
+
 const HubTeam = z
   .object({
     name: z.string(),
@@ -83,6 +133,7 @@ export const SkillHubSnapshot = z.discriminatedUnion("state", [
       usageError: HubBranchCode.optional(),
       managed: z.array(HubManagedItem),
       managedError: HubBranchCode.optional(),
+      sync: HubSyncReport.optional(),
     })
     .strict(),
 ]);

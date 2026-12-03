@@ -192,6 +192,47 @@ describe("skill.hub read", () => {
     }
   });
 
+  it("passes the last pull report and drops an issue whose name holds the key", async () => {
+    const plainKey = "pam-test-key-sync-SECRET";
+    const dir = join(tmp, "sync-report");
+    await mkdir(dir, { recursive: true });
+    const store = createStore(dir);
+    await store.writeCredential(credential({ key: plainKey }));
+    const lifetime = new AbortController();
+    const report = {
+      listFailed: false,
+      delivered: [{ kind: "plugin" as const, name: "pengi", teamId: "t1", targetId: "claude" as const }],
+      issues: [
+        { kind: "plugin" as const, name: "pengi", teamId: "t1", code: "claude_plugin_skills_only" as const, targetId: "claude" as const },
+        { kind: "skill" as const, name: plainKey, teamId: "t1", code: "download_failed" as const },
+        { kind: "skill" as const, name: "ok-name", teamId: plainKey, code: "download_failed" as const },
+      ],
+    };
+    let owner = "u1";
+    const hub = createSkillHub({
+      store,
+      readSettings: async () => ({ origin: "https://panel.example", deviceName: "laptop", instanceId: "inst-1" }),
+      api: createInventoryApi({ fetch: async () => jsonResponse({ code: 0, data: { items: [] } }), signal: lifetime.signal, timeoutMs: 1000 }),
+      readMcpEnabled: async () => true,
+      detectHarnesses: async () => ["claude"],
+      readSyncReport: () => ({ userId: owner, report }),
+      now: () => NOW,
+    });
+    try {
+      const snapshot = await hub.read();
+      if (snapshot.state !== "connected") throw new Error("expected connected");
+      expect(snapshot.sync).toEqual({ listFailed: false, delivered: report.delivered, issues: [report.issues[0]] });
+      expect(JSON.stringify(snapshot)).not.toContain(plainKey);
+      // A report made for another account is not shown to this one.
+      owner = "someone-else";
+      const other = await hub.read();
+      if (other.state !== "connected") throw new Error("expected connected");
+      expect(other.sync).toBeUndefined();
+    } finally {
+      lifetime.abort();
+    }
+  });
+
   it("reads catalog, usage and managed data without keeping a key or a local path", async () => {
     const seen: string[] = [];
     const { hub, lifetime } = await fixture(async (url, init) => {

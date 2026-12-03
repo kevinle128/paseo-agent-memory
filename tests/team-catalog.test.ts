@@ -228,7 +228,14 @@ describe("team catalog sync", () => {
         files: [textFile("SKILL.md", "nope").wire, textFile("../outside.txt", "nope").wire],
       }),
     );
-    await catalog.sync();
+    expect(await catalog.syncOnce()).toEqual({
+      userId: "u1",
+      listFailed: false,
+      issues: [
+        { kind: "skill", name: "alpha", teamId: "team-a", code: "package_rejected" },
+        { kind: "skill", name: "beta", teamId: "team-a", code: "package_rejected" },
+      ],
+    });
     expect(await readFile(join(home, ".agent-memory", "skills", "alpha", "SKILL.md"), "utf8")).toBe("safe-body");
     expect((await store.readManaged())?.catalogItems).toEqual(before?.catalogItems);
     expect(await stat(join(home, ".agent-memory", "skills", "beta")).then(() => true, () => false)).toBe(false);
@@ -246,16 +253,51 @@ describe("team catalog sync", () => {
     await catalog.sync();
     const before = await store.readManaged();
     panel.queue("team-catalog-list", { status: 500, body: { code: 50000 } });
-    await catalog.sync();
+    expect(await catalog.syncOnce()).toEqual({ userId: "u1", listFailed: true, issues: [] });
     expect(await readFile(join(home, ".agent-memory", "skills", "alpha", "SKILL.md"), "utf8")).toBe("keep-body");
     expect(await store.readManaged()).toEqual(before);
 
     await store.deleteCredential();
     const lists = panel.count("team-catalog-list");
-    await catalog.sync();
+    // No usable session: nothing ran, so the pull names no account and no report is kept.
+    expect(await catalog.syncOnce()).toEqual({ userId: null, listFailed: false, issues: [] });
     expect(panel.count("team-catalog-list")).toBe(lists);
     expect(await readFile(join(home, ".agent-memory", "skills", "alpha", "SKILL.md"), "utf8")).toBe("keep-body");
     expect(JSON.stringify(logs)).not.toContain(SECRET_KEY);
+  });
+
+  it("reports a folder it did not create and a failed download by item", async () => {
+    const { home, catalog } = await fixture();
+    await mkdir(join(home, ".agent-memory", "skills", "taken"), { recursive: true });
+    const files = [textFile("SKILL.md", "body")];
+    const taken = summary(files.map((file) => file.prepared), { kind: "skill", name: "taken", team_id: "team-a" });
+    const broken = summary(files.map((file) => file.prepared), { kind: "skill", name: "broken", team_id: "team-a", item_id: "skill-broken" });
+    panel.queue("team-catalog-list", envelope({ items: [taken, broken] }));
+    panel.queue("team-catalog-get", { status: 500, body: { code: 50000 } });
+    const { issues } = await catalog.syncOnce();
+    expect(issues).toEqual(
+      expect.arrayContaining([
+        { kind: "skill", name: "taken", teamId: "team-a", code: "folder_taken" },
+        { kind: "skill", name: "broken", teamId: "team-a", code: "download_failed" },
+      ]),
+    );
+    expect(issues).toHaveLength(2);
+  });
+
+  it("forgets a record whose folder is gone when the new download fails, so no version is claimed", async () => {
+    const { home, store, catalog } = await fixture();
+    const files = [textFile("SKILL.md", "v1")];
+    const first = summary(files.map((file) => file.prepared), { kind: "skill", name: "alpha", team_id: "team-a" });
+    panel.queue("team-catalog-list", envelope({ items: [first] }));
+    panel.queue("team-catalog-get", envelope({ item: first, files: files.map((file) => file.wire) }));
+    await catalog.sync();
+    expect((await store.readManaged())?.catalogItems).toHaveLength(1);
+
+    await rm(join(home, ".agent-memory", "skills", "alpha"), { recursive: true, force: true });
+    panel.queue("team-catalog-list", envelope({ items: [first] }));
+    panel.queue("team-catalog-get", { status: 500, body: { code: 50000 } });
+    expect((await catalog.syncOnce()).issues).toEqual([{ kind: "skill", name: "alpha", teamId: "team-a", code: "download_failed" }]);
+    expect((await store.readManaged())?.catalogItems).toEqual([]);
   });
 
   it("picks the newest team copy and the smaller team id when timestamps match", async () => {

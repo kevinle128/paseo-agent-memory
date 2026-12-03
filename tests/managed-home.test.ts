@@ -204,6 +204,36 @@ describe("createManagedHome", () => {
     expect(await readFile(join(owned, "keep.txt"), "utf8")).toBe("mine");
   });
 
+  it("reports only the tools an item really reached, by catalog item name", async () => {
+    const { home, codexHome, storeDir, paths } = await fixture();
+    await writeSkill(join(home, ".agent-memory", "skills", "alpha"), "alpha-body");
+    const hooky = join(home, ".agent-memory", "plugins", "hooky");
+    await writeJson(hooky, ".codex-plugin/plugin.json", { name: "hooky" });
+    await mkdir(join(hooky, "hooks"), { recursive: true });
+    const packed = join(home, ".agent-memory", "plugins", "packed");
+    await writeSkill(join(packed, "skills", "inner"), "inner-body");
+    await writeJson(packed, ".gemini-plugin/plugin.json", { name: "packed" });
+    await mkdir(join(codexHome, "skills", "inner"), { recursive: true });
+    const report = await createManagedHome({
+      store: createStore(storeDir),
+      paths,
+      env: { PATH: join(tmp, "no-such-bin") },
+      systemDirs: [],
+      detect: async () => ["claude", "codex"],
+    }).reconcile();
+    expect(report.delivered).toEqual(
+      expect.arrayContaining([
+        { kind: "skill", name: "alpha", targetId: "claude" },
+        { kind: "skill", name: "alpha", targetId: "codex" },
+        { kind: "plugin", name: "packed", targetId: "claude" },
+      ]),
+    );
+    // A plugin without skills links nothing into Codex, and a skill folder the user owns blocks the plugin skill.
+    expect(report.delivered.some((row) => row.name === "hooky" && row.targetId === "codex")).toBe(false);
+    expect(report.delivered.some((row) => row.name === "packed" && row.targetId === "codex")).toBe(false);
+    expect(report.conflicts).toContainEqual(expect.objectContaining({ name: "inner", item: "packed", targetId: "codex" }));
+  });
+
   it("records agy_cli_missing and does not spawn when the agy binary is absent", async () => {
     const { home, storeDir, paths } = await fixture();
     await writeJson(join(home, ".agent-memory", "plugins", "demo"), "plugin.json", { name: "demo" });
@@ -216,6 +246,25 @@ describe("createManagedHome", () => {
       findAgy: async () => null,
     }).reconcile();
     expect(report.limitations).toContainEqual({ code: "agy_cli_missing", targetId: "agy", name: "demo" });
+    expect(report.delivered).toEqual([]);
+  });
+
+  it("still counts an earlier Antigravity install when the agy binary is gone", async () => {
+    const { home, storeDir, paths } = await fixture();
+    await writeJson(join(home, ".agent-memory", "plugins", "demo"), "plugin.json", { name: "demo" });
+    const store = createStore(storeDir);
+    const withAgy = createManagedHome({ store, paths, env: { PATH: join(tmp, "no-such-bin") }, systemDirs: [], detect: async () => ["agy"], runAgy: async () => {} });
+    expect((await withAgy.reconcile()).delivered).toContainEqual({ kind: "plugin", name: "demo", targetId: "agy" });
+    const report = await createManagedHome({
+      store,
+      paths,
+      env: { PATH: join(tmp, "no-such-bin") },
+      systemDirs: [],
+      detect: async () => ["agy"],
+      findAgy: async () => null,
+    }).reconcile();
+    expect(report.limitations).toContainEqual({ code: "agy_cli_missing", targetId: "agy", name: "demo" });
+    expect(report.delivered).toContainEqual({ kind: "plugin", name: "demo", targetId: "agy" });
   });
 
   it("spawns agy directly with a minimal environment", async () => {

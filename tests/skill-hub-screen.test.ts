@@ -350,7 +350,7 @@ describe("SkillHubScreen", () => {
     }
   });
 
-  it("shows a failed pull on the Team's plugin tab", async () => {
+  it("shows a failed pull on the Team's plugin tab and clears it on rescan or sign-out", async () => {
     rescanHandler = async () => ({ ok: false });
     try {
       const team = renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab: "team" } } as unknown as PluginScreenProps));
@@ -359,7 +359,25 @@ describe("SkillHubScreen", () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
       team.rerender();
       expect(team.texts).toContain("hub.pullFailed");
+
+      // Rescan clears the stale pull error.
+      rescanHandler = async () => inventory;
+      team.press.find((item) => item.label === "hub.rescan")?.onPress?.();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      team.rerender();
+      expect(team.texts).not.toContain("hub.pullFailed");
+
+      // Session change (sign-out) also clears pullFailed.
+      rescanHandler = async () => ({ ok: false });
+      team.press.find((item) => item.testID === "hub-team-pull")?.onPress?.();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      team.rerender();
+      expect(team.texts).toContain("hub.pullFailed");
+      statusData = { state: "signed_out", origin: "https://panel.example" };
+      team.rerender();
+      expect(team.texts).not.toContain("hub.pullFailed");
     } finally {
+      statusData = connectedStatus;
       rescanHandler = async () => ({ state: "signed_out" });
     }
   });
@@ -814,6 +832,21 @@ describe("SkillHubScreen installed plugins", () => {
     const surface = skillsTab();
     expect(surface.texts.filter((text) => text === "hub.installed.loadFailed")).toHaveLength(1);
     expect(surface.press.find((item) => item.testID === "hub-plugin-pengi")).toBeDefined();
+  });
+
+  it("marks a Claude plugin as managed from hub.managed skills even before inventory rescans", () => {
+    const saved = hub.managed;
+    installedData = { plugins: [installed("alpha-plugin", ["a"])] };
+    (hub as { managed: unknown }).managed = [{ kind: "plugin", name: "alpha-plugin", teamId: "team-1", version: 2, skills: ["a"] }];
+    try {
+      const surface = skillsTab();
+      const text = surface.texts.join("\n");
+      expect(text).toContain("hub.installed.managed");
+      expect(text).not.toContain("hub.installed.otherTeam");
+      expect(surface.press.find((item) => item.testID === "hub-publish-plugin-alpha-plugin")).toBeUndefined();
+    } finally {
+      (hub as { managed: unknown }).managed = saved;
+    }
   });
 
   it("says how many plugin skills were not sent to Agent-Memory", () => {

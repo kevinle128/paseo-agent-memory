@@ -406,14 +406,14 @@ describe("adding a skill to a team plugin", () => {
     created_at_ms: 1,
     updated_at_ms: 2,
   };
-  /** Executable paths recorded at install; left out like a record an older build wrote. */
-  let executables: string[] | undefined;
+  /** Executable paths recorded at install; defaults to [] like a current install. */
+  let executables: string[] | undefined = [];
   const record = (version: number, teamId = "team-a"): ManagedFile => ({
     version: 1,
     symlinks: [],
     agyPlugins: [],
     cursorPlugins: [],
-    catalogItems: [{ kind: "plugin", name: "pack", teamId, itemId: "item-pack", version, ...sealed, ...(executables ? { executables } : {}) }],
+    catalogItems: [{ kind: "plugin", name: "pack", teamId, itemId: "item-pack", version, ...sealed, ...(executables !== undefined ? { executables } : {}) }],
   });
   const at = (folder: string, source = "user") =>
     ({ skill: { name: "cocos-build-ios", source, harness: "claude" }, fileReal: join(folder, "SKILL.md"), openedFile: join(folder, "SKILL.md") }) as unknown as LocatedSkill;
@@ -439,7 +439,7 @@ describe("adding a skill to a team plugin", () => {
 
   beforeEach(async () => {
     await rm(join(dir, "plugin.json"));
-    executables = undefined;
+    executables = [];
     pluginDir = join(root, ".agent-memory", "plugins", "pack");
     await mkdir(join(pluginDir, ".claude-plugin"), { recursive: true });
     await mkdir(join(pluginDir, "skills", "keep"), { recursive: true });
@@ -535,6 +535,48 @@ describe("adding a skill to a team plugin", () => {
     const { svc } = team({ locateSkills: async () => [at(dir, "project")] });
     expect(await svc.publish(input())).toMatchObject({ state: "ok", personalCopy: "kept_project" });
     expect(await readFile(join(dir, "SKILL.md"), "utf8")).toBe("# cocos build ios\n");
+  });
+
+  it("returns personalCopy: move_failed and leaves the skill intact when backup move fails", async () => {
+    await writeFile(join(root, ".agent-memory", "backups"), "not-a-dir");
+    const { svc } = team();
+    expect(await svc.publish(input())).toMatchObject({ state: "ok", personalCopy: "move_failed" });
+    expect(await readFile(join(dir, "SKILL.md"), "utf8")).toBe("# cocos build ios\n");
+  });
+
+  it("backs up the ~/.agent-memory/skills source folder rather than a tool symlink", async () => {
+    const amSkill = join(root, ".agent-memory", "skills", "cocos-build-ios");
+    await mkdir(join(amSkill, "scripts"), { recursive: true });
+    await writeFile(join(amSkill, "SKILL.md"), "# from agent-memory\n");
+    await writeFile(join(amSkill, "scripts", "build.sh"), "#!/bin/sh\n");
+    const claudeSkills = join(root, ".claude", "skills");
+    await mkdir(claudeSkills, { recursive: true });
+    const toolLink = join(claudeSkills, "cocos-build-ios");
+    await symlink(amSkill, toolLink);
+    const located = {
+      skill: { name: "cocos-build-ios", source: "user", harness: "claude" },
+      fileReal: join(amSkill, "SKILL.md"),
+      openedFile: join(toolLink, "SKILL.md"),
+    } as unknown as LocatedSkill;
+    const { svc } = team({ locateSkills: async () => [located] });
+    expect(await svc.publish(input())).toMatchObject({ state: "ok", personalCopy: "moved" });
+    expect(await stat(amSkill).then(() => true, () => false)).toBe(false);
+    const backups = await readdir(join(root, ".agent-memory", "backups", "personal"));
+    expect(backups).toHaveLength(1);
+    expect(await readFile(join(root, ".agent-memory", "backups", "personal", backups[0]!, "SKILL.md"), "utf8")).toBe("# from agent-memory\n");
+  });
+
+  it("returns the plugin's full defaultDescription with line breaks and redacts secrets", async () => {
+    const longDesc = `Line 1\n\tLine 2\n${"x".repeat(500)}`;
+    const { svc } = team({ api: { listTeamCatalog: async () => [{ ...TEAM_ITEM, description: longDesc }] } });
+    const ok = await svc.preview({ kind: "plugin", source: addSource });
+    if (ok.state !== "ok") throw new Error("expected ok");
+    expect(ok.defaultDescription).toBe(longDesc);
+
+    const leaked = team({ api: { listTeamCatalog: async () => [{ ...TEAM_ITEM, description: `has ${SECRET}` }] } });
+    const redacted = await leaked.svc.preview({ kind: "plugin", source: addSource });
+    if (redacted.state !== "ok") throw new Error("expected ok");
+    expect(redacted.defaultDescription).toBe("");
   });
 
   it("shows what changes in a skill folder of the same name, and publishes only after the user confirms", async () => {
@@ -665,16 +707,19 @@ describe("adding a skill to a team plugin", () => {
   });
 
   it("asks for another pull on win32 when the install record has no executable paths, and reads the disk bit elsewhere", async () => {
+    executables = undefined;
     await mkdir(join(pluginDir, "bin"), { recursive: true });
     await writeFile(join(pluginDir, "bin", "run.sh"), "#!/bin/sh\n");
     await chmod(join(pluginDir, "bin", "run.sh"), 0o755);
     await seal();
     expect(await team({ platform: "win32" }).svc.preview({ kind: "plugin", source: addSource })).toEqual({ state: "error", code: "team_copy_modified" });
-    const files = [...merged, "bin/run.sh"].sort();
-    const posix = team({ platform: "linux" });
-    expect(await posix.svc.publish(input({ reviewedPaths: files, includePaths: files }))).toMatchObject({ state: "ok" });
-    const sent = (posix.upsert.mock.calls[0] as unknown as [string, string, string, { files: { path: string; is_executable: boolean }[] }])[3];
-    expect(sent.files.find((file) => file.path === "bin/run.sh")?.is_executable).toBe(true);
+    if (process.platform !== "win32") {
+      const files = [...merged, "bin/run.sh"].sort();
+      const posix = team({ platform: "linux" });
+      expect(await posix.svc.publish(input({ reviewedPaths: files, includePaths: files }))).toMatchObject({ state: "ok" });
+      const sent = (posix.upsert.mock.calls[0] as unknown as [string, string, string, { files: { path: string; is_executable: boolean }[] }])[3];
+      expect(sent.files.find((file) => file.path === "bin/run.sh")?.is_executable).toBe(true);
+    }
   });
 
   it("refuses a confirmation made for another version of the team copy", async () => {
@@ -696,7 +741,7 @@ describe("adding a skill to a team plugin", () => {
     expect(await v4.svc.publish(input({ confirmReplace: again.replacedSkill.token }))).toMatchObject({ state: "ok" });
   });
 
-  it("counts a changed executable bit in the replaced skill folder", async () => {
+  it.skipIf(process.platform === "win32")("counts a changed executable bit in the replaced skill folder", async () => {
     const existing = join(pluginDir, "skills", "cocos-build-ios");
     await mkdir(join(existing, "scripts"), { recursive: true });
     await writeFile(join(existing, "SKILL.md"), "# cocos build ios\n");

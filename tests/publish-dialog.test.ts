@@ -1,6 +1,7 @@
 import { createElement } from "react";
 import { describe, expect, it, vi } from "vitest";
 import type { PublishInput, PublishPreview, PublishPreviewInput, PublishResult } from "../shared/publish";
+import type { HubBranchCode } from "../shared/skill-hub";
 import { renderSurface } from "./render-surface";
 
 vi.mock("react-native", () => ({
@@ -59,6 +60,7 @@ function mount(
     skillName?: string | null;
     pluginKey?: string | null;
     teamPlugins?: TeamPluginChoice[];
+    catalogError?: HubBranchCode;
     onPublished?: () => void;
     onClose?: () => void;
   } = {},
@@ -71,6 +73,7 @@ function mount(
       skillName: props.skillName ?? null,
       pluginKey: props.pluginKey ?? null,
       ...(props.teamPlugins ? { teamPlugins: props.teamPlugins } : {}),
+      ...(props.catalogError ? { catalogError: props.catalogError } : {}),
       styles,
       onClose,
       onPublished,
@@ -510,11 +513,30 @@ describe("PublishDialog adding a skill to a team plugin", () => {
     expect(onPublished).toHaveBeenCalledTimes(1);
   });
 
-  it("says why when the team has no plugin yet", () => {
+  it("says why when the team has no plugin yet, or when the catalog failed to load", () => {
     previewHandler = vi.fn(async () => ADD_READY);
     const { surface } = mount({ skillName: "cocos-build-ios", teamPlugins: [] });
     expect(surface.texts).toContain("publish.noTeamPlugins");
     expect(surface.press.find((item) => item.testID === "publish-check")).toBeUndefined();
+
+    const failed = mount({ skillName: "cocos-build-ios", teamPlugins: [], catalogError: "network" });
+    expect(failed.surface.texts.join(" ")).toContain("hub.catalogUnavailable");
+    expect(failed.surface.texts.join(" ")).toContain("inventoryErrors.network");
+    expect(failed.surface.texts).not.toContain("publish.noTeamPlugins");
+  });
+
+  it("uses defaultDescription from preview over the truncated card description", async () => {
+    const fullDesc = `Full line 1\n\tLine 2\n${"z".repeat(450)}`;
+    previewHandler = vi.fn(async () => ({ ...ADD_READY, defaultDescription: fullDesc }));
+    publishHandler = vi.fn(async () => ({ state: "ok", version: 4, fileCount: 2, unchanged: false }) as PublishResult);
+    const { surface } = mount({ skillName: "cocos-build-ios", teamPlugins: [PACK] });
+    press(surface, "publish-check");
+    await flush();
+    surface.rerender();
+    expect(surface.inputs.find((item) => item.value === fullDesc)).toBeDefined();
+    press(surface, "publish-submit");
+    await flush();
+    expect(publishHandler).toHaveBeenCalledWith(expect.objectContaining({ description: fullDesc }));
   });
 
   it("shows what a replaced skill folder changes, asks again after a tick change, and sends the token of the final files", async () => {
@@ -565,5 +587,63 @@ describe("PublishDialog adding a skill to a team plugin", () => {
     surface.rerender();
     expect(publishHandler).toHaveBeenCalledWith(expect.objectContaining({ confirmReplace: "token-fewer", includePaths: [".claude-plugin/plugin.json", "skills/cocos-build-ios/SKILL.md"] }));
     expect(surface.texts).toContain('publish.personal.kept_project {"name":"cocos-build-ios"}');
+  });
+
+  it("stops showing checking on toggle error, ignores stale toggle replies after Back, and ignores toggle during publish", async () => {
+    const files = [
+      { path: ".claude-plugin/plugin.json", bytes: 30 },
+      { path: "skills/cocos-build-ios/SKILL.md", bytes: 3100 },
+      { path: "skills/cocos-build-ios/notes.md", bytes: 10 },
+    ];
+    const ALL = { added: ["notes.md"], changed: ["SKILL.md"], removed: ["old.md"], token: "token-all" };
+    const pending: ((value: PublishPreview) => void)[] = [];
+    let call = 0;
+    previewHandler = vi.fn(() => {
+      call++;
+      if (call === 1) return Promise.resolve({ ...ADD_READY, files, replacedSkill: ALL } as PublishPreview);
+      return new Promise<PublishPreview>((resolve) => { pending.push(resolve); });
+    });
+    let releasePublish: (value: PublishResult) => void = () => {};
+    publishHandler = vi.fn(() => new Promise<PublishResult>((resolve) => { releasePublish = resolve; }));
+
+    const { surface } = mount({ skillName: "cocos-build-ios", teamPlugins: [PACK] });
+    press(surface, "publish-check");
+    await flush();
+    surface.rerender();
+
+    // Error on re-preview must stop showing publish.checking; next toggle clears error.
+    press(surface, "publish-file-skills/cocos-build-ios/notes.md");
+    surface.rerender();
+    expect(surface.texts).toContain("publish.checking");
+    pending.shift()!({ state: "error", code: "network" });
+    await flush();
+    surface.rerender();
+    expect(surface.texts).toContain("publishErrors.network");
+    expect(surface.texts).not.toContain("publish.checking");
+
+    // Toggle again, then press Back before it resolves: stale error must not leak.
+    press(surface, "publish-file-skills/cocos-build-ios/notes.md");
+    surface.rerender();
+    expect(surface.texts).not.toContain("publishErrors.network");
+    press(surface, "publish-back");
+    surface.rerender();
+    pending.shift()!({ state: "error", code: "bad_response" });
+    await flush();
+    surface.rerender();
+    expect(surface.texts).not.toContain("publishErrors.bad_response");
+
+    // Re-enter review, start publish, and ensure toggle/confirm are ignored while publish is in flight.
+    call = 0;
+    press(surface, "publish-check");
+    await flush();
+    surface.rerender();
+    press(surface, "publish-confirm-replace");
+    surface.rerender();
+    press(surface, "publish-submit");
+    press(surface, "publish-file-skills/cocos-build-ios/notes.md");
+    press(surface, "publish-confirm-replace");
+    expect(pending).toHaveLength(0);
+    releasePublish({ state: "ok", version: 6, fileCount: 2, unchanged: false });
+    await flush();
   });
 });

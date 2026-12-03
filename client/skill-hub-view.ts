@@ -528,10 +528,17 @@ function teamState(
   ];
   if (holders.length === 0) return { managed: false, otherTeam: null };
   const copy = new Set<string>();
-  for (const row of inventoryItems(inventory)) {
-    if (!isSafeInventoryRow(row) || row.root_kind === "claude_plugin") continue;
-    const match = PLUGIN_SKILL_PATH.exec(row.relative_path);
-    if (match?.[1] === plugin.name) copy.add(match[2]!);
+  for (const item of hub.managed) {
+    if (item.kind === "plugin" && item.name === plugin.name && item.skills) {
+      for (const skill of item.skills) copy.add(skill);
+    }
+  }
+  if (copy.size === 0) {
+    for (const row of inventoryItems(inventory)) {
+      if (!isSafeInventoryRow(row) || row.root_kind === "claude_plugin") continue;
+      const match = PLUGIN_SKILL_PATH.exec(row.relative_path);
+      if (match?.[1] === plugin.name) copy.add(match[2]!);
+    }
   }
   const local = new Set(plugin.skills.map((skill) => skill.name));
   // Two plugins with no skills at all are not shown to be the same plugin, so an empty copy never counts.

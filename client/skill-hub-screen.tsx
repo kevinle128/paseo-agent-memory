@@ -258,6 +258,7 @@ export function SkillHubScreen({
     setPublishOpen(false);
     setPublishSkill(null);
     setPublishPlugin(null);
+    setPullFailed(false);
   }, [sessionKey]);
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -349,6 +350,7 @@ export function SkillHubScreen({
     const capturedSessionKey = sessionKeyRef.current;
     if (capturedSessionKey === "signed_out") return;
     setBusy(true);
+    setPullFailed(false);
     try {
       await queryClient.cancelQueries({ queryKey: inventoryKey });
       if (!isSameActiveSession(capturedSessionKey)) return;
@@ -398,15 +400,28 @@ export function SkillHubScreen({
   }, [hubKey, isConnected, isSameActiveSession, pullTeam, queryClient]);
 
   // The pull runs even when the screen was left meanwhile, so this machine gets the version it just published.
-  const onPublished = useCallback(() => {
-    const capturedSessionKey = publishSessionRef.current;
-    void pullTeam({})
-      .catch(() => undefined)
-      .then(() => {
-        if (!isSameActiveSession(capturedSessionKey)) return;
-        void queryClient.invalidateQueries({ queryKey: hubKey });
-      });
-  }, [hubKey, isSameActiveSession, pullTeam, queryClient]);
+  const onPublished = useCallback(
+    (personalCopyMoved?: boolean) => {
+      const capturedSessionKey = publishSessionRef.current;
+      void pullTeam({})
+        .catch(() => undefined)
+        .then((result) => {
+          if (!isSameActiveSession(capturedSessionKey)) return;
+          if (result?.ok) setPullFailed(false);
+          void queryClient.invalidateQueries({ queryKey: hubKey });
+          if (personalCopyMoved) {
+            void rescanInventory({})
+              .then((next) => {
+                if (!isSameActiveSession(capturedSessionKey)) return;
+                queryClient.setQueryData(inventoryKey, next);
+                void queryClient.invalidateQueries({ queryKey: installedKey });
+              })
+              .catch(() => undefined);
+          }
+        });
+    },
+    [hubKey, installedKey, inventoryKey, isSameActiveSession, pullTeam, queryClient, rescanInventory],
+  );
   const teamPlugins = useMemo(
     () =>
       hubData?.state === "connected"
@@ -986,6 +1001,7 @@ export function SkillHubScreen({
         skillName={publishSkill}
         pluginKey={publishPlugin}
         teamPlugins={teamPlugins}
+        catalogError={model.connection.catalogError}
         styles={styles}
         onClose={() => setPublishOpen(false)}
         onPublished={onPublished}

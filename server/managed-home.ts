@@ -301,7 +301,7 @@ async function treeIsRecorded(dir: string, expected: { contentHash: string; tree
 async function ensureSymlink(
   target: string,
   source: string,
-  override?: { catalogReal: string; moveAside: (target: string) => Promise<boolean> },
+  override?: { catalogReal: string; paths: Paths; moveAside: (target: string) => Promise<string | null> },
 ): Promise<"linked" | "replaced" | "conflict"> {
   try {
     await mkdir(dirname(target), { recursive: true });
@@ -309,6 +309,7 @@ async function ensureSymlink(
     return "conflict";
   }
   let replaced = false;
+  let backup: string | null = null;
   try {
     const info = await lstat(target);
     if (info.isSymbolicLink()) {
@@ -320,7 +321,7 @@ async function ensureSymlink(
     }
     if (!override) return "conflict";
     // Nothing is replaced through a linked tool folder: it may be a repository the user works in.
-    if (!(await ownParentInside(target))) return "conflict";
+    if (!(await ownParentInside(target, undefined, false, override.paths))) return "conflict";
     if (await isCatalogLink(target, override.catalogReal)) {
       try {
         await unlink(target);
@@ -328,7 +329,8 @@ async function ensureSymlink(
         return "conflict";
       }
     } else {
-      if (!(await override.moveAside(target))) return "conflict";
+      backup = await override.moveAside(target);
+      if (!backup) return "conflict";
       replaced = true;
     }
   } catch (error) {
@@ -338,6 +340,7 @@ async function ensureSymlink(
     await symlink(source, target);
     return replaced ? "replaced" : "linked";
   } catch {
+    if (backup && !(await pathExists(target))) await rename(backup, target).catch(() => undefined);
     return "conflict";
   }
 }
@@ -545,7 +548,7 @@ export function createManagedHome(deps: ManagedHomeDeps) {
     const agyGuard = async (installedName: string) => {
       const root = agyPluginsDir(paths);
       const dest = join(root, installedName);
-      return dirname(dest) === root && (await ownParentInside(dest, root, true));
+      return dirname(dest) === root && (await ownParentInside(dest, root, true, paths));
     };
     const agyConflict = (installedName: string, name: string): ManagedConflict => ({
       target: join(agyPluginsDir(paths), installedName),
@@ -611,7 +614,7 @@ export function createManagedHome(deps: ManagedHomeDeps) {
     const linked: ManagedFile["symlinks"] = [];
     for (const link of desired) {
       const override = fromTeam(link.kind, link.item)
-        ? { catalogReal: memoryReal, moveAside: async (target: string) => (await moveAside(link.targetId, target, dirname(link.target))) !== null }
+        ? { catalogReal: memoryReal, paths, moveAside: (target: string) => moveAside(link.targetId, target, dirname(link.target)) }
         : undefined;
       const outcome = await ensureSymlink(link.target, link.source, override);
       if (outcome === "conflict") {
@@ -645,7 +648,7 @@ export function createManagedHome(deps: ManagedHomeDeps) {
         continue;
       }
       // A link inside a linked tool folder is left there and remembered, so it is not removed through the link.
-      if (!(await ownParentInside(old.target))) {
+      if (!(await ownParentInside(old.target, undefined, false, paths))) {
         linked.push(old);
         continue;
       }
@@ -674,14 +677,21 @@ export function createManagedHome(deps: ManagedHomeDeps) {
         }
       }
       const conflict = () => conflicts.push({ target: targetDir, targetId: "cursor", name: plugin.name, kind: "plugin", item: plugin.name });
-      if (owned && exists && owned.contentHash === plugin.contentHash && owned.treeHash === plugin.modeHash) {
+      if (
+        owned &&
+        exists &&
+        owned.pluginName === plugin.name &&
+        owned.targetDir === targetDir &&
+        owned.contentHash === plugin.contentHash &&
+        owned.treeHash === plugin.modeHash
+      ) {
         cursorPlugins.push(owned);
         deliver("plugin", plugin.name, "cursor");
         continue;
       }
       // Our own copy is replaced in place too, so the same rule applies: never through a linked folder.
       await mkdir(cursorRoot, { recursive: true }).catch(() => undefined);
-      if (!(await ownParentInside(targetDir, cursorRoot))) {
+      if (!(await ownParentInside(targetDir, cursorRoot, false, paths))) {
         if (owned && exists) cursorPlugins.push(owned);
         conflict();
         continue;
@@ -719,7 +729,7 @@ export function createManagedHome(deps: ManagedHomeDeps) {
         continue;
       }
       if (old.targetDir !== join(cursorRoot, old.pluginName)) continue;
-      if ((await ownParentInside(old.targetDir, cursorRoot)) && (await directoryInside(cursorRoot, old.targetDir))) {
+      if ((await ownParentInside(old.targetDir, cursorRoot, false, paths)) && (await directoryInside(cursorRoot, old.targetDir))) {
         // Moved aside first, so the check sees the tree that is removed. A tree that is not the recorded
         // install goes to the backups, and when that fails it goes back and the record stays for the next pass.
         const aside = join(cursorRoot, `.${randomBytes(6).toString("hex")}.bak`);
@@ -792,6 +802,8 @@ export function createManagedHome(deps: ManagedHomeDeps) {
       const unchanged =
         ownsName &&
         previousInstall !== undefined &&
+        previousInstall.pluginName === plugin.name &&
+        previousInstall.installedName === plugin.installedName &&
         previousInstall.contentHash === plugin.contentHash &&
         previousInstall.treeHash === plugin.modeHash &&
         (await pathExists(dest));
@@ -816,6 +828,16 @@ export function createManagedHome(deps: ManagedHomeDeps) {
           agyPlugins.push(old);
           retainedNames.add(old.installedName);
           continue;
+        }
+        const dest = join(agyPluginsDir(paths), old.installedName);
+        if ((await pathExists(dest)) && !(await treeIsRecorded(dest, old, platform))) {
+          const saved = await moveAside("agy", dest, agyPluginsDir(paths));
+          if (!saved) {
+            conflicts.push(agyConflict(old.installedName, old.pluginName));
+            agyPlugins.push(old);
+            retainedNames.add(old.installedName);
+            continue;
+          }
         }
         try {
           await runAgy(["plugin", "uninstall", old.installedName], binary);

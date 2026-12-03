@@ -39,7 +39,7 @@ import {
 } from "./publish-local";
 import { hashDiskTree, hashTeamCatalogFiles, skillFolderRel } from "./team-catalog";
 import type { ClaudePlugin } from "./claude-plugins";
-import { agentMemoryPluginsDir, agyPluginsDir, cursorLocalPluginsDir, type Paths } from "./harness-paths";
+import { agentMemoryPluginsDir, agentMemorySkillsDir, agyPluginsDir, cursorLocalPluginsDir, type Paths } from "./harness-paths";
 import { MANIFEST_FILES, isStrictlyInside } from "./local-tree";
 import { moveToBackup } from "./backup";
 import type { MachineSettings } from "./login-machine";
@@ -67,6 +67,7 @@ interface TeamCopy {
   version: number;
   itemId: string;
   contentHash: string;
+  description: string;
   /** The files of the team copy as read and checked against the record, by package path. */
   files: ReadonlyMap<string, PublishPayloadFile>;
 }
@@ -108,6 +109,12 @@ function safeTeamId(value: string, secret: string): boolean {
 function cleanTeamName(value: string, secret: string): string {
   if (hasSecret(value, secret)) return "";
   const cleaned = value.replace(/[\p{C}]/gu, "").slice(0, 128);
+  return hasSecret(cleaned, secret) ? "" : cleaned;
+}
+
+function cleanDescription(value: string, secret: string): string {
+  if (hasSecret(value, secret)) return "";
+  const cleaned = value.replace(/(?![\n\r\t])\p{C}/gu, "").slice(0, 4096);
   return hasSecret(cleaned, secret) ? "" : cleaned;
 }
 
@@ -179,7 +186,16 @@ export function createSkillPublish(deps: SkillPublishDeps) {
     // Two folders with the same name can hold different versions, and the plugin cannot tell which one is meant.
     if (folders.size > 1) throw new Refused("ambiguous_skill");
     const [dir, found] = [...folders][0]!;
-    return { dir, moveDir: found.entries.find((entry) => entry === dir) ?? found.entries[0]!, project: found.project };
+    let moveDir = found.entries.find((entry) => entry === dir) ?? found.entries[0]!;
+    try {
+      const skillsDir = agentMemorySkillsDir(deps.paths);
+      if (dirname(dir) === (await realpath(skillsDir))) {
+        moveDir = join(skillsDir, basename(dir));
+      }
+    } catch {
+      // ~/.agent-memory/skills does not exist yet: keep the located folder entry.
+    }
+    return { dir, moveDir, project: found.project };
   }
 
   /**
@@ -219,7 +235,14 @@ export function createSkillPublish(deps: SkillPublishDeps) {
     const intact =
       platform === "win32" ? record.diskHash !== undefined && hashDiskTree(prepared) === record.diskHash : hashTeamCatalogFiles(prepared) === record.contentHash;
     if (!intact) throw new Refused("team_copy_modified");
-    return { dir, version: record.version, itemId: record.itemId, contentHash: record.contentHash, files: new Map(read.map((file) => [file.path, file])) };
+    return {
+      dir,
+      version: record.version,
+      itemId: record.itemId,
+      contentHash: record.contentHash,
+      description: cleanDescription(item.description, s.key),
+      files: new Map(read.map((file) => [file.path, file])),
+    };
   }
 
   /**
@@ -314,29 +337,40 @@ export function createSkillPublish(deps: SkillPublishDeps) {
   async function otherCopies(dir: string, name: string): Promise<PublishOtherCopy[]> {
     const managed = await deps.store.readManaged().catch(() => null);
     const agyRoot = agyPluginsDir(deps.paths);
-    const ours = new Set([
+    const oursRaw = [
       ...(managed?.agyPlugins ?? []).map((row) => join(agyRoot, row.installedName)),
       ...(managed?.cursorPlugins ?? []).map((row) => row.targetDir),
-    ]);
+    ];
+    const oursReal = new Set<string>();
+    for (const entry of oursRaw) {
+      try {
+        oursReal.add(await realpath(entry));
+      } catch {
+        // Missing managed path: ignore.
+      }
+    }
+    const folded = name.toLowerCase();
     const candidates: [PublishOtherCopy["tool"], string][] = [
-      ["agy", join(agyRoot, name)],
       ...(managed?.agyPlugins ?? [])
-        .filter((row) => row.pluginName === name && localSkillNameError(row.installedName) === null)
+        .filter((row) => row.pluginName.toLowerCase() === folded && localSkillNameError(row.installedName) === null)
         .map((row): [PublishOtherCopy["tool"], string] => ["agy", join(agyRoot, row.installedName)]),
+      ["agy", join(agyRoot, name)],
+      ...(managed?.cursorPlugins ?? [])
+        .filter((row) => row.pluginName.toLowerCase() === folded)
+        .map((row): [PublishOtherCopy["tool"], string] => ["cursor", row.targetDir]),
       ["cursor", join(cursorLocalPluginsDir(deps.paths), name)],
     ];
     const found: PublishOtherCopy[] = [];
     const seen = new Set<string>();
     for (const [tool, candidate] of candidates) {
-      if (seen.has(candidate)) continue;
-      seen.add(candidate);
       try {
         const real = await resolveSourceDir(candidate);
-        if (real === dir) continue;
+        if (real === dir || seen.has(real)) continue;
+        seen.add(real);
         const diff = await diffFolders(dir, real);
         const differ = diff.changed.length + diff.removed.length;
         if (differ + diff.added.length === 0) continue;
-        found.push({ tool, folder: formatDisplayFolder(candidate, home()), differ, onlyThere: diff.added.length, managed: ours.has(candidate) });
+        found.push({ tool, folder: formatDisplayFolder(candidate, home()), differ, onlyThere: diff.added.length, managed: oursReal.has(real) });
       } catch {
         // No copy there, or one that cannot be read: nothing to warn about.
       }
@@ -379,6 +413,7 @@ export function createSkillPublish(deps: SkillPublishDeps) {
         files: files.map((file) => ({ path: file.path, bytes: file.bytes, ...(file.skipped ? { skipped: file.skipped } : {}) })),
         sentBytes: sent.reduce((sum, file) => sum + file.bytes, 0),
         defaultName: localSkillNameError(resolved.name) === null ? resolved.name : "",
+        ...(add ? { defaultDescription: add.team.description } : {}),
         teams,
         ...(copies.length > 0 ? { otherCopies: copies } : {}),
         ...(replaced ? { replacedSkill: replaced } : {}),

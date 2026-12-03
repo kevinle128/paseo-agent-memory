@@ -128,6 +128,8 @@ export const PublishPreview = z.discriminatedUnion("state", [
       files: z.array(PublishFile),
       sentBytes: z.number(),
       defaultName: z.string(),
+      /** The team plugin's existing description when adding a skill to it, up to 4096 chars with line breaks kept. */
+      defaultDescription: z.string().max(4096).optional(),
       teams: z.array(PublishTeam),
       otherCopies: z.array(PublishOtherCopy).optional(),
       /** Set when the team plugin already has a skill with this name: publishing needs its `token` as `confirmReplace`. */

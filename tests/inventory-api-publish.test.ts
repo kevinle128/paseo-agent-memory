@@ -100,8 +100,10 @@ describe("upsertTeamCatalog", () => {
     await expect(api(reply({ code: 40901 }, 200)).api.upsertTeamCatalog(ORIGIN, "inst-1", SECRET, { ...INPUT, expectedVersion: 3 })).rejects.toBeInstanceOf(CatalogWriteStale);
     const old = reply({ code: 40001, message: "Unrecognized key(s) in object: 'expected_version'" }, 400);
     await expect(api(old).api.upsertTeamCatalog(ORIGIN, "inst-1", SECRET, { ...INPUT, expectedVersion: 3 })).rejects.toBeInstanceOf(CatalogWriteUnsupported);
-    // Without an expected version the old mapping stays.
     await expect(api(reply({ code: 40001, message: "bad" }, 400)).api.upsertTeamCatalog(ORIGIN, "inst-1", SECRET, { ...INPUT, expectedVersion: 3 })).rejects.toBeInstanceOf(CatalogWriteRejected);
+    // Without an expected version the old mapping stays.
+    await expect(api(old).api.upsertTeamCatalog(ORIGIN, "inst-1", SECRET, INPUT)).rejects.toBeInstanceOf(CatalogWriteRejected);
+    await expect(api(reply({ code: 40901, message: "version stale" }, 409)).api.upsertTeamCatalog(ORIGIN, "inst-1", SECRET, INPUT)).rejects.toBeInstanceOf(CatalogWriteRejected);
     expect(calls).toHaveLength(1);
   });
 

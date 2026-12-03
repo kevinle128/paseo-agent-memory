@@ -243,6 +243,7 @@ export default function contribute(server: PluginServerContext) {
     store,
     readSettings,
     api,
+    paths,
     readMcpEnabled: async () => mcpEnabled(await mcpSettings.read()),
     readSyncReport: () => lastSync,
     detectHarnesses: async () => {

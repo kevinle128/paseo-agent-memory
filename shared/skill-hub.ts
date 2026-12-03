@@ -57,6 +57,7 @@ export const HubManagedItem = z
     teamId: z.string(),
     itemId: z.string().optional(),
     version: z.number(),
+    skills: z.array(z.string()).optional(),
   })
   .strict();
 export type HubManagedItem = z.infer<typeof HubManagedItem>;

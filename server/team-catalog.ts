@@ -511,7 +511,7 @@ export function createTeamCatalogSync(deps: TeamCatalogDeps) {
       if (!dest) return false;
       if (!(await pathExists(dest))) return true;
       const root = catalogRoot(deps.paths, old.kind);
-      if (!(await ownParentInside(dest, root)) || !(await strictlyInside(root, dest))) return false;
+      if (!(await ownParentInside(dest, root, false, deps.paths)) || !(await strictlyInside(root, dest))) return false;
       for (const other of keep) if (await sameFolder(dest, other)) return true;
       // Moved aside first, so the check sees the tree that is removed. An edited tree goes to the backups,
       // and when that fails it goes back and the record stays for the next pull.
@@ -546,7 +546,7 @@ export function createTeamCatalogSync(deps: TeamCatalogDeps) {
       const root = catalogRoot(deps.paths, item.kind);
       await mkdir(root, { recursive: true });
       // Nothing is written, replaced or removed through a linked catalog folder.
-      if (!(await ownParentInside(dest, root))) {
+      if (!(await ownParentInside(dest, root, false, deps.paths))) {
         if (prior) next.push(prior);
         issue("folder_taken");
         continue;
@@ -595,7 +595,7 @@ export function createTeamCatalogSync(deps: TeamCatalogDeps) {
         continue;
       }
       try {
-        const old = await installTree(dest, files, settle(item.kind, item.name, prior), () => ownParentInside(dest, root));
+        const old = await installTree(dest, files, settle(item.kind, item.name, prior), () => ownParentInside(dest, root, false, deps.paths));
         if (old === "kept" || old === "refused") {
           await keepPrior();
           issue("folder_taken");

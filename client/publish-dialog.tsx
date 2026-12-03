@@ -6,6 +6,7 @@ import { messages } from "./messages";
 import type { useStyles } from "./skill-hub-screen";
 import { skillPublishPreviewRpc, skillPublishRpc } from "../shared/rpc";
 import type { PublishErrorCode, PublishPreview, PublishResult, PublishSkillChange, PublishSource } from "../shared/publish";
+import type { HubBranchCode } from "../shared/skill-hub";
 
 type Ready = Extract<PublishPreview, { state: "ok" }>;
 type Done = Extract<PublishResult, { state: "ok" }>;
@@ -41,14 +42,16 @@ export interface PublishDialogProps {
   pluginKey?: string | null;
   /** The plugins in the team catalog, for adding a skill to one of them. */
   teamPlugins?: readonly TeamPluginChoice[];
+  /** Set when the team catalog could not be loaded, so an empty list is not reported as no plugins yet. */
+  catalogError?: HubBranchCode;
   styles: ReturnType<typeof useStyles>;
   /** Called after a package was accepted, so this machine pulls it and the hub reloads the team catalog. */
-  onPublished: () => void;
+  onPublished: (personalCopyMoved?: boolean) => void;
 }
 
 const NO_PLUGINS: readonly TeamPluginChoice[] = [];
 
-export function PublishDialog({ open, onClose, skillName, pluginKey, teamPlugins = NO_PLUGINS, styles, onPublished }: PublishDialogProps) {
+export function PublishDialog({ open, onClose, skillName, pluginKey, teamPlugins = NO_PLUGINS, catalogError, styles, onPublished }: PublishDialogProps) {
   const { t } = useTranslation(messages);
   const previewRpc = useRpc(skillPublishPreviewRpc);
   const publishRpc = useRpc(skillPublishRpc);
@@ -64,6 +67,7 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, teamPlugins
   const [confirmReplace, setConfirmReplace] = useState(false);
   // The replacement summary for the files ticked now. Null while it is read again after a change of the ticks.
   const [replace, setReplace] = useState<PublishSkillChange | null>(null);
+  const [replaceLoading, setReplaceLoading] = useState(false);
   const replaceRound = useRef(0);
   // A reply that arrives after the dialog closed or reopened must not change the new state.
   const round = useRef(0);
@@ -105,10 +109,11 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, teamPlugins
     setUnticked([]);
     setConfirmReplace(false);
     setReplace(result.replacedSkill ?? null);
+    setReplaceLoading(false);
     if ("teamPlugin" in nextSource) {
       // A new version of a team plugin keeps the description the team already sees.
       const target = teamPluginsRef.current.find((plugin) => plugin.teamId === nextSource.teamId && plugin.name === nextSource.teamPlugin);
-      setDescription(target?.description ?? "");
+      setDescription(result.defaultDescription ?? target?.description ?? "");
     }
     setPhase({ step: "review", preview: result, source: nextSource });
   }, []);
@@ -117,6 +122,7 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, teamPlugins
     activePublish.current = null;
     if (!open) {
       round.current++;
+      replaceRound.current++;
       return;
     }
     setPath("");
@@ -127,10 +133,12 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, teamPlugins
     setChoice("");
     setConfirmReplace(false);
     setReplace(null);
+    setReplaceLoading(false);
     setPhase({ step: "source" });
     if (fixed) void runPreview(fixed);
     return () => {
       round.current++;
+      replaceRound.current++;
     };
   }, [open, fixed, runPreview]);
 
@@ -158,7 +166,7 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, teamPlugins
     }
     if (activePublish.current === mine) activePublish.current = null;
     // The package may be live even when the dialog was closed meanwhile, so the hub reloads either way.
-    if (result.state === "ok") onPublishedRef.current();
+    if (result.state === "ok") onPublishedRef.current(result.personalCopy === "moved");
     if (mine !== round.current) return;
     setBusy(false);
     if (result.state === "error") {
@@ -169,12 +177,15 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, teamPlugins
   }, [phase, publishRpc, name, description, teamId, unticked, confirmReplace, replace]);
 
   const toggle = (filePath: string) => {
+    if (activePublish.current !== null) return;
     const next = unticked.includes(filePath) ? unticked.filter((item) => item !== filePath) : [...unticked, filePath];
     setUnticked(next);
     if (phase.step !== "review" || !phase.preview.replacedSkill) return;
     // The confirmation was for the old selection: read the summary of the new one and ask again.
     setConfirmReplace(false);
     setReplace(null);
+    setError(null);
+    setReplaceLoading(true);
     const mine = ++replaceRound.current;
     const offered = phase.preview.files.filter((file) => !file.skipped).map((file) => file.path);
     void previewRef
@@ -182,6 +193,7 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, teamPlugins
       .catch((): PublishPreview => ({ state: "error", code: "bad_response" }))
       .then((result) => {
         if (mine !== replaceRound.current) return;
+        setReplaceLoading(false);
         if (result.state === "error") setError(result.code);
         else setReplace(result.replacedSkill ?? null);
       });
@@ -247,6 +259,10 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, teamPlugins
                             <Text style={styles.primaryText}>{phase.step === "loading" ? t("publish.checking") : t("publish.check")}</Text>
                           </Pressable>
                         </>
+                      ) : catalogError ? (
+                        <Text style={styles.error}>
+                          {t("hub.catalogUnavailable")} {catalogError === "unsupported" ? t("hub.unsupported") : t(`inventoryErrors.${catalogError}`)}
+                        </Text>
                       ) : (
                         <Text style={styles.muted}>{t("publish.noTeamPlugins")}</Text>
                       )}
@@ -348,16 +364,19 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, teamPlugins
                             <Text key={line} style={styles.muted}>{line}</Text>
                           ))}
                         </>
-                      ) : (
+                      ) : replaceLoading ? (
                         <Text style={styles.muted}>{t("publish.checking")}</Text>
-                      )}
+                      ) : null}
                       <Pressable
                         testID="publish-confirm-replace"
                         accessibilityRole="checkbox"
                         accessibilityState={{ checked: confirmReplace }}
                         accessibilityLabel={t("publish.replaceConfirm", { name: skillName ?? "" })}
-                        disabled={replace === null}
-                        onPress={() => setConfirmReplace((current) => !current)}
+                        disabled={replace === null || busy}
+                        onPress={() => {
+                          if (activePublish.current !== null) return;
+                          setConfirmReplace((current) => !current);
+                        }}
                         style={styles.press}
                       >
                         <Text style={styles.text}>
@@ -431,6 +450,8 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, teamPlugins
                         onPress={() => {
                           if (activePublish.current !== null) return;
                           round.current++;
+                          replaceRound.current++;
+                          setReplaceLoading(false);
                           setError(null);
                           setPhase({ step: "source" });
                         }}

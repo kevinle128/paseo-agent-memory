@@ -1,3 +1,5 @@
+import { realpath } from "node:fs/promises";
+import { join } from "node:path";
 import { InventoryHarnessId, localSkillNameError, relativeSkillPathError } from "../shared/inventory";
 import {
   HUB_HARNESS_ORDER,
@@ -10,7 +12,9 @@ import {
   type HubUsageOutcome,
 } from "../shared/skill-hub";
 import { credentialMatchesOrigin } from "../shared/view";
+import { agentMemoryPluginsDir, type Paths } from "./harness-paths";
 import { InventoryApiError, UsageListUnsupported, type InventoryApi } from "./inventory-api";
+import { listContainedSkills } from "./local-tree";
 import type { MachineSettings } from "./login-machine";
 import type { ManagedReport } from "./managed-home";
 import type { Store } from "./store";
@@ -22,6 +26,8 @@ export interface SkillHubDeps {
   api: Pick<InventoryApi, "listTeamCatalog" | "listUsage"> & Partial<Pick<InventoryApi, "listTeams">>;
   readMcpEnabled(): Promise<boolean>;
   detectHarnesses(): Promise<readonly string[]>;
+  /** Local catalog paths, used to list the skills inside each managed plugin without a workspace scan. */
+  paths?: Paths;
   /** The last team catalog pull in this daemon and the user it ran for, or undefined before the first one. */
   readSyncReport?(): { userId: string; report: HubSyncReport } | undefined;
   now?: () => number;
@@ -120,12 +126,34 @@ function acceptCatalog(items: unknown, secret: string, teamNames: ReadonlyMap<st
   return out;
 }
 
-function acceptManaged(file: Awaited<ReturnType<Store["readManaged"]>>, secret: string): HubManagedItem[] {
+async function acceptManaged(
+  file: Awaited<ReturnType<Store["readManaged"]>>,
+  secret: string,
+  paths?: Paths,
+): Promise<HubManagedItem[]> {
   if (!file) return [];
   const out: HubManagedItem[] = [];
   for (const item of file.catalogItems) {
     if (localSkillNameError(item.name) || !safeLabel(item.teamId, secret) || !safeLabel(item.itemId, secret) || hasSecret(item.name, secret)) continue;
-    out.push({ kind: item.kind, name: item.name, teamId: item.teamId, itemId: item.itemId, version: item.version });
+    let skills: string[] | undefined;
+    if (paths && item.kind === "plugin") {
+      try {
+        const pluginReal = await realpath(join(agentMemoryPluginsDir(paths), item.name));
+        const contained = await listContainedSkills(pluginReal, join(pluginReal, "skills"));
+        const names = contained.map((skill) => skill.name).filter((name) => !localSkillNameError(name) && !hasSecret(name, secret));
+        if (names.length > 0) skills = names;
+      } catch {
+        // Missing or unreadable plugin directory leaves skills unset.
+      }
+    }
+    out.push({
+      kind: item.kind,
+      name: item.name,
+      teamId: item.teamId,
+      itemId: item.itemId,
+      version: item.version,
+      ...(skills ? { skills } : {}),
+    });
   }
   return out;
 }
@@ -192,7 +220,7 @@ export function createSkillHub(deps: SkillHubDeps) {
         return event ? [event] : [];
       }),
       ...(usage.error ? { usageError: usage.error } : {}),
-      managed: acceptManaged(managed.error ? null : managed.value, secret),
+      managed: await acceptManaged(managed.error ? null : managed.value, secret, deps.paths),
       ...(managed.error ? { managedError: managed.error } : {}),
       ...acceptSync(deps.readSyncReport?.(), credential.account.userId, secret),
     };

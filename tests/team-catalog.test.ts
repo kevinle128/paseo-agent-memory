@@ -1,5 +1,4 @@
-import { chmod, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
-import * as fsActual from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -410,7 +409,7 @@ describe("team catalog sync", () => {
     const dest = join(home, ".agent-memory", "plugins", "fresh");
     fsHook.onStaging = async () => {
       await mkdir(dest, { recursive: true });
-      await fsActual.writeFile(join(dest, "mine.txt"), "appeared meanwhile");
+      await writeFile(join(dest, "mine.txt"), "appeared meanwhile");
     };
     expect((await catalog.syncOnce()).issues).toEqual([{ kind: "plugin", name: "fresh", teamId: "team-a", code: "replaced_local_copy" }]);
     expect(await readFile(join(dest, "SKILL.md"), "utf8")).toBe("team-body");
@@ -433,12 +432,25 @@ describe("team catalog sync", () => {
     await catalog.sync();
     expect(await readFile(join(outside, "alpha", "SKILL.md"), "utf8")).toBe("alpha-body");
     expect((await store.readManaged())?.catalogItems).toEqual([row]);
+
+    // Pre-linked ~/.agent-memory/plugins must also block replacement before downloading.
+    const outsidePlugins = join(tmp, "outside-plugins");
+    await mkdir(join(outsidePlugins, "fresh"), { recursive: true });
+    await writeFile(join(outsidePlugins, "fresh", "mine.txt"), "keep-me");
+    await symlink(outsidePlugins, join(home, ".agent-memory", "plugins"));
+    const pluginFiles = [MANIFEST, textFile("SKILL.md", "team-body")];
+    const pluginItem = summary(pluginFiles.map((file) => file.prepared), { kind: "plugin", name: "fresh", team_id: "team-a" });
+    panel.queue("team-catalog-list", envelope({ items: [pluginItem] }));
+    const res = await catalog.syncOnce();
+    expect(res.issues).toEqual([{ kind: "plugin", name: "fresh", teamId: "team-a", code: "folder_taken" }]);
+    expect(panel.count("team-catalog-get")).toBe(0);
+    expect(await readFile(join(outsidePlugins, "fresh", "mine.txt"), "utf8")).toBe("keep-me");
   });
 
   /** The catalog folder `~/.agent-memory/plugins` is replaced by a link into a repository, keeping what it held. */
   async function linkCatalogIntoRepo(home: string): Promise<string> {
     const repo = join(tmp, "repo-plugins");
-    await fsActual.rename(join(home, ".agent-memory", "plugins"), repo);
+    await rename(join(home, ".agent-memory", "plugins"), repo);
     await symlink(repo, join(home, ".agent-memory", "plugins"));
     return repo;
   }

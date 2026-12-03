@@ -3,8 +3,8 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-// Makes the next Cursor copy fail, so a test can see what happens to a copy moved aside for it.
-const fsHook = vi.hoisted(() => ({ failCopy: false }));
+// Makes the next Cursor copy or symlink fail, so a test can see what happens to a copy moved aside for it.
+const fsHook = vi.hoisted(() => ({ failCopy: false, failSymlink: false }));
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
   return {
@@ -15,6 +15,13 @@ vi.mock("node:fs/promises", async (importOriginal) => {
         throw Object.assign(new Error("copy failed"), { code: "EIO" });
       }
       return actual.cp(...args);
+    },
+    symlink: async (...args: Parameters<typeof actual.symlink>) => {
+      if (fsHook.failSymlink) {
+        fsHook.failSymlink = false;
+        throw Object.assign(new Error("symlink failed"), { code: "EPERM" });
+      }
+      return actual.symlink(...args);
     },
   };
 });
@@ -30,6 +37,7 @@ let tmp = "";
 
 afterEach(async () => {
   fsHook.failCopy = false;
+  fsHook.failSymlink = false;
   if (tmp) await rm(tmp, { recursive: true, force: true });
   tmp = "";
 });
@@ -53,6 +61,8 @@ async function fixture() {
       const name = await installedName(run.argv[2]);
       // Like agy, the install is a copy of the plugin folder.
       await cp(run.argv[2], join(home, ".gemini", "config", "plugins", name), { recursive: true });
+    } else if (run.argv[1] === "uninstall") {
+      await rm(join(home, ".gemini", "config", "plugins", run.argv[2]), { recursive: true, force: true });
     }
   };
   const homeApi = createManagedHome({
@@ -971,6 +981,81 @@ exit 0
       expect(await readFile(join(copy, "mine.txt"), "utf8")).toBe("user-edit");
       expect((await store.readManaged())?.agyPlugins.map((row) => row.pluginName)).toEqual(["pack"]);
     });
+
+    it("backs up an edited Antigravity plugin before uninstalling it on removal", async () => {
+      const { home, plugin, copy, backups, calls, store, reconcile } = await installed();
+      await writeFile(join(copy, "mine.txt"), "user-edit");
+      await rm(plugin, { recursive: true });
+      const managed = (await store.readManaged())!;
+      await store.writeManaged({ ...managed, catalogItems: [] });
+      calls.length = 0;
+      await reconcile();
+      expect(calls).toEqual([["plugin", "uninstall", "pack"]]);
+      expect(await lstat(copy).catch(() => null)).toBeNull();
+      const saved = await readdir(backups);
+      expect(saved).toHaveLength(1);
+      expect(await readFile(join(backups, saved[0]!, "mine.txt"), "utf8")).toBe("user-edit");
+    });
+  });
+
+  it("restores a backed-up user skill when symlink creation fails after override", async () => {
+    const { home, store, reconcile } = await fixture();
+    const plugin = join(home, ".agent-memory", "plugins", "pack");
+    await writeJson(plugin, "plugin.json", { name: "pack" });
+    await mkdir(join(plugin, "skills", "alpha"), { recursive: true });
+    await writeFile(join(plugin, "skills", "alpha", "SKILL.md"), "# team");
+    await ownByTeam(store, home, "pack");
+    const userSkill = join(home, ".claude", "skills", "alpha");
+    await mkdir(userSkill, { recursive: true });
+    await writeFile(join(userSkill, "SKILL.md"), "# mine");
+    fsHook.failSymlink = true;
+    const report = await reconcile();
+    expect(report.conflicts.some((row) => row.targetId === "claude" && row.name === "alpha")).toBe(true);
+    expect(report.replaced.some((row) => row.targetId === "claude" && row.name === "alpha")).toBe(false);
+    expect(await readFile(join(userSkill, "SKILL.md"), "utf8")).toBe("# mine");
+  });
+
+  it("updates managed pluginName on a case-only rename even when file hashes are unchanged", async () => {
+    const { home, store, reconcile } = await fixture();
+    const catalogDir = join(home, ".agent-memory", "plugins");
+    await writeJson(join(catalogDir, "Pack"), "plugin.json", { name: "shared-name" });
+    await ownByTeam(store, home, "Pack");
+    await reconcile();
+    await rename(join(catalogDir, "Pack"), join(catalogDir, "respelling"));
+    await rename(join(catalogDir, "respelling"), join(catalogDir, "pack"));
+    const managed = (await store.readManaged())!;
+    await store.writeManaged({
+      ...managed,
+      catalogItems: [{ kind: "plugin", name: "pack", teamId: "team-a", itemId: "item-Pack", version: 2, ...(await sealTree(join(catalogDir, "pack"))) }],
+    });
+    await reconcile();
+    const after = (await store.readManaged())!;
+    expect(after.cursorPlugins.map((row) => row.pluginName)).toEqual(["pack"]);
+    expect(after.agyPlugins.map((row) => row.pluginName)).toEqual(["pack"]);
+  });
+
+  it("allows backups and overrides when HOME has a symlinked OS ancestor, while still refusing linked tool folders", async () => {
+    const realTmp = await realpath(await mkdtemp(join(tmpdir(), "managed-home-sym-")));
+    tmp = realTmp;
+    const realParent = join(realTmp, "var-home");
+    const linkedParent = join(realTmp, "home-link");
+    await mkdir(join(realParent, "alice"), { recursive: true });
+    await symlink(realParent, linkedParent);
+    const home = join(linkedParent, "alice");
+    const paths = resolvePaths({ SHELL: "/bin/zsh", CODEX_HOME: join(home, "codex-home") }, home);
+    const first = join(home, ".claude", "skills", "mine");
+    await mkdir(first, { recursive: true });
+    await writeFile(join(first, "SKILL.md"), "# mine");
+    const moved = await moveToBackup(paths, "claude", first, () => STAMP_AT);
+    expect(moved).toBe(join(home, ".agent-memory", "backups", "claude", "mine-20261203-200509"));
+
+    // A symlinked tool folder inside HOME is still refused.
+    const repoSkills = join(realTmp, "repo-skills");
+    await mkdir(join(repoSkills, "keep"), { recursive: true });
+    await symlink(repoSkills, join(home, ".cursor-skills-link"));
+    await mkdir(join(home, ".cursor"), { recursive: true });
+    await symlink(repoSkills, join(home, ".cursor", "skills"));
+    expect(await moveToBackup(paths, "cursor", join(home, ".cursor", "skills", "keep"), () => STAMP_AT)).toBeNull();
   });
 
   it("keeps the new Claude plugin link when a plugin folder only changes the case of its name", async () => {

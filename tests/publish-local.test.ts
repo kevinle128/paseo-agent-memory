@@ -347,7 +347,7 @@ describe("diffFolders", () => {
     expect(await diffFolders(join(root, "a"), join(root, "b"))).toEqual({ added: ["added.txt"], changed: ["changed.txt"], removed: ["removed.txt"] });
   });
 
-  it("counts a file whose executable bit differs as changed", async () => {
+  it.skipIf(process.platform === "win32")("counts a file whose executable bit differs as changed", async () => {
     await put("a/run.sh", "echo hi", 0o644);
     await put("b/run.sh", "echo hi", 0o755);
     expect(await diffFolders(join(root, "a"), join(root, "b"))).toEqual({ added: [], changed: ["run.sh"], removed: [] });

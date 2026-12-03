@@ -1,7 +1,38 @@
-import { chmod, mkdir, mkdtemp, readFile, readlink, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import * as fsActual from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+// Runs once, while the sync writes its staging tree, so a test can change the destination at that moment.
+// `afterStaged` runs once, right after the last staged file (named zz-last.txt) was checked, before the swap.
+const fsHook = vi.hoisted(() => ({
+  onStaging: null as null | (() => Promise<unknown>),
+  afterStaged: null as null | (() => Promise<unknown>),
+}));
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  return {
+    ...actual,
+    writeFile: async (...args: Parameters<typeof actual.writeFile>) => {
+      const hook = fsHook.onStaging;
+      if (hook && String(args[0]).includes(`${sep}.tmp-`)) {
+        fsHook.onStaging = null;
+        await hook();
+      }
+      return actual.writeFile(...args);
+    },
+    realpath: async (...args: Parameters<typeof actual.realpath>) => {
+      const out = await actual.realpath(...args);
+      const hook = fsHook.afterStaged;
+      if (hook && String(args[0]).includes(`${sep}.tmp-`) && String(args[0]).endsWith(`${sep}zz-last.txt`)) {
+        fsHook.afterStaged = null;
+        await hook();
+      }
+      return out;
+    },
+  };
+});
 import { createInventoryApi, type TeamCatalogFile, type TeamCatalogItemSummary } from "../server/inventory-api";
 import { PUBLISH_MAX_FILES } from "../shared/publish";
 import { createManagedHome, type AgyRunner } from "../server/managed-home";
@@ -10,6 +41,7 @@ import { createStore, type CredentialFile } from "../server/store";
 import {
   catalogPathError,
   createTeamCatalogSync,
+  hashDiskTree,
   hashTeamCatalogFiles,
   verifyTeamPackage,
   type PreparedCatalogFile,
@@ -25,7 +57,8 @@ let lifetime: AbortController;
 let logs: string[];
 
 beforeEach(async () => {
-  tmp = await mkdtemp(join(tmpdir(), "team-catalog-"));
+  // A real path: a backup move refuses a folder reached through a link, and macOS links /var to /private/var.
+  tmp = await realpath(await mkdtemp(join(tmpdir(), "team-catalog-")));
   panel = await startFakePanel();
   lifetime = new AbortController();
   logs = [];
@@ -37,6 +70,8 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  fsHook.onStaging = null;
+  fsHook.afterStaged = null;
   vi.restoreAllMocks();
   lifetime.abort();
   await panel.close();
@@ -56,6 +91,9 @@ function textFile(path: string, text: string, executable = false): { wire: TeamC
     prepared: { path, bytes, executable },
   };
 }
+
+/** A plugin manifest, so a package passes the plugin check. */
+const MANIFEST = textFile("plugin.json", JSON.stringify({ name: "alpha" }));
 
 function summary(
   prepared: readonly PreparedCatalogFile[],
@@ -126,16 +164,17 @@ async function fixture() {
 }
 
 describe("team catalog sync", () => {
-  it("installs a skill and plugin, reconciles them, skips an unchanged hash, and keeps a manual skill", async () => {
-    const { home, codexHome, store, catalog, managed, calls } = await fixture();
+  it("installs a plugin, ignores a skill item, reconciles, skips an unchanged hash, and keeps a manual skill", async () => {
+    const { home, store, catalog, managed, calls } = await fixture();
     const manual = join(home, ".agent-memory", "skills", "manual");
     await mkdir(manual, { recursive: true });
     await writeFile(join(manual, "SKILL.md"), "manual-body");
-    const skillFiles = [textFile("SKILL.md", "alpha-body"), textFile("scripts/run.sh", "echo hi", true)];
+    const skillFiles = [textFile("SKILL.md", "alpha-body")];
     const pluginFiles = [
       textFile(".claude-plugin/plugin.json", JSON.stringify({ name: "pack" })),
       textFile(".cursor-plugin/plugin.json", JSON.stringify({ name: "pack" })),
       textFile("skills/pack-skill/SKILL.md", "pack-body"),
+      textFile("scripts/run.sh", "echo hi", true),
     ];
     const skill = summary(
       skillFiles.map((file) => file.prepared),
@@ -152,34 +191,20 @@ describe("team catalog sync", () => {
       item_id: "skill-manual",
     });
     panel.queue("team-catalog-list", envelope({ items: [skill, plugin, manualItem] }));
-    panel.queue(
-      "team-catalog-get",
-      envelope({ item: skill, files: skillFiles.map((file) => file.wire) }),
-      envelope({ item: plugin, files: pluginFiles.map((file) => file.wire) }),
-      envelope({ item: manualItem, files: [textFile("SKILL.md", "replaced-manual").wire] }),
-    );
-    await catalog.sync();
-    expect(panel.count("team-catalog-get")).toBe(2);
-    expect(await readFile(join(home, ".agent-memory", "skills", "alpha", "SKILL.md"), "utf8")).toBe("alpha-body");
+    panel.queue("team-catalog-get", envelope({ item: plugin, files: pluginFiles.map((file) => file.wire) }));
+    expect((await catalog.syncOnce()).issues).toEqual([]);
+    // The team catalog holds plugins only: a skill item is never downloaded.
+    expect(panel.count("team-catalog-get")).toBe(1);
+    expect(await stat(join(home, ".agent-memory", "skills", "alpha")).then(() => true, () => false)).toBe(false);
     expect(await readFile(join(manual, "SKILL.md"), "utf8")).toBe("manual-body");
-    const script = await stat(join(home, ".agent-memory", "skills", "alpha", "scripts", "run.sh"));
+    const script = await stat(join(home, ".agent-memory", "plugins", "pack", "scripts", "run.sh"));
     expect(script.isSymbolicLink()).toBe(false);
     expect(script.mode & 0o777).toBe(0o755);
-    expect((await stat(join(home, ".agent-memory", "skills", "alpha", "SKILL.md"))).mode & 0o777).toBe(0o644);
     const owned = await store.readManaged();
-    expect(owned?.catalogItems.map((item) => item.name).sort()).toEqual(["alpha", "pack"]);
-    expect(owned?.catalogItems.find((item) => item.name === "alpha")?.contentHash).toBe(skill.content_hash);
+    expect(owned?.catalogItems.map((item) => item.name)).toEqual(["pack"]);
+    expect(owned?.catalogItems[0]?.contentHash).toBe(plugin.content_hash);
 
     await managed.reconcile();
-    const source = await realpath(join(home, ".agent-memory", "skills", "alpha"));
-    for (const target of [
-      join(home, ".claude", "skills", "alpha"),
-      join(codexHome, "skills", "alpha"),
-      join(home, ".gemini", "config", "skills", "alpha"),
-      join(home, ".cursor", "skills", "alpha"),
-    ]) {
-      expect(await readlink(target)).toBe(source);
-    }
     expect(await readlink(join(home, ".claude", "skills", "pack"))).toBe(await realpath(join(home, ".agent-memory", "plugins", "pack")));
     expect(await readFile(join(home, ".cursor", "plugins", "local", "pack", "skills", "pack-skill", "SKILL.md"), "utf8")).toBe("pack-body");
     expect(calls.some((argv) => argv[0] === "plugin" && argv[1] === "install")).toBe(true);
@@ -193,10 +218,9 @@ describe("team catalog sync", () => {
     panel.queue("team-catalog-list", envelope({ items: [] }));
     await catalog.sync();
     await managed.reconcile();
-    expect(await stat(join(home, ".agent-memory", "skills", "alpha")).then(() => true, () => false)).toBe(false);
     expect(await stat(join(home, ".agent-memory", "plugins", "pack")).then(() => true, () => false)).toBe(false);
     expect(await readFile(join(manual, "SKILL.md"), "utf8")).toBe("manual-body");
-    expect(await readlink(join(home, ".claude", "skills", "alpha")).then(() => true, () => false)).toBe(false);
+    expect(await readlink(join(home, ".claude", "skills", "pack")).then(() => true, () => false)).toBe(false);
     const list = panel.requests.find((request) => request.route === "team-catalog-list");
     expect(list?.headers["x-tdai-user-key"]).toBe(SECRET_KEY);
     expect(list?.headers["x-tdai-service-id"]).toBe("inst-1");
@@ -205,40 +229,90 @@ describe("team catalog sync", () => {
     expect(JSON.stringify(logs)).not.toContain(home);
   });
 
+  it("removes a team skill installed earlier, backs up one that was edited, and reconcile then removes the links", async () => {
+    const { home, codexHome, store, catalog, managed } = await fixture();
+    const record = (name: string, body: string) => {
+      const files = [textFile("SKILL.md", body)];
+      const item = summary(files.map((file) => file.prepared), { kind: "skill", name, team_id: "team-a" });
+      const prepared = files.map((file) => file.prepared);
+      return { item, row: { kind: "skill" as const, name, teamId: "team-a", itemId: item.item_id, version: 1, contentHash: item.content_hash, diskHash: hashDiskTree(prepared) } };
+    };
+    // What an earlier version left behind: the skill folders, their records, and their links.
+    const alpha = record("alpha", "alpha-body");
+    const beta = record("beta", "beta-body");
+    for (const [name, body] of [["alpha", "alpha-body"], ["beta", "beta-body"]] as const) {
+      await mkdir(join(home, ".agent-memory", "skills", name), { recursive: true });
+      await writeFile(join(home, ".agent-memory", "skills", name, "SKILL.md"), body);
+    }
+    await store.writeManaged({ version: 1, symlinks: [], agyPlugins: [], cursorPlugins: [], catalogItems: [alpha.row, beta.row] });
+    await managed.reconcile();
+    const links = [join(home, ".claude", "skills", "alpha"), join(codexHome, "skills", "alpha"), join(home, ".cursor", "skills", "alpha")];
+    for (const link of links) expect(await readlink(link)).toBe(await realpath(join(home, ".agent-memory", "skills", "alpha")));
+    // The user edited beta after the install.
+    await writeFile(join(home, ".agent-memory", "skills", "beta", "SKILL.md"), "beta, my edits");
+
+    panel.queue("team-catalog-list", envelope({ items: [alpha.item, beta.item] }));
+    await catalog.sync();
+    expect(panel.count("team-catalog-get")).toBe(0);
+    expect(await stat(join(home, ".agent-memory", "skills", "alpha")).then(() => true, () => false)).toBe(false);
+    expect(await stat(join(home, ".agent-memory", "skills", "beta")).then(() => true, () => false)).toBe(false);
+    const backups = await readdir(join(home, ".agent-memory", "backups", "agent-memory"));
+    expect(backups).toHaveLength(1);
+    expect(backups[0]).toMatch(/^beta-\d{8}-\d{6}$/);
+    expect(await readFile(join(home, ".agent-memory", "backups", "agent-memory", backups[0]!, "SKILL.md"), "utf8")).toBe("beta, my edits");
+    expect((await store.readManaged())?.catalogItems).toEqual([]);
+    await managed.reconcile();
+    for (const link of links) expect(await readlink(link).then(() => true, () => false)).toBe(false);
+  });
+
+  it("backs up a recorded team copy that was edited before a new version replaces it", async () => {
+    const { home, catalog } = await fixture();
+    const v1 = [MANIFEST, textFile("SKILL.md", "v1")];
+    const v2 = [MANIFEST, textFile("SKILL.md", "v2")];
+    const first = summary(v1.map((file) => file.prepared), { kind: "plugin", name: "alpha", team_id: "team-a" });
+    const second = summary(v2.map((file) => file.prepared), { kind: "plugin", name: "alpha", team_id: "team-a", version: 2 });
+    panel.queue("team-catalog-list", envelope({ items: [first] }), envelope({ items: [second] }));
+    panel.queue("team-catalog-get", envelope({ item: first, files: v1.map((file) => file.wire) }), envelope({ item: second, files: v2.map((file) => file.wire) }));
+    await catalog.sync();
+    await writeFile(join(home, ".agent-memory", "plugins", "alpha", "SKILL.md"), "v1 with my edits");
+    expect((await catalog.syncOnce()).issues).toEqual([{ kind: "plugin", name: "alpha", teamId: "team-a", code: "replaced_local_copy" }]);
+    expect(await readFile(join(home, ".agent-memory", "plugins", "alpha", "SKILL.md"), "utf8")).toBe("v2");
+    const backups = await readdir(join(home, ".agent-memory", "backups", "agent-memory"));
+    expect(await readFile(join(home, ".agent-memory", "backups", "agent-memory", backups[0]!, "SKILL.md"), "utf8")).toBe("v1 with my edits");
+  });
+
   it("rejects a bad hash or an escaping path and keeps the previous directory", async () => {
     const { home, store, catalog } = await fixture();
-    const files = [textFile("SKILL.md", "safe-body")];
-    const good = summary(files.map((file) => file.prepared), { kind: "skill", name: "alpha", team_id: "team-a" });
+    const files = [MANIFEST, textFile("SKILL.md", "safe-body")];
+    const good = summary(files.map((file) => file.prepared), { kind: "plugin", name: "alpha", team_id: "team-a" });
     panel.queue("team-catalog-list", envelope({ items: [good] }));
     panel.queue("team-catalog-get", envelope({ item: good, files: files.map((file) => file.wire) }));
     await catalog.sync();
     const before = await store.readManaged();
 
     const lied = { ...good, content_hash: "ab".repeat(32), updated_at_ms: 50 };
+    const escapedFiles = [MANIFEST, textFile("../outside.txt", "nope")];
     const escaped = summary(
-      [textFile("SKILL.md", "nope").prepared, textFile("../outside.txt", "nope").prepared],
-      { kind: "skill", name: "beta", team_id: "team-a", content_hash: "cd".repeat(32) },
+      escapedFiles.map((file) => file.prepared),
+      { kind: "plugin", name: "beta", team_id: "team-a", content_hash: "cd".repeat(32) },
     );
     panel.queue("team-catalog-list", envelope({ items: [lied, escaped] }));
     panel.queue(
       "team-catalog-get",
       envelope({ item: lied, files: files.map((file) => file.wire) }),
-      envelope({
-        item: escaped,
-        files: [textFile("SKILL.md", "nope").wire, textFile("../outside.txt", "nope").wire],
-      }),
+      envelope({ item: escaped, files: escapedFiles.map((file) => file.wire) }),
     );
     expect(await catalog.syncOnce()).toEqual({
       userId: "u1",
       listFailed: false,
       issues: [
-        { kind: "skill", name: "alpha", teamId: "team-a", code: "package_rejected" },
-        { kind: "skill", name: "beta", teamId: "team-a", code: "package_rejected" },
+        { kind: "plugin", name: "alpha", teamId: "team-a", code: "package_rejected" },
+        { kind: "plugin", name: "beta", teamId: "team-a", code: "package_rejected" },
       ],
     });
-    expect(await readFile(join(home, ".agent-memory", "skills", "alpha", "SKILL.md"), "utf8")).toBe("safe-body");
+    expect(await readFile(join(home, ".agent-memory", "plugins", "alpha", "SKILL.md"), "utf8")).toBe("safe-body");
     expect((await store.readManaged())?.catalogItems).toEqual(before?.catalogItems);
-    expect(await stat(join(home, ".agent-memory", "skills", "beta")).then(() => true, () => false)).toBe(false);
+    expect(await stat(join(home, ".agent-memory", "plugins", "beta")).then(() => true, () => false)).toBe(false);
     expect(await stat(join(home, ".agent-memory", "outside.txt")).then(() => true, () => false)).toBe(false);
     expect(JSON.stringify(logs)).not.toContain(SECRET_KEY);
     expect(JSON.stringify(logs)).not.toContain(home);
@@ -246,15 +320,15 @@ describe("team catalog sync", () => {
 
   it("keeps installed directories when the catalog list fails or the user is signed out", async () => {
     const { home, store, catalog } = await fixture();
-    const files = [textFile("SKILL.md", "keep-body")];
-    const good = summary(files.map((file) => file.prepared), { kind: "skill", name: "alpha", team_id: "team-a" });
+    const files = [MANIFEST, textFile("SKILL.md", "keep-body")];
+    const good = summary(files.map((file) => file.prepared), { kind: "plugin", name: "alpha", team_id: "team-a" });
     panel.queue("team-catalog-list", envelope({ items: [good] }));
     panel.queue("team-catalog-get", envelope({ item: good, files: files.map((file) => file.wire) }));
     await catalog.sync();
     const before = await store.readManaged();
     panel.queue("team-catalog-list", { status: 500, body: { code: 50000 } });
     expect(await catalog.syncOnce()).toEqual({ userId: "u1", listFailed: true, issues: [] });
-    expect(await readFile(join(home, ".agent-memory", "skills", "alpha", "SKILL.md"), "utf8")).toBe("keep-body");
+    expect(await readFile(join(home, ".agent-memory", "plugins", "alpha", "SKILL.md"), "utf8")).toBe("keep-body");
     expect(await store.readManaged()).toEqual(before);
 
     await store.deleteCredential();
@@ -262,41 +336,247 @@ describe("team catalog sync", () => {
     // No usable session: nothing ran, so the pull names no account and no report is kept.
     expect(await catalog.syncOnce()).toEqual({ userId: null, listFailed: false, issues: [] });
     expect(panel.count("team-catalog-list")).toBe(lists);
-    expect(await readFile(join(home, ".agent-memory", "skills", "alpha", "SKILL.md"), "utf8")).toBe("keep-body");
+    expect(await readFile(join(home, ".agent-memory", "plugins", "alpha", "SKILL.md"), "utf8")).toBe("keep-body");
     expect(JSON.stringify(logs)).not.toContain(SECRET_KEY);
   });
 
-  it("reports a folder it did not create and a failed download by item", async () => {
-    const { home, catalog } = await fixture();
-    await mkdir(join(home, ".agent-memory", "skills", "taken"), { recursive: true });
-    const files = [textFile("SKILL.md", "body")];
-    const taken = summary(files.map((file) => file.prepared), { kind: "skill", name: "taken", team_id: "team-a" });
-    const broken = summary(files.map((file) => file.prepared), { kind: "skill", name: "broken", team_id: "team-a", item_id: "skill-broken" });
-    panel.queue("team-catalog-list", envelope({ items: [taken, broken] }));
+  it("moves a folder it did not create to the backups and installs the team copy, only after a good download", async () => {
+    const { home, store, catalog } = await fixture();
+    const taken = join(home, ".agent-memory", "plugins", "taken");
+    await mkdir(taken, { recursive: true });
+    await writeFile(join(taken, "mine.txt"), "user-copy");
+    const files = [MANIFEST, textFile("SKILL.md", "team-body")];
+    const item = summary(files.map((file) => file.prepared), { kind: "plugin", name: "taken", team_id: "team-a" });
+
+    // A failed download leaves the user's folder where it is.
+    panel.queue("team-catalog-list", envelope({ items: [item] }));
     panel.queue("team-catalog-get", { status: 500, body: { code: 50000 } });
-    const { issues } = await catalog.syncOnce();
-    expect(issues).toEqual(
-      expect.arrayContaining([
-        { kind: "skill", name: "taken", teamId: "team-a", code: "folder_taken" },
-        { kind: "skill", name: "broken", teamId: "team-a", code: "download_failed" },
-      ]),
-    );
-    expect(issues).toHaveLength(2);
+    expect((await catalog.syncOnce()).issues).toEqual([{ kind: "plugin", name: "taken", teamId: "team-a", code: "download_failed" }]);
+    expect(await readFile(join(taken, "mine.txt"), "utf8")).toBe("user-copy");
+    expect(await stat(join(home, ".agent-memory", "backups")).then(() => true, () => false)).toBe(false);
+
+    panel.queue("team-catalog-list", envelope({ items: [item] }));
+    panel.queue("team-catalog-get", envelope({ item, files: files.map((file) => file.wire) }));
+    expect((await catalog.syncOnce()).issues).toEqual([{ kind: "plugin", name: "taken", teamId: "team-a", code: "replaced_local_copy" }]);
+    expect(await readFile(join(taken, "SKILL.md"), "utf8")).toBe("team-body");
+    expect(await stat(join(taken, "mine.txt")).then(() => true, () => false)).toBe(false);
+    const backups = await readdir(join(home, ".agent-memory", "backups", "agent-memory"));
+    expect(backups).toHaveLength(1);
+    expect(backups[0]).toMatch(/^taken-\d{8}-\d{6}$/);
+    expect(await readFile(join(home, ".agent-memory", "backups", "agent-memory", backups[0]!, "mine.txt"), "utf8")).toBe("user-copy");
+    expect((await store.readManaged())?.catalogItems.map((row) => row.name)).toEqual(["taken"]);
+  });
+
+  it("keeps the folder and says folder_taken when it cannot be moved to the backups", async () => {
+    const { home, store, catalog } = await fixture();
+    const taken = join(home, ".agent-memory", "plugins", "taken");
+    await mkdir(taken, { recursive: true });
+    await writeFile(join(taken, "mine.txt"), "user-copy");
+    // A file where the backups folder should be makes the move fail.
+    await writeFile(join(home, ".agent-memory", "backups"), "not a folder");
+    const files = [MANIFEST, textFile("SKILL.md", "team-body")];
+    const item = summary(files.map((file) => file.prepared), { kind: "plugin", name: "taken", team_id: "team-a" });
+    panel.queue("team-catalog-list", envelope({ items: [item] }));
+    panel.queue("team-catalog-get", envelope({ item, files: files.map((file) => file.wire) }));
+    expect((await catalog.syncOnce()).issues).toEqual([{ kind: "plugin", name: "taken", teamId: "team-a", code: "folder_taken" }]);
+    expect(await readFile(join(taken, "mine.txt"), "utf8")).toBe("user-copy");
+    expect((await store.readManaged())?.catalogItems).toEqual([]);
+  });
+
+  it("backs up an edit made to the recorded copy while the new version was being written", async () => {
+    const { home, catalog } = await fixture();
+    const v1 = [MANIFEST, textFile("SKILL.md", "v1")];
+    const v2 = [MANIFEST, textFile("SKILL.md", "v2")];
+    const first = summary(v1.map((file) => file.prepared), { kind: "plugin", name: "alpha", team_id: "team-a" });
+    const second = summary(v2.map((file) => file.prepared), { kind: "plugin", name: "alpha", team_id: "team-a", version: 2 });
+    panel.queue("team-catalog-list", envelope({ items: [first] }), envelope({ items: [second] }));
+    panel.queue("team-catalog-get", envelope({ item: first, files: v1.map((file) => file.wire) }), envelope({ item: second, files: v2.map((file) => file.wire) }));
+    await catalog.sync();
+    const installed = join(home, ".agent-memory", "plugins", "alpha", "SKILL.md");
+    // The copy is intact when the pull starts and is edited while the new tree is staged.
+    fsHook.onStaging = () => writeFile(installed, "v1 edited during the pull");
+    expect((await catalog.syncOnce()).issues).toEqual([{ kind: "plugin", name: "alpha", teamId: "team-a", code: "replaced_local_copy" }]);
+    expect(await readFile(installed, "utf8")).toBe("v2");
+    const backups = await readdir(join(home, ".agent-memory", "backups", "agent-memory"));
+    expect(await readFile(join(home, ".agent-memory", "backups", "agent-memory", backups[0]!, "SKILL.md"), "utf8")).toBe("v1 edited during the pull");
+  });
+
+  it("backs up a folder that appeared at an empty destination while the team copy was being written", async () => {
+    const { home, catalog } = await fixture();
+    const files = [MANIFEST, textFile("SKILL.md", "team-body")];
+    const item = summary(files.map((file) => file.prepared), { kind: "plugin", name: "fresh", team_id: "team-a" });
+    panel.queue("team-catalog-list", envelope({ items: [item] }));
+    panel.queue("team-catalog-get", envelope({ item, files: files.map((file) => file.wire) }));
+    const dest = join(home, ".agent-memory", "plugins", "fresh");
+    fsHook.onStaging = async () => {
+      await mkdir(dest, { recursive: true });
+      await fsActual.writeFile(join(dest, "mine.txt"), "appeared meanwhile");
+    };
+    expect((await catalog.syncOnce()).issues).toEqual([{ kind: "plugin", name: "fresh", teamId: "team-a", code: "replaced_local_copy" }]);
+    expect(await readFile(join(dest, "SKILL.md"), "utf8")).toBe("team-body");
+    const backups = await readdir(join(home, ".agent-memory", "backups", "agent-memory"));
+    expect(await readFile(join(home, ".agent-memory", "backups", "agent-memory", backups[0]!, "mine.txt"), "utf8")).toBe("appeared meanwhile");
+  });
+
+  it("does not delete or replace through a linked catalog folder", async () => {
+    const { home, store, catalog } = await fixture();
+    const outside = join(tmp, "outside-skills");
+    await mkdir(join(outside, "alpha"), { recursive: true });
+    await writeFile(join(outside, "alpha", "SKILL.md"), "alpha-body");
+    await mkdir(join(home, ".agent-memory"), { recursive: true });
+    await symlink(outside, join(home, ".agent-memory", "skills"));
+    const files = [textFile("SKILL.md", "alpha-body")];
+    const skill = summary(files.map((file) => file.prepared), { kind: "skill", name: "alpha", team_id: "team-a" });
+    const row = { kind: "skill" as const, name: "alpha", teamId: "team-a", itemId: skill.item_id, version: 1, contentHash: skill.content_hash, diskHash: hashDiskTree(files.map((file) => file.prepared)) };
+    await store.writeManaged({ version: 1, symlinks: [], agyPlugins: [], cursorPlugins: [], catalogItems: [row] });
+    panel.queue("team-catalog-list", envelope({ items: [] }));
+    await catalog.sync();
+    expect(await readFile(join(outside, "alpha", "SKILL.md"), "utf8")).toBe("alpha-body");
+    expect((await store.readManaged())?.catalogItems).toEqual([row]);
+  });
+
+  /** The catalog folder `~/.agent-memory/plugins` is replaced by a link into a repository, keeping what it held. */
+  async function linkCatalogIntoRepo(home: string): Promise<string> {
+    const repo = join(tmp, "repo-plugins");
+    await fsActual.rename(join(home, ".agent-memory", "plugins"), repo);
+    await symlink(repo, join(home, ".agent-memory", "plugins"));
+    return repo;
+  }
+
+  it("checks the catalog folder again after the download and refuses when it became a link meanwhile", async () => {
+    const { home, store, paths } = await fixture();
+    const files = [MANIFEST, textFile("SKILL.md", "team-body")];
+    const item = summary(files.map((file) => file.prepared), { kind: "plugin", name: "fresh", team_id: "team-a" });
+    panel.queue("team-catalog-list", envelope({ items: [item] }));
+    panel.queue("team-catalog-get", envelope({ item, files: files.map((file) => file.wire) }));
+    const api = createInventoryApi({ signal: lifetime.signal });
+    let repo = "";
+    const catalog = createTeamCatalogSync({
+      store,
+      paths,
+      // The folder is replaced while the package is being downloaded, after the first check.
+      api: {
+        listTeamCatalog: api.listTeamCatalog,
+        getTeamCatalogItem: async (...args) => {
+          repo = await linkCatalogIntoRepo(home);
+          return api.getTeamCatalogItem(...args);
+        },
+      },
+      readSettings: async () => ({ origin: panel.origin, deviceName: "laptop", instanceId: "inst-1" }),
+    });
+    expect((await catalog.syncOnce()).issues).toEqual([{ kind: "plugin", name: "fresh", teamId: "team-a", code: "folder_taken" }]);
+    expect(await readdir(repo)).toEqual([]);
+    expect((await store.readManaged())?.catalogItems).toEqual([]);
+  });
+
+  it("checks the catalog folder again right before the swap and leaves the repository unchanged", async () => {
+    const { home, store, catalog } = await fixture();
+    const files = [MANIFEST, textFile("zz-last.txt", "team-body")];
+    const item = summary(files.map((file) => file.prepared), { kind: "plugin", name: "fresh", team_id: "team-a" });
+    panel.queue("team-catalog-list", envelope({ items: [item] }));
+    panel.queue("team-catalog-get", envelope({ item, files: files.map((file) => file.wire) }));
+    await mkdir(join(home, ".agent-memory", "plugins", "mine"), { recursive: true });
+    let repo = "";
+    fsHook.afterStaged = async () => {
+      repo = await linkCatalogIntoRepo(home);
+    };
+    expect((await catalog.syncOnce()).issues).toEqual([{ kind: "plugin", name: "fresh", teamId: "team-a", code: "folder_taken" }]);
+    // Neither the new folder nor the staging folder is left in the repository.
+    expect(await readdir(repo)).toEqual(["mine"]);
+    expect((await store.readManaged())?.catalogItems).toEqual([]);
+  });
+
+  it("treats names that differ only in case as one slot, reports the loser, and follows a rename", async () => {
+    const { home, store, catalog } = await fixture();
+    const files = [MANIFEST, textFile("SKILL.md", "team-body")];
+    const upper = summary(files.map((file) => file.prepared), { kind: "plugin", name: "Pack", team_id: "team-a", updated_at_ms: 10 });
+    const lower = summary(files.map((file) => file.prepared), { kind: "plugin", name: "pack", team_id: "team-b", updated_at_ms: 20 });
+    panel.queue("team-catalog-list", envelope({ items: [upper, lower] }));
+    panel.queue("team-catalog-get", envelope({ item: lower, files: files.map((file) => file.wire) }));
+    const plugins = join(home, ".agent-memory", "plugins");
+    expect((await catalog.syncOnce()).issues).toEqual([{ kind: "plugin", name: "Pack", teamId: "team-a", code: "name_conflict" }]);
+    expect(await readdir(plugins)).toEqual(["pack"]);
+    expect((await store.readManaged())?.catalogItems.map((row) => `${row.name}/${row.teamId}`)).toEqual(["pack/team-b"]);
+    expect(panel.count("team-catalog-get")).toBe(1);
+
+    // The only item is renamed on the server to another spelling: one record and one folder remain.
+    const renamedFiles = [MANIFEST, textFile("SKILL.md", "team-body v2")];
+    const only = summary(renamedFiles.map((file) => file.prepared), { kind: "plugin", name: "PACK", team_id: "team-b", version: 2, updated_at_ms: 30 });
+    panel.queue("team-catalog-list", envelope({ items: [only] }));
+    panel.queue("team-catalog-get", envelope({ item: only, files: renamedFiles.map((file) => file.wire) }));
+    expect((await catalog.syncOnce()).issues).toEqual([]);
+    expect(await readdir(plugins)).toEqual(["PACK"]);
+    expect(await readFile(join(plugins, "PACK", "SKILL.md"), "utf8")).toBe("team-body v2");
+    expect((await store.readManaged())?.catalogItems.map((row) => row.name)).toEqual(["PACK"]);
+
+    // A new spelling with the same files still reinstalls, so the folder and the record agree on the name.
+    const respelled = { ...only, name: "Pack", version: 3 };
+    panel.queue("team-catalog-list", envelope({ items: [respelled] }));
+    panel.queue("team-catalog-get", envelope({ item: respelled, files: renamedFiles.map((file) => file.wire) }));
+    expect((await catalog.syncOnce()).issues).toEqual([]);
+    expect(await readdir(plugins)).toEqual(["Pack"]);
+    expect((await store.readManaged())?.catalogItems.map((row) => row.name)).toEqual(["Pack"]);
+  });
+
+  it("records the executable paths of an install, and a win32 pull renews a record that has none", async () => {
+    const { home, store, paths, catalog } = await fixture();
+    const files = [MANIFEST, textFile("SKILL.md", "alpha-body"), textFile("scripts/run.sh", "echo hi", true)];
+    const item = summary(files.map((file) => file.prepared), { kind: "plugin", name: "alpha", team_id: "team-a" });
+    const respond = () => {
+      panel.queue("team-catalog-list", envelope({ items: [item] }));
+      panel.queue("team-catalog-get", envelope({ item, files: files.map((file) => file.wire) }));
+    };
+    respond();
+    await catalog.sync();
+    expect((await store.readManaged())?.catalogItems[0]?.executables).toEqual(["scripts/run.sh"]);
+
+    // A record from an older build: same install, no executable paths.
+    const saved = (await store.readManaged())!;
+    await store.writeManaged({ ...saved, catalogItems: saved.catalogItems.map(({ executables: _gone, ...row }) => row) });
+    const win = createTeamCatalogSync({
+      store,
+      paths,
+      api: createInventoryApi({ signal: lifetime.signal }),
+      readSettings: async () => ({ origin: panel.origin, deviceName: "laptop", instanceId: "inst-1" }),
+      platform: "win32",
+    });
+    respond();
+    await win.sync();
+    expect(panel.count("team-catalog-get")).toBe(2);
+    expect((await store.readManaged())?.catalogItems[0]?.executables).toEqual(["scripts/run.sh"]);
+    expect(await readFile(join(home, ".agent-memory", "plugins", "alpha", "SKILL.md"), "utf8")).toBe("alpha-body");
+  });
+
+  it("drops the record of an edited copy when the download fails, so it never stands for the team copy", async () => {
+    const { home, store, catalog } = await fixture();
+    const v1 = [MANIFEST, textFile("SKILL.md", "v1")];
+    const first = summary(v1.map((file) => file.prepared), { kind: "plugin", name: "alpha", team_id: "team-a" });
+    const second = { ...first, version: 2, content_hash: "e".repeat(64) };
+    panel.queue("team-catalog-list", envelope({ items: [first] }), envelope({ items: [second] }), envelope({ items: [second] }));
+    panel.queue("team-catalog-get", envelope({ item: first, files: v1.map((file) => file.wire) }), { status: 500, body: { code: 50000 } }, { status: 500, body: { code: 50000 } });
+    await catalog.sync();
+    // An intact copy keeps its record through a failed download.
+    expect((await catalog.syncOnce()).issues).toEqual([{ kind: "plugin", name: "alpha", teamId: "team-a", code: "download_failed" }]);
+    expect((await store.readManaged())?.catalogItems.map((row) => row.name)).toEqual(["alpha"]);
+    await writeFile(join(home, ".agent-memory", "plugins", "alpha", "SKILL.md"), "v1 edited");
+    await catalog.syncOnce();
+    expect((await store.readManaged())?.catalogItems).toEqual([]);
+    expect(await readFile(join(home, ".agent-memory", "plugins", "alpha", "SKILL.md"), "utf8")).toBe("v1 edited");
   });
 
   it("forgets a record whose folder is gone when the new download fails, so no version is claimed", async () => {
     const { home, store, catalog } = await fixture();
-    const files = [textFile("SKILL.md", "v1")];
-    const first = summary(files.map((file) => file.prepared), { kind: "skill", name: "alpha", team_id: "team-a" });
+    const files = [MANIFEST, textFile("SKILL.md", "v1")];
+    const first = summary(files.map((file) => file.prepared), { kind: "plugin", name: "alpha", team_id: "team-a" });
     panel.queue("team-catalog-list", envelope({ items: [first] }));
     panel.queue("team-catalog-get", envelope({ item: first, files: files.map((file) => file.wire) }));
     await catalog.sync();
     expect((await store.readManaged())?.catalogItems).toHaveLength(1);
 
-    await rm(join(home, ".agent-memory", "skills", "alpha"), { recursive: true, force: true });
+    await rm(join(home, ".agent-memory", "plugins", "alpha"), { recursive: true, force: true });
     panel.queue("team-catalog-list", envelope({ items: [first] }));
     panel.queue("team-catalog-get", { status: 500, body: { code: 50000 } });
-    expect((await catalog.syncOnce()).issues).toEqual([{ kind: "skill", name: "alpha", teamId: "team-a", code: "download_failed" }]);
+    expect((await catalog.syncOnce()).issues).toEqual([{ kind: "plugin", name: "alpha", teamId: "team-a", code: "download_failed" }]);
     expect((await store.readManaged())?.catalogItems).toEqual([]);
   });
 
@@ -306,21 +586,32 @@ describe("team catalog sync", () => {
     const newer = textFile("SKILL.md", "newer-body");
     const low = textFile("SKILL.md", "low-team");
     const high = textFile("SKILL.md", "high-team");
-    const olderItem = summary([older.prepared], { kind: "skill", name: "alpha", team_id: "team-a", updated_at_ms: 10 });
-    const newerItem = summary([newer.prepared], { kind: "skill", name: "alpha", team_id: "team-b", updated_at_ms: 20 });
+    const olderItem = summary([MANIFEST.prepared, older.prepared], { kind: "plugin", name: "alpha", team_id: "team-a", updated_at_ms: 10 });
+    const newerItem = summary([MANIFEST.prepared, newer.prepared], { kind: "plugin", name: "alpha", team_id: "team-b", updated_at_ms: 20 });
     panel.queue("team-catalog-list", envelope({ items: [olderItem, newerItem] }));
-    panel.queue("team-catalog-get", envelope({ item: newerItem, files: [newer.wire] }));
+    panel.queue("team-catalog-get", envelope({ item: newerItem, files: [MANIFEST.wire, newer.wire] }));
     await catalog.sync();
-    expect(await readFile(join(home, ".agent-memory", "skills", "alpha", "SKILL.md"), "utf8")).toBe("newer-body");
+    expect(await readFile(join(home, ".agent-memory", "plugins", "alpha", "SKILL.md"), "utf8")).toBe("newer-body");
     expect((await store.readManaged())?.catalogItems[0]?.teamId).toBe("team-b");
 
-    const lowItem = summary([low.prepared], { kind: "skill", name: "alpha", team_id: "team-a", updated_at_ms: 30 });
-    const highItem = summary([high.prepared], { kind: "skill", name: "alpha", team_id: "team-b", updated_at_ms: 30 });
+    const lowItem = summary([MANIFEST.prepared, low.prepared], { kind: "plugin", name: "alpha", team_id: "team-a", updated_at_ms: 30 });
+    const highItem = summary([MANIFEST.prepared, high.prepared], { kind: "plugin", name: "alpha", team_id: "team-b", updated_at_ms: 30 });
     panel.queue("team-catalog-list", envelope({ items: [highItem, lowItem] }));
-    panel.queue("team-catalog-get", envelope({ item: lowItem, files: [low.wire] }));
+    panel.queue("team-catalog-get", envelope({ item: lowItem, files: [MANIFEST.wire, low.wire] }));
     await catalog.sync();
-    expect(await readFile(join(home, ".agent-memory", "skills", "alpha", "SKILL.md"), "utf8")).toBe("low-team");
+    expect(await readFile(join(home, ".agent-memory", "plugins", "alpha", "SKILL.md"), "utf8")).toBe("low-team");
     expect((await store.readManaged())?.catalogItems[0]?.teamId).toBe("team-a");
+  });
+
+  it("rejects a package with two paths that differ only by case, in a file or in a folder on the way to one", () => {
+    for (const paths of [["README.md", "readme.md"], ["Docs/a.md", "docs/b.md"]]) {
+      const files = [MANIFEST, ...paths.map((path) => textFile(path, path))];
+      const item = summary(files.map((file) => file.prepared), { kind: "plugin", name: "alpha", team_id: "team-a" });
+      expect(verifyTeamPackage(item, { item, files: files.map((file) => file.wire) })).toBeNull();
+    }
+    const fine = [MANIFEST, textFile("Docs/a.md", "a"), textFile("Docs/b.md", "b")];
+    const okItem = summary(fine.map((file) => file.prepared), { kind: "plugin", name: "alpha", team_id: "team-a" });
+    expect(verifyTeamPackage(okItem, { item: okItem, files: fine.map((file) => file.wire) })).not.toBeNull();
   });
 
   it("rejects hidden paths, empty skills, count mismatches, and packages over the file or byte cap", () => {
@@ -373,10 +664,10 @@ describe("team catalog sync", () => {
 
   it("downloads again when an installed file disappears even though the server hash is unchanged", async () => {
     const { home, catalog } = await fixture();
-    const files = [textFile("SKILL.md", "alpha-body"), textFile("notes/a.txt", "child")];
+    const files = [MANIFEST, textFile("SKILL.md", "alpha-body"), textFile("notes/a.txt", "child")];
     const item = summary(
       files.map((file) => file.prepared),
-      { kind: "skill", name: "alpha", team_id: "team-a" },
+      { kind: "plugin", name: "alpha", team_id: "team-a" },
     );
     const respond = () => {
       panel.queue("team-catalog-list", envelope({ items: [item] }));
@@ -385,28 +676,28 @@ describe("team catalog sync", () => {
     respond();
     await catalog.sync();
     expect(panel.count("team-catalog-get")).toBe(1);
-    await rm(join(home, ".agent-memory", "skills", "alpha", "SKILL.md"));
+    await rm(join(home, ".agent-memory", "plugins", "alpha", "SKILL.md"));
     respond();
     await catalog.sync();
     expect(panel.count("team-catalog-get")).toBe(2);
-    expect(await readFile(join(home, ".agent-memory", "skills", "alpha", "SKILL.md"), "utf8")).toBe("alpha-body");
-    await rm(join(home, ".agent-memory", "skills", "alpha", "notes", "a.txt"));
+    expect(await readFile(join(home, ".agent-memory", "plugins", "alpha", "SKILL.md"), "utf8")).toBe("alpha-body");
+    await rm(join(home, ".agent-memory", "plugins", "alpha", "notes", "a.txt"));
     respond();
     await catalog.sync();
     expect(panel.count("team-catalog-get")).toBe(3);
-    expect(await readFile(join(home, ".agent-memory", "skills", "alpha", "notes", "a.txt"), "utf8")).toBe("child");
+    expect(await readFile(join(home, ".agent-memory", "plugins", "alpha", "notes", "a.txt"), "utf8")).toBe("child");
   });
 
   it("keeps catalog ownership and published links when two publishes overlap", async () => {
     const { home, store, paths } = await fixture();
-    const skillFiles = [textFile("SKILL.md", "alpha-body")];
+    const skillFiles = [MANIFEST, textFile("skills/alpha/SKILL.md", "alpha-body")];
     const pluginFiles = [
       textFile(".claude-plugin/plugin.json", JSON.stringify({ name: "pack" })),
       textFile("skills/pack-skill/SKILL.md", "pack-body"),
     ];
     const skill = summary(
       skillFiles.map((file) => file.prepared),
-      { kind: "skill", name: "alpha", team_id: "team-a" },
+      { kind: "plugin", name: "alpha", team_id: "team-a" },
     );
     const plugin = summary(
       pluginFiles.map((file) => file.prepared),
@@ -472,22 +763,22 @@ describe("team catalog sync", () => {
     expect(saved?.symlinks.length).toBeGreaterThan(0);
     expect(saved?.cursorPlugins.length).toBeGreaterThan(0);
     expect(saved?.agyPlugins.length).toBeGreaterThan(0);
-    expect(await readFile(join(home, ".agent-memory", "skills", "alpha", "SKILL.md"), "utf8")).toBe("alpha-body");
-    expect(await readlink(join(home, ".cursor", "skills", "alpha"))).toBe(await realpath(join(home, ".agent-memory", "skills", "alpha")));
+    expect(await readFile(join(home, ".agent-memory", "plugins", "alpha", "skills", "alpha", "SKILL.md"), "utf8")).toBe("alpha-body");
+    expect(await readlink(join(home, ".claude", "skills", "alpha"))).toBe(await realpath(join(home, ".agent-memory", "plugins", "alpha", "skills", "alpha")));
   });
 
   it("restores a POSIX executable bit and an empty directory, and ignores mode on win32", async () => {
     const { home, store, paths, catalog } = await fixture();
-    const files = [textFile("SKILL.md", "alpha-body"), textFile("scripts/run.sh", "echo hi", true)];
+    const files = [MANIFEST, textFile("SKILL.md", "alpha-body"), textFile("scripts/run.sh", "echo hi", true)];
     const item = summary(
       files.map((file) => file.prepared),
-      { kind: "skill", name: "alpha", team_id: "team-a" },
+      { kind: "plugin", name: "alpha", team_id: "team-a" },
     );
     const respond = () => {
       panel.queue("team-catalog-list", envelope({ items: [item] }));
       panel.queue("team-catalog-get", envelope({ item, files: files.map((file) => file.wire) }));
     };
-    const script = join(home, ".agent-memory", "skills", "alpha", "scripts", "run.sh");
+    const script = join(home, ".agent-memory", "plugins", "alpha", "scripts", "run.sh");
     respond();
     await catalog.sync();
     expect((await stat(script)).mode & 0o111).not.toBe(0);
@@ -498,11 +789,11 @@ describe("team catalog sync", () => {
     expect(panel.count("team-catalog-get")).toBe(2);
     expect((await stat(script)).mode & 0o111).not.toBe(0);
 
-    await mkdir(join(home, ".agent-memory", "skills", "alpha", "empty-dir"));
+    await mkdir(join(home, ".agent-memory", "plugins", "alpha", "empty-dir"));
     respond();
     await catalog.sync();
     expect(panel.count("team-catalog-get")).toBe(3);
-    await expect(stat(join(home, ".agent-memory", "skills", "alpha", "empty-dir"))).rejects.toThrow();
+    await expect(stat(join(home, ".agent-memory", "plugins", "alpha", "empty-dir"))).rejects.toThrow();
 
     await chmod(script, 0o644);
     const gets = panel.count("team-catalog-get");

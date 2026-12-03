@@ -32,7 +32,7 @@ vi.mock("@getpaseo/plugin/client", () => ({
     rpc.name === "skill.publish-preview" ? previewHandler(input as PublishPreviewInput) : publishHandler(input as PublishInput),
 }));
 
-import { PublishDialog, formatBytes } from "../client/publish-dialog";
+import { PublishDialog, formatBytes, type TeamPluginChoice } from "../client/publish-dialog";
 
 let previewHandler: (input: PublishPreviewInput) => Promise<PublishPreview>;
 let publishHandler: (input: PublishInput) => Promise<PublishResult>;
@@ -53,11 +53,28 @@ const READY: PublishPreview = {
 
 const styles = new Proxy({}, { get: () => ({}) }) as never;
 
-function mount(props: { open?: boolean; skillName?: string | null; pluginKey?: string | null; onPublished?: () => void; onClose?: () => void } = {}) {
+function mount(
+  props: {
+    open?: boolean;
+    skillName?: string | null;
+    pluginKey?: string | null;
+    teamPlugins?: TeamPluginChoice[];
+    onPublished?: () => void;
+    onClose?: () => void;
+  } = {},
+) {
   const onPublished = props.onPublished ?? vi.fn();
   const onClose = props.onClose ?? vi.fn();
   const element = (open: boolean) =>
-    createElement(PublishDialog, { open, skillName: props.skillName ?? null, pluginKey: props.pluginKey ?? null, styles, onClose, onPublished });
+    createElement(PublishDialog, {
+      open,
+      skillName: props.skillName ?? null,
+      pluginKey: props.pluginKey ?? null,
+      ...(props.teamPlugins ? { teamPlugins: props.teamPlugins } : {}),
+      styles,
+      onClose,
+      onPublished,
+    });
   const surface = renderSurface(element(props.open ?? true));
   return { surface, onPublished, onClose, element };
 }
@@ -85,7 +102,7 @@ describe("PublishDialog", () => {
     await flush();
     surface.rerender();
 
-    expect(previewHandler).toHaveBeenCalledWith({ kind: "skill", source: { path: "~/skills/cocos-build-ios" } });
+    expect(previewHandler).toHaveBeenCalledWith({ kind: "plugin", source: { path: "~/skills/cocos-build-ios" } });
     const shown = surface.texts.join("\n");
     expect(shown).toContain("SKILL.md");
     expect(shown).toContain(".env");
@@ -99,7 +116,7 @@ describe("PublishDialog", () => {
     await flush();
     surface.rerender();
     expect(publishHandler).toHaveBeenCalledWith({
-      kind: "skill",
+      kind: "plugin",
       source: { path: "~/skills/cocos-build-ios" },
       name: "cocos-build-ios",
       description: "",
@@ -115,7 +132,7 @@ describe("PublishDialog", () => {
   it("drops a file the admin unticks, and will not publish with nothing left", async () => {
     previewHandler = vi.fn(async () => READY);
     publishHandler = vi.fn(async () => ({ state: "ok", version: 1, fileCount: 1, unchanged: false }) as PublishResult);
-    const { surface } = mount({ skillName: "cocos-build-ios" });
+    const { surface } = mount({ pluginKey: "cocos-build-ios@market" });
     await flush();
     surface.rerender();
     press(surface, "publish-file-scripts/build.sh");
@@ -146,14 +163,14 @@ describe("PublishDialog", () => {
     surface.rerender();
     press(surface, "publish-submit");
     await flush();
-    expect(publishHandler).toHaveBeenCalledWith(expect.objectContaining({ source: { path: "/folder-a" }, kind: "skill" }));
+    expect(publishHandler).toHaveBeenCalledWith(expect.objectContaining({ source: { path: "/folder-a" }, kind: "plugin" }));
   });
 
   it("sends one publish for a fast double press", async () => {
     previewHandler = vi.fn(async () => READY);
     let release: (value: PublishResult) => void = () => {};
     publishHandler = vi.fn(() => new Promise<PublishResult>((resolve) => { release = resolve; }));
-    const { surface } = mount({ skillName: "cocos-build-ios" });
+    const { surface } = mount({ pluginKey: "cocos-build-ios@market" });
     await flush();
     surface.rerender();
     press(surface, "publish-submit");
@@ -167,7 +184,7 @@ describe("PublishDialog", () => {
     previewHandler = vi.fn(async () => READY);
     let release: (value: PublishResult) => void = () => {};
     publishHandler = vi.fn(() => new Promise<PublishResult>((resolve) => { release = resolve; }));
-    const { surface, onPublished, element } = mount({ skillName: "cocos-build-ios" });
+    const { surface, onPublished, element } = mount({ pluginKey: "cocos-build-ios@market" });
     await flush();
     surface.rerender();
     press(surface, "publish-submit");
@@ -180,7 +197,7 @@ describe("PublishDialog", () => {
   it("will not publish when every file is unticked", async () => {
     previewHandler = vi.fn(async () => READY);
     publishHandler = vi.fn();
-    const { surface } = mount({ skillName: "cocos-build-ios" });
+    const { surface } = mount({ pluginKey: "cocos-build-ios@market" });
     await flush();
     surface.rerender();
     expect(surface.press.find((item) => item.testID === "publish-submit")?.disabled).toBe(false);
@@ -192,19 +209,16 @@ describe("PublishDialog", () => {
     expect(publishHandler).not.toHaveBeenCalled();
   });
 
-  it("reads an installed skill by name without asking for a path", async () => {
+  it("offers only a plugin folder for a typed upload", async () => {
     previewHandler = vi.fn(async () => READY);
-    publishHandler = vi.fn();
-    const { surface } = mount({ skillName: "cocos-build-ios" });
-    await flush();
-    surface.rerender();
-    expect(previewHandler).toHaveBeenCalledWith({ kind: "skill", source: { skillName: "cocos-build-ios" } });
-    expect(surface.inputs.find((item) => item.placeholder === "publish.sourcePlaceholder")).toBeUndefined();
-    expect(surface.press.find((item) => item.testID === "publish-kind-plugin")).toBeUndefined();
+    const { surface } = mount();
+    expect(surface.press.find((item) => item.testID?.startsWith("publish-kind-"))).toBeUndefined();
+    expect(surface.texts.join("\n")).not.toContain("publish.kindLabel");
+    expect(surface.texts).toContain("publish.lead");
   });
 
   it("shows the reason when the folder cannot be read, and when Core refuses the publish", async () => {
-    previewHandler = vi.fn(async () => ({ state: "error", code: "not_a_skill" }) as PublishPreview);
+    previewHandler = vi.fn(async () => ({ state: "error", code: "not_a_plugin" }) as PublishPreview);
     publishHandler = vi.fn(async () => ({ state: "error", code: "forbidden" }) as PublishResult);
     const first = mount();
     first.surface.inputs.find((item) => item.placeholder === "publish.sourcePlaceholder")!.onChangeText("/x");
@@ -212,10 +226,10 @@ describe("PublishDialog", () => {
     press(first.surface, "publish-check");
     await flush();
     first.surface.rerender();
-    expect(first.surface.texts).toContain("publishErrors.not_a_skill");
+    expect(first.surface.texts).toContain("publishErrors.not_a_plugin");
 
     previewHandler = vi.fn(async () => READY);
-    const { surface, onPublished } = mount({ skillName: "cocos-build-ios" });
+    const { surface, onPublished } = mount({ pluginKey: "cocos-build-ios@market" });
     await flush();
     surface.rerender();
     press(surface, "publish-submit");
@@ -232,7 +246,7 @@ describe("PublishDialog", () => {
     previewHandler = vi.fn(async () => {
       throw new Error("boom");
     });
-    const { surface } = mount({ skillName: "x" });
+    const { surface } = mount({ pluginKey: "x@market" });
     await flush();
     surface.rerender();
     expect(surface.texts).toContain("publishErrors.bad_response");
@@ -242,7 +256,7 @@ describe("PublishDialog", () => {
     const pending: ((value: PublishPreview) => void)[] = [];
     previewHandler = vi.fn(() => new Promise<PublishPreview>((resolve) => { pending.push(resolve); }));
     publishHandler = vi.fn();
-    const { surface, element } = mount({ skillName: "cocos-build-ios" });
+    const { surface, element } = mount({ pluginKey: "cocos-build-ios@market" });
     surface.rerender(element(false));
     surface.rerender(element(true));
     expect(pending).toHaveLength(2);
@@ -259,11 +273,11 @@ describe("PublishDialog", () => {
     expect(surface.inputs.find((item) => item.value === "cocos-build-ios")).toBeDefined();
   });
 
-  it("lets a skill-name dialog retry a failed preview and re-check after a changed error", async () => {
+  it("lets a fixed-source dialog retry a failed preview and re-check after a changed error", async () => {
     let calls = 0;
     previewHandler = vi.fn(async () => (++calls === 1 ? ({ state: "error", code: "network" } as PublishPreview) : READY));
     publishHandler = vi.fn(async () => ({ state: "error", code: "changed" }) as PublishResult);
-    const { surface } = mount({ skillName: "cocos-build-ios" });
+    const { surface } = mount({ pluginKey: "cocos-build-ios@market" });
     await flush();
     surface.rerender();
     expect(surface.texts).toContain("publishErrors.network");
@@ -302,7 +316,7 @@ describe("PublishDialog", () => {
     expect(surface.press.find((item) => item.testID === "publish-submit")?.disabled).toBe(false);
   });
 
-  it("switches to plugin kind and selects a non-default team when multiple teams exist", async () => {
+  it("selects a non-default team when multiple teams exist", async () => {
     const multiTeam: PublishPreview = {
       ...READY,
       teams: [
@@ -313,7 +327,6 @@ describe("PublishDialog", () => {
     previewHandler = vi.fn(async () => multiTeam);
     publishHandler = vi.fn(async () => ({ state: "ok", version: 1, fileCount: 2, unchanged: false }) as PublishResult);
     const { surface } = mount();
-    press(surface, "publish-kind-plugin");
     surface.inputs.find((item) => item.placeholder === "publish.sourcePlaceholder")!.onChangeText("/plugins/my-plugin");
     surface.rerender();
     press(surface, "publish-check");
@@ -336,6 +349,8 @@ describe("formatBytes", () => {
     expect(formatBytes(2_500_000)).toBe("2.4 MB");
   });
 });
+
+const PACK: TeamPluginChoice = { teamId: "team-a", name: "pack", teamName: "game-studio", description: "team pack" };
 
 describe("PublishDialog for a plugin Claude Code installed", () => {
   const PLUGIN_READY: PublishPreview = {
@@ -390,16 +405,17 @@ describe("PublishDialog for a plugin Claude Code installed", () => {
     expect(previewHandler).toHaveBeenCalledWith({ kind: "plugin", source: { claudePlugin: "pengi@market" } });
   });
 
-  it("does not show the approval note for a skill or a typed folder", async () => {
+  it("does not show the approval note for a skill added to a team plugin or a typed folder", async () => {
     previewHandler = vi.fn(async () => READY);
-    const { surface } = mount({ skillName: "cocos-build-ios" });
+    const { surface } = mount({ skillName: "cocos-build-ios", teamPlugins: [PACK] });
+    press(surface, "publish-check");
     await flush();
     surface.rerender();
+    expect(surface.texts.join("\n")).toContain("SKILL.md");
     expect(surface.texts.join("\n")).not.toContain("publish.afterText");
 
     previewHandler = vi.fn(async () => PLUGIN_READY);
     const typed = mount();
-    press(typed.surface, "publish-kind-plugin");
     typed.surface.inputs.find((item) => item.placeholder === "publish.sourcePlaceholder")!.onChangeText("/plugins/pengi");
     typed.surface.rerender();
     press(typed.surface, "publish-check");
@@ -407,5 +423,147 @@ describe("PublishDialog for a plugin Claude Code installed", () => {
     typed.surface.rerender();
     expect(typed.surface.texts.join("\n")).toContain(".claude-plugin/plugin.json");
     expect(typed.surface.texts.join("\n")).not.toContain("publish.afterText");
+  });
+});
+
+describe("PublishDialog for a plugin Claude Code installed, with other copies", () => {
+  const WITH_COPY: PublishPreview = {
+    ...READY,
+    folder: "~/.claude/plugins/cache/market/pengi/5.3.3",
+    defaultName: "pengi",
+    otherCopies: [
+      { tool: "agy", folder: "~/.gemini/config/plugins/pengi", differ: 2, onlyThere: 1, managed: false },
+      { tool: "cursor", folder: "~/.cursor/plugins/local/pengi", differ: 1, onlyThere: 0, managed: true },
+    ],
+  };
+
+  it("names the other copy and publishes that copy instead when asked", async () => {
+    previewHandler = vi.fn(async (input: PublishPreviewInput) =>
+      "claudePlugin" in input.source ? WITH_COPY : ({ ...READY, folder: "~/.gemini/config/plugins/pengi", defaultName: "pengi" } as PublishPreview),
+    );
+    publishHandler = vi.fn(async () => ({ state: "ok", version: 3, fileCount: 2, unchanged: false }) as PublishResult);
+    const { surface } = mount({ pluginKey: "pengi@market" });
+    await flush();
+    surface.rerender();
+    expect(surface.texts).toContain('publish.folder {"folder":"~/.claude/plugins/cache/market/pengi/5.3.3"}');
+    expect(surface.texts).toContain('publish.otherCopy {"tool":"hub.harness.agy","differ":2,"only":1}');
+    // An edited copy that Agent-Memory installed is shown too, with its own label and action.
+    expect(surface.texts).toContain('publish.otherCopyManaged {"tool":"hub.harness.cursor","differ":1,"only":0}');
+    expect(surface.press.find((item) => item.testID === "publish-use-copy-~/.cursor/plugins/local/pengi")).toBeDefined();
+    press(surface, "publish-use-copy-~/.gemini/config/plugins/pengi");
+    await flush();
+    surface.rerender();
+    expect(previewHandler).toHaveBeenLastCalledWith({ kind: "plugin", source: { path: "~/.gemini/config/plugins/pengi" } });
+    expect(surface.texts).toContain('publish.folder {"folder":"~/.gemini/config/plugins/pengi"}');
+    // Checking again reads the copy now shown, not the Claude copy.
+    press(surface, "publish-recheck");
+    await flush();
+    surface.rerender();
+    expect(previewHandler).toHaveBeenLastCalledWith({ kind: "plugin", source: { path: "~/.gemini/config/plugins/pengi" } });
+    press(surface, "publish-submit");
+    await flush();
+    expect(publishHandler).toHaveBeenCalledWith(expect.objectContaining({ source: { path: "~/.gemini/config/plugins/pengi" }, name: "pengi" }));
+  });
+});
+
+describe("PublishDialog adding a skill to a team plugin", () => {
+  const ADD_READY: PublishPreview = {
+    state: "ok",
+    folder: "~/.claude/skills/cocos-build-ios",
+    files: [
+      { path: ".claude-plugin/plugin.json", bytes: 30 },
+      { path: "skills/cocos-build-ios/SKILL.md", bytes: 3100 },
+    ],
+    sentBytes: 3130,
+    defaultName: "pack",
+    teams: [{ teamId: "team-a", name: "game-studio" }],
+  };
+  const OTHER: TeamPluginChoice = { teamId: "team-b", name: "tools-pack", teamName: "tools", description: "tools" };
+
+  it("picks a team plugin, checks the merged package, and publishes it under the plugin's name", async () => {
+    previewHandler = vi.fn(async () => ADD_READY);
+    publishHandler = vi.fn(async () => ({ state: "ok", version: 4, fileCount: 2, unchanged: false, personalCopy: "moved" }) as PublishResult);
+    const { surface, onPublished } = mount({ skillName: "cocos-build-ios", teamPlugins: [PACK, OTHER] });
+    // Nothing is read until a plugin is picked and checked.
+    expect(previewHandler).not.toHaveBeenCalled();
+    expect(surface.texts).toContain("publish.addLead {\"name\":\"cocos-build-ios\"}");
+    const select = surface.selects.find((item) => item.label === "publish.pluginLabel");
+    expect(surface.texts).toEqual(expect.arrayContaining(["pack · game-studio", "tools-pack · tools"]));
+    select?.onValueChange?.(`team-b\0tools-pack`);
+    surface.rerender();
+    select?.onValueChange?.(`team-a\0pack`);
+    surface.rerender();
+    press(surface, "publish-check");
+    await flush();
+    surface.rerender();
+    expect(previewHandler).toHaveBeenCalledWith({ kind: "plugin", source: { skillName: "cocos-build-ios", teamPlugin: "pack", teamId: "team-a" } });
+    // The name is the plugin's, so there is no name field; the description the team sees is kept.
+    expect(surface.inputs.find((item) => item.value === "pack")).toBeUndefined();
+    expect(surface.inputs.find((item) => item.value === "team pack")).toBeDefined();
+    press(surface, "publish-submit");
+    await flush();
+    surface.rerender();
+    expect(publishHandler).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "plugin", name: "pack", description: "team pack", teamId: "team-a", source: { skillName: "cocos-build-ios", teamPlugin: "pack", teamId: "team-a" } }),
+    );
+    expect(surface.texts).toContain('publish.personal.moved {"name":"cocos-build-ios"}');
+    expect(onPublished).toHaveBeenCalledTimes(1);
+  });
+
+  it("says why when the team has no plugin yet", () => {
+    previewHandler = vi.fn(async () => ADD_READY);
+    const { surface } = mount({ skillName: "cocos-build-ios", teamPlugins: [] });
+    expect(surface.texts).toContain("publish.noTeamPlugins");
+    expect(surface.press.find((item) => item.testID === "publish-check")).toBeUndefined();
+  });
+
+  it("shows what a replaced skill folder changes, asks again after a tick change, and sends the token of the final files", async () => {
+    const files = [
+      { path: ".claude-plugin/plugin.json", bytes: 30 },
+      { path: "skills/cocos-build-ios/SKILL.md", bytes: 3100 },
+      { path: "skills/cocos-build-ios/notes.md", bytes: 10 },
+    ];
+    const ALL = { added: ["notes.md"], changed: ["SKILL.md"], removed: ["old.md"], token: "token-all" };
+    const FEWER = { added: [], changed: ["SKILL.md"], removed: ["old.md"], token: "token-fewer" };
+    previewHandler = vi.fn(async (input: PublishPreviewInput) =>
+      ({ ...ADD_READY, files, replacedSkill: input.includePaths && !input.includePaths.includes("skills/cocos-build-ios/notes.md") ? FEWER : ALL }) as PublishPreview,
+    );
+    publishHandler = vi.fn(async () => ({ state: "ok", version: 5, fileCount: 2, unchanged: false, personalCopy: "kept_project" }) as PublishResult);
+    const { surface } = mount({ skillName: "cocos-build-ios", teamPlugins: [PACK] });
+    press(surface, "publish-check");
+    await flush();
+    surface.rerender();
+    let shown = surface.texts.join("\n");
+    expect(shown).toContain('publish.replaceSummary {"added":1,"changed":1,"removed":1}');
+    expect(shown).toContain("+ notes.md");
+    expect(shown).toContain("~ SKILL.md");
+    expect(shown).toContain("- old.md");
+    expect(surface.press.find((item) => item.testID === "publish-submit")?.disabled).toBe(true);
+    press(surface, "publish-confirm-replace");
+    surface.rerender();
+    expect(surface.press.find((item) => item.testID === "publish-submit")?.disabled).toBe(false);
+
+    // Unticking a skill file drops the confirmation and reads the summary of the new selection.
+    press(surface, "publish-file-skills/cocos-build-ios/notes.md");
+    surface.rerender();
+    expect(surface.press.find((item) => item.testID === "publish-submit")?.disabled).toBe(true);
+    await flush();
+    surface.rerender();
+    expect(previewHandler).toHaveBeenLastCalledWith({
+      kind: "plugin",
+      source: { skillName: "cocos-build-ios", teamPlugin: "pack", teamId: "team-a" },
+      includePaths: [".claude-plugin/plugin.json", "skills/cocos-build-ios/SKILL.md"],
+    });
+    shown = surface.texts.join("\n");
+    expect(shown).toContain('publish.replaceSummary {"added":0,"changed":1,"removed":1}');
+    expect(shown).not.toContain("+ notes.md");
+    expect(surface.press.find((item) => item.testID === "publish-submit")?.disabled).toBe(true);
+    press(surface, "publish-confirm-replace");
+    surface.rerender();
+    press(surface, "publish-submit");
+    await flush();
+    surface.rerender();
+    expect(publishHandler).toHaveBeenCalledWith(expect.objectContaining({ confirmReplace: "token-fewer", includePaths: [".claude-plugin/plugin.json", "skills/cocos-build-ios/SKILL.md"] }));
+    expect(surface.texts).toContain('publish.personal.kept_project {"name":"cocos-build-ios"}');
   });
 });

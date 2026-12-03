@@ -83,12 +83,16 @@ const ManagedAgyPlugin = z.object({
   pluginName: z.string().min(1),
   installedName: z.string().min(1),
   contentHash: z.string().regex(/^[0-9a-f]{64}$/),
+  /** `contentHash` plus the executable bit. A record without it was written before the bit counted. */
+  treeHash: z.string().regex(/^[0-9a-f]{64}$/).optional(),
 });
 
 const ManagedCursorPlugin = z.object({
   pluginName: z.string().min(1),
   targetDir: z.string().min(1),
   contentHash: z.string().regex(/^[0-9a-f]{64}$/),
+  /** `contentHash` plus the executable bit. A record without it was written before the bit counted. */
+  treeHash: z.string().regex(/^[0-9a-f]{64}$/).optional(),
 });
 
 /** One team-catalog directory this plugin installed under `~/.agent-memory`. No secrets. */
@@ -104,6 +108,11 @@ const ManagedCatalogItem = z.object({
    * so a mode-only difference must not force another download.
    */
   diskHash: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  /**
+   * Paths of the files installed with the executable bit. win32 does not keep the bit on disk, so a package
+   * built from the team copy there takes it from this list. A record without it was written by an older build.
+   */
+  executables: z.array(z.string()).optional(),
 });
 export type ManagedCatalogItem = z.infer<typeof ManagedCatalogItem>;
 

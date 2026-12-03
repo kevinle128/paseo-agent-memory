@@ -5,16 +5,26 @@ import { Modal, SettingsSelect, TextInput } from "@getpaseo/plugin/client/ui";
 import { messages } from "./messages";
 import type { useStyles } from "./skill-hub-screen";
 import { skillPublishPreviewRpc, skillPublishRpc } from "../shared/rpc";
-import type { PublishErrorCode, PublishKind, PublishPreview, PublishResult, PublishSource } from "../shared/publish";
+import type { PublishErrorCode, PublishPreview, PublishResult, PublishSkillChange, PublishSource } from "../shared/publish";
 
 type Ready = Extract<PublishPreview, { state: "ok" }>;
 type Done = Extract<PublishResult, { state: "ok" }>;
 type Phase =
   | { step: "source" }
   | { step: "loading" }
-  // The review keeps the kind and the source that were read. Publish sends these, never what the form shows now.
-  | { step: "review"; preview: Ready; kind: PublishKind; source: PublishSource }
+  // The review keeps the source that was read. Publish sends it, never what the form shows now.
+  | { step: "review"; preview: Ready; source: PublishSource }
   | { step: "done"; result: Done; name: string };
+
+/** A plugin in the team catalog that a skill can be added to. */
+export interface TeamPluginChoice {
+  teamId: string;
+  name: string;
+  teamName: string;
+  description: string;
+}
+
+const choiceKey = (plugin: Pick<TeamPluginChoice, "teamId" | "name">) => `${plugin.teamId}\0${plugin.name}`;
 
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -25,20 +35,23 @@ export function formatBytes(bytes: number): string {
 export interface PublishDialogProps {
   open: boolean;
   onClose: () => void;
-  /** Set when the dialog opens from an installed skill: the folder is found by name, no path is typed. */
+  /** Set when the dialog opens from an installed skill: the skill is added to a team plugin, no path is typed. */
   skillName?: string | null;
   /** Set when the dialog opens from a plugin Claude Code installed: `<name>@<marketplace>`, never a path. */
   pluginKey?: string | null;
+  /** The plugins in the team catalog, for adding a skill to one of them. */
+  teamPlugins?: readonly TeamPluginChoice[];
   styles: ReturnType<typeof useStyles>;
-  /** Called after a package was accepted, so the hub reloads the team catalog. */
+  /** Called after a package was accepted, so this machine pulls it and the hub reloads the team catalog. */
   onPublished: () => void;
 }
 
-export function PublishDialog({ open, onClose, skillName, pluginKey, styles, onPublished }: PublishDialogProps) {
+const NO_PLUGINS: readonly TeamPluginChoice[] = [];
+
+export function PublishDialog({ open, onClose, skillName, pluginKey, teamPlugins = NO_PLUGINS, styles, onPublished }: PublishDialogProps) {
   const { t } = useTranslation(messages);
   const previewRpc = useRpc(skillPublishPreviewRpc);
   const publishRpc = useRpc(skillPublishRpc);
-  const [kind, setKind] = useState<PublishKind>("skill");
   const [path, setPath] = useState("");
   const [phase, setPhase] = useState<Phase>({ step: "source" });
   const [error, setError] = useState<PublishErrorCode | null>(null);
@@ -47,6 +60,11 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, styles, onP
   const [teamId, setTeamId] = useState("");
   const [unticked, setUnticked] = useState<readonly string[]>([]);
   const [busy, setBusy] = useState(false);
+  const [choice, setChoice] = useState("");
+  const [confirmReplace, setConfirmReplace] = useState(false);
+  // The replacement summary for the files ticked now. Null while it is read again after a change of the ticks.
+  const [replace, setReplace] = useState<PublishSkillChange | null>(null);
+  const replaceRound = useRef(0);
   // A reply that arrives after the dialog closed or reopened must not change the new state.
   const round = useRef(0);
   // The host may hand out a new RPC function on every render. The open effect must not restart for that.
@@ -54,47 +72,46 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, styles, onP
   previewRef.current = previewRpc;
   const onPublishedRef = useRef(onPublished);
   onPublishedRef.current = onPublished;
+  const teamPluginsRef = useRef(teamPlugins);
+  teamPluginsRef.current = teamPlugins;
   // State updates lag a render, so a fast double press needs a token that changes at once.
   const activePublish = useRef<number | null>(null);
 
-  // An installed skill or plugin fixes both the kind and the source: nothing is typed.
-  const fixed = useMemo<{ kind: PublishKind; source: PublishSource } | null>(
-    () =>
-      pluginKey
-        ? { kind: "plugin", source: { claudePlugin: pluginKey } }
-        : skillName
-          ? { kind: "skill", source: { skillName } }
-          : null,
-    [pluginKey, skillName],
-  );
+  // A plugin Claude Code installed fixes the source: nothing is typed or picked.
+  const fixed = useMemo<PublishSource | null>(() => (pluginKey ? { claudePlugin: pluginKey } : null), [pluginKey]);
   const pluginName = pluginKey ? pluginKey.slice(0, pluginKey.indexOf("@")) : "";
+  const adding = !fixed && !!skillName;
+  const picked = teamPlugins.find((plugin) => choiceKey(plugin) === choice) ?? teamPlugins[0] ?? null;
 
-  const source = useCallback((): PublishSource => fixed?.source ?? { path: path.trim() }, [fixed, path]);
-
-  const runPreview = useCallback(
-    async (nextKind: PublishKind, nextSource: PublishSource) => {
-      const mine = ++round.current;
-      setError(null);
-      setPhase({ step: "loading" });
-      let result: PublishPreview;
-      try {
-        result = await previewRef.current({ kind: nextKind, source: nextSource });
-      } catch {
-        result = { state: "error", code: "bad_response" };
-      }
-      if (mine !== round.current) return;
-      if (result.state === "error") {
-        setError(result.code);
-        setPhase({ step: "source" });
-        return;
-      }
-      setName(result.defaultName);
-      setTeamId(result.teams[0]?.teamId ?? "");
-      setUnticked([]);
-      setPhase({ step: "review", preview: result, kind: nextKind, source: nextSource });
-    },
-    [],
-  );
+  const runPreview = useCallback(async (nextSource: PublishSource) => {
+    const mine = ++round.current;
+    replaceRound.current++;
+    setError(null);
+    setPhase({ step: "loading" });
+    let result: PublishPreview;
+    try {
+      result = await previewRef.current({ kind: "plugin", source: nextSource });
+    } catch {
+      result = { state: "error", code: "bad_response" };
+    }
+    if (mine !== round.current) return;
+    if (result.state === "error") {
+      setError(result.code);
+      setPhase({ step: "source" });
+      return;
+    }
+    setName(result.defaultName);
+    setTeamId(result.teams[0]?.teamId ?? "");
+    setUnticked([]);
+    setConfirmReplace(false);
+    setReplace(result.replacedSkill ?? null);
+    if ("teamPlugin" in nextSource) {
+      // A new version of a team plugin keeps the description the team already sees.
+      const target = teamPluginsRef.current.find((plugin) => plugin.teamId === nextSource.teamId && plugin.name === nextSource.teamPlugin);
+      setDescription(target?.description ?? "");
+    }
+    setPhase({ step: "review", preview: result, source: nextSource });
+  }, []);
 
   useEffect(() => {
     activePublish.current = null;
@@ -102,14 +119,16 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, styles, onP
       round.current++;
       return;
     }
-    setKind("skill");
     setPath("");
     setName("");
     setDescription("");
     setError(null);
     setBusy(false);
+    setChoice("");
+    setConfirmReplace(false);
+    setReplace(null);
     setPhase({ step: "source" });
-    if (fixed) void runPreview(fixed.kind, fixed.source);
+    if (fixed) void runPreview(fixed);
     return () => {
       round.current++;
     };
@@ -125,13 +144,14 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, styles, onP
     let result: PublishResult;
     try {
       result = await publishRpc({
-        kind: phase.kind,
+        kind: "plugin",
         source: phase.source,
         name: name.trim(),
         description: description.trim(),
         teamId,
         reviewedPaths: offered,
         includePaths: offered.filter((path) => !unticked.includes(path)),
+        ...(replace && confirmReplace ? { confirmReplace: replace.token } : {}),
       });
     } catch {
       result = { state: "error", code: "bad_response" };
@@ -146,18 +166,41 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, styles, onP
       return;
     }
     setPhase({ step: "done", result, name: name.trim() });
-  }, [phase, publishRpc, name, description, teamId, unticked]);
+  }, [phase, publishRpc, name, description, teamId, unticked, confirmReplace, replace]);
 
-  const toggle = (filePath: string) =>
-    setUnticked((current) => (current.includes(filePath) ? current.filter((item) => item !== filePath) : [...current, filePath]));
+  const toggle = (filePath: string) => {
+    const next = unticked.includes(filePath) ? unticked.filter((item) => item !== filePath) : [...unticked, filePath];
+    setUnticked(next);
+    if (phase.step !== "review" || !phase.preview.replacedSkill) return;
+    // The confirmation was for the old selection: read the summary of the new one and ask again.
+    setConfirmReplace(false);
+    setReplace(null);
+    const mine = ++replaceRound.current;
+    const offered = phase.preview.files.filter((file) => !file.skipped).map((file) => file.path);
+    void previewRef
+      .current({ kind: "plugin", source: phase.source, includePaths: offered.filter((path) => !next.includes(path)) })
+      .catch((): PublishPreview => ({ state: "error", code: "bad_response" }))
+      .then((result) => {
+        if (mine !== replaceRound.current) return;
+        if (result.state === "error") setError(result.code);
+        else setReplace(result.replacedSkill ?? null);
+      });
+  };
 
   const review = phase.step === "review" ? phase.preview : null;
+  const reviewSource = phase.step === "review" ? phase.source : null;
   const sent = review ? review.files.filter((file) => !file.skipped && !unticked.includes(file.path)) : [];
   const sentBytes = sent.reduce((sum, file) => sum + file.bytes, 0);
-  const canPublish = review !== null && !busy && name.trim().length > 0 && teamId !== "" && sent.length > 0;
+  const canPublish =
+    review !== null &&
+    !busy &&
+    name.trim().length > 0 &&
+    teamId !== "" &&
+    sent.length > 0 &&
+    (!review.replacedSkill || (confirmReplace && replace !== null));
 
   return (
-    <Modal open={open} title={t("publish.title")} onOpenChange={(next) => { if (!next) onClose(); }}>
+    <Modal open={open} title={adding ? t("publish.addTitle") : t("publish.title")} onOpenChange={(next) => { if (!next) onClose(); }}>
       <Modal.Content>
         <View style={{ gap: 12 }}>
           {phase.step === "done" ? (
@@ -168,37 +211,48 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, styles, onP
                   ? t("publish.doneSame", { name: phase.name, version: phase.result.version })
                   : t("publish.done", { name: phase.name, version: phase.result.version })}
               </Text>
+              {phase.result.personalCopy ? (
+                <Text style={styles.muted}>{t(`publish.personal.${phase.result.personalCopy}`, { name: skillName ?? "" })}</Text>
+              ) : null}
               <Pressable accessibilityRole="button" accessibilityLabel={t("publish.close")} onPress={onClose} style={styles.primary}>
                 <Text style={styles.primaryText}>{t("publish.close")}</Text>
               </Pressable>
             </View>
           ) : (
             <>
-              <Text style={styles.lead}>{t("publish.lead")}</Text>
+              <Text style={styles.lead}>{adding ? t("publish.addLead", { name: skillName ?? "" }) : t("publish.lead")}</Text>
               {phase.step === "source" || phase.step === "loading" ? (
                 <View style={{ gap: 8 }}>
                   {fixed ? (
-                    <Text style={styles.text}>
-                      {fixed.kind === "plugin" ? t("publish.fromPlugin", { name: pluginName }) : t("publish.fromSkill", { name: skillName ?? "" })}
-                    </Text>
+                    <Text style={styles.text}>{t("publish.fromPlugin", { name: pluginName })}</Text>
+                  ) : adding ? (
+                    <>
+                      <Text style={styles.text}>{t("publish.fromSkill", { name: skillName ?? "" })}</Text>
+                      {picked ? (
+                        <>
+                          <SettingsSelect
+                            label={t("publish.pluginLabel")}
+                            value={choiceKey(picked)}
+                            options={teamPlugins.map((plugin) => ({ label: `${plugin.name} · ${plugin.teamName}`, value: choiceKey(plugin) }))}
+                            onValueChange={setChoice}
+                          />
+                          <Pressable
+                            testID="publish-check"
+                            accessibilityRole="button"
+                            accessibilityLabel={t("publish.check")}
+                            disabled={phase.step === "loading"}
+                            onPress={() => void runPreview({ skillName: skillName ?? "", teamPlugin: picked.name, teamId: picked.teamId })}
+                            style={styles.primary}
+                          >
+                            <Text style={styles.primaryText}>{phase.step === "loading" ? t("publish.checking") : t("publish.check")}</Text>
+                          </Pressable>
+                        </>
+                      ) : (
+                        <Text style={styles.muted}>{t("publish.noTeamPlugins")}</Text>
+                      )}
+                    </>
                   ) : (
                     <>
-                      <Text style={styles.label}>{t("publish.kindLabel")}</Text>
-                      <View style={styles.row}>
-                        {(["skill", "plugin"] as const).map((option) => (
-                          <Pressable
-                            key={option}
-                            testID={`publish-kind-${option}`}
-                            accessibilityRole="radio"
-                            accessibilityLabel={t(option === "skill" ? "publish.kindSkill" : "publish.kindPlugin")}
-                            disabled={phase.step === "loading"}
-                            onPress={() => setKind(option)}
-                            style={kind === option ? styles.tabOn : styles.tab}
-                          >
-                            <Text style={kind === option ? styles.tabTextOn : styles.tabText}>{t(option === "skill" ? "publish.kindSkill" : "publish.kindPlugin")}</Text>
-                          </Pressable>
-                        ))}
-                      </View>
                       <Text style={styles.label}>{t("publish.sourceLabel")}</Text>
                       <TextInput value={path} onChangeText={setPath} editable={phase.step !== "loading"} placeholder={t("publish.sourcePlaceholder")} style={styles.input} />
                       <Text style={styles.muted}>{t("publish.sourceHint")}</Text>
@@ -207,7 +261,7 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, styles, onP
                         accessibilityRole="button"
                         accessibilityLabel={t("publish.check")}
                         disabled={phase.step === "loading" || path.trim() === ""}
-                        onPress={() => void runPreview(kind, source())}
+                        onPress={() => void runPreview({ path: path.trim() })}
                         style={styles.primary}
                       >
                         <Text style={styles.primaryText}>{phase.step === "loading" ? t("publish.checking") : t("publish.check")}</Text>
@@ -220,7 +274,7 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, styles, onP
                       testID="publish-retry"
                       accessibilityRole="button"
                       accessibilityLabel={t("publish.check")}
-                      onPress={() => void runPreview(fixed.kind, fixed.source)}
+                      onPress={() => void runPreview(fixed)}
                       style={styles.primary}
                     >
                       <Text style={styles.primaryText}>{t("publish.check")}</Text>
@@ -229,11 +283,39 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, styles, onP
                 </View>
               ) : null}
 
-              {review ? (
+              {review && reviewSource ? (
                 <View style={{ gap: 8 }}>
                   <Text style={styles.muted}>{t("publish.folder", { folder: review.folder })}</Text>
-                  <Text style={styles.label}>{t("publish.nameLabel")}</Text>
-                  <TextInput value={name} onChangeText={setName} style={styles.input} />
+                  {(review.otherCopies ?? []).map((copy) => (
+                    <View key={copy.folder} style={{ gap: 4 }}>
+                      <Text style={styles.error}>
+                        {t(copy.managed ? "publish.otherCopyManaged" : "publish.otherCopy", { tool: t(`hub.harness.${copy.tool}`), differ: copy.differ, only: copy.onlyThere })}
+                      </Text>
+                      <Pressable
+                        testID={`publish-use-copy-${copy.folder}`}
+                        accessibilityRole="button"
+                        accessibilityLabel={t("publish.useCopy", { tool: t(`hub.harness.${copy.tool}`) })}
+                        disabled={busy}
+                        onPress={() => {
+                          if (activePublish.current !== null) return;
+                          void runPreview({ path: copy.folder });
+                        }}
+                        style={styles.ghost}
+                      >
+                        <Text style={styles.text}>{t("publish.useCopy", { tool: t(`hub.harness.${copy.tool}`) })}</Text>
+                      </Pressable>
+                    </View>
+                  ))}
+                  {"teamPlugin" in reviewSource ? (
+                    <Text style={styles.text}>
+                      {t("publish.pluginLabel")}: {reviewSource.teamPlugin}
+                    </Text>
+                  ) : (
+                    <>
+                      <Text style={styles.label}>{t("publish.nameLabel")}</Text>
+                      <TextInput value={name} onChangeText={setName} style={styles.input} />
+                    </>
+                  )}
                   <Text style={styles.label}>{t("publish.descLabel")}</Text>
                   <TextInput value={description} onChangeText={setDescription} style={styles.input} />
                   {review.teams.length > 1 ? (
@@ -246,6 +328,44 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, styles, onP
                   ) : (
                     <Text style={styles.text}>{t("publish.teamOne", { name: review.teams[0]?.name ?? "" })}</Text>
                   )}
+                  {review.replacedSkill ? (
+                    <View style={{ gap: 4 }}>
+                      <Text style={styles.error}>{t("publish.replaceTitle", { name: skillName ?? "" })}</Text>
+                      {replace ? (
+                        <>
+                          <Text style={styles.muted}>
+                            {t("publish.replaceSummary", {
+                              added: replace.added.length,
+                              changed: replace.changed.length,
+                              removed: replace.removed.length,
+                            })}
+                          </Text>
+                          {[
+                            ...replace.added.map((file) => `+ ${file}`),
+                            ...replace.changed.map((file) => `~ ${file}`),
+                            ...replace.removed.map((file) => `- ${file}`),
+                          ].map((line) => (
+                            <Text key={line} style={styles.muted}>{line}</Text>
+                          ))}
+                        </>
+                      ) : (
+                        <Text style={styles.muted}>{t("publish.checking")}</Text>
+                      )}
+                      <Pressable
+                        testID="publish-confirm-replace"
+                        accessibilityRole="checkbox"
+                        accessibilityState={{ checked: confirmReplace }}
+                        accessibilityLabel={t("publish.replaceConfirm", { name: skillName ?? "" })}
+                        disabled={replace === null}
+                        onPress={() => setConfirmReplace((current) => !current)}
+                        style={styles.press}
+                      >
+                        <Text style={styles.text}>
+                          {confirmReplace ? "☑" : "☐"} {t("publish.replaceConfirm", { name: skillName ?? "" })}
+                        </Text>
+                      </Pressable>
+                    </View>
+                  ) : null}
                   <Text style={styles.label}>{t("publish.filesTitle", { count: sent.length, size: formatBytes(sentBytes) })}</Text>
                   <View>
                     {review.files.map((file) =>
@@ -271,7 +391,7 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, styles, onP
                   </View>
                   <Text style={styles.muted}>{t("publish.skipNote")}</Text>
                   <Text style={styles.muted}>{t("publish.adminNote")}</Text>
-                  {fixed?.kind === "plugin" ? (
+                  {fixed ? (
                     <View style={{ gap: 4 }}>
                       <Text style={styles.label}>{t("publish.afterTitle")}</Text>
                       <Text style={styles.muted}>{t("publish.afterText")}</Text>
@@ -296,7 +416,7 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, styles, onP
                         disabled={busy}
                         onPress={() => {
                           if (activePublish.current !== null) return;
-                          void runPreview(fixed.kind, fixed.source);
+                          void runPreview(reviewSource);
                         }}
                         style={styles.ghost}
                       >

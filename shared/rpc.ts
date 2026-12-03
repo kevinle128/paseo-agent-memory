@@ -47,6 +47,12 @@ export const skillHubRpc = defineRpc({
   input: empty,
   output: SkillHubSnapshot,
 });
+/** The team catalog pull and the link into each tool, without the workspace scan that Rescan runs. */
+export const teamPullRpc = defineRpc({
+  name: "team.pull",
+  input: empty,
+  output: z.object({ ok: z.boolean() }),
+});
 export const pluginsInstalledRpc = defineRpc({
   name: "plugins.installed",
   input: empty,

@@ -295,12 +295,21 @@ describe("Skill Hub view", () => {
     const health = buildHubScreen({ ...homeInput(connected), tab: "health" });
     expect(health.healthEmpty).toBe(true);
 
-    const teamScope = buildHubScreen({ ...homeInput(connected), scope: "team" });
+    // A skill item from an older server is neither listed nor counted: the team catalog holds plugins only.
+    const withSkillItem = hub({
+      ...(connected.state === "connected" ? connected : {}),
+      catalog: [
+        ...(connected.state === "connected" ? connected.catalog : []),
+        { itemId: "item-s", teamId: "team-1", kind: "skill", name: "old-skill", description: "", version: 1, updatedBy: "", updatedAtMs: 0 },
+      ],
+    });
+    const teamScope = buildHubScreen({ ...homeInput(withSkillItem), scope: "team" });
     expect(teamScope.kpis.teamNote).toBe(true);
     expect(teamScope.kpis.averageScore).toBe("—");
     expect(teamScope.kpis.sessions).toBe("—");
-    expect(teamScope.kpis.totalSkills).toBe("0");
+    expect(teamScope.kpis.totalSkills).toBe("1");
     expect(teamScope.top).toEqual([]);
+    expect(buildHubScreen({ ...homeInput(withSkillItem), tab: "team" }).team.map((item) => item.name)).toEqual(["alpha-plugin"]);
   });
 
   it("scores only judged uses and keeps unjudged uses in the count", () => {

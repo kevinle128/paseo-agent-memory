@@ -4,10 +4,13 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   PublishLocalError,
+  collectPluginWithSkill,
   collectPublishFiles,
+  diffFolders,
   measurePublishFolder,
   readPublishFiles,
   resolveSourceDir,
+  walkPublishFiles,
 } from "../server/publish-local";
 
 let root = "";
@@ -282,3 +285,71 @@ describe("measurePublishFolder", () => {
   });
 });
 
+describe("collectPluginWithSkill", () => {
+  /** The team copy as the publish reads it once: every file of the folder with its bytes. */
+  const snapshot = async (dir: string) => readPublishFiles(dir, await walkPublishFiles(dir));
+  async function layout() {
+    await put("plugin/plugin.json", JSON.stringify({ name: "pack" }));
+    await put("plugin/skills/keep/SKILL.md", "# keep");
+    await put("plugin/skills/alpha/old.md", "old");
+    await put("skill/SKILL.md", "# alpha");
+    await put("skill/notes.txt", "notes");
+    await put("skill/.env", "TOKEN=x");
+    return { plugin: join(root, "plugin"), skill: join(root, "skill") };
+  }
+
+  it("replaces skills/<name>/ of the plugin with the skill folder and reads each file from its own folder", async () => {
+    const { plugin, skill } = await layout();
+    const files = await collectPluginWithSkill(await snapshot(plugin), skill, "alpha");
+    expect(files.map((file) => `${file.path}${file.skipped ? ` (${file.skipped})` : ""}`)).toEqual([
+      "plugin.json",
+      "skills/alpha/.env (secret)",
+      "skills/alpha/SKILL.md",
+      "skills/alpha/notes.txt",
+      "skills/keep/SKILL.md",
+    ]);
+    const read = await readPublishFiles(plugin, files);
+    expect(read.find((file) => file.path === "skills/alpha/notes.txt")?.content).toBe("notes");
+    expect(read.find((file) => file.path === "skills/keep/SKILL.md")?.content).toBe("# keep");
+  });
+
+  it("treats a team skill folder that differs only in case as the same skill, and refuses paths that differ only by case", async () => {
+    const { skill } = await layout();
+    const team = (...paths: string[]) => paths.map((path) => ({ path, content: path === "plugin.json" ? JSON.stringify({ name: "pack" }) : path, encoding: "utf-8" as const, is_executable: false }));
+    const files = await collectPluginWithSkill(team("plugin.json", "skills/Alpha/old.md", "skills/keep/SKILL.md"), skill, "alpha");
+    expect(files.filter((file) => !file.skipped).map((file) => file.path)).toEqual(["plugin.json", "skills/alpha/SKILL.md", "skills/alpha/notes.txt", "skills/keep/SKILL.md"]);
+    for (const paths of [["plugin.json", "README.md", "readme.md"], ["plugin.json", "Skills/keep/SKILL.md"]]) {
+      await expect(collectPluginWithSkill(team(...paths), skill, "alpha")).rejects.toMatchObject({ code: "case_collision" });
+    }
+  });
+
+  it("refuses a skill folder without SKILL.md, and a merged file that became a link out of its folder", async () => {
+    const { plugin, skill } = await layout();
+    await put("empty-skill/notes.txt", "x");
+    expect(await codeOf(async () => collectPluginWithSkill(await snapshot(plugin), join(root, "empty-skill"), "alpha"))).toBe("not_a_skill");
+    const files = await collectPluginWithSkill(await snapshot(plugin), skill, "alpha");
+    await unlink(join(skill, "notes.txt"));
+    // A link to a file of the plugin itself: inside the package root, but outside the skill folder the file came from.
+    await symlink(join(plugin, "plugin.json"), join(skill, "notes.txt"));
+    expect(await codeOf(() => readPublishFiles(plugin, files))).toBe("unreadable");
+  });
+});
+
+describe("diffFolders", () => {
+  it("lists added, changed and removed sendable files and ignores skipped ones", async () => {
+    await put("a/same.txt", "same");
+    await put("a/changed.txt", "one");
+    await put("a/removed.txt", "gone");
+    await put("b/same.txt", "same");
+    await put("b/changed.txt", "two");
+    await put("b/added.txt", "new");
+    await put("b/.env", "TOKEN=x");
+    expect(await diffFolders(join(root, "a"), join(root, "b"))).toEqual({ added: ["added.txt"], changed: ["changed.txt"], removed: ["removed.txt"] });
+  });
+
+  it("counts a file whose executable bit differs as changed", async () => {
+    await put("a/run.sh", "echo hi", 0o644);
+    await put("b/run.sh", "echo hi", 0o755);
+    expect(await diffFolders(join(root, "a"), join(root, "b"))).toEqual({ added: [], changed: ["run.sh"], removed: [] });
+  });
+});

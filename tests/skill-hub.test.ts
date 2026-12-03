@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createInventoryApi } from "../server/inventory-api";
-import { createSkillHub } from "../server/skill-hub";
+import { buildSyncReport, createSkillHub } from "../server/skill-hub";
 import { createStore, type CredentialFile } from "../server/store";
 
 const SECRET = "pam-test-key-9f3a/SECRET";
@@ -252,7 +252,7 @@ describe("skill.hub read", () => {
               {
                 item_id: "item-1",
                 team_id: "team-1",
-                kind: "skill",
+                kind: "plugin",
                 name: "alpha-skill",
                 description: `safe ${SECRET}`,
                 version: 3,
@@ -264,9 +264,24 @@ describe("skill.hub read", () => {
                 updated_at_ms: NOW,
               },
               {
-                item_id: "item-2",
+                // The team catalog holds plugins only: a skill item is not shown.
+                item_id: "item-3",
                 team_id: "team-1",
                 kind: "skill",
+                name: "beta-skill",
+                description: "old skill item",
+                version: 1,
+                content_hash: "c".repeat(64),
+                file_count: 1,
+                total_bytes: 10,
+                updated_by: "ada",
+                created_at_ms: NOW,
+                updated_at_ms: NOW,
+              },
+              {
+                item_id: "item-2",
+                team_id: "team-1",
+                kind: "plugin",
                 name: "../secret",
                 description: "nope",
                 version: 1,
@@ -422,5 +437,29 @@ describe("skill.hub read", () => {
     } finally {
       lifetime.abort();
     }
+  });
+});
+
+describe("buildSyncReport", () => {
+  const owners = new Map([["plugin\0pack", "team-a"]]);
+  const pulled = { userId: "u1", listFailed: false, issues: [] };
+  const empty = { targets: [], conflicts: [], limitations: [], delivered: [], replaced: [] };
+
+  it("reports a replaced copy per tool, and keeps the note on later pulls of the same user", () => {
+    const first = buildSyncReport({
+      pulled: { ...pulled, issues: [{ kind: "plugin", name: "pack", teamId: "team-a", code: "replaced_local_copy" }] },
+      report: { ...empty, replaced: [{ kind: "plugin", name: "pack", targetId: "cursor" }, { kind: "plugin", name: "stranger", targetId: "agy" }] },
+      owners,
+      previous: undefined,
+    });
+    expect(first.issues).toEqual([
+      { kind: "plugin", name: "pack", teamId: "team-a", code: "replaced_local_copy" },
+      { kind: "plugin", name: "pack", teamId: "team-a", code: "replaced_local_copy", targetId: "cursor" },
+    ]);
+    const later = buildSyncReport({ pulled, report: empty, owners, previous: { userId: "u1", report: first } });
+    expect(later.issues).toEqual(first.issues);
+    expect(buildSyncReport({ pulled, report: empty, owners, previous: { userId: "u2", report: first } }).issues).toEqual([]);
+    // Once that team copy is no longer installed, the note goes.
+    expect(buildSyncReport({ pulled, report: empty, owners: new Map(), previous: { userId: "u1", report: first } }).issues).toEqual([]);
   });
 });

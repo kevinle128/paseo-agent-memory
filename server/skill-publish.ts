@@ -1,47 +1,84 @@
+import { createHash } from "node:crypto";
+import { realpath } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { localSkillNameError } from "../shared/inventory";
 import {
   PublishInput,
   PublishPreview,
   PublishPreviewInput,
   PublishResult,
+  PUBLISH_MAX_TOTAL_BYTES,
   type PublishErrorCode,
-  type PublishKind,
+  type PublishOtherCopy,
+  type PublishSkillChange,
   type PublishSource,
 } from "../shared/publish";
 import { credentialMatchesOrigin } from "../shared/view";
 import {
   CatalogWriteForbidden,
   CatalogWriteRejected,
+  CatalogWriteStale,
   CatalogWriteTooLarge,
+  CatalogWriteUnsupported,
   InventoryApiError,
   type InventoryApi,
 } from "./inventory-api";
 import {
   PublishLocalError,
+  collectPluginWithSkill,
   collectPublishFiles,
+  diffFolders,
   isValidManifestText,
+  decodePayload,
   readPublishFiles,
   resolveSourceDir,
+  walkPublishFiles,
+  type CollectedFile,
+  type PublishPayloadFile,
 } from "./publish-local";
+import { hashDiskTree, hashTeamCatalogFiles, skillFolderRel } from "./team-catalog";
 import type { ClaudePlugin } from "./claude-plugins";
-import { MANIFEST_FILES } from "./local-tree";
+import { agentMemoryPluginsDir, agyPluginsDir, cursorLocalPluginsDir, type Paths } from "./harness-paths";
+import { MANIFEST_FILES, isStrictlyInside } from "./local-tree";
+import { moveToBackup } from "./backup";
 import type { MachineSettings } from "./login-machine";
 import type { LocatedSkill } from "./skill-scanner";
 import type { Store } from "./store";
 
 export interface SkillPublishDeps {
-  store: Pick<Store, "readCredential">;
+  store: Pick<Store, "readCredential" | "readManaged">;
   readSettings(): Promise<MachineSettings>;
-  api: Pick<InventoryApi, "listTeams" | "upsertTeamCatalog">;
+  api: Pick<InventoryApi, "listTeams" | "upsertTeamCatalog" | "listTeamCatalog">;
+  paths: Paths;
   /** Every skill folder this machine can see, to find an installed skill by name. */
   locateSkills(): Promise<readonly LocatedSkill[]>;
   /** The plugins Claude Code installed. A `claudePlugin` source resolves only through this list. */
   claudePlugins?(): Promise<readonly ClaudePlugin[]>;
   now?: () => number;
+  /** `win32` does not keep the executable bit on disk, so the team copy takes it from its install record. */
+  platform?: NodeJS.Platform;
   /** Shown as `~` in the folder the preview reports. */
   home?: () => string;
+}
+
+interface TeamCopy {
+  dir: string;
+  version: number;
+  itemId: string;
+  contentHash: string;
+  /** The files of the team copy as read and checked against the record, by package path. */
+  files: ReadonlyMap<string, PublishPayloadFile>;
+}
+
+interface Resolved {
+  dir: string;
+  name: string;
+  /**
+   * Set when an installed skill is added to the team plugin at `dir`. `skillDir` is read, `moveDir` is the
+   * folder entry moved to the backups after the publish.
+   */
+  add?: { skillDir: string; moveDir: string; skillName: string; teamId: string; project: boolean; team: TeamCopy };
 }
 
 interface Session {
@@ -89,6 +126,8 @@ function codeFor(error: unknown): PublishErrorCode {
   if (error instanceof CatalogWriteForbidden) return "forbidden";
   if (error instanceof CatalogWriteRejected) return "rejected";
   if (error instanceof CatalogWriteTooLarge) return "too_large";
+  if (error instanceof CatalogWriteStale) return "plugin_changed";
+  if (error instanceof CatalogWriteUnsupported) return "server_outdated";
   if (error instanceof InventoryApiError) return error.kind;
   console.error(`skill publish failed (${error instanceof Error ? error.name : "unknown"})`);
   return "bad_response";
@@ -97,6 +136,7 @@ function codeFor(error: unknown): PublishErrorCode {
 export function createSkillPublish(deps: SkillPublishDeps) {
   const now = deps.now ?? Date.now;
   const home = deps.home ?? homedir;
+  const platform = deps.platform ?? process.platform;
 
   async function session(): Promise<Session> {
     let credential: Awaited<ReturnType<Store["readCredential"]>>;
@@ -113,32 +153,195 @@ export function createSkillPublish(deps: SkillPublishDeps) {
   }
 
   /**
-   * A typed path, the folder of an installed skill found by name, or the install folder of a Claude
-   * plugin found by key. `name` is what the package is called unless the admin types another name.
+   * The folder of an installed skill found by name: the folder where its SKILL.md was found, never the
+   * folder a linked SKILL.md points to. Entries that reach one folder (a tool linking the same skill)
+   * count as one. `moveDir` is the folder entry itself, preferring the real folder over a link to it.
    */
-  async function resolveSource(source: PublishSource, kind: PublishKind): Promise<{ dir: string; name: string }> {
+  async function locateSkill(skillName: string): Promise<{ dir: string; moveDir: string; project: boolean }> {
+    const folders = new Map<string, { entries: string[]; project: boolean }>();
+    for (const item of await deps.locateSkills()) {
+      if (item.skill.name !== skillName || item.skill.source === "third_party_plugin") continue;
+      const entry = dirname(item.openedFile);
+      let real: string;
+      try {
+        real = await resolveSourceDir(entry);
+      } catch {
+        continue;
+      }
+      // A SKILL.md that resolves outside its own folder would send and move another folder.
+      if (!isStrictlyInside(real, item.fileReal)) throw new Refused("not_a_skill");
+      const found = folders.get(real) ?? { entries: [], project: false };
+      found.entries.push(entry);
+      found.project ||= item.skill.source === "project";
+      folders.set(real, found);
+    }
+    if (folders.size === 0) throw new Refused("not_found");
+    // Two folders with the same name can hold different versions, and the plugin cannot tell which one is meant.
+    if (folders.size > 1) throw new Refused("ambiguous_skill");
+    const [dir, found] = [...folders][0]!;
+    return { dir, moveDir: found.entries.find((entry) => entry === dir) ?? found.entries[0]!, project: found.project };
+  }
+
+  /**
+   * The copy of a team plugin that the team catalog installed on this machine. It must be the very item
+   * picked (team and name) and at the server's version, so a skill is never added to an old copy. Its
+   * files are read once here: the hash of exactly these bytes is checked, and these bytes are sent.
+   */
+  async function teamPluginCopy(s: Session, name: string, teamId: string): Promise<TeamCopy> {
+    if (localSkillNameError(name) !== null) throw new Refused("name_invalid");
+    const listed = await deps.api.listTeamCatalog(s.origin, s.instanceId, s.key);
+    const item = listed.find((row) => row.kind === "plugin" && row.name === name && row.team_id === teamId);
+    if (!item) throw new Refused("not_found");
+    const managed = await deps.store.readManaged().catch(() => null);
+    const record = managed?.catalogItems.find((row) => row.kind === "plugin" && row.name === name && row.teamId === teamId);
+    if (!record) throw new Refused("team_copy_missing");
+    if (record.itemId !== item.item_id || record.version !== item.version) throw new Refused("team_copy_outdated");
+    let dir: string;
+    let rootReal: string;
+    try {
+      rootReal = await realpath(agentMemoryPluginsDir(deps.paths));
+      dir = await resolveSourceDir(join(agentMemoryPluginsDir(deps.paths), name));
+    } catch {
+      throw new Refused("team_copy_missing");
+    }
+    if (!isStrictlyInside(rootReal, dir)) throw new Refused("team_copy_missing");
+    // win32 keeps no executable bit on disk. The record of the install has the paths; without them (an older
+    // record) the next pull writes them, so this asks for that pull instead of sending files without the bit.
+    if (platform === "win32" && record.executables === undefined) throw new Refused("team_copy_modified");
+    const executables = new Set(record.executables ?? []);
+    const walked = await walkPublishFiles(dir);
+    // A file that cannot be sent (a link, a secret name) was not installed by the pull: the copy was changed.
+    if (walked.some((file) => file.skipped)) throw new Refused("team_copy_modified");
+    const read = (await readPublishFiles(dir, walked)).map((file) =>
+      platform === "win32" ? { ...file, is_executable: executables.has(file.path) } : file,
+    );
+    const prepared = read.map((file) => ({ path: file.path, bytes: decodePayload(file), executable: file.is_executable }));
+    const intact =
+      platform === "win32" ? record.diskHash !== undefined && hashDiskTree(prepared) === record.diskHash : hashTeamCatalogFiles(prepared) === record.contentHash;
+    if (!intact) throw new Refused("team_copy_modified");
+    return { dir, version: record.version, itemId: record.itemId, contentHash: record.contentHash, files: new Map(read.map((file) => [file.path, file])) };
+  }
+
+  /**
+   * A typed path, the install folder of a Claude plugin found by key, or a team plugin with an installed
+   * skill added. `name` is what the package is called unless the admin types another name.
+   */
+  async function resolveSource(source: PublishSource, s: Session): Promise<Resolved> {
     if ("path" in source) {
-      const dir = await resolveSourceDir(source.path);
+      // The same home as the `~` the preview shows, so a folder it named is read back from there.
+      const dir = await resolveSourceDir(source.path, home());
       return { dir, name: basename(dir) };
     }
     if ("claudePlugin" in source) {
       // The key is only a lookup: the folder always comes from the installed list, never from the client.
-      if (kind !== "plugin") throw new Refused("not_a_plugin");
       const plugin = (await (deps.claudePlugins?.() ?? [])).find((item) => item.key === source.claudePlugin);
       if (!plugin) throw new Refused("not_found");
       // The install folder is named after the version, so the package takes the plugin's name instead.
       return { dir: await resolveSourceDir(plugin.installReal), name: plugin.name };
     }
-    const folders = new Set(
-      (await deps.locateSkills())
-        .filter((item) => item.skill.name === source.skillName && item.skill.source !== "third_party_plugin")
-        .map((item) => dirname(item.fileReal)),
-    );
-    if (folders.size === 0) throw new Refused("not_found");
-    // Two folders with the same name can hold different versions. The admin types the path of the right one.
-    if (folders.size > 1) throw new Refused("ambiguous_skill");
-    const dir = await resolveSourceDir([...folders][0]!);
-    return { dir, name: basename(dir) };
+    if (localSkillNameError(source.skillName) !== null) throw new Refused("name_invalid");
+    const team = await teamPluginCopy(s, source.teamPlugin, source.teamId);
+    const skill = await locateSkill(source.skillName);
+    return {
+      dir: team.dir,
+      name: source.teamPlugin,
+      add: { skillDir: skill.dir, moveDir: skill.moveDir, skillName: source.skillName, teamId: source.teamId, project: skill.project, team },
+    };
+  }
+
+  async function collect(resolved: Resolved) {
+    return resolved.add
+      ? collectPluginWithSkill([...resolved.add.team.files.values()], resolved.add.skillDir, resolved.add.skillName)
+      : collectPublishFiles(resolved.dir, "plugin");
+  }
+
+  /**
+   * The skill folder of the same name already in the team plugin, compared with the skill files that are
+   * sent (`payload`, paths of the package). The token binds the team copy (item, version, content), the
+   * folder that is replaced, and exactly the files sent, with their executable bit.
+   */
+  function replacedSkill(resolved: Resolved, payload: readonly PublishPayloadFile[]): PublishSkillChange | null {
+    const add = resolved.add;
+    if (!add) return null;
+    // The team folder is found by its folded name, so `skills/Pack` is the folder that `pack` replaces.
+    const inside = (files: Iterable<PublishPayloadFile>) =>
+      new Map([...files].flatMap((file) => {
+        const rel = skillFolderRel(file.path, add.skillName);
+        return rel === null ? [] : [[rel, file] as const];
+      }));
+    const before = inside(add.team.files.values());
+    if (before.size === 0) return null;
+    const after = inside(payload);
+    const digest = (file: PublishPayloadFile) => `${file.is_executable ? "x" : "-"}${createHash("sha256").update(decodePayload(file)).digest("hex")}`;
+    const token = createHash("sha256");
+    const line = (...parts: (string | number)[]) => token.update(`${parts.join("\u0000")}\n`, "utf8");
+    line("team", add.team.itemId, add.team.version, add.team.contentHash);
+    for (const path of [...before.keys()].sort()) line("old", path, digest(before.get(path)!));
+    for (const path of [...after.keys()].sort()) line("new", path, digest(after.get(path)!));
+    return {
+      added: [...after.keys()].filter((path) => !before.has(path)).sort(),
+      changed: [...after.keys()].filter((path) => before.has(path) && digest(before.get(path)!) !== digest(after.get(path)!)).sort(),
+      removed: [...before.keys()].filter((path) => !after.has(path)).sort(),
+      token: token.digest("hex"),
+    };
+  }
+
+  /**
+   * The bytes that are sent for a team plugin with a skill added: the team copy as it was read and checked,
+   * and the skill files read now. A team file that is no longer in the read copy is refused.
+   */
+  async function readAdded(resolved: Resolved, kept: readonly CollectedFile[]): Promise<PublishPayloadFile[]> {
+    const add = resolved.add!;
+    const skill = new Map((await readPublishFiles(resolved.dir, kept.filter((file) => file.from))).map((file) => [file.path, file]));
+    const out: PublishPayloadFile[] = [];
+    let total = 0;
+    for (const file of kept) {
+      if (file.skipped) continue;
+      const read = file.from ? skill.get(file.path) : add.team.files.get(file.path);
+      if (!read) throw new Refused("changed");
+      total += decodePayload(read).length;
+      if (total > PUBLISH_MAX_TOTAL_BYTES) throw new Refused("too_large");
+      out.push(read);
+    }
+    return out;
+  }
+
+  /**
+   * Copies of the same plugin that Antigravity or Cursor hold, when their files are not the ones in
+   * `dir`. A copy the team catalog installed is compared too, found by its recorded install name as well,
+   * and marked, since it may have been edited.
+   */
+  async function otherCopies(dir: string, name: string): Promise<PublishOtherCopy[]> {
+    const managed = await deps.store.readManaged().catch(() => null);
+    const agyRoot = agyPluginsDir(deps.paths);
+    const ours = new Set([
+      ...(managed?.agyPlugins ?? []).map((row) => join(agyRoot, row.installedName)),
+      ...(managed?.cursorPlugins ?? []).map((row) => row.targetDir),
+    ]);
+    const candidates: [PublishOtherCopy["tool"], string][] = [
+      ["agy", join(agyRoot, name)],
+      ...(managed?.agyPlugins ?? [])
+        .filter((row) => row.pluginName === name && localSkillNameError(row.installedName) === null)
+        .map((row): [PublishOtherCopy["tool"], string] => ["agy", join(agyRoot, row.installedName)]),
+      ["cursor", join(cursorLocalPluginsDir(deps.paths), name)],
+    ];
+    const found: PublishOtherCopy[] = [];
+    const seen = new Set<string>();
+    for (const [tool, candidate] of candidates) {
+      if (seen.has(candidate)) continue;
+      seen.add(candidate);
+      try {
+        const real = await resolveSourceDir(candidate);
+        if (real === dir) continue;
+        const diff = await diffFolders(dir, real);
+        const differ = diff.changed.length + diff.removed.length;
+        if (differ + diff.added.length === 0) continue;
+        found.push({ tool, folder: formatDisplayFolder(candidate, home()), differ, onlyThere: diff.added.length, managed: ours.has(candidate) });
+      } catch {
+        // No copy there, or one that cannot be read: nothing to warn about.
+      }
+    }
+    return found;
   }
 
   async function listTeams(s: Session) {
@@ -155,18 +358,30 @@ export function createSkillPublish(deps: SkillPublishDeps) {
     const parsed = PublishPreviewInput.safeParse(raw);
     if (!parsed.success) return { state: "error", code: "bad_response" };
     try {
+      if (parsed.data.kind !== "plugin") throw new Refused("plugins_only");
       const s = await session();
-      const { dir, name: folder } = await resolveSource(parsed.data.source, parsed.data.kind);
-      const files = await collectPublishFiles(dir, parsed.data.kind);
-      const teams = await listTeams(s);
+      const resolved = await resolveSource(parsed.data.source, s);
+      const files = await collect(resolved);
+      const add = resolved.add;
+      // A skill joins the plugin in the plugin's own team, so that is the only team offered.
+      const teams = (await listTeams(s)).filter((team) => !add || team.teamId === add.teamId);
+      if (teams.length === 0) throw new Refused("team_unknown");
       const sent = files.filter((file) => !file.skipped);
+      // The summary describes the files still ticked, when the client names them.
+      const ticked = parsed.data.includePaths ? new Set(parsed.data.includePaths) : null;
+      const prefix = add ? `skills/${add.skillName}/` : "";
+      const skillFiles = add ? sent.filter((file) => file.path.startsWith(prefix) && (!ticked || ticked.has(file.path))) : [];
+      const replaced = add ? replacedSkill(resolved, await readPublishFiles(resolved.dir, skillFiles)) : null;
+      const copies = "claudePlugin" in parsed.data.source ? await otherCopies(resolved.dir, resolved.name) : [];
       return PublishPreview.parse({
         state: "ok",
-        folder: formatDisplayFolder(dir, home()),
+        folder: formatDisplayFolder(add ? add.skillDir : resolved.dir, home()),
         files: files.map((file) => ({ path: file.path, bytes: file.bytes, ...(file.skipped ? { skipped: file.skipped } : {}) })),
         sentBytes: sent.reduce((sum, file) => sum + file.bytes, 0),
-        defaultName: localSkillNameError(folder) === null ? folder : "",
+        defaultName: localSkillNameError(resolved.name) === null ? resolved.name : "",
         teams,
+        ...(copies.length > 0 ? { otherCopies: copies } : {}),
+        ...(replaced ? { replacedSkill: replaced } : {}),
       });
     } catch (error) {
       return { state: "error", code: codeFor(error) };
@@ -178,45 +393,56 @@ export function createSkillPublish(deps: SkillPublishDeps) {
     if (!parsed.success) return { state: "error", code: "bad_response" };
     const input = parsed.data;
     try {
+      if (input.kind !== "plugin") throw new Refused("plugins_only");
       if (localSkillNameError(input.name) !== null) throw new Refused("name_invalid");
       const s = await session();
       // The team must be one of the user's own teams; Core still decides whether the user may write to it.
       const teams = await listTeams(s);
       if (!teams.some((team) => team.teamId === input.teamId)) throw new Refused("team_unknown");
-      const { dir } = await resolveSource(input.source, input.kind);
-      const collected = await collectPublishFiles(dir, input.kind);
+      // Resolving again checks the team copy is still current, so a version published meanwhile is not overwritten.
+      const resolved = await resolveSource(input.source, s);
+      const { add } = resolved;
+      if (add && input.teamId !== add.teamId) throw new Refused("team_unknown");
+      if (add && input.name !== resolved.name) throw new Refused("name_invalid");
+      const collected = await collect(resolved);
       // The folder may have changed since the admin looked at the list. A file that was not on the
       // list is never sent: the admin checks the files again instead.
       const reviewed = new Set(input.reviewedPaths);
       if (collected.some((file) => !file.skipped && !reviewed.has(file.path))) throw new Refused("changed");
       const included = new Set(input.includePaths);
       const kept = collected.map((file) => (!file.skipped && !included.has(file.path) ? { ...file, skipped: "system" as const } : file));
-      // Unticking a file must not turn the folder into something that is no longer a skill or plugin.
+      // Unticking a file must not turn the folder into something that is no longer a plugin.
       const checked = kept.filter((file) => !file.skipped);
-      if (input.kind === "skill" && !checked.some((file) => file.path === "SKILL.md")) throw new Refused("not_a_skill");
-      if (input.kind === "plugin" && !checked.some((file) => (MANIFEST_FILES as readonly string[]).includes(file.path))) throw new Refused("not_a_plugin");
-      const files = await readPublishFiles(dir, kept);
-      if (files.length === 0) throw new Refused(input.kind === "skill" ? "not_a_skill" : "not_a_plugin");
-      if (input.kind === "skill") {
-        const skillFile = files.find((file) => file.path === "SKILL.md");
-        if (!skillFile || skillFile.content.length === 0) throw new Refused("not_a_skill");
-      }
-      if (input.kind === "plugin") {
-        const manifestOk = files.some((file) => {
-          if (!(MANIFEST_FILES as readonly string[]).includes(file.path)) return false;
-          const text = file.encoding === "utf-8" ? file.content : Buffer.from(file.content, "base64").toString("utf8");
-          return isValidManifestText(text);
-        });
-        if (!manifestOk) throw new Refused("not_a_plugin");
-      }
+      if (!checked.some((file) => (MANIFEST_FILES as readonly string[]).includes(file.path))) throw new Refused("not_a_plugin");
+      if (add && !checked.some((file) => file.path === `skills/${add.skillName}/SKILL.md`)) throw new Refused("not_a_skill");
+      const files = add ? await readAdded(resolved, kept) : await readPublishFiles(resolved.dir, kept);
+      const manifestOk = files.some((file) => {
+        if (!(MANIFEST_FILES as readonly string[]).includes(file.path)) return false;
+        const text = file.encoding === "utf-8" ? file.content : Buffer.from(file.content, "base64").toString("utf8");
+        return isValidManifestText(text);
+      });
+      if (!manifestOk) throw new Refused("not_a_plugin");
+      // The confirmation must name exactly the skill files that are sent now.
+      const replaced = replacedSkill(resolved, files);
+      if (replaced && input.confirmReplace !== replaced.token) throw new Refused("replace_not_confirmed");
       const result = await deps.api.upsertTeamCatalog(s.origin, s.instanceId, s.key, {
         teamId: input.teamId,
-        kind: input.kind,
+        kind: "plugin",
         name: input.name,
         description: input.description ?? "",
         files,
+        // Core refuses the write when another publish changed the plugin since this team copy was installed.
+        ...(add ? { expectedVersion: add.team.version } : {}),
       });
-      return PublishResult.parse({ state: "ok", ...result });
+      if (!add) return PublishResult.parse({ state: "ok", ...result });
+      // The skill now lives in the team plugin. The user's own folder goes to the backups so the pull can link
+      // the team copy in its place. A project skill belongs to its repository and stays.
+      const personalCopy = add.project
+        ? "kept_project"
+        : (await moveToBackup(deps.paths, "personal", add.moveDir, now)) !== null
+          ? "moved"
+          : "move_failed";
+      return PublishResult.parse({ state: "ok", ...result, personalCopy });
     } catch (error) {
       return { state: "error", code: codeFor(error) };
     }

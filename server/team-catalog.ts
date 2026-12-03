@@ -6,6 +6,7 @@ import { localSkillNameError } from "../shared/inventory";
 import { PUBLISH_MAX_FILES } from "../shared/publish";
 import { agentMemoryPluginsDir, agentMemorySkillsDir, type Paths } from "./harness-paths";
 import { isStrictlyInside, MANIFEST_FILES } from "./local-tree";
+import { moveToBackup, ownParentInside } from "./backup";
 import type { MachineSettings } from "./login-machine";
 import {
   InventoryApiError,
@@ -39,7 +40,7 @@ export interface CatalogSyncIssue {
   kind: "skill" | "plugin";
   name: string;
   teamId: string;
-  code: "package_rejected" | "download_failed" | "write_failed" | "folder_taken";
+  code: "package_rejected" | "download_failed" | "write_failed" | "folder_taken" | "replaced_local_copy" | "name_conflict";
 }
 
 export interface CatalogSyncResult {
@@ -102,6 +103,35 @@ export function catalogPathError(value: string): string | null {
   return null;
 }
 
+/**
+ * True when two entries of the package, a file or a folder on the way to one, differ only by case. They are
+ * one entry on a disk that does not tell the cases apart, so such a package cannot be installed as it is.
+ */
+export function hasCaseCollision(paths: Iterable<string>): boolean {
+  const seen = new Map<string, string>();
+  for (const path of paths) {
+    const parts = path.split("/");
+    for (let end = 1; end <= parts.length; end++) {
+      const exact = parts.slice(0, end).join("/");
+      const folded = exact.toLowerCase();
+      const known = seen.get(folded);
+      if (known === undefined) seen.set(folded, exact);
+      else if (known !== exact) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * The path inside the skill folder `skills/<skillName>` of a package path, or null when the path is not in it.
+ * The folder name is matched case-folded, so `skills/Pack` is the folder of a skill named `pack`.
+ */
+export function skillFolderRel(path: string, skillName: string): string | null {
+  const parts = path.split("/");
+  if (parts.length < 2 || parts[0] !== "skills" || parts[1].toLowerCase() !== skillName.toLowerCase()) return null;
+  return parts.slice(2).join("/");
+}
+
 function decodeBase64(content: string): Buffer | null {
   if (content.length % 4 !== 0) return null;
   if (!/^[A-Za-z0-9+/]*={0,2}$/.test(content)) return null;
@@ -148,6 +178,7 @@ export function verifyTeamPackage(
     if (!bytes || bytes.length !== file.size_bytes) return null;
     prepared.push({ path: file.path, bytes, executable: file.is_executable });
   }
+  if (hasCaseCollision(seen)) return null;
   const actual = prepared.reduce((sum, file) => sum + file.bytes.length, 0);
   if (actual > MAX_BYTES) return null;
   const digest = hashTeamCatalogFiles(prepared);
@@ -163,23 +194,36 @@ export function verifyTeamPackage(
   return prepared;
 }
 
-function selectWinners(items: readonly TeamCatalogItemSummary[]): TeamCatalogItemSummary[] {
+/**
+ * One item per kind and case-folded name: `Pack` and `pack` are one slot, because they are one folder on a
+ * case-insensitive disk. The newest item wins, then the smaller team id, then the name. An item that lost its
+ * slot to a differently written name is returned in `conflicts`; the same name from another team is not.
+ */
+function selectWinners(items: readonly TeamCatalogItemSummary[]): { winners: TeamCatalogItemSummary[]; conflicts: TeamCatalogItemSummary[] } {
   const groups = new Map<string, TeamCatalogItemSummary[]>();
   for (const item of items) {
-    const key = `${item.kind}\0${item.name}`;
+    const key = slotKey(item.kind, item.name);
     const list = groups.get(key) ?? [];
     list.push(item);
     groups.set(key, list);
   }
   const winners: TeamCatalogItemSummary[] = [];
+  const conflicts: TeamCatalogItemSummary[] = [];
   for (const group of groups.values()) {
     group.sort((left, right) => {
       if (left.updated_at_ms !== right.updated_at_ms) return right.updated_at_ms - left.updated_at_ms;
-      return left.team_id < right.team_id ? -1 : left.team_id > right.team_id ? 1 : 0;
+      if (left.team_id !== right.team_id) return left.team_id < right.team_id ? -1 : 1;
+      return left.name < right.name ? -1 : left.name > right.name ? 1 : 0;
     });
     winners.push(group[0]);
+    conflicts.push(...group.slice(1).filter((item) => item.name !== group[0].name));
   }
-  return winners;
+  return { winners, conflicts };
+}
+
+/** Names that differ only in case share a folder on some disks, so records and folders are matched by this key. */
+function slotKey(kind: "skill" | "plugin", name: string): string {
+  return `${kind}\0${name.toLowerCase()}`;
 }
 
 function catalogRoot(paths: Paths, kind: "skill" | "plugin"): string {
@@ -232,14 +276,43 @@ async function writeTree(temp: string, files: readonly PreparedCatalogFile[]): P
   }
 }
 
-async function swapTree(temp: string, dest: string): Promise<void> {
-  const backup = `${temp}.bak`;
-  let moved = false;
+/** What happened to the tree that was at the destination when the new one took its place. `refused`: nothing changed. */
+type OldTree = "none" | "removed" | "backed_up" | "kept" | "refused";
+
+/**
+ * Write the new tree next to `dest`, move whatever is at `dest` aside, and put the new tree in place.
+ * `settleOld` decides about the old tree only after it was moved aside, so a change made to it during
+ * the download is still seen. If the new tree cannot be put in place, the old one goes back, or, when
+ * something else took `dest` meanwhile, it is settled too.
+ * `guard` says that `dest` is still reached through its own, unlinked catalog folder. It runs right before
+ * the staging and again right before the swap, because the download in between can take long enough for the
+ * folder to be replaced by a link; when it fails nothing is changed and the result is `refused`.
+ */
+async function installTree(
+  dest: string,
+  files: readonly PreparedCatalogFile[],
+  settleOld: (aside: string) => Promise<OldTree>,
+  guard: () => Promise<boolean>,
+): Promise<OldTree> {
+  const parent = dirname(dest);
+  if (!(await guard())) return "refused";
+  await mkdir(parent, { recursive: true });
+  const temp = join(parent, `.tmp-${randomBytes(6).toString("hex")}`);
   try {
-    const info = await lstat(dest);
-    if (info.isSymbolicLink() || !info.isDirectory()) throw new Error("refused");
-    await rename(dest, backup);
-    moved = true;
+    await writeTree(temp, files);
+  } catch (error) {
+    await rm(temp, { recursive: true, force: true });
+    throw error;
+  }
+  if (!(await guard())) {
+    await rm(temp, { recursive: true, force: true });
+    return "refused";
+  }
+  const aside = `${temp}.old`;
+  let hadOld = false;
+  try {
+    await rename(dest, aside);
+    hadOld = true;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
       await rm(temp, { recursive: true, force: true });
@@ -250,26 +323,25 @@ async function swapTree(temp: string, dest: string): Promise<void> {
     await rename(temp, dest);
   } catch (error) {
     await rm(temp, { recursive: true, force: true });
-    if (moved) await rename(backup, dest).catch(() => undefined);
+    if (hadOld) await rename(aside, dest).catch(() => settleOld(aside));
     throw error;
   }
-  if (moved) await rm(backup, { recursive: true, force: true });
-}
-
-async function installTree(dest: string, files: readonly PreparedCatalogFile[]): Promise<void> {
-  const parent = dirname(dest);
-  await mkdir(parent, { recursive: true });
-  const temp = join(parent, `.tmp-${randomBytes(6).toString("hex")}`);
-  try {
-    await writeTree(temp, files);
-    await swapTree(temp, dest);
-  } catch (error) {
-    await rm(temp, { recursive: true, force: true });
-    throw error;
+  if (!hadOld) return "none";
+  const outcome = await settleOld(aside);
+  if (outcome === "kept") {
+    // The old tree could not be removed or backed up, so it goes back and the new one is dropped.
+    try {
+      await rename(dest, `${temp}.new`);
+      await rename(aside, dest);
+      await rm(`${temp}.new`, { recursive: true, force: true });
+    } catch {
+      console.error("team catalog could not put a replaced folder back");
+    }
   }
+  return outcome;
 }
 
-function ownedRecord(item: TeamCatalogItemSummary, diskHash: string): ManagedCatalogItem {
+function ownedRecord(item: TeamCatalogItemSummary, diskHash: string, executables?: readonly string[]): ManagedCatalogItem {
   return {
     kind: item.kind,
     name: item.name,
@@ -278,7 +350,20 @@ function ownedRecord(item: TeamCatalogItemSummary, diskHash: string): ManagedCat
     version: item.version,
     contentHash: item.content_hash.toLowerCase(),
     diskHash,
+    ...(executables ? { executables: [...executables] } : {}),
   };
+}
+
+/** Same disk entry, so two names that differ in case on a case-insensitive disk are one folder. */
+export async function sameFolder(left: string, right: string): Promise<boolean> {
+  try {
+    const [a, b] = await Promise.all([lstat(left), lstat(right)]);
+    if (a.ino !== 0 && a.ino === b.ino && a.dev === b.dev) return true;
+    // Some file systems report no usable inode, so the resolved path decides.
+    return (await realpath(left)) === (await realpath(right));
+  } catch {
+    return false;
+  }
 }
 
 async function collectInstalledTree(dest: string, platform: NodeJS.Platform): Promise<PreparedCatalogFile[] | null> {
@@ -340,7 +425,7 @@ async function collectInstalledTree(dest: string, platform: NodeJS.Platform): Pr
 }
 
 /** True when dest is still the installed tree: contained files, no symlink, stored hash, and a real skill or plugin. */
-async function installedTreeMatches(
+export async function installedTreeMatches(
   dest: string,
   kind: "skill" | "plugin",
   stored: { diskHash: string; contentHash: string },
@@ -390,13 +475,65 @@ export function createTeamCatalogSync(deps: TeamCatalogDeps) {
       console.error(`team catalog list failed (${name})`);
       return { userId: current.userId, listFailed: true, issues };
     }
-    const winners = selectWinners(listed);
-    const winnerKeys = new Set(winners.map((item) => `${item.kind}\0${item.name}`));
+    // The team catalog holds plugins only. A skill item installed earlier is no winner, so the cleanup below removes it.
+    const { winners, conflicts } = selectWinners(listed.filter((item) => item.kind === "plugin"));
+    for (const item of conflicts) issues.push({ kind: item.kind, name: item.name, teamId: item.team_id, code: "name_conflict" });
     const previous = (await deps.store.readManaged()) ?? EMPTY_MANAGED;
     const next: ManagedCatalogItem[] = [];
+    // Records a winner took over; the cleanup below does not treat them as removed items.
+    const consumed = new Set<ManagedCatalogItem>();
+    const winnerDests = winners.flatMap((item) => catalogDest(deps.paths, item.kind, item.name) ?? []);
+    // Only the tree this sync installed, unchanged since, may be replaced or removed without a backup.
+    const intactCopy = async (dest: string, kind: "skill" | "plugin", record: ManagedCatalogItem | undefined) =>
+      !!record?.diskHash &&
+      (await strictlyInside(catalogRoot(deps.paths, kind), dest)) &&
+      (await installedTreeMatches(dest, kind, { diskHash: record.diskHash, contentHash: record.contentHash }, platform));
+    /** A tree moved aside: removed when it is still the recorded install, else kept in the backups. */
+    const settle =
+      (kind: "skill" | "plugin", name: string, record: ManagedCatalogItem | undefined) =>
+      async (aside: string): Promise<OldTree> => {
+        if (record?.diskHash && (await installedTreeMatches(aside, kind, { diskHash: record.diskHash, contentHash: record.contentHash }, platform))) {
+          await rm(aside, { recursive: true, force: true });
+          return "removed";
+        }
+        if (await moveToBackup(deps.paths, "agent-memory", aside, now, catalogRoot(deps.paths, kind), name)) return "backed_up";
+        console.error("team catalog kept a replaced folder in place");
+        return "kept";
+      };
+
+    /**
+     * Remove the folder of a record that no longer belongs to the catalog. An edited tree goes to the backups.
+     * False when the folder must stay, so the record stays too. `keep` lists folders of current items:
+     * a folder that is one of them (same disk entry under another spelling) is theirs and is not touched.
+     */
+    const retire = async (old: ManagedCatalogItem, keep: readonly string[]): Promise<boolean> => {
+      const dest = catalogDest(deps.paths, old.kind, old.name);
+      if (!dest) return false;
+      if (!(await pathExists(dest))) return true;
+      const root = catalogRoot(deps.paths, old.kind);
+      if (!(await ownParentInside(dest, root)) || !(await strictlyInside(root, dest))) return false;
+      for (const other of keep) if (await sameFolder(dest, other)) return true;
+      // Moved aside first, so the check sees the tree that is removed. An edited tree goes to the backups,
+      // and when that fails it goes back and the record stays for the next pull.
+      const aside = join(root, `.tmp-${randomBytes(6).toString("hex")}.old`);
+      try {
+        await rename(dest, aside);
+      } catch {
+        return false;
+      }
+      if ((await settle(old.kind, old.name, old)(aside)) === "kept") {
+        await rename(aside, dest).catch(() => undefined);
+        return false;
+      }
+      return true;
+    };
 
     for (const item of winners) {
-      const prior = previous.catalogItems.find((entry) => entry.kind === item.kind && entry.name === item.name);
+      // The record of this exact name first, else one that differs only in case.
+      const prior =
+        previous.catalogItems.find((entry) => entry.kind === item.kind && entry.name === item.name) ??
+        previous.catalogItems.find((entry) => slotKey(entry.kind, entry.name) === slotKey(item.kind, item.name));
+      if (prior) consumed.add(prior);
       const dest = catalogDest(deps.paths, item.kind, item.name);
       const issue = (code: CatalogSyncIssue["code"]) =>
         issues.push({ kind: item.kind, name: item.name, teamId: item.team_id, code });
@@ -406,25 +543,35 @@ export function createTeamCatalogSync(deps: TeamCatalogDeps) {
         console.error("team catalog package rejected");
         continue;
       }
-      const exists = await pathExists(dest);
-      if (exists && !prior) {
+      const root = catalogRoot(deps.paths, item.kind);
+      await mkdir(root, { recursive: true });
+      // Nothing is written, replaced or removed through a linked catalog folder.
+      if (!(await ownParentInside(dest, root))) {
+        if (prior) next.push(prior);
         issue("folder_taken");
         continue;
       }
+      const exists = await pathExists(dest);
       const hash = item.content_hash.toLowerCase();
       if (
         prior?.diskHash &&
         prior.contentHash === hash &&
         exists &&
         (await strictlyInside(catalogRoot(deps.paths, item.kind), dest)) &&
+        // A new spelling of the name reinstalls, so the folder takes it and the record keeps matching it.
+        prior.name === item.name &&
+        // A record without the executable paths is renewed by a download, so win32 gets them recorded.
+        (prior.executables !== undefined || platform !== "win32") &&
         (await installedTreeMatches(dest, item.kind, { diskHash: prior.diskHash, contentHash: prior.contentHash }, platform))
       ) {
-        next.push(ownedRecord(item, prior.diskHash));
+        next.push(ownedRecord(item, prior.diskHash, prior.executables));
         continue;
       }
-      // A record without its folder would show a version that is not on disk; without it, the next pull downloads again.
-      const keepPrior = () => {
-        if (prior && exists) next.push(prior);
+      // The record stays only while its folder is still that install. A record for an edited or missing folder
+      // would claim a version that is not on disk, and would let a tool copy be replaced by it.
+      const keepPrior = async () => {
+        const priorDest = prior && catalogDest(deps.paths, prior.kind, prior.name);
+        if (prior && priorDest && (await intactCopy(priorDest, item.kind, prior))) next.push(prior);
       };
       let pack: TeamCatalogPackage;
       try {
@@ -434,7 +581,7 @@ export function createTeamCatalogSync(deps: TeamCatalogDeps) {
           name: item.name,
         });
       } catch (error) {
-        keepPrior();
+        await keepPrior();
         issue("download_failed");
         const name = error instanceof InventoryApiError ? error.kind : error instanceof Error ? error.name : "unknown";
         console.error(`team catalog get failed (${name})`);
@@ -442,34 +589,38 @@ export function createTeamCatalogSync(deps: TeamCatalogDeps) {
       }
       const files = verifyTeamPackage(item, pack);
       if (!files) {
-        keepPrior();
+        await keepPrior();
         issue("package_rejected");
         console.error("team catalog package rejected");
         continue;
       }
       try {
-        await installTree(dest, files);
-        next.push(ownedRecord(item, hashDiskTree(files)));
+        const old = await installTree(dest, files, settle(item.kind, item.name, prior), () => ownParentInside(dest, root));
+        if (old === "kept" || old === "refused") {
+          await keepPrior();
+          issue("folder_taken");
+          continue;
+        }
+        next.push(
+          ownedRecord(
+            item,
+            hashDiskTree(files),
+            files.filter((file) => file.executable).map((file) => file.path).sort(),
+          ),
+        );
+        if (old === "backed_up") issue("replaced_local_copy");
+        // The record was written for another spelling of this name: its own folder goes, unless it is this one.
+        if (prior && prior.name !== item.name && !(await retire(prior, [dest]))) next.push(prior);
       } catch (error) {
-        keepPrior();
+        await keepPrior();
         issue("write_failed");
         console.error(`team catalog write failed (${error instanceof Error ? error.name : "unknown"})`);
       }
     }
 
     for (const old of previous.catalogItems) {
-      if (winnerKeys.has(`${old.kind}\0${old.name}`)) continue;
-      const dest = catalogDest(deps.paths, old.kind, old.name);
-      if (!dest) {
-        next.push(old);
-        continue;
-      }
-      if (!(await pathExists(dest))) continue;
-      if (!(await strictlyInside(catalogRoot(deps.paths, old.kind), dest))) {
-        next.push(old);
-        continue;
-      }
-      await rm(dest, { recursive: true, force: true });
+      if (consumed.has(old)) continue;
+      if (!(await retire(old, winnerDests))) next.push(old);
     }
 
     const latest = (await deps.store.readManaged()) ?? previous;

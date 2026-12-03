@@ -235,6 +235,7 @@ export interface InstalledPluginsModel {
 }
 
 export interface HubKpis {
+  /** Skills on this machine, or the team's plugins when the scope is the team (`teamNote`). */
   totalSkills: string;
   averageScore: string;
   sessions: string;
@@ -598,14 +599,14 @@ export function buildHubScreen(input: HubScreenInput): HubScreenModel {
   const allGroups = buildInstalledGroups(local, states, cards);
   const groups = filterInstalledGroups(allGroups, input.skillQuery, input.sourceFilter);
   const stats = usageAvailable ? sessionStats(usage, input.now, input.periodDays) : { sessions: DASH, success: DASH };
-  const catalog = hub ? hub.catalog : [];
+  // The team catalog holds plugins only; a skill item from an older server is not shown or counted.
+  const catalog = hub ? hub.catalog.filter((item) => item.kind === "plugin") : [];
   const managed = hub ? hub.managed : [];
   const sync = hub ? hub.sync : undefined;
-  const teamSkills = catalog.filter((item) => item.kind === "skill").length;
   const kpis: HubKpis =
     input.scope === "team"
       ? {
-          totalSkills: hub && !hub.catalogError ? String(teamSkills) : DASH,
+          totalSkills: hub && !hub.catalogError ? String(catalog.length) : DASH,
           averageScore: DASH,
           sessions: DASH,
           success: DASH,

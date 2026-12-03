@@ -14,6 +14,7 @@ import {
   skillPublishPreviewRpc,
   skillPublishRpc,
   statusRpc,
+  teamPullRpc,
 } from "./shared/rpc";
 import { connection, mcp } from "./shared/settings";
 import { mcpEnabled } from "./shared/view";
@@ -31,7 +32,7 @@ import { createInstallerRunner } from "./server/hooks-installer";
 import { chainOpenSteps, createAgyGatewayEnvHook } from "./server/agy-gateway-env";
 import { createMcpAttachHook } from "./server/mcp-attach";
 import { createPluginDescriber, listClaudePlugins } from "./server/claude-plugins";
-import { createSkillHub } from "./server/skill-hub";
+import { buildSyncReport, createSkillHub } from "./server/skill-hub";
 import type { HubSyncReport } from "./shared/skill-hub";
 import { createSkillPublish } from "./server/skill-publish";
 import { scanLocatedSkills } from "./server/skill-scanner";
@@ -115,29 +116,7 @@ export default function contribute(server: PluginServerContext) {
         }
         // Reconcile knows names only; the installed record says which team's copy is on disk.
         const owners = new Map(((await store.readManaged())?.catalogItems ?? []).map((row) => [`${row.kind}\0${row.name}`, row.teamId]));
-        const owned = <T extends { kind: "skill" | "plugin"; name: string }>(row: T): (T & { teamId: string })[] => {
-          const teamId = owners.get(`${row.kind}\0${row.name}`);
-          return teamId ? [{ ...row, teamId }] : [];
-        };
-        const seenIssues = new Set<string>();
-        const issues = [
-          ...pulled.issues,
-          ...report.limitations.flatMap((row) => owned({ kind: "plugin" as const, name: row.name, code: row.code, targetId: row.targetId })),
-          ...report.conflicts.flatMap((row) => owned({ kind: row.kind, name: row.item, code: "tool_folder_taken" as const, targetId: row.targetId })),
-        ].filter((issue) => {
-          const key = `${issue.kind}\0${issue.name}\0${issue.teamId}\0${issue.code}\0${"targetId" in issue ? issue.targetId : ""}`;
-          if (seenIssues.has(key)) return false;
-          seenIssues.add(key);
-          return true;
-        });
-        lastSync = {
-          userId,
-          report: {
-            listFailed: pulled.listFailed,
-            delivered: report.delivered.flatMap(owned),
-            issues,
-          },
-        };
+        lastSync = { userId, report: buildSyncReport({ pulled: { ...pulled, userId }, report, owners, previous: lastSync }) };
       } catch (error) {
         // Cleared on failure, so a pull that throws does not leave an older report on screen.
         lastSync = undefined;
@@ -282,6 +261,16 @@ export default function contribute(server: PluginServerContext) {
     await ready();
     return skillHub.read();
   });
+  server.handle(teamPullRpc, async () => {
+    await ready();
+    try {
+      await publishLocal();
+      return { ok: true };
+    } catch (error) {
+      console.error(`team pull failed (${error instanceof Error ? error.name : "unknown"})`);
+      return { ok: false };
+    }
+  });
   // Local only: the list names plugins and skills, never a folder, and nothing here goes to Agent-Memory.
   const describePlugins = createPluginDescriber();
   server.handle(pluginsInstalledRpc, async (_input, context) => {
@@ -295,6 +284,7 @@ export default function contribute(server: PluginServerContext) {
       store,
       readSettings,
       api,
+      paths,
       locateSkills: async () => {
         const workspaces = await workspaceDirs(context.paseo);
         if (workspaces === null) throw new Error("workspaces unavailable");

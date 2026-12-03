@@ -72,6 +72,38 @@ describe("locale files", () => {
     for (const outcome of HubUsageOutcome.options) expect(english.has(`hub.outcome.${outcome}`), outcome).toBe(true);
   });
 
+  it("cover every sync issue and publish error, and the texts of the plugin-only team catalog", async () => {
+    const { HubSyncIssueCode } = await import("../shared/skill-hub");
+    const { PublishErrorCode } = await import("../shared/publish");
+    for (const code of HubSyncIssueCode.options) expect(english.has(`hub.issue.${code}`), code).toBe(true);
+    for (const code of PublishErrorCode.options) expect(english.has(`publishErrors.${code}`), code).toBe(true);
+    for (const key of [
+      "hub.issue.replaced_local_copy",
+      "hub.kpiTeamPlugins",
+      "hub.pullFailed",
+      "publishErrors.plugins_only",
+      "publishErrors.team_copy_missing",
+      "publishErrors.team_copy_outdated",
+      "publishErrors.replace_not_confirmed",
+      "publish.addToTeamPlugin",
+      "publish.pluginLabel",
+      "publish.noTeamPlugins",
+      "publish.replaceSummary",
+      "publish.replaceConfirm",
+      "publish.otherCopy",
+      "publish.useCopy",
+      "publish.otherCopyManaged",
+      "publish.personal.moved",
+      "publish.personal.kept_project",
+      "publish.personal.move_failed",
+    ]) {
+      expect(english.has(key), key).toBe(true);
+    }
+    for (const gone of ["publish.kindLabel", "publish.kindSkill", "publish.publishToTeam"]) expect(english.has(gone), gone).toBe(false);
+    expect(english.get("hub.teamLead")).not.toMatch(/skill/i);
+    expect(english.get("publishErrors.forbidden")).toMatch(/later update/);
+  });
+
   it("are accepted by the plugin translation runtime", async () => {
     // The client entry may need react-native; skip only this assertion when it cannot load in Node.
     let define: typeof import("@getpaseo/plugin/client").defineTranslations;

@@ -237,7 +237,8 @@ export function SkillHubScreen({
   const [busy, setBusy] = useState(false);
   // A pull reads no workspace, so it does not show the scanning line.
   const [pulling, setPulling] = useState(false);
-  const [pullFailed, setPullFailed] = useState(false);
+  // Keyed by the session that failed, so the message is gone in the same draw that the session changes.
+  const [pullFailedKey, setPullFailedKey] = useState<string | null>(null);
   const [publishOpen, setPublishOpen] = useState(false);
   // Set when the dialog opens from an installed skill; null when the admin types a folder.
   const [publishSkill, setPublishSkill] = useState<string | null>(null);
@@ -248,6 +249,7 @@ export function SkillHubScreen({
   const statusQuery = useQuery({ queryKey: STATUS_QUERY_KEY, queryFn: () => readStatus({}) });
   const isConnected = statusQuery.data?.state === "connected";
   const sessionKey = sessionKeyFor(statusQuery.data);
+  const pullFailed = pullFailedKey === sessionKey;
   const hubKey = useMemo(() => [...SKILL_HUB_QUERY_KEY, sessionKey] as const, [sessionKey]);
   const inventoryKey = useMemo(() => [...INVENTORY_HUB_QUERY_KEY, sessionKey] as const, [sessionKey]);
   const installedKey = useMemo(() => [...INSTALLED_PLUGINS_QUERY_KEY, sessionKey] as const, [sessionKey]);
@@ -258,7 +260,7 @@ export function SkillHubScreen({
     setPublishOpen(false);
     setPublishSkill(null);
     setPublishPlugin(null);
-    setPullFailed(false);
+    setPullFailedKey((current) => (current === sessionKey ? current : null));
   }, [sessionKey]);
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -350,7 +352,7 @@ export function SkillHubScreen({
     const capturedSessionKey = sessionKeyRef.current;
     if (capturedSessionKey === "signed_out") return;
     setBusy(true);
-    setPullFailed(false);
+    setPullFailedKey(null);
     try {
       await queryClient.cancelQueries({ queryKey: inventoryKey });
       if (!isSameActiveSession(capturedSessionKey)) return;
@@ -383,14 +385,14 @@ export function SkillHubScreen({
     if (capturedSessionKey === "signed_out") return;
     setBusy(true);
     setPulling(true);
-    setPullFailed(false);
+    setPullFailedKey(null);
     try {
       const result = await pullTeam({});
       if (!isSameActiveSession(capturedSessionKey)) return;
-      if (!result.ok) setPullFailed(true);
+      if (!result.ok) setPullFailedKey(capturedSessionKey);
       await queryClient.invalidateQueries({ queryKey: hubKey });
     } catch {
-      if (isSameActiveSession(capturedSessionKey)) setPullFailed(true);
+      if (isSameActiveSession(capturedSessionKey)) setPullFailedKey(capturedSessionKey);
     } finally {
       if (mountedRef.current) {
         setBusy(false);
@@ -407,7 +409,7 @@ export function SkillHubScreen({
         .catch(() => undefined)
         .then((result) => {
           if (!isSameActiveSession(capturedSessionKey)) return;
-          if (result?.ok) setPullFailed(false);
+          if (result?.ok) setPullFailedKey(null);
           void queryClient.invalidateQueries({ queryKey: hubKey });
           if (personalCopyMoved) {
             void rescanInventory({})

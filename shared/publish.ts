@@ -164,8 +164,8 @@ export const PublishResult = z.discriminatedUnion("state", [
       version: z.number(),
       fileCount: z.number(),
       unchanged: z.boolean(),
-      /** After a skill was added to a team plugin: what happened to the user's own copy of it. */
-      personalCopy: z.enum(["moved", "kept_project", "move_failed"]).optional(),
+      /** After a skill was added to a team plugin: what happened to the user's own copy of it (deleted, or kept because it is a project skill). */
+      personalCopy: z.enum(["deleted", "kept_project", "delete_failed"]).optional(),
     })
     .strict(),
   z.object({ state: z.literal("error"), code: PublishErrorCode }).strict(),

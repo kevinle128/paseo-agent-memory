@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { cp, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, realpath, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -8,7 +8,7 @@ import { HarnessId, SetupView } from "../shared/harness";
 import { relativeSkillPathError } from "../shared/inventory";
 import { resolvePaths } from "../server/harness-paths";
 import { installDirMatchesPlugin } from "../server/local-tree";
-import { buildReplacePayload, omittedFromReplace, scanLocalSkills, type ScannedSkill } from "../server/skill-scanner";
+import { buildReplacePayload, omittedFromReplace, scanLocalSkills, scanLocatedSkills, type ScannedSkill } from "../server/skill-scanner";
 
 const BODY = "SECRET_SKILL_BODY_9f3a";
 const NESTED = "NESTED_SECRET_BODY_9f3a";
@@ -322,6 +322,26 @@ describe("scanLocalSkills", () => {
         content_hash: sha(`${BODY}-pack`),
       },
     ]);
+  });
+
+  it("reports the skills of a plugin installed in the Codex plugin cache, newest version only", async () => {
+    tmp = await mkdtemp(join(tmpdir(), "skill-scan-"));
+    const home = join(tmp, "Users", MARKER);
+    const pack = join(home, ".agent-memory", "plugins", "pack");
+    await writeSkill(join(pack, "skills", "pack-skill"), `${BODY}-pack`);
+    await writeFile(join(pack, "plugin.json"), JSON.stringify({ name: "pack" }));
+    const cache = join(home, ".codex", "plugins", "cache", "agent-memory-team", "pack");
+    await writeSkill(join(cache, "1.0.0", "skills", "pack-skill"), `${BODY}-pack`);
+    await writeSkill(join(cache, "1.1.0", "skills", "pack-skill"), `${BODY}-pack`);
+    await utimes(join(cache, "1.0.0"), new Date(2020, 0, 1), new Date(2020, 0, 1));
+
+    const located = await scanLocatedSkills({ paths: resolvePaths({ PATH: "" }, home), env: { PATH: "" }, systemDirs: [] });
+    const codex = located.filter((item) => item.skill.harness === "codex");
+    expect(codex.map((item) => item.skill)).toEqual([
+      { harness: "codex", source: "third_party_plugin", name: "pack-skill", root_kind: "codex_third_party", relative_path: "pack/skills/pack-skill/SKILL.md", content_hash: sha(`${BODY}-pack`) },
+    ]);
+    // A read of the cached file maps to this skill, which is how a use is counted.
+    expect(codex[0]!.fileReal).toBe(await realpath(join(cache, "1.1.0", "skills", "pack-skill", "SKILL.md")));
   });
 
   it("rejects an Antigravity install that has a different set of child skills", async () => {

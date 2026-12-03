@@ -3,8 +3,8 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-// Makes the next Cursor copy or symlink fail, so a test can see what happens to a copy moved aside for it.
-const fsHook = vi.hoisted(() => ({ failCopy: false, failSymlink: false }));
+// Makes the next Cursor copy or symlink fail, or every removal under a path, so a test can see what a failed step leaves.
+const fsHook = vi.hoisted(() => ({ failCopy: false, failSymlink: false, failRemove: "" }));
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
   return {
@@ -16,6 +16,12 @@ vi.mock("node:fs/promises", async (importOriginal) => {
       }
       return actual.cp(...args);
     },
+    rm: async (...args: Parameters<typeof actual.rm>) => {
+      if (fsHook.failRemove && String(args[0]).includes(fsHook.failRemove)) {
+        throw Object.assign(new Error("remove failed"), { code: "EACCES" });
+      }
+      return actual.rm(...args);
+    },
     symlink: async (...args: Parameters<typeof actual.symlink>) => {
       if (fsHook.failSymlink) {
         fsHook.failSymlink = false;
@@ -25,7 +31,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
     },
   };
 });
-import { moveToBackup } from "../server/backup";
+import { ownParentInside } from "../server/own-parent";
 import { createManagedHome, type AgyRunner } from "../server/managed-home";
 import { resolvePaths, type ManagedTargetId, type Paths } from "../server/harness-paths";
 import { createStore } from "../server/store";
@@ -38,15 +44,13 @@ let tmp = "";
 afterEach(async () => {
   fsHook.failCopy = false;
   fsHook.failSymlink = false;
+  fsHook.failRemove = "";
   if (tmp) await rm(tmp, { recursive: true, force: true });
   tmp = "";
 });
 
-// Built from local fields, so the backup name does not depend on the time zone of the machine.
-const STAMP_AT = new Date(2026, 11, 3, 20, 5, 9).getTime();
-
 async function fixture() {
-  // A real path: a backup move refuses a folder reached through a link, and macOS links /var to /private/var.
+  // A real path: nothing is removed through a link, and macOS links /var to /private/var.
   tmp = await realpath(await mkdtemp(join(tmpdir(), "managed-home-")));
   const home = join(tmp, "home");
   const codexHome = join(home, "codex-home");
@@ -72,7 +76,6 @@ async function fixture() {
     systemDirs: [],
     detect: async () => targets,
     runAgy,
-    now: () => STAMP_AT,
   });
   return { home, codexHome, storeDir, store, paths, calls, reconcile: () => homeApi.reconcile() };
 }
@@ -102,7 +105,7 @@ async function ownByTeam(store: ReturnType<typeof createStore>, home: string, ..
       ...(await sealTree(join(home, ".agent-memory", "plugins", name))),
     });
   }
-  await store.writeManaged({ version: 1, symlinks: [], agyPlugins: [], cursorPlugins: [], catalogItems });
+  await store.writeManaged({ version: 1, symlinks: [], agyPlugins: [], cursorPlugins: [], claudePlugins: [], codexPlugins: [], catalogItems });
 }
 
 async function writeSkill(dir: string, body: string): Promise<void> {
@@ -191,25 +194,14 @@ describe("createManagedHome", () => {
     expect(await readlink(join(home, ".claude", "skills", "demo"))).toBe(skillReal);
     expect(report.conflicts.some((item) => item.name === "demo" && item.targetId === "claude" && item.kind === "plugin")).toBe(true);
     expect(await readlink(join(codexHome, "skills", "child"))).toBe(childReal);
-    expect(report.limitations).toContainEqual({
-      code: "codex_plugin_requires_marketplace",
-      targetId: "codex",
-      name: "demo",
-    });
+    // A plugin that has hooks but no Codex manifest cannot be installed in Codex: only its skills reach it.
+    expect(report.limitations).toContainEqual({ code: "codex_manifest_missing", targetId: "codex", name: "demo" });
     expect(calls).toEqual([["plugin", "install", pluginReal], ["plugin", "install", await realpath(partial)]]);
     expect(await readFile(join(home, ".cursor", "plugins", "local", "demo", "skills", "child", "SKILL.md"), "utf8")).toBe("child-v1");
     const copiedAt = (await stat(join(home, ".cursor", "plugins", "local", "demo", "skills", "child", "SKILL.md"))).mtimeMs;
     expect(await readlink(join(home, ".claude", "skills", "part-skill"))).toBe(await realpath(join(partial, "skills", "part-skill")));
-    expect(report.limitations).toContainEqual({
-      code: "claude_plugin_skills_only",
-      targetId: "claude",
-      name: "partial",
-    });
-    expect(report.limitations).toContainEqual({
-      code: "codex_plugin_requires_marketplace",
-      targetId: "codex",
-      name: "partial",
-    });
+    expect(report.limitations).toContainEqual({ code: "codex_manifest_missing", targetId: "codex", name: "partial" });
+    expect(report.limitations.some((item) => item.targetId === "claude")).toBe(false);
 
     await reconcile();
     expect(calls).toHaveLength(2);
@@ -501,16 +493,16 @@ exit 0
     }
   });
 
-  it("moves a copy it did not install aside for a team plugin, and sets up the team copy in every tool", async () => {
+    it("removes a copy it did not install for a team plugin, sets up the team copy in every tool, and keeps no backup", async () => {
     const { home, codexHome, store, calls, reconcile } = await fixture();
     const plugin = join(home, ".agent-memory", "plugins", "pack");
     await writeJson(plugin, "plugin.json", { name: "pack" });
     await writeSkill(join(plugin, "skills", "pack-skill"), "team-body");
     await ownByTeam(store, home, "pack");
-    // Claude: a stale link into the catalog is ours, so it is replaced without a backup.
+    // Claude: a stale link into the catalog is ours, so it is replaced without a note.
     await mkdir(join(home, ".claude", "skills"), { recursive: true });
     await symlink(join(home, ".agent-memory", "skills", "gone"), join(home, ".claude", "skills", "pack-skill"));
-    // Codex: the user's own link. The link moves; the folder it points to is not touched.
+    // Codex: the user's own link. The link is replaced; the folder it points to is not touched.
     const outside = join(tmp, "user-skill");
     await writeSkill(outside, "user-body");
     await mkdir(join(codexHome, "skills"), { recursive: true });
@@ -525,15 +517,14 @@ exit 0
     const skillReal = await realpath(join(plugin, "skills", "pack-skill"));
     expect(await readlink(join(home, ".claude", "skills", "pack-skill"))).toBe(skillReal);
     expect(await readlink(join(codexHome, "skills", "pack-skill"))).toBe(skillReal);
-    expect(await readFile(join(home, ".cursor", "plugins", "local", "pack", "skills", "pack-skill", "SKILL.md"), "utf8")).toBe("team-body");
-    const backups = join(home, ".agent-memory", "backups");
-    expect(await lstat(join(backups, "claude")).catch(() => null)).toBeNull();
-    expect(await readlink(join(backups, "codex", "pack-skill-20261203-200509"))).toBe(outside);
     expect(await readFile(join(outside, "SKILL.md"), "utf8")).toBe("user-body");
-    expect(await readFile(join(backups, "cursor", "pack-20261203-200509", "mine.txt"), "utf8")).toBe("user-copy");
-    expect(await readFile(join(backups, "agy", "pack-20261203-200509", "mine.txt"), "utf8")).toBe("user-copy");
-    const agyCalls = calls.map((argv) => argv.join(" "));
-    expect(agyCalls).toEqual(["plugin uninstall pack", `plugin install ${await realpath(plugin)}`]);
+    expect(await readFile(join(home, ".cursor", "plugins", "local", "pack", "skills", "pack-skill", "SKILL.md"), "utf8")).toBe("team-body");
+    // Both folders hold the team copy only: the user's file is gone, and nothing was kept anywhere.
+    expect(await lstat(join(home, ".cursor", "plugins", "local", "pack", "mine.txt")).catch(() => null)).toBeNull();
+    expect(await lstat(join(home, ".gemini", "config", "plugins", "pack", "mine.txt")).catch(() => null)).toBeNull();
+    expect(await lstat(join(home, ".agent-memory", "backups")).catch(() => null)).toBeNull();
+    expect((await readdir(join(codexHome, "skills"))).sort()).toEqual(["pack-skill"]);
+    expect(calls.map((argv) => argv.join(" "))).toEqual(["plugin uninstall pack", `plugin install ${await realpath(plugin)}`]);
     expect(report.conflicts).toEqual([]);
     expect(report.replaced.map((row) => row.targetId).sort()).toEqual(["agy", "codex", "cursor"]);
     expect(report.replaced.every((row) => row.kind === "plugin" && row.name === "pack")).toBe(true);
@@ -541,15 +532,15 @@ exit 0
     expect(saved?.agyPlugins.map((row) => row.installedName)).toEqual(["pack"]);
     expect(saved?.cursorPlugins.map((row) => row.pluginName)).toEqual(["pack"]);
 
-    // Once owned, the next pass moves nothing.
+    // Once owned, the next pass changes nothing.
     calls.length = 0;
     const again = await reconcile();
     expect(again.replaced).toEqual([]);
     expect(calls).toEqual([]);
   });
 
-  it("keeps the old conflict when the copy cannot be moved, and when two team plugins want one name", async () => {
-    const { home, store, calls, reconcile } = await fixture();
+    it("keeps the copy and reports it when it cannot be removed, and lets two team plugins that want one name conflict", async () => {
+    const { home, store, paths, reconcile } = await fixture();
     const alpha = join(home, ".agent-memory", "plugins", "alpha");
     const beta = join(home, ".agent-memory", "plugins", "beta");
     await writeJson(alpha, "plugin.json", { name: "shared" });
@@ -558,28 +549,43 @@ exit 0
     const userDir = join(home, ".gemini", "config", "plugins", "shared");
     await mkdir(userDir, { recursive: true });
     await writeFile(join(userDir, "mine.txt"), "user-copy");
-    await writeFile(join(home, ".agent-memory", "backups"), "not a folder");
 
-    const blocked = await reconcile();
+    // agy cannot uninstall the user's plugin, so the team copy is not put on top of it.
+    const calls: string[] = [];
+    const stuck = createManagedHome({
+      store,
+      paths,
+      env: { PATH: join(tmp, "no-such-bin") },
+      systemDirs: [],
+      detect: async () => ["agy"],
+      runAgy: async (run) => {
+        calls.push(run.argv[1]);
+        if (run.argv[1] === "uninstall") throw new Error("not an agy plugin");
+      },
+    });
+    const blocked = await stuck.reconcile();
+    expect(calls).toEqual(["uninstall"]);
     expect(await readFile(join(userDir, "mine.txt"), "utf8")).toBe("user-copy");
     expect(blocked.replaced).toEqual([]);
-    expect(blocked.conflicts.filter((row) => row.targetId === "agy").map((row) => row.name).sort()).toEqual(["alpha", "beta"]);
-    expect(calls.some((argv) => argv[1] === "install")).toBe(false);
+    expect(blocked.limitations).toContainEqual({ code: "agy_plugin_command_failed", targetId: "agy", name: "alpha" });
+    expect(blocked.conflicts.filter((row) => row.targetId === "agy").map((row) => row.name)).toEqual(["beta"]);
+    expect((await store.readManaged())?.agyPlugins).toEqual([]);
 
-    await rm(join(home, ".agent-memory", "backups"));
     const moved = await reconcile();
     expect(moved.replaced).toEqual([{ kind: "plugin", name: "alpha", targetId: "agy" }]);
     expect(moved.conflicts.filter((row) => row.targetId === "agy").map((row) => row.name)).toEqual(["beta"]);
-    expect(await readdir(join(home, ".agent-memory", "backups", "agy"))).toEqual(["shared-20261203-200509"]);
+    expect(await lstat(join(userDir, "mine.txt")).catch(() => null)).toBeNull();
+    expect(await lstat(join(home, ".agent-memory", "backups")).catch(() => null)).toBeNull();
   });
 
-  it("does not say the copy was replaced when the team copy could not be set up", async () => {
+    it("does not say the copy was replaced when the team copy could not be set up", async () => {
     const { home, store, paths } = await fixture();
     const plugin = join(home, ".agent-memory", "plugins", "pack");
     await writeJson(plugin, "plugin.json", { name: "pack" });
     await ownByTeam(store, home, "pack");
     const userDir = join(home, ".gemini", "config", "plugins", "pack");
     await mkdir(userDir, { recursive: true });
+    await writeFile(join(userDir, "mine.txt"), "user-copy");
     const failing = createManagedHome({
       store,
       paths,
@@ -587,16 +593,15 @@ exit 0
       systemDirs: [],
       detect: async () => ["agy"],
       runAgy: async (run) => {
-        if (run.argv[1] === "install") throw new Error("install failed");
+        if (run.argv[1] === "uninstall") await rm(userDir, { recursive: true, force: true });
+        else throw new Error("install failed");
       },
-      now: () => STAMP_AT,
     });
-    await writeFile(join(userDir, "mine.txt"), "user-copy");
     const report = await failing.reconcile();
     expect(report.replaced).toEqual([]);
     expect(report.limitations.map((row) => row.code)).toContain("agy_plugin_command_failed");
-    // The user's copy is back in Antigravity, not left in the backups.
-    expect(await readFile(join(userDir, "mine.txt"), "utf8")).toBe("user-copy");
+    expect((await store.readManaged())?.agyPlugins).toEqual([]);
+    expect(await lstat(join(home, ".agent-memory", "backups")).catch(() => null)).toBeNull();
   });
 
   it("never moves a copy reached through a linked tool folder, and reports a conflict instead", async () => {
@@ -654,8 +659,8 @@ exit 0
     expect(report.conflicts.some((row) => row.targetId === "cursor")).toBe(true);
   });
 
-  it("puts the user's Cursor copy back when the team copy cannot be written", async () => {
-    const { home, store, reconcile } = await fixture();
+    it("leaves the user's Cursor copy whole when the team copy cannot be written", async () => {
+    const { home, store, paths } = await fixture();
     const plugin = join(home, ".agent-memory", "plugins", "pack");
     await writeJson(plugin, "plugin.json", { name: "pack" });
     await ownByTeam(store, home, "pack");
@@ -663,40 +668,38 @@ exit 0
     await mkdir(userDir, { recursive: true });
     await writeFile(join(userDir, "mine.txt"), "user-copy");
     fsHook.failCopy = true;
-    const report = await reconcile();
+    // The new copy is written beside the old one and swapped in, so a failed write removes nothing.
+    const report = await createManagedHome({ store, paths, env: { PATH: join(tmp, "no-such-bin") }, systemDirs: [], detect: async () => ["cursor"] }).reconcile();
     expect(await readFile(join(userDir, "mine.txt"), "utf8")).toBe("user-copy");
     expect(report.replaced).toEqual([]);
     expect(report.limitations.map((row) => row.code)).toContain("cursor_plugin_copy_failed");
+    expect((await readdir(join(home, ".cursor", "plugins", "local"))).sort()).toEqual(["pack"]);
   });
 
-  it("replaces its recorded Cursor copy only when the tree is the recorded install, else backs it up first", async () => {
+    it("replaces its recorded Cursor copy in place, edited or not, and keeps no backup", async () => {
     const { home, reconcile } = await fixture();
     const plugin = join(home, ".agent-memory", "plugins", "pack");
     await writeJson(plugin, "plugin.json", { name: "pack" });
     await reconcile();
     const copy = join(home, ".cursor", "plugins", "local", "pack");
-    const backups = join(home, ".agent-memory", "backups", "cursor");
 
-    // An untouched copy is replaced in place without a backup.
     await writeFile(join(plugin, "v2.txt"), "v2");
     expect((await reconcile()).replaced).toEqual([]);
     expect(await readFile(join(copy, "v2.txt"), "utf8")).toBe("v2");
-    expect(await lstat(backups).catch(() => null)).toBeNull();
 
-    // A copy the user edited since goes to the backups, not to the bin.
+    // A copy the user edited since is replaced too: it is Agent-Memory's copy, not the user's.
     await writeFile(join(copy, "mine.txt"), "user-edit");
     await writeFile(join(plugin, "v3.txt"), "v3");
-    const report = await reconcile();
+    expect((await reconcile()).replaced).toEqual([]);
     expect(await readFile(join(copy, "v3.txt"), "utf8")).toBe("v3");
-    expect(await readFile(join(backups, "pack-20261203-200509", "mine.txt"), "utf8")).toBe("user-edit");
-    expect(report.replaced).toContainEqual({ kind: "plugin", name: "pack", targetId: "cursor" });
+    expect(await lstat(join(copy, "mine.txt")).catch(() => null)).toBeNull();
 
     // The same when the plugin leaves the catalog.
     await writeFile(join(copy, "late.txt"), "late edit");
     await rm(plugin, { recursive: true });
     await reconcile();
     expect(await lstat(copy).catch(() => null)).toBeNull();
-    expect(await readFile(join(backups, "pack-20261203-200509-2", "late.txt"), "utf8")).toBe("late edit");
+    expect(await lstat(join(home, ".agent-memory", "backups")).catch(() => null)).toBeNull();
   });
 
   it("keeps the tool copies a respelled team plugin just got, and backs up nothing of its own", async () => {
@@ -746,7 +749,7 @@ exit 0
     expect(await lstat(join(home, ".agent-memory", "backups")).catch(() => null)).toBeNull();
   });
 
-  describe.skipIf(process.platform === "win32")("executable bit of a Cursor copy", () => {
+    describe.skipIf(process.platform === "win32")("executable bit of a Cursor copy", () => {
     async function withScript() {
       const ctx = await fixture();
       const plugin = join(ctx.home, ".agent-memory", "plugins", "pack");
@@ -756,50 +759,31 @@ exit 0
       await ctx.reconcile();
       const copy = join(ctx.home, ".cursor", "plugins", "local", "pack");
       expect((await stat(join(copy, "run.sh"))).mode & 0o111).not.toBe(0);
-      return { ...ctx, plugin, copy, backups: join(ctx.home, ".agent-memory", "backups", "cursor") };
+      return { ...ctx, plugin, copy };
     }
 
-    it("counts a copy whose only local change is the bit as edited, and backs it up before the replace", async () => {
-      const { plugin, copy, backups, reconcile } = await withScript();
+    it("puts the bit back on a copy that lost it when the plugin changes", async () => {
+      const { plugin, copy, reconcile } = await withScript();
       await chmod(join(copy, "run.sh"), 0o644);
       await writeFile(join(plugin, "v2.txt"), "v2");
-      const report = await reconcile();
+      await reconcile();
       expect(await readFile(join(copy, "v2.txt"), "utf8")).toBe("v2");
       expect((await stat(join(copy, "run.sh"))).mode & 0o111).not.toBe(0);
-      const saved = await readdir(backups);
-      expect(saved).toHaveLength(1);
-      expect((await stat(join(backups, saved[0]!, "run.sh"))).mode & 0o111).toBe(0);
-      expect(report.replaced).toContainEqual({ kind: "plugin", name: "pack", targetId: "cursor" });
     });
 
     it("updates a copy when the plugin changed only its executable bit upstream", async () => {
-      const { plugin, copy, backups, reconcile } = await withScript();
+      const { plugin, copy, reconcile } = await withScript();
       await chmod(join(plugin, "run.sh"), 0o644);
-      expect((await reconcile()).replaced).toEqual([]);
+      await reconcile();
       expect((await stat(join(copy, "run.sh"))).mode & 0o111).toBe(0);
-      expect(await lstat(backups).catch(() => null)).toBeNull();
     });
 
-    it("renews a record that has no bit-aware hash without deleting an edit the old hash does not match", async () => {
-      const { plugin, copy, backups, store, reconcile } = await withScript();
-      const stripHash = async () => {
-        const managed = (await store.readManaged())!;
-        await store.writeManaged({ ...managed, cursorPlugins: managed.cursorPlugins.map(({ treeHash: _unused, ...row }) => row) });
-      };
-      // An unedited copy of an old record is renewed in place, without a backup, and the record gets the new hash.
-      await stripHash();
-      expect((await reconcile()).replaced).toEqual([]);
+    it("renews a record that has no bit-aware hash", async () => {
+      const { store, reconcile } = await withScript();
+      const managed = (await store.readManaged())!;
+      await store.writeManaged({ ...managed, cursorPlugins: managed.cursorPlugins.map(({ treeHash: _unused, ...row }) => row) });
+      await reconcile();
       expect((await store.readManaged())?.cursorPlugins[0]?.treeHash).toMatch(/^[0-9a-f]{64}$/);
-      expect(await lstat(backups).catch(() => null)).toBeNull();
-
-      // An edited copy of an old record goes to the backups first.
-      await stripHash();
-      await writeFile(join(copy, "mine.txt"), "user-edit");
-      const report = await reconcile();
-      expect(report.replaced).toContainEqual({ kind: "plugin", name: "pack", targetId: "cursor" });
-      const saved = await readdir(backups);
-      expect(await readFile(join(backups, saved[0]!, "mine.txt"), "utf8")).toBe("user-edit");
-      expect(await lstat(join(plugin, "mine.txt")).catch(() => null)).toBeNull();
     });
   });
 
@@ -815,28 +799,22 @@ exit 0
     expect((await store.readManaged())?.cursorPlugins).toEqual([]);
   });
 
-  it("keeps an edited Cursor copy in place, with its record, when it cannot be backed up", async () => {
+    it("keeps a Cursor copy and its record when it cannot be removed, and removes it on the next pass", async () => {
     const { home, store, reconcile } = await fixture();
     const plugin = join(home, ".agent-memory", "plugins", "pack");
     await writeJson(plugin, "plugin.json", { name: "pack" });
     await reconcile();
     const copy = join(home, ".cursor", "plugins", "local", "pack");
-    await writeFile(join(copy, "mine.txt"), "user-edit");
-    await writeFile(join(plugin, "v2.txt"), "v2");
-    await writeFile(join(home, ".agent-memory", "backups"), "not a folder");
-
-    const report = await reconcile();
-    expect(report.limitations.map((row) => row.code)).toContain("cursor_plugin_copy_failed");
-    expect(await readFile(join(copy, "mine.txt"), "utf8")).toBe("user-edit");
-    expect(await lstat(join(copy, "v2.txt")).catch(() => null)).toBeNull();
-    expect((await readdir(join(home, ".cursor", "plugins", "local"))).sort()).toEqual(["pack"]);
-    expect((await store.readManaged())?.cursorPlugins.map((row) => row.pluginName)).toEqual(["pack"]);
-
-    // The plugin leaves the catalog while the backup is still impossible: the edited copy and its record stay.
     await rm(plugin, { recursive: true });
-    await reconcile();
-    expect(await readFile(join(copy, "mine.txt"), "utf8")).toBe("user-edit");
+    fsHook.failRemove = join(".cursor", "plugins", "local", "pack");
+    const stuck = await reconcile();
+    expect(stuck.limitations).toContainEqual({ code: "cursor_plugin_copy_failed", targetId: "cursor", name: "pack" });
+    expect(await lstat(copy).then(() => true, () => false)).toBe(true);
     expect((await store.readManaged())?.cursorPlugins.map((row) => row.pluginName)).toEqual(["pack"]);
+    fsHook.failRemove = "";
+    await reconcile();
+    expect(await lstat(copy).catch(() => null)).toBeNull();
+    expect((await store.readManaged())?.cursorPlugins).toEqual([]);
   });
 
   it("does not run agy through a linked Antigravity folder, for an install or an uninstall", async () => {
@@ -868,14 +846,12 @@ exit 0
     expect(await readFile(join(repo, "demo", "work.txt"), "utf8")).toBe("repo work");
   });
 
-  it("removes what a failed Antigravity install left, then puts the user's copy back", async () => {
-    const { home, store, paths } = await fixture();
+    it("treats what a failed Antigravity install left as a copy it did not install, and removes it on the next pass", async () => {
+    const { home, store, paths, calls, reconcile } = await fixture();
     const plugin = join(home, ".agent-memory", "plugins", "pack");
     await writeJson(plugin, "plugin.json", { name: "pack" });
     await ownByTeam(store, home, "pack");
     const dest = join(home, ".gemini", "config", "plugins", "pack");
-    await mkdir(dest, { recursive: true });
-    await writeFile(join(dest, "mine.txt"), "user-copy");
     const partial = createManagedHome({
       store,
       paths,
@@ -889,138 +865,95 @@ exit 0
         await writeFile(join(dest, "partial.txt"), "half installed");
         throw new Error("install failed");
       },
-      now: () => STAMP_AT,
     });
     const report = await partial.reconcile();
     expect(report.limitations.map((row) => row.code)).toContain("agy_plugin_command_failed");
-    expect(report.replaced).toEqual([]);
-    expect(await readFile(join(dest, "mine.txt"), "utf8")).toBe("user-copy");
+    expect((await store.readManaged())?.agyPlugins).toEqual([]);
+
+    const again = await reconcile();
+    expect(calls.map((argv) => argv[1])).toEqual(["uninstall", "install"]);
     expect(await lstat(join(dest, "partial.txt")).catch(() => null)).toBeNull();
-    expect(await readdir(join(home, ".agent-memory", "backups", "agy"))).toEqual([]);
+    expect(again.replaced).toEqual([{ kind: "plugin", name: "pack", targetId: "agy" }]);
+    expect(await lstat(join(home, ".agent-memory", "backups")).catch(() => null)).toBeNull();
   });
 
-  describe("update of an installed Antigravity copy", () => {
+    describe("an installed Antigravity copy", () => {
     async function installed() {
       const ctx = await fixture();
       const plugin = join(ctx.home, ".agent-memory", "plugins", "pack");
       await writeJson(plugin, "plugin.json", { name: "pack" });
-      await writeFile(join(plugin, "run.sh"), "#!/bin/sh\n");
-      await chmod(join(plugin, "run.sh"), 0o755);
       await ctx.reconcile();
       const copy = join(ctx.home, ".gemini", "config", "plugins", "pack");
-      expect(await readFile(join(copy, "run.sh"), "utf8")).toBe("#!/bin/sh\n");
-      return { ...ctx, plugin, copy, backups: join(ctx.home, ".agent-memory", "backups", "agy") };
+      expect((await ctx.store.readManaged())?.agyPlugins.map((row) => row.installedName)).toEqual(["pack"]);
+      return { ...ctx, plugin, copy };
     }
-    const stripHash = async (store: ReturnType<typeof createStore>) => {
+
+    it("is replaced with agy plugin uninstall and install, so an edit there does not stay, and nothing is reported as replaced", async () => {
+      const { home, plugin, copy, calls, reconcile } = await installed();
+      await writeFile(join(copy, "mine.txt"), "user-edit");
+      await writeFile(join(plugin, "v2.txt"), "v2");
+      calls.length = 0;
+      expect((await reconcile()).replaced).toEqual([]);
+      expect(calls.map((argv) => argv[1])).toEqual(["uninstall", "install"]);
+      expect(await readFile(join(copy, "v2.txt"), "utf8")).toBe("v2");
+      expect(await lstat(join(copy, "mine.txt")).catch(() => null)).toBeNull();
+      expect(await lstat(join(home, ".agent-memory", "backups")).catch(() => null)).toBeNull();
+    });
+
+    it("is renewed when its record has no bit-aware hash", async () => {
+      const { store, reconcile } = await installed();
       const managed = (await store.readManaged())!;
       await store.writeManaged({ ...managed, agyPlugins: managed.agyPlugins.map(({ treeHash: _unused, ...row }) => row) });
-    };
-
-    it("updates an unedited copy without a backup", async () => {
-      const { plugin, copy, backups, reconcile } = await installed();
-      await writeFile(join(plugin, "v2.txt"), "v2");
-      expect((await reconcile()).replaced).toEqual([]);
-      expect(await readFile(join(copy, "v2.txt"), "utf8")).toBe("v2");
-      expect(await lstat(backups).catch(() => null)).toBeNull();
-    });
-
-    it("backs up a copy with a content edit before the install, and reports the replace", async () => {
-      const { plugin, copy, backups, calls, reconcile } = await installed();
-      await writeFile(join(copy, "mine.txt"), "user-edit");
-      await writeFile(join(plugin, "v2.txt"), "v2");
-      calls.length = 0;
-      const report = await reconcile();
-      expect(report.replaced).toContainEqual({ kind: "plugin", name: "pack", targetId: "agy" });
-      const saved = await readdir(backups);
-      expect(saved).toHaveLength(1);
-      expect(await readFile(join(backups, saved[0]!, "mine.txt"), "utf8")).toBe("user-edit");
-      expect(await lstat(join(copy, "mine.txt")).catch(() => null)).toBeNull();
-      expect(await readFile(join(copy, "v2.txt"), "utf8")).toBe("v2");
-      expect(calls.map((argv) => argv[1])).toEqual(["uninstall", "install"]);
-    });
-
-    it.skipIf(process.platform === "win32")("backs up a copy whose only edit is the executable bit", async () => {
-      const { plugin, copy, backups, reconcile } = await installed();
-      await chmod(join(copy, "run.sh"), 0o644);
-      await writeFile(join(plugin, "v2.txt"), "v2");
-      const report = await reconcile();
-      expect(report.replaced).toContainEqual({ kind: "plugin", name: "pack", targetId: "agy" });
-      const saved = await readdir(backups);
-      expect(saved).toHaveLength(1);
-      expect((await stat(join(backups, saved[0]!, "run.sh"))).mode & 0o111).toBe(0);
-    });
-
-    it("compares a record without the bit-aware hash by bytes only", async () => {
-      const { plugin, copy, backups, store, reconcile } = await installed();
-      // Unedited: no backup, and the record gets the new hash.
-      await stripHash(store);
-      await writeFile(join(plugin, "v2.txt"), "v2");
-      expect((await reconcile()).replaced).toEqual([]);
+      await reconcile();
       expect((await store.readManaged())?.agyPlugins[0]?.treeHash).toMatch(/^[0-9a-f]{64}$/);
-      expect(await lstat(backups).catch(() => null)).toBeNull();
-
-      // Edited: backed up.
-      await stripHash(store);
-      await writeFile(join(copy, "mine.txt"), "user-edit");
-      await writeFile(join(plugin, "v3.txt"), "v3");
-      expect((await reconcile()).replaced).toContainEqual({ kind: "plugin", name: "pack", targetId: "agy" });
-      const saved = await readdir(backups);
-      expect(await readFile(join(backups, saved[0]!, "mine.txt"), "utf8")).toBe("user-edit");
     });
 
-    it("does not install, and reports a conflict, when the edited copy cannot be backed up", async () => {
-      const { home, plugin, copy, calls, store, reconcile } = await installed();
-      await writeFile(join(copy, "mine.txt"), "user-edit");
-      await writeFile(join(plugin, "v2.txt"), "v2");
-      await writeFile(join(home, ".agent-memory", "backups"), "not a folder");
-      calls.length = 0;
-      const report = await reconcile();
-      expect(report.conflicts.some((row) => row.targetId === "agy" && row.name === "pack")).toBe(true);
-      expect(report.replaced).toEqual([]);
-      expect(calls).toEqual([]);
-      expect(await readFile(join(copy, "mine.txt"), "utf8")).toBe("user-edit");
-      expect((await store.readManaged())?.agyPlugins.map((row) => row.pluginName)).toEqual(["pack"]);
-    });
-
-    it("backs up an edited Antigravity plugin before uninstalling it on removal", async () => {
-      const { home, plugin, copy, backups, calls, store, reconcile } = await installed();
+    it("is uninstalled with agy plugin uninstall when its plugin leaves the catalog, edited or not", async () => {
+      const { plugin, copy, calls, store, reconcile } = await installed();
       await writeFile(join(copy, "mine.txt"), "user-edit");
       await rm(plugin, { recursive: true });
-      const managed = (await store.readManaged())!;
-      await store.writeManaged({ ...managed, catalogItems: [] });
       calls.length = 0;
       await reconcile();
       expect(calls).toEqual([["plugin", "uninstall", "pack"]]);
       expect(await lstat(copy).catch(() => null)).toBeNull();
-      const saved = await readdir(backups);
-      expect(saved).toHaveLength(1);
-      expect(await readFile(join(backups, saved[0]!, "mine.txt"), "utf8")).toBe("user-edit");
+      expect((await store.readManaged())?.agyPlugins).toEqual([]);
     });
 
-    it("drops the record when agy plugin uninstall fails after backing up an edited plugin on removal", async () => {
-      const { plugin, copy, backups, store, paths } = await installed();
-      await writeFile(join(copy, "mine.txt"), "user-edit");
+    it("keeps its record and reports it when agy plugin uninstall fails and the copy is still there", async () => {
+      const { plugin, copy, store, paths } = await installed();
       await rm(plugin, { recursive: true });
-      const managed = (await store.readManaged())!;
-      await store.writeManaged({ ...managed, catalogItems: [] });
-      const failingUninstall = createManagedHome({
+      const stuck = createManagedHome({
         store,
         paths,
         env: { PATH: join(tmp, "no-such-bin") },
         systemDirs: [],
         detect: async () => ["agy"],
         runAgy: async (run) => {
-          if (run.argv[1] === "uninstall") throw new Error("plugin not installed");
+          if (run.argv[1] === "uninstall") throw new Error("agy failed");
         },
-        now: () => STAMP_AT,
       });
-      const report = await failingUninstall.reconcile();
+      const report = await stuck.reconcile();
+      expect(report.limitations).toContainEqual({ code: "agy_plugin_command_failed", targetId: "agy", name: "pack" });
+      expect((await store.readManaged())?.agyPlugins.map((row) => row.pluginName)).toEqual(["pack"]);
+      expect(await lstat(copy).then(() => true, () => false)).toBe(true);
+    });
+
+    it("drops its record when agy plugin uninstall fails but the copy is already gone", async () => {
+      const { plugin, copy, store, paths } = await installed();
+      await rm(plugin, { recursive: true });
+      await rm(copy, { recursive: true });
+      const report = await createManagedHome({
+        store,
+        paths,
+        env: { PATH: join(tmp, "no-such-bin") },
+        systemDirs: [],
+        detect: async () => ["agy"],
+        runAgy: async () => {
+          throw new Error("plugin not installed");
+        },
+      }).reconcile();
       expect(report.limitations).toEqual([]);
       expect((await store.readManaged())?.agyPlugins).toEqual([]);
-      expect(await lstat(copy).catch(() => null)).toBeNull();
-      const saved = await readdir(backups);
-      expect(saved).toHaveLength(1);
-      expect(await readFile(join(backups, saved[0]!, "mine.txt"), "utf8")).toBe("user-edit");
     });
   });
 
@@ -1060,7 +993,7 @@ exit 0
     expect(after.agyPlugins.map((row) => row.pluginName)).toEqual(["pack"]);
   });
 
-  it("allows backups and overrides when HOME has a symlinked OS ancestor, while still refusing linked tool folders", async () => {
+    it("replaces a user link when HOME has a symlinked OS ancestor, while still refusing linked tool folders", async () => {
     const realTmp = await realpath(await mkdtemp(join(tmpdir(), "managed-home-sym-")));
     tmp = realTmp;
     const realParent = join(realTmp, "var-home");
@@ -1072,16 +1005,17 @@ exit 0
     const first = join(home, ".claude", "skills", "mine");
     await mkdir(first, { recursive: true });
     await writeFile(join(first, "SKILL.md"), "# mine");
-    const moved = await moveToBackup(paths, "claude", first, () => STAMP_AT);
-    expect(moved).toBe(join(home, ".agent-memory", "backups", "claude", "mine-20261203-200509"));
+    expect(await ownParentInside(first, undefined, false, paths)).toBe(true);
 
     // A symlinked tool folder inside HOME is still refused.
     const repoSkills = join(realTmp, "repo-skills");
     await mkdir(join(repoSkills, "keep"), { recursive: true });
-    await symlink(repoSkills, join(home, ".cursor-skills-link"));
     await mkdir(join(home, ".cursor"), { recursive: true });
     await symlink(repoSkills, join(home, ".cursor", "skills"));
-    expect(await moveToBackup(paths, "cursor", join(home, ".cursor", "skills", "keep"), () => STAMP_AT)).toBeNull();
+    expect(await ownParentInside(join(home, ".cursor", "skills", "keep"), undefined, false, paths)).toBe(false);
+    // A parent that is missing is refused unless the caller allows it, and then only below a real folder.
+    expect(await ownParentInside(join(home, ".gemini", "config", "plugins", "x"), undefined, false, paths)).toBe(false);
+    expect(await ownParentInside(join(home, ".gemini", "config", "plugins", "x"), undefined, true, paths)).toBe(true);
   });
 
   it("keeps the new Claude plugin link when a plugin folder only changes the case of its name", async () => {
@@ -1098,18 +1032,5 @@ exit 0
     // The disk keeps the link under its first spelling; what counts is that it still resolves to the plugin.
     expect(await realpath(link)).toBe(await realpath(join(plugins, "pack")));
     expect(await readdir(join(home, ".claude", "skills"))).toHaveLength(1);
-  });
-
-  it("gives a second backup in the same second its own name", async () => {
-    const { home, paths } = await fixture();
-    const first = join(home, "one", "dup");
-    const second = join(home, "two", "dup");
-    await mkdir(first, { recursive: true });
-    await mkdir(second, { recursive: true });
-    const a = await moveToBackup(paths, "claude", first, () => STAMP_AT);
-    const b = await moveToBackup(paths, "claude", second, () => STAMP_AT);
-    expect(a).toBe(join(home, ".agent-memory", "backups", "claude", "dup-20261203-200509"));
-    expect(b).toBe(join(home, ".agent-memory", "backups", "claude", "dup-20261203-200509-2"));
-    expect(await moveToBackup(paths, "claude", join(home, "missing"), () => STAMP_AT)).toBeNull();
   });
 });

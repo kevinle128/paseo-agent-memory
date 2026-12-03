@@ -6,7 +6,7 @@ import { localSkillNameError } from "../shared/inventory";
 import { PUBLISH_MAX_FILES } from "../shared/publish";
 import { agentMemoryPluginsDir, agentMemorySkillsDir, type Paths } from "./harness-paths";
 import { isStrictlyInside, MANIFEST_FILES } from "./local-tree";
-import { moveToBackup, ownParentInside } from "./backup";
+import { ownParentInside } from "./own-parent";
 import type { MachineSettings } from "./login-machine";
 import {
   InventoryApiError,
@@ -14,7 +14,7 @@ import {
   type TeamCatalogItemSummary,
   type TeamCatalogPackage,
 } from "./inventory-api";
-import type { ManagedCatalogItem, ManagedFile, Store } from "./store";
+import { adoptOptIns, optedInOf, type ManagedCatalogItem, type ManagedFile, type OptedInPlugin, type Store } from "./store";
 import type { WorkQueue } from "./work-queue";
 import { createWorkQueue } from "./work-queue";
 
@@ -27,7 +27,10 @@ const EMPTY_MANAGED: ManagedFile = {
   symlinks: [],
   agyPlugins: [],
   cursorPlugins: [],
+  claudePlugins: [],
+  codexPlugins: [],
   catalogItems: [],
+  optedIn: [],
 };
 
 export interface PreparedCatalogFile {
@@ -50,6 +53,12 @@ export interface CatalogSyncResult {
   listFailed: boolean;
   issues: CatalogSyncIssue[];
 }
+
+/** `name_taken`: another team's plugin of this name is installed, or asked for, on this machine. */
+export type OptInChange =
+  | { ok: true }
+  | { ok: false; reason: "signed_out" | "not_in_catalog" | "catalog_unavailable" }
+  | { ok: false; reason: "name_taken"; teamId: string };
 
 export interface TeamCatalogDeps {
   store: Pick<Store, "readManaged" | "writeManaged" | "readCredential">;
@@ -196,10 +205,14 @@ export function verifyTeamPackage(
 
 /**
  * One item per kind and case-folded name: `Pack` and `pack` are one slot, because they are one folder on a
- * case-insensitive disk. The newest item wins, then the smaller team id, then the name. An item that lost its
- * slot to a differently written name is returned in `conflicts`; the same name from another team is not.
+ * case-insensitive disk, and a plugin has one name in every tool, so two teams cannot both install `pack`.
+ * The team whose copy is installed (`held`, by slot) keeps the slot; else the newest item wins, then the smaller
+ * team id, then the name. Every other item of the slot is returned in `conflicts`.
  */
-function selectWinners(items: readonly TeamCatalogItemSummary[]): { winners: TeamCatalogItemSummary[]; conflicts: TeamCatalogItemSummary[] } {
+function selectWinners(
+  items: readonly TeamCatalogItemSummary[],
+  held: ReadonlyMap<string, string>,
+): { winners: TeamCatalogItemSummary[]; conflicts: TeamCatalogItemSummary[] } {
   const groups = new Map<string, TeamCatalogItemSummary[]>();
   for (const item of items) {
     const key = slotKey(item.kind, item.name);
@@ -209,14 +222,17 @@ function selectWinners(items: readonly TeamCatalogItemSummary[]): { winners: Tea
   }
   const winners: TeamCatalogItemSummary[] = [];
   const conflicts: TeamCatalogItemSummary[] = [];
-  for (const group of groups.values()) {
+  for (const [key, group] of groups) {
+    const holder = held.get(key);
     group.sort((left, right) => {
+      const leftHolds = left.team_id === holder;
+      if (leftHolds !== (right.team_id === holder)) return leftHolds ? -1 : 1;
       if (left.updated_at_ms !== right.updated_at_ms) return right.updated_at_ms - left.updated_at_ms;
       if (left.team_id !== right.team_id) return left.team_id < right.team_id ? -1 : 1;
       return left.name < right.name ? -1 : left.name > right.name ? 1 : 0;
     });
     winners.push(group[0]);
-    conflicts.push(...group.slice(1).filter((item) => item.name !== group[0].name));
+    conflicts.push(...group.slice(1).filter((item) => item.name !== group[0].name || item.team_id !== group[0].team_id));
   }
   return { winners, conflicts };
 }
@@ -276,8 +292,12 @@ async function writeTree(temp: string, files: readonly PreparedCatalogFile[]): P
   }
 }
 
-/** What happened to the tree that was at the destination when the new one took its place. `refused`: nothing changed. */
-type OldTree = "none" | "removed" | "backed_up" | "kept" | "refused";
+/**
+ * What happened to the tree that was at the destination when the new one took its place. `removed`: it was the
+ * recorded install. `replaced_local`: it was a folder Agent-Memory did not install, or an edited install.
+ * `kept`: it could not be removed and stays. `refused`: nothing changed.
+ */
+type OldTree = "none" | "removed" | "replaced_local" | "kept" | "refused";
 
 /**
  * Write the new tree next to `dest`, move whatever is at `dest` aside, and put the new tree in place.
@@ -329,7 +349,7 @@ async function installTree(
   if (!hadOld) return "none";
   const outcome = await settleOld(aside);
   if (outcome === "kept") {
-    // The old tree could not be removed or backed up, so it goes back and the new one is dropped.
+    // The old tree could not be removed, so it goes back and the new one is dropped.
     try {
       await rename(dest, `${temp}.new`);
       await rename(aside, dest);
@@ -354,11 +374,13 @@ function ownedRecord(item: TeamCatalogItemSummary, diskHash: string, executables
   };
 }
 
-/** Same disk entry, so two names that differ in case on a case-insensitive disk are one folder. */
+/** Same disk entry, so two names that differ in case on a case-insensitive disk are one folder. A link and its target are two entries. */
 export async function sameFolder(left: string, right: string): Promise<boolean> {
   try {
     const [a, b] = await Promise.all([lstat(left), lstat(right)]);
     if (a.ino !== 0 && a.ino === b.ino && a.dev === b.dev) return true;
+    // A link is its own entry, not the entry it points to.
+    if (a.isSymbolicLink() || b.isSymbolicLink()) return false;
     // Some file systems report no usable inode, so the resolved path decides.
     return (await realpath(left)) === (await realpath(right));
   } catch {
@@ -444,8 +466,9 @@ export async function installedTreeMatches(
 }
 
 /**
- * Pulls the signed-in user's team catalog into `~/.agent-memory`.
- * A list failure leaves the previous directories in place.
+ * Syncs the signed-in user's team catalog into `~/.agent-memory`: the plugins this member asked for (Install, or
+ * an upload), each at the server version. Other catalog items are listed by the hub but never downloaded.
+ * A list failure leaves the previous directories of the signed-in account in place; another account's are removed.
  */
 export function createTeamCatalogSync(deps: TeamCatalogDeps) {
   const now = deps.now ?? Date.now;
@@ -467,42 +490,51 @@ export function createTeamCatalogSync(deps: TeamCatalogDeps) {
     const issues: CatalogSyncIssue[] = [];
     const current = await session();
     if (!current) return { userId: null, listFailed: false, issues };
-    let listed: TeamCatalogItemSummary[];
+    let listed: TeamCatalogItemSummary[] = [];
+    let listFailed = false;
     try {
       listed = await deps.api.listTeamCatalog(current.origin, current.instanceId, current.key);
     } catch (error) {
       const name = error instanceof InventoryApiError ? error.kind : error instanceof Error ? error.name : "unknown";
       console.error(`team catalog list failed (${name})`);
+      listFailed = true;
+    }
+    const previous = (await deps.store.readManaged()) ?? EMPTY_MANAGED;
+    // The team catalog holds plugins only, and only the plugins this member asked for are installed. Any other item,
+    // a skill item installed earlier included, is no winner, so the cleanup below removes its folder.
+    const asked = new Set(optedInOf(previous, current.userId).map((item) => `${item.teamId}\0${item.name}`));
+    // Without a list nothing is installed or updated. A copy this account did not ask for is another account's: removing it needs no list.
+    if (listFailed && previous.catalogItems.every((row) => asked.has(`${row.teamId}\0${row.name}`))) {
       return { userId: current.userId, listFailed: true, issues };
     }
-    // The team catalog holds plugins only. A skill item installed earlier is no winner, so the cleanup below removes it.
-    const { winners, conflicts } = selectWinners(listed.filter((item) => item.kind === "plugin"));
+    const held = new Map(previous.catalogItems.map((row) => [slotKey(row.kind, row.name), row.teamId] as const));
+    const { winners, conflicts } = selectWinners(listed.filter((item) => item.kind === "plugin" && asked.has(`${item.team_id}\0${item.name}`)), held);
     for (const item of conflicts) issues.push({ kind: item.kind, name: item.name, teamId: item.team_id, code: "name_conflict" });
-    const previous = (await deps.store.readManaged()) ?? EMPTY_MANAGED;
     const next: ManagedCatalogItem[] = [];
     // Records a winner took over; the cleanup below does not treat them as removed items.
     const consumed = new Set<ManagedCatalogItem>();
     const winnerDests = winners.flatMap((item) => catalogDest(deps.paths, item.kind, item.name) ?? []);
-    // Only the tree this sync installed, unchanged since, may be replaced or removed without a backup.
+    // Only the tree this sync installed, unchanged since, counts as ours.
     const intactCopy = async (dest: string, kind: "skill" | "plugin", record: ManagedCatalogItem | undefined) =>
       !!record?.diskHash &&
       (await strictlyInside(catalogRoot(deps.paths, kind), dest)) &&
       (await installedTreeMatches(dest, kind, { diskHash: record.diskHash, contentHash: record.contentHash }, platform));
-    /** A tree moved aside: removed when it is still the recorded install, else kept in the backups. */
+    /** A tree moved aside is deleted. It is checked first, so a folder Agent-Memory did not install is reported. */
     const settle =
-      (kind: "skill" | "plugin", name: string, record: ManagedCatalogItem | undefined) =>
+      (kind: "skill" | "plugin", record: ManagedCatalogItem | undefined) =>
       async (aside: string): Promise<OldTree> => {
-        if (record?.diskHash && (await installedTreeMatches(aside, kind, { diskHash: record.diskHash, contentHash: record.contentHash }, platform))) {
+        const ours = !!record?.diskHash && (await installedTreeMatches(aside, kind, { diskHash: record.diskHash, contentHash: record.contentHash }, platform));
+        try {
           await rm(aside, { recursive: true, force: true });
-          return "removed";
+        } catch {
+          console.error("team catalog kept a replaced folder in place");
+          return "kept";
         }
-        if (await moveToBackup(deps.paths, "agent-memory", aside, now, catalogRoot(deps.paths, kind), name)) return "backed_up";
-        console.error("team catalog kept a replaced folder in place");
-        return "kept";
+        return ours ? "removed" : "replaced_local";
       };
 
     /**
-     * Remove the folder of a record that no longer belongs to the catalog. An edited tree goes to the backups.
+     * Remove the folder of a record that no longer belongs to the catalog, edited or not.
      * False when the folder must stay, so the record stays too. `keep` lists folders of current items:
      * a folder that is one of them (same disk entry under another spelling) is theirs and is not touched.
      */
@@ -513,19 +545,12 @@ export function createTeamCatalogSync(deps: TeamCatalogDeps) {
       const root = catalogRoot(deps.paths, old.kind);
       if (!(await ownParentInside(dest, root, false, deps.paths)) || !(await strictlyInside(root, dest))) return false;
       for (const other of keep) if (await sameFolder(dest, other)) return true;
-      // Moved aside first, so the check sees the tree that is removed. An edited tree goes to the backups,
-      // and when that fails it goes back and the record stays for the next pull.
-      const aside = join(root, `.tmp-${randomBytes(6).toString("hex")}.old`);
       try {
-        await rename(dest, aside);
+        await rm(dest, { recursive: true, force: true });
+        return true;
       } catch {
         return false;
       }
-      if ((await settle(old.kind, old.name, old)(aside)) === "kept") {
-        await rename(aside, dest).catch(() => undefined);
-        return false;
-      }
-      return true;
     };
 
     for (const item of winners) {
@@ -595,7 +620,7 @@ export function createTeamCatalogSync(deps: TeamCatalogDeps) {
         continue;
       }
       try {
-        const old = await installTree(dest, files, settle(item.kind, item.name, prior), () => ownParentInside(dest, root, false, deps.paths));
+        const old = await installTree(dest, files, settle(item.kind, prior), () => ownParentInside(dest, root, false, deps.paths));
         if (old === "kept" || old === "refused") {
           await keepPrior();
           issue("folder_taken");
@@ -608,7 +633,7 @@ export function createTeamCatalogSync(deps: TeamCatalogDeps) {
             files.filter((file) => file.executable).map((file) => file.path).sort(),
           ),
         );
-        if (old === "backed_up") issue("replaced_local_copy");
+        if (old === "replaced_local") issue("replaced_local_copy");
         // The record was written for another spelling of this name: its own folder goes, unless it is this one.
         if (prior && prior.name !== item.name && !(await retire(prior, [dest]))) next.push(prior);
       } catch (error) {
@@ -620,23 +645,59 @@ export function createTeamCatalogSync(deps: TeamCatalogDeps) {
 
     for (const old of previous.catalogItems) {
       if (consumed.has(old)) continue;
+      // A failed list keeps what this account asked for, as it was.
+      if (listFailed && asked.has(`${old.teamId}\0${old.name}`)) {
+        next.push(old);
+        continue;
+      }
       if (!(await retire(old, winnerDests))) next.push(old);
     }
 
     const latest = (await deps.store.readManaged()) ?? previous;
-    await deps.store.writeManaged({
-      version: 1,
-      symlinks: latest.symlinks,
-      agyPlugins: latest.agyPlugins,
-      cursorPlugins: latest.cursorPlugins,
-      catalogItems: next,
-    });
-    return { userId: current.userId, listFailed: false, issues };
+    // The opt-in list is written here too, so a file from an older build keeps what it installed, for this account.
+    await deps.store.writeManaged({ ...latest, catalogItems: next, optedIn: adoptOptIns(latest, current.userId) });
+    return { userId: current.userId, listFailed, issues };
+  }
+
+  /**
+   * Unqueued body of `optIn`, for a caller that holds `enqueue` and syncs next. Opt-ins belong to the signed-in
+   * account. A plugin name is one slot in every tool, so a name another team already holds here is refused.
+   * `inCatalogOnly`: a request from the member must name a plugin of the signed-in account's current catalog.
+   */
+  async function changeOptIn(item: OptedInPlugin, on: boolean, inCatalogOnly = false): Promise<OptInChange> {
+    const current = await session();
+    if (!current) return { ok: false, reason: "signed_out" };
+    if (on && inCatalogOnly) {
+      let listed: TeamCatalogItemSummary[];
+      try {
+        listed = await deps.api.listTeamCatalog(current.origin, current.instanceId, current.key);
+      } catch (error) {
+        console.error(`team catalog list failed (${error instanceof InventoryApiError ? error.kind : error instanceof Error ? error.name : "unknown"})`);
+        return { ok: false, reason: "catalog_unavailable" };
+      }
+      if (!listed.some((row) => row.kind === "plugin" && row.team_id === item.teamId && row.name === item.name)) return { ok: false, reason: "not_in_catalog" };
+    }
+    const file = (await deps.store.readManaged()) ?? EMPTY_MANAGED;
+    const all = adoptOptIns(file, current.userId);
+    const same = (entry: OptedInPlugin) => entry.userId === current.userId && entry.teamId === item.teamId && entry.name === item.name;
+    if (on) {
+      const key = slotKey("plugin", item.name);
+      const holder =
+        file.catalogItems.find((row) => slotKey(row.kind, row.name) === key && row.teamId !== item.teamId) ??
+        all.find((entry) => entry.userId === current.userId && slotKey("plugin", entry.name) === key && entry.teamId !== item.teamId);
+      if (holder) return { ok: false, reason: "name_taken", teamId: holder.teamId };
+    }
+    const rest = all.filter((entry) => !same(entry));
+    await deps.store.writeManaged({ ...file, optedIn: on ? [...rest, { ...item, userId: current.userId }] : rest });
+    return { ok: true };
   }
 
   return {
     /** Unqueued body. Callers that already hold `enqueue` use this; `sync` takes the queue. */
     syncOnce,
+    changeOptIn,
+    /** The member asked for this plugin on this machine. The next sync installs it. */
+    optIn: (item: OptedInPlugin) => enqueue(() => changeOptIn(item, true)),
     sync: () =>
       enqueue(() => syncOnce()).then(
         () => undefined,

@@ -163,21 +163,41 @@ describe("windows binary search", () => {
     expect(child.HOME).toBe(home);
     expect(JSON.stringify(child)).not.toContain("CANARY_SECRET_9f3a");
     expect(JSON.stringify(child)).not.toContain("nope");
-    const plan = agySpawnPlan("C:\\tools\\agy.cmd", ["plugin", "install", "C:\\plugins\\demo & co"], "win32", {
-      COMSPEC: "C:\\Windows\\System32\\cmd.exe",
-    });
-    expect(plan?.shell).toBe(false);
-    expect(plan?.file).toBe("C:\\Windows\\System32\\cmd.exe");
-    expect(plan?.args[0]).toBe("/d");
-    expect(plan?.args[1]).toBe("/s");
-    expect(plan?.args[2]).toBe("/c");
-    expect(plan?.args[3]).toContain("^&");
-    expect(plan?.args[3]?.includes("demo & co")).toBe(false);
-    expect(agySpawnPlan("C:\\tools\\agy.exe", ["plugin", "uninstall", "demo"], "win32", {})).toEqual({
+    // A .cmd shim never runs through cmd.exe: it is replaced by the node script it wraps, or it does not run.
+    expect(agySpawnPlan("C:\\tools\\agy.cmd", ["plugin", "install", "C:\\plugins\\demo & co"], "win32")).toBeNull();
+    expect(agySpawnPlan("C:\\tools\\agy.exe", ["plugin", "uninstall", "demo"], "win32")).toEqual({
       file: "C:\\tools\\agy.exe",
       args: ["plugin", "uninstall", "demo"],
       shell: false,
-      verbatim: false,
     });
+  });
+
+  it("runs the node script an npm shim wraps, with the arguments as an array and no shell", async () => {
+    const bin = join(home, "npm");
+    await mkdir(join(bin, "node_modules", "@openai", "codex", "bin"), { recursive: true });
+    await writeFile(join(bin, "node_modules", "@openai", "codex", "bin", "codex.js"), "");
+    await writeFile(join(bin, "node.exe"), "");
+    const shim = join(bin, "codex.cmd");
+    await writeFile(
+      shim,
+      '@ECHO off\r\nIF EXIST "%dp0%\\node.exe" (\r\n  SET "_prog=%dp0%\\node.exe"\r\n)\r\nendLocal & "%_prog%"  "%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n',
+    );
+    const argv = ["plugin", "add", "--json", "pengi@agent-memory-team & calc"];
+    expect(agySpawnPlan(shim, argv, "win32")).toEqual({
+      file: join(bin, "node.exe"),
+      args: [join(bin, "node_modules", "@openai", "codex", "bin", "codex.js"), ...argv],
+      shell: false,
+    });
+    // The node program may sit elsewhere on the path.
+    await rm(join(bin, "node.exe"));
+    expect(agySpawnPlan(shim, argv, "win32")).toBeNull();
+    const other = join(home, "node-dir");
+    await mkdir(other);
+    await writeFile(join(other, "node.exe"), "");
+    expect(agySpawnPlan(shim, argv, "win32", [other])?.file).toBe(join(other, "node.exe"));
+    // A shim of another shape does not run at all: it is never handed to a shell.
+    const odd = join(bin, "tool.bat");
+    await writeFile(odd, "@echo off\r\ncalc.exe\r\n");
+    expect(agySpawnPlan(odd, ["x"], "win32", [other])).toBeNull();
   });
 });

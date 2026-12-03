@@ -36,7 +36,7 @@ import {
 import type { HubBranchCode, HubTab } from "../shared/skill-hub";
 import type { InventoryHarnessId } from "../shared/inventory";
 import type { AccountStatus } from "../shared/status";
-import { inventoryListRpc, inventoryRescanRpc, pluginsInstalledRpc, skillHubRpc, statusRpc, teamPullRpc } from "../shared/rpc";
+import { inventoryListRpc, inventoryRescanRpc, pluginsInstalledRpc, skillHubRpc, statusRpc, teamInstallRpc, teamPullRpc, teamUninstallRpc, type TeamChangeResult } from "../shared/rpc";
 import { mcp } from "../shared/settings";
 import { mcpEnabled } from "../shared/view";
 
@@ -216,6 +216,8 @@ export function SkillHubScreen({
   const rescanInventory = useRpc(inventoryRescanRpc);
   const listInstalled = useRpc(pluginsInstalledRpc);
   const pullTeam = useRpc(teamPullRpc);
+  const installTeam = useRpc(teamInstallRpc);
+  const uninstallTeam = useRpc(teamUninstallRpc);
   const mcpState = useSettings(mcp);
   const [scope, setScope] = useState<ScopeFilter>("mine");
   const [periodDays, setPeriodDays] = useState<PeriodDays>(30);
@@ -235,8 +237,9 @@ export function SkillHubScreen({
   const [teamId, setTeamId] = useState<string | null>(null);
   const [detailTab, setDetailTab] = useState<"usage" | "changes">("usage");
   const [busy, setBusy] = useState(false);
-  // A pull reads no workspace, so it does not show the scanning line.
-  const [pulling, setPulling] = useState(false);
+  // Cards whose Install or Uninstall is running, and cards whose last one failed, by item id.
+  const [changing, setChanging] = useState<Readonly<Record<string, "install" | "uninstall">>>({});
+  const [changeFailed, setChangeFailed] = useState<Readonly<Record<string, { action: "install" | "uninstall"; problems: TeamChangeResult["problems"] }>>>({});
   // Keyed by the session that failed, so the message is gone in the same draw that the session changes.
   const [pullFailedKey, setPullFailedKey] = useState<string | null>(null);
   const [publishOpen, setPublishOpen] = useState(false);
@@ -261,6 +264,7 @@ export function SkillHubScreen({
     setPublishSkill(null);
     setPublishPlugin(null);
     setPullFailedKey((current) => (current === sessionKey ? current : null));
+    setChangeFailed({});
   }, [sessionKey]);
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -274,9 +278,20 @@ export function SkillHubScreen({
     queryFn: () => readHub({}),
     enabled: isConnected,
   });
+  // A sync changes what the hub shows, so a hub read that started before it may hold the old version. A first read
+  // still in flight has no cached data, so an invalidation alone would reuse it. Cancel it, then read again.
+  const refreshHub = useCallback(async () => {
+    await queryClient.cancelQueries({ queryKey: hubKey });
+    await queryClient.invalidateQueries({ queryKey: hubKey });
+  }, [hubKey, queryClient]);
   const inventoryQuery = useQuery({
     queryKey: inventoryKey,
-    queryFn: () => listInventory({}),
+    queryFn: async () => {
+      // The list syncs the team plugins first, so the hub read in parallel may show the version from before the sync.
+      const view = await listInventory({});
+      void refreshHub();
+      return view;
+    },
     enabled: isConnected,
   });
 
@@ -360,7 +375,7 @@ export function SkillHubScreen({
       if (!isSameActiveSession(capturedSessionKey)) return;
       queryClient.setQueryData(inventoryKey, next);
       await Promise.all([
-        queryClient.invalidateQueries({ queryKey: hubKey }),
+        refreshHub(),
         queryClient.invalidateQueries({ queryKey: installedKey }),
       ]);
     } catch {
@@ -376,42 +391,45 @@ export function SkillHubScreen({
     } finally {
       if (mountedRef.current) setBusy(false);
     }
-  }, [hubData?.state, hubKey, installedKey, inventoryKey, isConnected, isSameActiveSession, queryClient, rescanInventory]);
+  }, [hubData?.state, installedKey, inventoryKey, isConnected, isSameActiveSession, queryClient, refreshHub, rescanInventory]);
 
-  // The team catalog pull only: no workspace scan, so the new team copy shows in seconds.
-  const onPull = useCallback(async () => {
-    if (!isConnected) return;
-    const capturedSessionKey = sessionKeyRef.current;
-    if (capturedSessionKey === "signed_out") return;
-    setBusy(true);
-    setPulling(true);
-    setPullFailedKey(null);
-    try {
-      const result = await pullTeam({});
-      if (!isSameActiveSession(capturedSessionKey)) return;
-      if (!result.ok) setPullFailedKey(capturedSessionKey);
-      await queryClient.invalidateQueries({ queryKey: hubKey });
-    } catch {
-      if (isSameActiveSession(capturedSessionKey)) setPullFailedKey(capturedSessionKey);
-    } finally {
-      if (mountedRef.current) {
-        setBusy(false);
-        setPulling(false);
+  // Install and Uninstall sync only the team catalog: no workspace scan, so the result shows in seconds.
+  const onChange = useCallback(
+    async (item: Pick<TeamCard, "itemId" | "teamId" | "name">, action: "install" | "uninstall") => {
+      if (!isConnected) return;
+      const capturedSessionKey = sessionKeyRef.current;
+      if (capturedSessionKey === "signed_out") return;
+      const without = <T,>(current: Readonly<Record<string, T>>) => {
+        const { [item.itemId]: _gone, ...rest } = current;
+        return rest;
+      };
+      setChanging((current) => ({ ...current, [item.itemId]: action }));
+      setChangeFailed(without);
+      try {
+        const result = await (action === "install" ? installTeam : uninstallTeam)({ teamId: item.teamId, name: item.name });
+        if (!isSameActiveSession(capturedSessionKey)) return;
+        if (!result.ok) setChangeFailed((current) => ({ ...current, [item.itemId]: { action, problems: result.problems ?? [] } }));
+        await queryClient.invalidateQueries({ queryKey: hubKey });
+      } catch {
+        if (isSameActiveSession(capturedSessionKey)) setChangeFailed((current) => ({ ...current, [item.itemId]: { action, problems: [] } }));
+      } finally {
+        if (mountedRef.current) setChanging(without);
       }
-    }
-  }, [hubKey, isConnected, isSameActiveSession, pullTeam, queryClient]);
+    },
+    [hubKey, installTeam, isConnected, isSameActiveSession, queryClient, uninstallTeam],
+  );
 
-  // The pull runs even when the screen was left meanwhile, so this machine gets the version it just published.
+  // The sync runs even when the screen was left meanwhile, so this machine gets the version it just published.
   const onPublished = useCallback(
-    (personalCopyMoved?: boolean) => {
+    (personalCopyDeleted?: boolean) => {
       const capturedSessionKey = publishSessionRef.current;
       void pullTeam({})
         .catch(() => undefined)
         .then((result) => {
           if (!isSameActiveSession(capturedSessionKey)) return;
-          if (result?.ok) setPullFailedKey(null);
+          setPullFailedKey(result?.ok ? null : capturedSessionKey);
           void queryClient.invalidateQueries({ queryKey: hubKey });
-          if (personalCopyMoved) {
+          if (personalCopyDeleted) {
             void rescanInventory({})
               .then((next) => {
                 if (!isSameActiveSession(capturedSessionKey)) return;
@@ -435,6 +453,57 @@ export function SkillHubScreen({
   );
 
   const harnessLabel = (id: InventoryHarnessId) => t(`hub.harness.${id}`);
+  const teamStateText = (item: TeamCard) =>
+    changing[item.itemId] === "install"
+      ? t("hub.installingPlugin")
+      : changing[item.itemId] === "uninstall"
+        ? t("hub.uninstallingPlugin")
+        : teamStatusText(t, item);
+  // A plugin the member asked for that has no copy here (the download or install failed) keeps its request, and the
+  // request holds the name. It offers Retry and Cancel, never Install alone, so the request can always be cleared.
+  const teamAction = (item: TeamCard, testID: string) => {
+    const stuck = item.requested && !item.installed;
+    const label = item.installed ? t("hub.uninstallPlugin") : stuck ? t("hub.retryPlugin") : t("hub.installPlugin");
+    const disabled = !isConnected || changing[item.itemId] !== undefined;
+    return (
+      <>
+        <Pressable
+          testID={testID}
+          accessibilityRole="button"
+          accessibilityLabel={label}
+          disabled={disabled}
+          onPress={() => void onChange(item, item.installed ? "uninstall" : "install")}
+          style={item.installed ? styles.ghost : styles.primary}
+        >
+          <Text style={item.installed ? styles.text : styles.primaryText}>{label}</Text>
+        </Pressable>
+        {stuck ? (
+          <Pressable
+            testID={`${testID}-cancel`}
+            accessibilityRole="button"
+            accessibilityLabel={t("hub.cancelPlugin")}
+            disabled={disabled}
+            onPress={() => void onChange(item, "uninstall")}
+            style={styles.ghost}
+          >
+            <Text style={styles.text}>{t("hub.cancelPlugin")}</Text>
+          </Pressable>
+        ) : null}
+      </>
+    );
+  };
+  const teamFailure = (item: TeamCard) => {
+    const failed = changeFailed[item.itemId];
+    if (!failed) return null;
+    const taken = failed.problems.find((problem) => problem.code === "name_taken");
+    if (taken) {
+      const holder = hubData?.state === "connected" ? hubData.catalog.find((entry) => entry.teamId === taken.teamId) : undefined;
+      return <Text style={styles.error}>{t("hub.nameTaken", { team: holder?.teamName ?? taken.teamId ?? "" })}</Text>;
+    }
+    const tools = [...new Set(failed.problems.flatMap((problem) => (problem.targetId ? [harnessLabel(problem.targetId)] : [])))];
+    const text = t(failed.action === "install" ? "hub.installFailed" : "hub.uninstallFailed");
+    return <Text style={styles.error}>{tools.length > 0 ? `${text} ${t("hub.failedTools", { tools: tools.join(", ") })}` : text}</Text>;
+  };
   const scoreLabel = (value: ScoreView) => {
     if (value.kind === "insufficient") return t("hub.notEnough", { uses: value.uses });
     if (value.kind === "unscored") return t("hub.noScore");
@@ -763,9 +832,6 @@ export function SkillHubScreen({
       <View style={{ gap: 12 }}>
         <View style={styles.row}>
           <Text style={[styles.lead, { flexGrow: 1, flexShrink: 1 }]}>{t("hub.teamLead")}</Text>
-          <Pressable testID="hub-team-pull" accessibilityRole="button" accessibilityLabel={t("hub.pull")} disabled={busy || !isConnected} onPress={() => void onPull()} style={styles.ghost}>
-            <Text style={styles.text}>{busy ? t("hub.pulling") : t("hub.pull")}</Text>
-          </Pressable>
           <Pressable
             testID="hub-upload"
             accessibilityRole="button"
@@ -790,16 +856,21 @@ export function SkillHubScreen({
         {model.team.length === 0 ? <Text style={styles.muted}>{t("hub.teamEmpty")}</Text> : null}
         <View style={styles.grid}>
         {model.team.map((item) => (
-          <Pressable key={item.itemId} accessibilityRole="button" accessibilityLabel={item.name} onPress={() => setTeamId(item.itemId)} style={styles.gridCard}>
-            <Text style={styles.text}>{item.name}</Text>
-            <Text style={styles.muted}>{item.description}</Text>
-            <Text style={styles.muted}>{t("hub.version", { version: item.version })}</Text>
-            <Text style={styles.muted}>{t("hub.updatedBy", { name: item.updatedBy || t("hub.dash") })}</Text>
-            <Text style={item.status === "outdated" ? styles.error : styles.muted}>{teamStatusText(t, item)}</Text>
-            {item.tools.length > 0 ? <Text style={styles.muted}>{t("hub.tools", { tools: item.tools.map(harnessLabel).join(", ") })}</Text> : null}
-            {problems(item).length > 0 ? <Text style={styles.error}>{t("hub.issueCount", { count: problems(item).length })}</Text> : null}
-            {problems(item).length < item.issues.length ? <Text style={styles.muted}>{t("hub.issue.replaced_local_copy")}</Text> : null}
-          </Pressable>
+          <View key={item.itemId} style={styles.gridCard}>
+            {/* The button is not inside the Pressable that opens the detail, so a press never does both. */}
+            <Pressable accessibilityRole="button" accessibilityLabel={item.name} onPress={() => setTeamId(item.itemId)} style={{ gap: 8 }}>
+              <Text style={styles.text}>{item.name}</Text>
+              <Text style={styles.muted}>{item.description}</Text>
+              <Text style={styles.muted}>{t("hub.version", { version: item.version })}</Text>
+              <Text style={styles.muted}>{t("hub.updatedBy", { name: item.updatedBy || t("hub.dash") })}</Text>
+              <Text style={item.status === "outdated" ? styles.error : styles.muted}>{teamStateText(item)}</Text>
+              {item.tools.length > 0 ? <Text style={styles.muted}>{t("hub.tools", { tools: item.tools.map(harnessLabel).join(", ") })}</Text> : null}
+              {problems(item).length > 0 ? <Text style={styles.error}>{t("hub.issueCount", { count: problems(item).length })}</Text> : null}
+              {problems(item).length < item.issues.length ? <Text style={styles.muted}>{t("hub.issue.replaced_local_copy")}</Text> : null}
+            </Pressable>
+            {teamFailure(item)}
+            {teamAction(item, `hub-team-action:${item.itemId}`)}
+          </View>
         ))}
         </View>
       </View>
@@ -871,7 +942,7 @@ export function SkillHubScreen({
           </Pressable>
         </View>
       ) : null}
-      {(isConnected && inventoryQuery.isFetching) || (busy && !pulling) ? <Text style={styles.muted}>{t("localSkillsScanning")}</Text> : null}
+      {(isConnected && inventoryQuery.isFetching) || busy ? <Text style={styles.muted}>{t("localSkillsScanning")}</Text> : null}
       {body}
       <Modal open={inboxOpen} title={t("hub.inbox")} onOpenChange={setInboxOpen}>
         <Modal.Content>
@@ -978,7 +1049,7 @@ export function SkillHubScreen({
               <Text style={styles.text}>{selectedTeam.description}</Text>
               <Text style={styles.muted}>{t("hub.version", { version: selectedTeam.version })}</Text>
               <Text style={styles.muted}>{t("hub.updatedBy", { name: selectedTeam.updatedBy || t("hub.dash") })}</Text>
-              <Text style={selectedTeam.status === "outdated" ? styles.error : styles.muted}>{teamStatusText(t, selectedTeam)}</Text>
+              <Text style={selectedTeam.status === "outdated" ? styles.error : styles.muted}>{teamStateText(selectedTeam)}</Text>
               {selectedTeam.tools.length > 0 ? (
                 <Text style={styles.muted}>{t("hub.tools", { tools: selectedTeam.tools.map(harnessLabel).join(", ") })}</Text>
               ) : null}
@@ -988,11 +1059,8 @@ export function SkillHubScreen({
                   {t(`hub.issue.${issue.code}`)}
                 </Text>
               ))}
-              {selectedTeam.status === "current" ? null : (
-                <Pressable testID="hub-team-pull-item" accessibilityRole="button" accessibilityLabel={t("hub.pull")} disabled={busy || !isConnected} onPress={() => void onPull()} style={styles.primary}>
-                  <Text style={styles.primaryText}>{busy ? t("hub.pulling") : t("hub.pull")}</Text>
-                </Pressable>
-              )}
+              {teamFailure(selectedTeam)}
+              {teamAction(selectedTeam, "hub-team-action-item")}
             </View>
           ) : null}
         </Modal.Content>

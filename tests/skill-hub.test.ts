@@ -60,7 +60,7 @@ async function fixture(fetchImpl: typeof fetch) {
     symlinks: [{ target: PATH, source: `${PATH}/link` }],
     agyPlugins: [],
     cursorPlugins: [],
-    catalogItems: [
+    claudePlugins: [], codexPlugins: [], catalogItems: [
       {
         kind: "skill",
         name: "alpha-skill",
@@ -207,7 +207,7 @@ describe("skill.hub read", () => {
         { kind: "skill" as const, name: "bad%name", teamId: "t1", targetId: "claude" as const },
       ],
       issues: [
-        { kind: "plugin" as const, name: "pengi", teamId: "t1", code: "claude_plugin_skills_only" as const, targetId: "claude" as const },
+        { kind: "plugin" as const, name: "pengi", teamId: "t1", code: "claude_plugin_command_failed" as const, targetId: "claude" as const },
         { kind: "skill" as const, name: plainKey, teamId: "t1", code: "download_failed" as const },
         { kind: "skill" as const, name: "ok-name", teamId: plainKey, code: "download_failed" as const },
         { kind: "skill" as const, name: "bad:name~1", teamId: "t1", code: "package_rejected" as const },
@@ -440,6 +440,47 @@ describe("skill.hub read", () => {
     }
   });
 
+  it("lists the plugins the signed-in account asked for, installed or not, and no other account's", async () => {
+    const storeDir = join(tmp, "store-requested");
+    await mkdir(storeDir, { recursive: true });
+    const store = createStore(storeDir);
+    await store.writeCredential(credential());
+    await store.writeManaged({
+      version: 1,
+      symlinks: [],
+      agyPlugins: [],
+      cursorPlugins: [],
+      claudePlugins: [],
+      codexPlugins: [],
+      catalogItems: [],
+      optedIn: [
+        { teamId: "team-1", name: "failed-download", userId: "u1" },
+        { teamId: "team-2", name: "someone-elses", userId: "u2" },
+        // Saved values that are a path, or carry the key, never reach the snapshot.
+        { teamId: "/Users/secret/team", name: "path-team", userId: "u1" },
+        { teamId: `team-${SECRET}`, name: "key-team", userId: "u1" },
+        { teamId: "team-1", name: `with-${SECRET}`, userId: "u1" },
+        { teamId: "team-1", name: "../escape", userId: "u1" },
+      ],
+    });
+    const lifetime = new AbortController();
+    const hub = createSkillHub({
+      store,
+      readSettings: async () => ({ origin: "https://panel.example", deviceName: "laptop", instanceId: "inst-1" }),
+      api: createInventoryApi({ fetch: async () => jsonResponse({ code: 0, data: { items: [] } }), signal: lifetime.signal, timeoutMs: 1000 }),
+      readMcpEnabled: async () => true,
+      detectHarnesses: async () => ["claude"],
+      now: () => NOW,
+    });
+    try {
+      const snapshot = await hub.read();
+      if (snapshot.state !== "connected") throw new Error("expected connected");
+      expect(snapshot.requested).toEqual([{ teamId: "team-1", name: "failed-download" }]);
+    } finally {
+      lifetime.abort();
+    }
+  });
+
   it("lists managed plugin skills only inside the catalog root and keeps empty arrays for zero-skill plugins", async () => {
     const home = join(tmp, "home");
     const storeDir = join(tmp, "store-paths");
@@ -460,7 +501,7 @@ describe("skill.hub read", () => {
       symlinks: [],
       agyPlugins: [],
       cursorPlugins: [],
-      catalogItems: [
+      claudePlugins: [], codexPlugins: [], catalogItems: [
         { kind: "plugin", name: "with-skill", teamId: "team-1", itemId: "i1", version: 1, contentHash: "a".repeat(64) },
         { kind: "plugin", name: "empty-plugin", teamId: "team-1", itemId: "i2", version: 1, contentHash: "b".repeat(64) },
         { kind: "plugin", name: "escaped", teamId: "team-1", itemId: "i3", version: 1, contentHash: "c".repeat(64) },
@@ -493,7 +534,7 @@ describe("skill.hub read", () => {
 describe("buildSyncReport", () => {
   const owners = new Map([["plugin\0pack", "team-a"]]);
   const pulled = { userId: "u1", listFailed: false, issues: [] };
-  const empty = { targets: [], conflicts: [], limitations: [], delivered: [], replaced: [] };
+  const empty = { targets: [], tools: [], conflicts: [], limitations: [], delivered: [], replaced: [] };
 
   it("reports a replaced copy per tool, and keeps the note on later pulls of the same user", () => {
     const first = buildSyncReport({

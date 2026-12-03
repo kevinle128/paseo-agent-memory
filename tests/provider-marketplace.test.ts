@@ -1,0 +1,737 @@
+import { chmod, lstat, mkdir, mkdtemp, readFile, readlink, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { createManagedHome, type ManagedHomeDeps, type ProviderCliRunner } from "../server/managed-home";
+import { MARKETPLACE_NAME, resolvePaths } from "../server/harness-paths";
+import { createStore } from "../server/store";
+import { fakeClaude, fakeCodex } from "./fake-tools";
+import { sealTree } from "./seal-tree";
+
+let tmp = "";
+
+afterEach(async () => {
+  if (tmp) await rm(tmp, { recursive: true, force: true });
+  tmp = "";
+});
+
+async function writeJson(dir: string, rel: string, value: unknown): Promise<void> {
+  await mkdir(join(dir, rel, ".."), { recursive: true });
+  await writeFile(join(dir, rel), JSON.stringify(value));
+}
+
+async function fixture(options: { claude?: ReturnType<typeof fakeClaude>; codex?: ReturnType<typeof fakeCodex>; codexFor?: (configFile: string) => ReturnType<typeof fakeCodex>; seedConfig?: string } = {}) {
+  tmp = await realpath(await mkdtemp(join(tmpdir(), "provider-marketplace-")));
+  const home = join(tmp, "home");
+  const codexHome = join(home, "codex-home");
+  const storeDir = join(tmp, "store");
+  await mkdir(storeDir, { recursive: true });
+  await mkdir(codexHome, { recursive: true });
+  const paths = resolvePaths({ SHELL: "/bin/zsh", CODEX_HOME: codexHome }, home);
+  const store = createStore(storeDir);
+  const configFile = join(codexHome, "config.toml");
+  if (options.seedConfig) await writeFile(configFile, options.seedConfig);
+  const codexFake = options.codexFor?.(configFile) ?? options.codex;
+  const homeApi = (extra: Partial<ManagedHomeDeps> = {}) =>
+    createManagedHome({
+      store,
+      paths,
+      env: { PATH: join(tmp, "no-such-bin") },
+      systemDirs: [],
+      detect: async () => ["claude", "codex"],
+      ...(options.claude ? { runClaude: options.claude.run } : {}),
+      ...(codexFake ? { runCodex: codexFake.run } : {}),
+      ...extra,
+    });
+  return { home, codexHome, configFile, paths, store, storeDir, homeApi, reconcile: () => homeApi().reconcile() };
+}
+
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+
+/** A team plugin with both manifests and one skill. */
+async function teamPlugin(f: Fixture, name: string, body = "body-1", codexManifest = true): Promise<string> {
+  const dir = join(f.home, ".agent-memory", "plugins", name);
+  await mkdir(join(dir, "skills", "child"), { recursive: true });
+  await writeFile(join(dir, "skills", "child", "SKILL.md"), body);
+  await writeJson(dir, ".claude-plugin/plugin.json", { name, version: "1.0.0" });
+  if (codexManifest) await writeJson(dir, ".codex-plugin/plugin.json", { name, version: "1.0.0" });
+  return dir;
+}
+
+/** Marks the listed plugin folders as an intact team install, as a pull does. */
+async function ownByTeam(f: Fixture, ...names: string[]): Promise<void> {
+  const previous = await f.store.readManaged();
+  const catalogItems = [];
+  for (const name of names) {
+    catalogItems.push({
+      kind: "plugin" as const,
+      name,
+      teamId: "team-a",
+      itemId: `item-${name}`,
+      version: 1,
+      ...(await sealTree(join(f.home, ".agent-memory", "plugins", name))),
+    });
+  }
+  await f.store.writeManaged({
+    version: 1,
+    symlinks: previous?.symlinks ?? [],
+    agyPlugins: [],
+    cursorPlugins: [],
+    claudePlugins: previous?.claudePlugins ?? [],
+    codexPlugins: previous?.codexPlugins ?? [],
+    catalogItems,
+  });
+}
+
+const exists = (target: string) => lstat(target).then(() => true, () => false);
+const ID = `pengi@${MARKETPLACE_NAME}`;
+
+describe("provider marketplaces", () => {
+  it("registers the marketplace once, installs the plugin and links nothing", async () => {
+    const claude = fakeClaude();
+    const codex = fakeCodex();
+    const f = await fixture({ claude, codex });
+    const dir = await teamPlugin(f, "pengi");
+    await ownByTeam(f, "pengi");
+    const claudeRoot = join(f.home, ".agent-memory", "marketplaces", "claude");
+    const codexRoot = join(f.home, ".agent-memory", "marketplaces", "codex");
+
+    const report = await f.reconcile();
+
+    expect(report.limitations).toEqual([]);
+    expect(report.delivered).toEqual(
+      expect.arrayContaining([
+        { kind: "plugin", name: "pengi", targetId: "claude" },
+        { kind: "plugin", name: "pengi", targetId: "codex" },
+      ]),
+    );
+    expect(claude.plugins).toEqual([{ id: ID, scope: "user", enabled: true }]);
+    expect([...codex.installed]).toEqual([ID]);
+    expect(claude.marketplaces.get(MARKETPLACE_NAME)).toBe(claudeRoot);
+    expect(codex.marketplaces.get(MARKETPLACE_NAME)).toBe(codexRoot);
+    // The marketplace lists the team plugin and holds a copy of it, not a link.
+    for (const root of [claudeRoot, codexRoot]) {
+      expect((await lstat(join(root, "plugins", "pengi"))).isSymbolicLink()).toBe(false);
+      expect(await readFile(join(root, "plugins", "pengi", "skills", "child", "SKILL.md"), "utf8")).toBe("body-1");
+      expect(await readdir(join(root, "plugins"))).toEqual(["pengi"]);
+    }
+    expect(dir).toBeTruthy();
+    expect(JSON.parse(await readFile(join(claudeRoot, ".claude-plugin", "marketplace.json"), "utf8"))).toMatchObject({
+      name: MARKETPLACE_NAME,
+      plugins: [{ name: "pengi", source: "./plugins/pengi" }],
+    });
+    expect(JSON.parse(await readFile(join(codexRoot, ".agents", "plugins", "marketplace.json"), "utf8"))).toMatchObject({
+      name: MARKETPLACE_NAME,
+      plugins: [{ name: "pengi", source: { source: "local", path: "./plugins/pengi" } }],
+    });
+    // No skill link into either tool, so the plugin is not loaded twice.
+    expect(await exists(join(f.home, ".claude", "skills"))).toBe(false);
+    expect(await exists(join(f.codexHome, "skills"))).toBe(false);
+    const saved = await f.store.readManaged();
+    expect(saved?.claudePlugins.map((row) => row.pluginName)).toEqual(["pengi"]);
+    expect(saved?.codexPlugins.map((row) => row.pluginName)).toEqual(["pengi"]);
+
+    // A pull finds everything in place and runs only the two list commands per tool.
+    claude.calls.length = 0;
+    codex.calls.length = 0;
+    await f.homeApi().reconcileOnce({ force: true });
+    expect(claude.calls.map((argv) => argv.slice(1, 3).join(" "))).toEqual(["marketplace list", "list --json"]);
+    expect(codex.calls.map((argv) => argv.slice(1, 3).join(" "))).toEqual(["marketplace list", "list --json"]);
+  });
+
+  it("runs no command when nothing changed, and runs the sync when something did or a pull asks", async () => {
+    const claude = fakeClaude();
+    const codex = fakeCodex();
+    const f = await fixture({ claude, codex });
+    const dir = await teamPlugin(f, "pengi");
+    await ownByTeam(f, "pengi");
+    // The fakes do not write the tool's files, so the test touches them the way the real CLIs do.
+    const state = [join(f.home, ".claude", "settings.json"), join(f.configFile)];
+    const touch = async (text: string) => {
+      for (const file of state) {
+        await mkdir(join(file, ".."), { recursive: true });
+        await writeFile(file, text);
+      }
+    };
+    const calls = () => claude.calls.length + codex.calls.length;
+    await touch("a");
+    await f.reconcile();
+    // The first pass wrote the files after the commands ran, as the CLIs do.
+    await touch("ab");
+    await f.reconcile();
+    await f.reconcile();
+    const settled = calls();
+
+    const idle = await f.reconcile();
+    expect(calls()).toBe(settled);
+    expect(idle.delivered).toEqual(
+      expect.arrayContaining([
+        { kind: "plugin", name: "pengi", targetId: "claude" },
+        { kind: "plugin", name: "pengi", targetId: "codex" },
+      ]),
+    );
+    expect(await exists(join(f.home, ".claude", "skills", "pengi"))).toBe(false);
+
+    // A pull never trusts the fingerprint.
+    await f.homeApi().reconcileOnce({ force: true });
+    expect(calls()).toBeGreaterThan(settled);
+
+    // A changed state file means the user changed something by hand.
+    await f.reconcile();
+    const quiet = calls();
+    await touch("changed by hand");
+    await f.reconcile();
+    expect(calls()).toBeGreaterThan(quiet);
+
+    // A changed plugin runs the sync too.
+    await f.reconcile();
+    const calm = calls();
+    await writeFile(join(dir, "skills", "child", "SKILL.md"), "body-2");
+    await ownByTeam(f, "pengi");
+    await f.reconcile();
+    expect(calls()).toBeGreaterThan(calm);
+    expect(claude.calls).toContainEqual(["plugin", "update", "--json", "-s", "user", ID]);
+  });
+
+  it("repairs on a pull a plugin the user removed by hand, and retries after a failed pass", async () => {
+    const claude = fakeClaude();
+    const f = await fixture({ claude });
+    await teamPlugin(f, "pengi");
+    await ownByTeam(f, "pengi");
+    await f.reconcile();
+    claude.plugins.length = 0;
+    await f.homeApi().reconcileOnce({ force: true });
+    expect(claude.plugins.map((row) => row.id)).toEqual([ID]);
+
+    claude.plugins.length = 0;
+    claude.fail.when = (argv) => argv[1] === "install";
+    await f.homeApi().reconcileOnce({ force: true });
+    claude.fail.when = null;
+    // The failed pass left no fingerprint, so an ordinary pass installs again.
+    await f.reconcile();
+    expect(claude.plugins.map((row) => row.id)).toEqual([ID]);
+  });
+
+  it("registers the marketplace again when the user removed it", async () => {
+    const claude = fakeClaude();
+    const codex = fakeCodex();
+    const f = await fixture({ claude, codex });
+    await teamPlugin(f, "pengi");
+    await ownByTeam(f, "pengi");
+    await f.reconcile();
+    claude.marketplaces.clear();
+    codex.marketplaces.clear();
+    claude.calls.length = 0;
+    codex.calls.length = 0;
+    await f.homeApi().reconcileOnce({ force: true });
+    expect(claude.calls.some((argv) => argv[2] === "add")).toBe(true);
+    expect(codex.calls.some((argv) => argv[2] === "add")).toBe(true);
+    expect(claude.marketplaces.has(MARKETPLACE_NAME)).toBe(true);
+    expect(codex.marketplaces.has(MARKETPLACE_NAME)).toBe(true);
+  });
+
+  it("replaces a Codex registration that points at another folder", async () => {
+    const codex = fakeCodex();
+    const f = await fixture({ codex });
+    await teamPlugin(f, "pengi");
+    await ownByTeam(f, "pengi");
+    codex.marketplaces.set(MARKETPLACE_NAME, "/elsewhere");
+    await f.reconcile();
+    expect(codex.marketplaces.get(MARKETPLACE_NAME)).toBe(join(f.home, ".agent-memory", "marketplaces", "codex"));
+    expect(codex.calls.filter((argv) => argv[1] === "marketplace" && (argv[2] === "remove" || argv[2] === "add")).map((argv) => argv[2])).toEqual(["remove", "add"]);
+  });
+
+  it("updates a changed plugin and leaves an unchanged one alone", async () => {
+    const claude = fakeClaude();
+    const codex = fakeCodex();
+    const f = await fixture({ claude, codex });
+    const dir = await teamPlugin(f, "pengi");
+    await ownByTeam(f, "pengi");
+    await f.reconcile();
+    const before = (await f.store.readManaged())?.claudePlugins[0]?.contentHash;
+    claude.calls.length = 0;
+    codex.calls.length = 0;
+
+    await writeFile(join(dir, "skills", "child", "SKILL.md"), "body-2");
+    await ownByTeam(f, "pengi");
+    await f.reconcile();
+
+    expect(claude.calls).toContainEqual(["plugin", "update", "--json", "-s", "user", ID]);
+    expect(codex.calls).toContainEqual(["plugin", "add", "--json", ID]);
+    const after = await f.store.readManaged();
+    expect(after?.claudePlugins[0]?.contentHash).not.toBe(before);
+    expect(after?.codexPlugins[0]?.contentHash).toBe(after?.claudePlugins[0]?.contentHash);
+    expect(claude.calls.filter((argv) => argv[1] === "install")).toHaveLength(0);
+    // Claude Code loads the plugin from the marketplace folder, so that copy carries the new files.
+    for (const tool of ["claude", "codex"]) {
+      expect(await readFile(join(f.home, ".agent-memory", "marketplaces", tool, "plugins", "pengi", "skills", "child", "SKILL.md"), "utf8")).toBe("body-2");
+    }
+    expect(await readdir(join(f.home, ".agent-memory", "marketplaces", "claude", "plugins"))).toEqual(["pengi"]);
+  });
+
+  it("installs again a plugin that the user uninstalled", async () => {
+    const claude = fakeClaude();
+    const f = await fixture({ claude });
+    await teamPlugin(f, "pengi");
+    await ownByTeam(f, "pengi");
+    await f.reconcile();
+    claude.plugins.length = 0;
+    await f.homeApi().reconcileOnce({ force: true });
+    expect(claude.plugins.map((row) => row.id)).toEqual([ID]);
+  });
+
+  it("uninstalls a plugin that left the catalog and removes its marketplace entry", async () => {
+    const claude = fakeClaude();
+    const codex = fakeCodex();
+    const f = await fixture({ claude, codex });
+    const dir = await teamPlugin(f, "pengi");
+    await ownByTeam(f, "pengi");
+    await f.reconcile();
+
+    await rm(dir, { recursive: true });
+    await f.reconcile();
+
+    expect(claude.plugins).toEqual([]);
+    expect([...codex.installed]).toEqual([]);
+    // Claude Code deletes the plugin's data folder unless it is told to keep it.
+    expect(claude.calls).toContainEqual(["plugin", "uninstall", "--json", "-s", "user", "--keep-data", ID]);
+    expect(await readdir(join(f.home, ".agent-memory", "marketplaces", "claude", "plugins"))).toEqual([]);
+    expect(JSON.parse(await readFile(join(f.home, ".agent-memory", "marketplaces", "claude", ".claude-plugin", "marketplace.json"), "utf8")).plugins).toEqual([]);
+    const saved = await f.store.readManaged();
+    expect(saved?.claudePlugins).toEqual([]);
+    expect(saved?.codexPlugins).toEqual([]);
+  });
+
+  it("keeps the install while the plugin folder is edited, and does not uninstall it", async () => {
+    const claude = fakeClaude();
+    const f = await fixture({ claude });
+    const dir = await teamPlugin(f, "pengi");
+    await ownByTeam(f, "pengi");
+    await f.reconcile();
+    // The folder no longer matches the pull record, so it is not a team install now.
+    await writeFile(join(dir, "skills", "child", "SKILL.md"), "edited by the user");
+    const report = await f.reconcile();
+    expect(claude.verbs("uninstall")).toHaveLength(0);
+    expect(report.delivered).toContainEqual({ kind: "plugin", name: "pengi", targetId: "claude" });
+    expect(await exists(join(f.home, ".claude", "skills", "pengi"))).toBe(false);
+    expect((await f.store.readManaged())?.claudePlugins.map((row) => row.pluginName)).toEqual(["pengi"]);
+  });
+
+    it("removes a same-name plugin of another marketplace, and restores nothing after the team plugin leaves", async () => {
+    const claude = fakeClaude([
+      { id: "pengi@pengi", scope: "user", enabled: true },
+      { id: "pengi@off", scope: "user", enabled: false },
+      { id: "pengi@skills-dir", scope: "user", enabled: true },
+      { id: "pengi@project-market", scope: "project", enabled: true },
+      { id: "other@pengi", scope: "user", enabled: true },
+    ]);
+    const config = '[plugins."pengi@pengi-local"]\nenabled = true\n\n[plugins."pengi@pengi-off"]\nenabled = false\n';
+    const f = await fixture({ claude, seedConfig: config });
+    const codex = fakeCodex(f.configFile, [
+      { id: "pengi@pengi-local", name: "pengi", marketplace: "pengi-local" },
+      { id: "pengi@pengi-off", name: "pengi", marketplace: "pengi-off" },
+    ]);
+    const f2 = { reconcile: () => f.homeApi({ runCodex: codex.run }).reconcile() };
+    const dir = await teamPlugin(f, "pengi");
+    await ownByTeam(f, "pengi");
+
+    const report = await f2.reconcile();
+
+    const ids = () => claude.plugins.map((row) => `${row.id}/${row.scope}`).sort();
+    // Gone: the user's own enabled copy. Left alone: a disabled copy, a link of an earlier pull, another scope, another plugin.
+    expect(ids()).toEqual(["other@pengi/user", "pengi@off/user", "pengi@project-market/project", "pengi@skills-dir/user", `${ID}/user`].sort());
+    // Claude Code deletes the plugin's data folder unless it is told to keep it.
+    expect(claude.calls).toContainEqual(["plugin", "uninstall", "--json", "-s", "user", "--keep-data", "pengi@pengi"]);
+    expect(claude.verbs("disable", "enable")).toHaveLength(0);
+    expect(codex.others.map((row) => row.id)).toEqual(["pengi@pengi-off"]);
+    expect([...codex.installed]).toEqual([ID]);
+    expect(report.replaced).toEqual(expect.arrayContaining([{ kind: "plugin", name: "pengi", targetId: "claude" }, { kind: "plugin", name: "pengi", targetId: "codex" }]));
+    // The config file of Codex is not edited: nothing is disabled any more.
+    expect(await readFile(f.configFile, "utf8")).toBe(config);
+
+    // A later pass finds nothing to remove.
+    claude.calls.length = 0;
+    await f2.reconcile();
+    expect(claude.verbs("uninstall")).toHaveLength(0);
+
+    // Removing the team plugin removes the team copy only. The user's removed copy does not come back.
+    await rm(dir, { recursive: true });
+    await f2.reconcile();
+    expect(ids()).toEqual(["other@pengi/user", "pengi@off/user", "pengi@project-market/project", "pengi@skills-dir/user"].sort());
+    expect(claude.verbs("enable")).toHaveLength(0);
+    expect(codex.others.map((row) => row.id)).toEqual(["pengi@pengi-off"]);
+    const after = await f.store.readManaged();
+    expect(after?.claudePlugins).toEqual([]);
+    expect(after?.codexPlugins).toEqual([]);
+  });
+
+    it("does not install on top of a same-name plugin it could not remove, and reports the tool", async () => {
+    const claude = fakeClaude([{ id: "pengi@pengi", scope: "user", enabled: true }]);
+    claude.fail.when = (argv) => argv[1] === "uninstall";
+    const f = await fixture({ claude });
+    await teamPlugin(f, "pengi");
+    await ownByTeam(f, "pengi");
+    const report = await f.reconcile();
+    expect(report.limitations).toContainEqual({ code: "claude_plugin_command_failed", targetId: "claude", name: "pengi" });
+    expect(claude.verbs("install")).toHaveLength(0);
+    expect(claude.plugins.map((row) => row.id)).toEqual(["pengi@pengi"]);
+    // No skill link either: Claude Code would load the team plugin next to the copy that stayed.
+    expect(await exists(join(f.home, ".claude", "skills", "pengi"))).toBe(false);
+    expect((await f.store.readManaged())?.claudePlugins).toEqual([]);
+    expect(report.replaced.some((row) => row.targetId === "claude")).toBe(false);
+
+    // The next pass, with the command working, removes the copy and installs the team plugin.
+    claude.fail.when = null;
+    await f.homeApi().reconcileOnce({ force: true });
+    expect(claude.plugins.map((row) => row.id)).toEqual([ID]);
+  });
+
+  it("skips list rows of a kind it does not know instead of failing the list", async () => {
+    const claude = fakeClaude();
+    const f = await fixture({ claude });
+    await teamPlugin(f, "pengi");
+    await ownByTeam(f, "pengi");
+    const plain = claude.run;
+    const odd: ProviderCliRunner = async (run) => {
+      const out = await plain(run);
+      if (run.argv[1] === "list") return JSON.stringify([...(JSON.parse(out) as unknown[]), { id: 7 }, "text", { id: "x@y", scope: "user" }]);
+      if (run.argv[1] === "marketplace" && run.argv[2] === "list") return JSON.stringify([...(JSON.parse(out) as unknown[]), { source: "git" }]);
+      return out;
+    };
+    const report = await f.homeApi({ runClaude: odd }).reconcile();
+    expect(report.limitations.filter((item) => item.targetId === "claude")).toEqual([]);
+    expect(claude.plugins.map((row) => row.id)).toEqual([ID]);
+  });
+
+    it("falls back to skill links and names the cause when the claude and codex commands are missing", async () => {
+    const f = await fixture();
+    const dir = await teamPlugin(f, "pengi");
+    await ownByTeam(f, "pengi");
+
+    const report = await f.reconcile();
+
+    expect(report.limitations).toEqual(
+      expect.arrayContaining([
+        { code: "claude_cli_missing", targetId: "claude", name: "pengi" },
+        { code: "codex_cli_missing", targetId: "codex", name: "pengi" },
+      ]),
+    );
+    expect(await readlink(join(f.home, ".claude", "skills", "pengi"))).toBe(await realpath(dir));
+    expect(await readlink(join(f.codexHome, "skills", "child"))).toBe(await realpath(join(dir, "skills", "child")));
+    expect(report.delivered).toEqual(
+      expect.arrayContaining([
+        { kind: "plugin", name: "pengi", targetId: "claude" },
+        { kind: "plugin", name: "pengi", targetId: "codex" },
+      ]),
+    );
+    expect(await exists(join(f.home, ".agent-memory", "marketplaces"))).toBe(false);
+  });
+
+  it("links no skills when a command fails, because the plugin may still be there, and names the cause", async () => {
+    const claude = fakeClaude();
+    const codex = fakeCodex();
+    claude.fail.when = (argv) => argv[1] === "install";
+    codex.fail.when = (argv) => argv[1] === "add";
+    const f = await fixture({ claude, codex });
+    const dir = await teamPlugin(f, "pengi");
+    await ownByTeam(f, "pengi");
+
+    const report = await f.reconcile();
+
+    expect(report.limitations).toEqual(
+      expect.arrayContaining([
+        { code: "claude_plugin_command_failed", targetId: "claude", name: "pengi" },
+        { code: "codex_plugin_command_failed", targetId: "codex", name: "pengi" },
+      ]),
+    );
+    // The fallback is for a tool that cannot install the plugin at all: a link here could load it twice.
+    expect(await exists(join(f.home, ".claude", "skills", "pengi"))).toBe(false);
+    expect(await exists(join(f.codexHome, "skills", "child"))).toBe(false);
+    expect(dir).toBeTruthy();
+    expect((await f.store.readManaged())?.claudePlugins).toEqual([]);
+
+    // When the commands work again the plugin is installed.
+    claude.fail.when = null;
+    codex.fail.when = null;
+    const healed = await f.reconcile();
+    expect(healed.limitations).toEqual([]);
+    expect(claude.plugins.map((row) => row.id)).toEqual([ID]);
+  });
+
+  it("removes the links of an earlier pull once the full install works, and keeps plain skill links", async () => {
+    const f = await fixture();
+    await teamPlugin(f, "pengi");
+    await ownByTeam(f, "pengi");
+    await mkdir(join(f.home, ".agent-memory", "skills", "plain"), { recursive: true });
+    await writeFile(join(f.home, ".agent-memory", "skills", "plain", "SKILL.md"), "plain");
+    await f.reconcile();
+    expect(await exists(join(f.home, ".claude", "skills", "pengi"))).toBe(true);
+
+    const claude = fakeClaude();
+    const codex = fakeCodex();
+    await f.homeApi({ runClaude: claude.run, runCodex: codex.run }).reconcile();
+
+    expect(await exists(join(f.home, ".claude", "skills", "pengi"))).toBe(false);
+    expect(await exists(join(f.codexHome, "skills", "child"))).toBe(false);
+    expect(await exists(join(f.home, ".claude", "skills", "plain"))).toBe(true);
+    expect(await exists(join(f.codexHome, "skills", "plain"))).toBe(true);
+  });
+
+  it("keeps an install when only its update fails, and does not link the skills as well", async () => {
+    const claude = fakeClaude();
+    const f = await fixture({ claude });
+    const dir = await teamPlugin(f, "pengi");
+    await ownByTeam(f, "pengi");
+    await f.reconcile();
+    const recorded = (await f.store.readManaged())?.claudePlugins[0]?.contentHash;
+    await writeFile(join(dir, "skills", "child", "SKILL.md"), "body-2");
+    await ownByTeam(f, "pengi");
+    claude.fail.when = (argv) => argv[1] === "update";
+
+    const report = await f.reconcile();
+
+    expect(report.limitations).toContainEqual({ code: "claude_plugin_command_failed", targetId: "claude", name: "pengi" });
+    expect(report.delivered).toContainEqual({ kind: "plugin", name: "pengi", targetId: "claude" });
+    expect(await exists(join(f.home, ".claude", "skills", "pengi"))).toBe(false);
+    // The record keeps the old hash, so the next pass tries the update again.
+    expect((await f.store.readManaged())?.claudePlugins[0]?.contentHash).toBe(recorded);
+  });
+
+  it("links the skills of a plugin that has no Codex manifest and says why", async () => {
+    const claude = fakeClaude();
+    const codex = fakeCodex();
+    const f = await fixture({ claude, codex });
+    const dir = await teamPlugin(f, "pengi", "body-1", false);
+    await writeJson(dir, "hooks/hooks.json", { hooks: {} });
+    await ownByTeam(f, "pengi");
+
+    const report = await f.reconcile();
+
+    expect(report.limitations).toEqual([{ code: "codex_manifest_missing", targetId: "codex", name: "pengi" }]);
+    expect(claude.plugins.map((row) => row.id)).toEqual([ID]);
+    expect([...codex.installed]).toEqual([]);
+    expect(await readlink(join(f.codexHome, "skills", "child"))).toBe(await realpath(join(dir, "skills", "child")));
+  });
+
+  it("does not install a plugin the team catalog did not install", async () => {
+    const claude = fakeClaude();
+    const f = await fixture({ claude });
+    await teamPlugin(f, "pengi");
+    await f.reconcile();
+    expect(claude.calls).toEqual([]);
+    expect(await exists(join(f.home, ".agent-memory", "marketplaces"))).toBe(false);
+  });
+
+  it("does nothing for a tool that is not installed", async () => {
+    const claude = fakeClaude();
+    const f = await fixture({ claude });
+    await teamPlugin(f, "pengi");
+    await ownByTeam(f, "pengi");
+    const report = await f.homeApi({ detect: async () => ["cursor"] }).reconcile();
+    expect(claude.calls).toEqual([]);
+    expect(report.limitations).toEqual([]);
+  });
+
+  it("loads a managed.json written before the provider records existed", async () => {
+    const claude = fakeClaude();
+    const f = await fixture({ claude });
+    await teamPlugin(f, "pengi");
+    await ownByTeam(f, "pengi");
+    const saved = await f.store.readManaged();
+    await writeFile(
+      join(f.storeDir, "managed.json"),
+      JSON.stringify({ version: 1, symlinks: [], agyPlugins: [], cursorPlugins: [], catalogItems: saved?.catalogItems }),
+      { mode: 0o600 },
+    );
+    await f.reconcile();
+    expect(claude.plugins.map((row) => row.id)).toEqual([ID]);
+  });
+
+  it("does not run a command when the marketplace folder is reached through a link", async () => {
+    const claude = fakeClaude();
+    const f = await fixture({ claude });
+    await teamPlugin(f, "pengi");
+    await ownByTeam(f, "pengi");
+    const outside = join(tmp, "outside");
+    await mkdir(outside, { recursive: true });
+    await mkdir(join(f.home, ".agent-memory"), { recursive: true });
+    await symlink(outside, join(f.home, ".agent-memory", "marketplaces"));
+
+    const report = await f.reconcile();
+
+    expect(claude.calls).toEqual([]);
+    expect(await readdir(outside)).toEqual([]);
+    expect(report.limitations).toContainEqual({ code: "claude_plugin_command_failed", targetId: "claude", name: "pengi" });
+  });
+});
+
+describe.skipIf(process.platform === "win32")("the claude and codex processes", () => {
+  it("run with a minimal environment, an absolute binary, CODEX_HOME and no shell", async () => {
+    const f = await fixture();
+    await teamPlugin(f, "pengi");
+    await ownByTeam(f, "pengi");
+    const bin = join(tmp, "bin");
+    const log = join(tmp, "calls.log");
+    await mkdir(bin, { recursive: true });
+    // Prints an empty marketplace and plugin list, and records the arguments and the variables it saw.
+    const script = (tool: string) =>
+      [
+        "#!/bin/sh",
+        `echo "${tool}|$HOME|$CODEX_HOME|$SECRET_TOKEN|$*" >> '${log}'`,
+        'case "$*" in',
+        '  "plugin marketplace list --json") echo \'{"marketplaces":[]}\' ;;',
+        `  "plugin list --json") ${tool === "claude" ? "echo '[]'" : 'echo \'{"installed":[],"available":[]}\''} ;;`,
+        '  *) echo "{}" ;;',
+        "esac",
+      ].join("\n");
+    for (const tool of ["claude", "codex"]) {
+      await writeFile(join(bin, tool), script(tool));
+      await chmod(join(bin, tool), 0o755);
+    }
+    // The claude list is a JSON array, not an object.
+    await writeFile(join(bin, "claude"), script("claude").replace('{"marketplaces":[]}', "[]"));
+
+    const original = process.env.SECRET_TOKEN;
+    process.env.SECRET_TOKEN = "must-not-reach-the-child";
+    try {
+      const report = await createManagedHome({
+        store: f.store,
+        paths: f.paths,
+        env: { PATH: bin, SECRET_TOKEN: "must-not-reach-the-child" },
+        systemDirs: [],
+        detect: async () => ["claude", "codex"],
+        runAgy: async () => undefined,
+      }).reconcile();
+      expect(report.limitations).toEqual([]);
+    } finally {
+      if (original === undefined) delete process.env.SECRET_TOKEN;
+      else process.env.SECRET_TOKEN = original;
+    }
+
+    const lines = (await readFile(log, "utf8")).trim().split("\n");
+    expect(lines.every((line) => !line.includes("must-not-reach-the-child"))).toBe(true);
+    const codexLines = lines.filter((line) => line.startsWith("codex|"));
+    const claudeLines = lines.filter((line) => line.startsWith("claude|"));
+    expect(codexLines.length).toBeGreaterThan(0);
+    // Codex always receives the folder this plugin writes to, even when the daemon set no CODEX_HOME.
+    for (const line of codexLines) expect(line.split("|").slice(0, 3)).toEqual(["codex", f.home, f.codexHome]);
+    for (const line of claudeLines) expect(line.split("|")[1]).toBe(f.home);
+    expect(codexLines.map((line) => line.split("|")[4])).toEqual([
+      "plugin marketplace list --json",
+      `plugin marketplace add --json ${join(f.home, ".agent-memory", "marketplaces", "codex")}`,
+      "plugin list --json",
+      `plugin add --json ${ID}`,
+    ]);
+  });
+
+  describe("links in the folders the flow writes", () => {
+    const codexOf = (f: Fixture) => join(f.home, ".agent-memory", "marketplaces", "codex");
+    const claudeOf = (f: Fixture) => join(f.home, ".agent-memory", "marketplaces", "claude");
+
+    it("writes no marketplace manifest through a linked .claude-plugin or .agents folder, and reports the tool", async () => {
+      const claude = fakeClaude();
+      const codex = fakeCodex();
+      const f = await fixture({ claude, codex });
+      await teamPlugin(f, "pengi");
+      await ownByTeam(f, "pengi");
+      const repo = join(tmp, "repo");
+      await mkdir(join(repo, "plugins"), { recursive: true });
+      await mkdir(claudeOf(f), { recursive: true });
+      await mkdir(codexOf(f), { recursive: true });
+      await symlink(repo, join(claudeOf(f), ".claude-plugin"));
+      await symlink(repo, join(codexOf(f), ".agents"));
+
+      const report = await f.reconcile();
+
+      expect(await exists(join(repo, "marketplace.json"))).toBe(false);
+      expect(await exists(join(repo, "plugins", "marketplace.json"))).toBe(false);
+      expect(claude.calls).toEqual([]);
+      expect(codex.calls).toEqual([]);
+      expect(report.limitations).toEqual(
+        expect.arrayContaining([
+          { code: "claude_plugin_command_failed", targetId: "claude", name: "pengi" },
+          { code: "codex_plugin_command_failed", targetId: "codex", name: "pengi" },
+        ]),
+      );
+      expect(report.tools.filter((row) => row.state === "problem").map((row) => row.targetId).sort()).toEqual(["claude", "codex"]);
+    });
+
+    it("runs no provider command when a folder the tool keeps its plugin state in is reached through a link", async () => {
+      const claude = fakeClaude();
+      const codex = fakeCodex();
+      const f = await fixture({ claude, codex });
+      await teamPlugin(f, "pengi");
+      await ownByTeam(f, "pengi");
+      const elsewhere = join(tmp, "elsewhere");
+      await mkdir(elsewhere, { recursive: true });
+      await mkdir(join(f.home, ".claude"), { recursive: true });
+      await symlink(elsewhere, join(f.home, ".claude", "plugins"));
+      await symlink(elsewhere, join(f.codexHome, "plugins"));
+
+      const report = await f.reconcile();
+
+      expect(claude.calls).toEqual([]);
+      expect(codex.calls).toEqual([]);
+      expect(await readdir(elsewhere)).toEqual([]);
+      expect(report.tools.filter((row) => row.state === "problem").map((row) => row.targetId).sort()).toEqual(["claude", "codex"]);
+    });
+  });
+
+  describe("a copy that is off or in another scope", () => {
+    it("turns on a disabled Claude Code copy and installs at user scope when only a project copy exists", async () => {
+      const off = fakeClaude([{ id: ID, scope: "user", enabled: false }]);
+      const f = await fixture({ claude: off });
+      await teamPlugin(f, "pengi");
+      await ownByTeam(f, "pengi");
+      const report = await f.reconcile();
+      expect(off.plugins).toEqual([{ id: ID, scope: "user", enabled: true }]);
+      expect(off.verbs("enable")).toHaveLength(1);
+      expect(report.tools).toContainEqual({ targetId: "claude", name: "pengi", state: "done" });
+
+      const project = fakeClaude([{ id: ID, scope: "project", enabled: true }]);
+      const g = await fixture({ claude: project });
+      await teamPlugin(g, "pengi");
+      await ownByTeam(g, "pengi");
+      await g.reconcile();
+      expect(project.plugins).toEqual([
+        { id: ID, scope: "project", enabled: true },
+        { id: ID, scope: "user", enabled: true },
+      ]);
+    });
+
+    it("turns on a disabled Codex copy by adding it again", async () => {
+      let codex!: ReturnType<typeof fakeCodex>;
+      const f = await fixture({
+        codexFor: (configFile) => (codex = fakeCodex(configFile)),
+        seedConfig: `[plugins."${ID}"]\nenabled = false\n`,
+      });
+      codex.installed.add(ID);
+      await teamPlugin(f, "pengi");
+      await ownByTeam(f, "pengi");
+      const report = await f.reconcile();
+      expect(await readFile(f.configFile, "utf8")).toContain("enabled = true");
+      expect(codex.calls.filter((argv) => argv[1] === "add").length).toBeGreaterThan(0);
+      expect(report.tools).toContainEqual({ targetId: "codex", name: "pengi", state: "done" });
+    });
+  });
+
+  it("installs a plugin that has only a Codex manifest in Codex, and says the other tools cannot take it", async () => {
+    const claude = fakeClaude();
+    const codex = fakeCodex();
+    const f = await fixture({ claude, codex });
+    const dir = join(f.home, ".agent-memory", "plugins", "native");
+    await writeJson(dir, ".codex-plugin/plugin.json", { name: "native", version: "1.0.0" });
+    await ownByTeam(f, "native");
+    const report = await f.homeApi({ detect: async () => ["claude", "codex", "cursor"] }).reconcile();
+    expect([...codex.installed]).toEqual([`native@${MARKETPLACE_NAME}`]);
+    expect(claude.plugins).toEqual([]);
+    expect(await exists(join(f.home, ".cursor", "plugins", "local", "native"))).toBe(false);
+    expect(report.tools).toEqual(
+      expect.arrayContaining([
+        { targetId: "codex", name: "native", state: "done" },
+        { targetId: "claude", name: "native", state: "unsupported" },
+        { targetId: "cursor", name: "native", state: "unsupported" },
+      ]),
+    );
+  });
+});

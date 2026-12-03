@@ -1,0 +1,464 @@
+import { cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { MARKETPLACE_NAME, resolvePaths, type ManagedTargetId } from "../server/harness-paths";
+import { createInventoryApi, type TeamCatalogFile, type TeamCatalogItemSummary } from "../server/inventory-api";
+import { createManagedHome, type AgyRunner } from "../server/managed-home";
+import { createStore, type CredentialFile } from "../server/store";
+import { createTeamCatalogSync, hashTeamCatalogFiles, type PreparedCatalogFile } from "../server/team-catalog";
+import { createWorkQueue } from "../server/work-queue";
+import { fakeClaude, fakeCodex } from "./fake-tools";
+import { startFakePanel, type FakePanel } from "./fake-panel";
+import { sealTree } from "./seal-tree";
+
+const ALL: ManagedTargetId[] = ["claude", "codex", "agy", "cursor"];
+const ID = `pengi@${MARKETPLACE_NAME}`;
+
+let tmp = "";
+let panel: FakePanel | null = null;
+
+beforeEach(() => {
+  vi.spyOn(console, "error").mockImplementation(() => {});
+});
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await panel?.close();
+  panel = null;
+  if (tmp) await rm(tmp, { recursive: true, force: true });
+  tmp = "";
+});
+
+const exists = (target: string) => lstat(target).then(() => true, () => false);
+
+async function writeAt(dir: string, rel: string, text: string): Promise<void> {
+  await mkdir(join(dir, rel, ".."), { recursive: true });
+  await writeFile(join(dir, rel), text);
+}
+
+/** The files of a plugin that every tool accepts: both manifests, an Antigravity manifest, and one skill. */
+function pluginFiles(body: string, name = "pengi"): { path: string; text: string }[] {
+  return [
+    { path: ".claude-plugin/plugin.json", text: JSON.stringify({ name, version: "1.0.0" }) },
+    { path: ".codex-plugin/plugin.json", text: JSON.stringify({ name, version: "1.0.0" }) },
+    { path: ".antigravity-plugin/plugin.json", text: JSON.stringify({ name }) },
+    { path: "skills/child/SKILL.md", text: body },
+  ];
+}
+
+async function toolWorld() {
+  tmp = await realpath(await mkdtemp(join(tmpdir(), "team-plugin-install-")));
+  const home = join(tmp, "home");
+  const codexHome = join(home, "codex-home");
+  const storeDir = join(tmp, "store");
+  await mkdir(storeDir, { recursive: true });
+  await mkdir(codexHome, { recursive: true });
+  const paths = resolvePaths({ SHELL: "/bin/zsh", CODEX_HOME: codexHome }, home);
+  const store = createStore(storeDir);
+  const configFile = join(codexHome, "config.toml");
+  const claude = fakeClaude();
+  const codex = fakeCodex(configFile);
+  const agy = { calls: [] as string[][], failInstall: false };
+  const agyPlugins = join(home, ".gemini", "config", "plugins");
+  const runAgy: AgyRunner = async (run) => {
+    agy.calls.push([...run.argv]);
+    if (run.argv[1] === "install") {
+      if (agy.failInstall) throw new Error("agy install failed");
+      await cp(run.argv[2], join(agyPlugins, basename(run.argv[2])), { recursive: true });
+    } else {
+      await rm(join(agyPlugins, run.argv[2]), { recursive: true, force: true });
+    }
+  };
+  const managed = createManagedHome({
+    store,
+    paths,
+    env: { PATH: join(tmp, "no-such-bin") },
+    systemDirs: [],
+    detect: async () => ALL,
+    runAgy,
+    runClaude: claude.run,
+    runCodex: codex.run,
+  });
+  const plugin = join(home, ".agent-memory", "plugins", "pengi");
+  const put = async (body: string) => {
+    for (const file of pluginFiles(body)) await writeAt(plugin, file.path, file.text);
+  };
+  /** The record a pull leaves for the folder: the plugin is an intact team install. */
+  const asTeam = async () => {
+    const saved = await store.readManaged();
+    await store.writeManaged({
+      version: 1,
+      symlinks: saved?.symlinks ?? [],
+      agyPlugins: saved?.agyPlugins ?? [],
+      cursorPlugins: saved?.cursorPlugins ?? [],
+      claudePlugins: saved?.claudePlugins ?? [],
+      codexPlugins: saved?.codexPlugins ?? [],
+      ...(saved?.providerFingerprints ? { providerFingerprints: saved.providerFingerprints } : {}),
+      catalogItems: [{ kind: "plugin", name: "pengi", teamId: "team-a", itemId: "item-pengi", version: 1, ...(await sealTree(plugin)) }],
+      optedIn: [{ teamId: "team-a", name: "pengi" }],
+    });
+  };
+  const state = async () => {
+    const saved = await store.readManaged();
+    return {
+      claude: claude.plugins.map((row) => row.id),
+      codex: [...codex.installed],
+      agy: (await readdir(agyPlugins).catch(() => [])).sort(),
+      cursor: (await readdir(join(home, ".cursor", "plugins", "local")).catch(() => [])).sort(),
+      records: {
+        claude: saved?.claudePlugins.map((row) => row.pluginName) ?? [],
+        codex: saved?.codexPlugins.map((row) => row.pluginName) ?? [],
+        agy: saved?.agyPlugins.map((row) => row.pluginName) ?? [],
+        cursor: saved?.cursorPlugins.map((row) => row.pluginName) ?? [],
+      },
+    };
+  };
+  return { home, codexHome, store, storeDir, paths, claude, codex, agy, agyPlugins, managed, plugin, put, asTeam, state, configFile };
+}
+
+describe("one install flow for Claude Code, Codex, Antigravity and Cursor", () => {
+  it("installs a team plugin in all four tools, records it per tool, and links nothing", async () => {
+    const w = await toolWorld();
+    await w.put("body-1");
+    await w.asTeam();
+
+    const report = await w.managed.reconcile();
+
+    expect(report.limitations).toEqual([]);
+    expect(report.conflicts).toEqual([]);
+    expect(report.delivered.filter((row) => row.name === "pengi").map((row) => row.targetId).sort()).toEqual([...ALL].sort());
+    expect(await w.state()).toEqual({
+      claude: [ID],
+      codex: [ID],
+      agy: ["pengi"],
+      cursor: ["pengi"],
+      records: { claude: ["pengi"], codex: ["pengi"], agy: ["pengi"], cursor: ["pengi"] },
+    });
+    expect(await readFile(join(w.home, ".cursor", "plugins", "local", "pengi", "skills", "child", "SKILL.md"), "utf8")).toBe("body-1");
+    expect(await exists(join(w.home, ".claude", "skills"))).toBe(false);
+    expect(await exists(join(w.home, ".agent-memory", "backups"))).toBe(false);
+  });
+
+  it("updates the plugin in all four tools when the folder changes", async () => {
+    const w = await toolWorld();
+    await w.put("body-1");
+    await w.asTeam();
+    await w.managed.reconcile();
+    w.claude.calls.length = 0;
+    w.codex.calls.length = 0;
+    w.agy.calls.length = 0;
+
+    await w.put("body-2");
+    await w.asTeam();
+    await w.managed.reconcile();
+
+    expect(w.claude.calls).toContainEqual(["plugin", "update", "--json", "-s", "user", ID]);
+    expect(w.codex.calls).toContainEqual(["plugin", "add", "--json", ID]);
+    expect(w.agy.calls.map((argv) => argv[1])).toEqual(["uninstall", "install"]);
+    expect(await readFile(join(w.home, ".cursor", "plugins", "local", "pengi", "skills", "child", "SKILL.md"), "utf8")).toBe("body-2");
+    expect(await readFile(join(w.agyPlugins, "pengi", "skills", "child", "SKILL.md"), "utf8")).toBe("body-2");
+  });
+
+  it("removes the copy the user already had in each of the four tools, and keeps no backup of any", async () => {
+    const w = await toolWorld();
+    w.claude.plugins.push({ id: "pengi@pengi", scope: "user", enabled: true });
+    w.codex.others.push({ id: "pengi@pengi-local", name: "pengi", marketplace: "pengi-local" });
+    for (const dir of [join(w.agyPlugins, "pengi"), join(w.home, ".cursor", "plugins", "local", "pengi")]) await writeAt(dir, "mine.txt", "user-copy");
+    await w.put("body-1");
+    await w.asTeam();
+
+    const report = await w.managed.reconcile();
+
+    expect(await w.state()).toMatchObject({ claude: [ID], codex: [ID] });
+    expect(w.claude.calls).toContainEqual(["plugin", "uninstall", "--json", "-s", "user", "--keep-data", "pengi@pengi"]);
+    expect(w.codex.calls).toContainEqual(["plugin", "remove", "--json", "pengi@pengi-local"]);
+    expect(w.agy.calls.map((argv) => argv.slice(1).join(" "))).toEqual(["uninstall pengi", expect.stringMatching(/^install /)]);
+    expect(await exists(join(w.agyPlugins, "pengi", "mine.txt"))).toBe(false);
+    expect(await exists(join(w.home, ".cursor", "plugins", "local", "pengi", "mine.txt"))).toBe(false);
+    expect(await exists(join(w.agyPlugins, "pengi", "skills", "child", "SKILL.md"))).toBe(true);
+    expect(await exists(join(w.home, ".cursor", "plugins", "local", "pengi", "skills", "child", "SKILL.md"))).toBe(true);
+    expect(report.replaced.filter((row) => row.name === "pengi").map((row) => row.targetId).sort()).toEqual([...ALL].sort());
+    expect(await exists(join(w.home, ".agent-memory", "backups"))).toBe(false);
+    expect(await readdir(join(w.home, ".agent-memory"))).not.toContain("backups");
+  });
+
+  it("removes the plugin from all four tools when its folder is gone, and puts nothing back", async () => {
+    const w = await toolWorld();
+    // The user's own copy was removed when the team copy came.
+    w.claude.plugins.push({ id: "pengi@pengi", scope: "user", enabled: true });
+    await w.put("body-1");
+    await w.asTeam();
+    await w.managed.reconcile();
+    expect((await w.state()).claude).toEqual([ID]);
+
+    await rm(w.plugin, { recursive: true });
+    const saved = (await w.store.readManaged())!;
+    await w.store.writeManaged({ ...saved, catalogItems: [], optedIn: [] });
+    const report = await w.managed.reconcile();
+
+    expect(report.limitations).toEqual([]);
+    expect(await w.state()).toEqual({ claude: [], codex: [], agy: [], cursor: [], records: { claude: [], codex: [], agy: [], cursor: [] } });
+    // The user's own copy does not come back.
+    expect(w.claude.verbs("enable")).toHaveLength(0);
+    expect(await readdir(join(w.home, ".agent-memory", "marketplaces", "claude", "plugins"))).toEqual([]);
+    expect(await readdir(join(w.home, ".agent-memory", "marketplaces", "codex", "plugins"))).toEqual([]);
+    expect(await exists(join(w.home, ".agent-memory", "backups"))).toBe(false);
+  });
+
+  it("reports a failing tool on its own and still sets up the others", async () => {
+    const w = await toolWorld();
+    w.claude.fail.when = (argv) => argv[1] === "install";
+    w.agy.failInstall = true;
+    await w.put("body-1");
+    await w.asTeam();
+
+    const report = await w.managed.reconcile();
+
+    expect(report.limitations).toEqual(
+      expect.arrayContaining([
+        { code: "claude_plugin_command_failed", targetId: "claude", name: "pengi" },
+        { code: "agy_plugin_command_failed", targetId: "agy", name: "pengi" },
+      ]),
+    );
+    expect(report.limitations.some((row) => row.targetId === "codex" || row.targetId === "cursor")).toBe(false);
+    const state = await w.state();
+    expect(state).toMatchObject({ claude: [], codex: [ID], agy: [], cursor: ["pengi"] });
+    expect(state.records).toEqual({ claude: [], codex: ["pengi"], agy: [], cursor: ["pengi"] });
+    expect(report.delivered.filter((row) => row.name === "pengi" && row.targetId !== "claude").map((row) => row.targetId).sort()).toEqual(["codex", "cursor"]);
+    // A failed command links no skills: the plugin may still be there, and a link would load it twice.
+    expect(await exists(join(w.home, ".claude", "skills"))).toBe(false);
+
+    // The next pass repairs the two that failed, and leaves the others alone.
+    w.claude.fail.when = null;
+    w.agy.failInstall = false;
+    w.codex.calls.length = 0;
+    await w.managed.reconcile();
+    expect(await w.state()).toMatchObject({ claude: [ID], codex: [ID], agy: ["pengi"], cursor: ["pengi"] });
+  });
+});
+
+describe("a team plugin is installed only on request, kept up to date, and removed on request", () => {
+  const SECRET = "lifecycle-key";
+
+  function wire(path: string, text: string): { wire: TeamCatalogFile; prepared: PreparedCatalogFile } {
+    const bytes = Buffer.from(text, "utf8");
+    return {
+      wire: { path, content: bytes.toString("base64"), encoding: "base64", size_bytes: bytes.length, is_executable: false },
+      prepared: { path, bytes, executable: false },
+    };
+  }
+
+  async function world() {
+    const w = await toolWorld();
+    panel = await startFakePanel();
+    const installId = await w.store.loadOrCreateInstallId();
+    const credential: CredentialFile = {
+      version: 1,
+      origin: panel.origin,
+      instanceId: "inst-1",
+      installId,
+      keyId: "key-1234",
+      key: SECRET,
+      expiresAt: "2099-01-01T00:00:00.000Z",
+      account: { userId: "u1", username: "an" },
+      teams: [],
+      deviceName: "laptop",
+      savedAt: "2026-01-01T00:00:00.000Z",
+    };
+    await w.store.writeCredential(credential);
+    const enqueue = createWorkQueue();
+    const controller = new AbortController();
+    const home = createManagedHome({
+      store: w.store,
+      paths: w.paths,
+      env: { PATH: join(tmp, "no-such-bin") },
+      systemDirs: [],
+      detect: async () => ALL,
+      runAgy: async (run) => {
+        w.agy.calls.push([...run.argv]);
+        if (run.argv[1] === "install") await cp(run.argv[2], join(w.agyPlugins, basename(run.argv[2])), { recursive: true });
+        else await rm(join(w.agyPlugins, run.argv[2]), { recursive: true, force: true });
+      },
+      runClaude: w.claude.run,
+      runCodex: w.codex.run,
+      enqueue,
+    });
+    const catalog = createTeamCatalogSync({
+      store: w.store,
+      paths: w.paths,
+      api: createInventoryApi({ signal: controller.signal }),
+      readSettings: async () => ({ origin: panel!.origin, deviceName: "laptop", instanceId: "inst-1" }),
+      enqueue,
+    });
+    /** What the daemon runs on a sync: the team catalog first, then the tools. */
+    const sync = async () => {
+      await catalog.syncOnce();
+      return home.reconcileOnce();
+    };
+    const publish = (version: number, body: string, name = "pengi", teamId = "team-a") => {
+      const files = pluginFiles(body, name).map((file) => wire(file.path, file.text));
+      const prepared = files.map((file) => file.prepared);
+      const item: TeamCatalogItemSummary = {
+        item_id: `${teamId}-${name}`,
+        kind: "plugin",
+        name,
+        team_id: teamId,
+        description: "team plugin",
+        version,
+        content_hash: hashTeamCatalogFiles(prepared),
+        file_count: prepared.length,
+        total_bytes: prepared.reduce((sum, file) => sum + file.bytes.length, 0),
+        updated_by: "ann",
+        created_at_ms: 1,
+        updated_at_ms: 10 + version,
+      };
+      return { item, files: files.map((file) => file.wire) };
+    };
+    const serve = (...listed: ReturnType<typeof publish>[]) => {
+      panel!.queue("team-catalog-list", { body: { code: 0, data: { items: listed.map((row) => row.item) } } });
+      for (const row of listed) panel!.queue("team-catalog-get", { body: { code: 0, data: { item: row.item, files: row.files } } });
+    };
+    return { ...w, catalog, sync, publish, serve, close: () => controller.abort() };
+  }
+
+  const nothing = { claude: [], codex: [], agy: [], cursor: [], records: { claude: [], codex: [], agy: [], cursor: [] } };
+
+  it("lists the plugin and installs nothing, in any tool, until the member presses Install", async () => {
+    const w = await world();
+    w.serve(w.publish(1, "body-1"));
+    await w.sync();
+    expect(panel!.count("team-catalog-get")).toBe(0);
+    expect(await w.state()).toEqual(nothing);
+    expect(await exists(w.plugin)).toBe(false);
+    expect(w.claude.calls).toEqual([]);
+    expect(w.agy.calls).toEqual([]);
+    expect(await exists(join(w.home, ".agent-memory", "marketplaces"))).toBe(false);
+    w.close();
+  });
+
+  it("installs in all four tools after Install, updates on the next sync, and removes everywhere on Uninstall", async () => {
+    const w = await world();
+    await w.catalog.changeOptIn({ teamId: "team-a", name: "pengi" }, true);
+    w.serve(w.publish(1, "body-1"));
+    await w.sync();
+    expect(await w.state()).toMatchObject({ claude: [ID], codex: [ID], agy: ["pengi"], cursor: ["pengi"] });
+    expect((await w.store.readManaged())?.catalogItems.map((row) => `${row.name}@${row.version}`)).toEqual(["pengi@1"]);
+
+    // The server has a new version: the next sync brings it to every tool without anyone pressing anything.
+    w.serve(w.publish(2, "body-2"));
+    await w.sync();
+    for (const dir of [join(w.agyPlugins, "pengi"), join(w.home, ".cursor", "plugins", "local", "pengi"), w.plugin]) {
+      expect(await readFile(join(dir, "skills", "child", "SKILL.md"), "utf8")).toBe("body-2");
+    }
+    expect(w.claude.calls).toContainEqual(["plugin", "update", "--json", "-s", "user", ID]);
+    expect(w.codex.calls.filter((argv) => argv[1] === "add")).toHaveLength(2);
+
+    // Uninstall: the opt-in is cleared and the sync removes the plugin from the catalog folder and every tool.
+    await w.catalog.changeOptIn({ teamId: "team-a", name: "pengi" }, false);
+    w.serve(w.publish(2, "body-2"));
+    await w.sync();
+    expect(await w.state()).toEqual(nothing);
+    expect(await exists(w.plugin)).toBe(false);
+    expect((await w.store.readManaged())?.optedIn).toEqual([]);
+
+    // Later syncs do not bring it back.
+    w.serve(w.publish(3, "body-3"));
+    await w.sync();
+    expect(await w.state()).toEqual(nothing);
+    expect(await exists(join(w.home, ".agent-memory", "backups"))).toBe(false);
+    w.close();
+  });
+
+  it("installs only the plugin that was asked for when the catalog lists two", async () => {
+    const w = await world();
+    await w.catalog.changeOptIn({ teamId: "team-a", name: "pengi" }, true);
+    const other = w.publish(1, "other-body", "other");
+    w.serve(w.publish(1, "body-1"), other);
+    // Only the plugin that was asked for is downloaded.
+    await w.sync();
+    expect(panel!.count("team-catalog-get")).toBe(1);
+    expect((await w.state()).claude).toEqual([ID]);
+    expect(await readdir(join(w.home, ".agent-memory", "plugins"))).toEqual(["pengi"]);
+    w.close();
+  });
+
+  it("keeps a plugin that an earlier version installed: a file without the opt-in list counts as asked for", async () => {
+    const w = await world();
+    await w.catalog.changeOptIn({ teamId: "team-a", name: "pengi" }, true);
+    w.serve(w.publish(1, "body-1"));
+    await w.sync();
+    // The managed.json an earlier build wrote has the same records and no opt-in list.
+    const { optedIn: _gone, ...legacy } = (await w.store.readManaged())!;
+    await w.store.writeManaged(legacy);
+
+    const unrelated = w.publish(1, "other-body", "other");
+    w.serve(w.publish(1, "body-1"), unrelated);
+    // A reconcile before any sync passes the absent list through as absent.
+    await w.managed.reconcileOnce();
+    expect((await w.store.readManaged())?.optedIn).toBeUndefined();
+    await w.sync();
+    expect(await w.state()).toMatchObject({ claude: [ID], codex: [ID], agy: ["pengi"], cursor: ["pengi"] });
+    expect(await readdir(join(w.home, ".agent-memory", "plugins"))).toEqual(["pengi"]);
+    expect((await w.store.readManaged())?.optedIn).toEqual([{ teamId: "team-a", name: "pengi", userId: "u1" }]);
+    w.close();
+  });
+
+  it("reads the managed.json the previous build wrote as it is on disk, and keeps what that build installed", async () => {
+    const w = await world();
+    await w.put("body-1");
+    const seal = await sealTree(w.plugin);
+    // What the previous build left: the plugin in every tool, its records, a plugin it had disabled, no opt-in list.
+    w.claude.plugins.push({ id: ID, scope: "user", enabled: true }, { id: "pengi@pengi", scope: "user", enabled: false });
+    w.codex.installed.add(ID);
+    for (const dir of [join(w.agyPlugins, "pengi"), join(w.home, ".cursor", "plugins", "local", "pengi")]) await cp(w.plugin, dir, { recursive: true });
+    const hashes = { contentHash: "a".repeat(64), treeHash: "b".repeat(64) };
+    await writeFile(
+      join(w.storeDir, "managed.json"),
+      JSON.stringify({
+        version: 1,
+        symlinks: [],
+        agyPlugins: [{ pluginName: "pengi", installedName: "pengi", ...hashes }],
+        cursorPlugins: [{ pluginName: "pengi", targetDir: join(w.home, ".cursor", "plugins", "local", "pengi"), ...hashes }],
+        claudePlugins: [{ pluginName: "pengi", ...hashes, disabledOthers: [{ id: "pengi@pengi", scope: "user" }] }],
+        codexPlugins: [{ pluginName: "pengi", ...hashes, disabledOthers: [] }],
+        providerFingerprints: { claude: "old", codex: "old" },
+        catalogItems: [{ kind: "plugin", name: "pengi", teamId: "team-a", itemId: "team-a-pengi", version: 1, contentHash: seal.contentHash, diskHash: seal.diskHash }],
+      }),
+    );
+    const listed = w.publish(1, "body-1");
+    expect(listed.item.content_hash).toBe(seal.contentHash);
+    panel!.queue("team-catalog-list", { body: { code: 0, data: { items: [listed.item] } } });
+
+    await w.sync();
+
+    // Nothing was downloaded or uninstalled; the records now name where each tool holds the plugin.
+    expect(panel!.count("team-catalog-get")).toBe(0);
+    expect(w.claude.verbs("uninstall")).toHaveLength(0);
+    expect(w.codex.calls.filter((argv) => argv[1] === "remove")).toHaveLength(0);
+    expect(w.claude.plugins.map((row) => `${row.id}:${row.enabled}`).sort()).toEqual([`${ID}:true`, "pengi@pengi:false"]);
+    const saved = (await w.store.readManaged())!;
+    expect(saved.optedIn).toEqual([{ teamId: "team-a", name: "pengi", userId: "u1" }]);
+    expect(saved.claudePlugins.map((row) => row.installedName)).toEqual([ID]);
+    expect(saved.codexPlugins.map((row) => row.installedName)).toEqual([ID]);
+    expect(saved.agyPlugins.map((row) => row.installedName)).toEqual(["pengi"]);
+    expect(saved.cursorPlugins.map((row) => row.pluginName)).toEqual(["pengi"]);
+    expect(JSON.stringify(saved)).not.toContain("disabledOthers");
+    expect(await w.state()).toMatchObject({ claude: [ID, "pengi@pengi"].sort(), codex: [ID], agy: ["pengi"], cursor: ["pengi"] });
+    w.close();
+  });
+
+  it("installs a plugin the member published, replacing a copy they had in a tool", async () => {
+    const w = await world();
+    w.claude.plugins.push({ id: "pengi@pengi", scope: "user", enabled: true });
+    await writeAt(join(w.home, ".cursor", "plugins", "local", "pengi"), "mine.txt", "my own version");
+    // What a successful publish does on this machine, then the pull that follows it.
+    await w.catalog.optIn({ teamId: "team-a", name: "pengi" });
+    w.serve(w.publish(1, "body-1"));
+    const report = await w.sync();
+    expect(await w.state()).toMatchObject({ claude: [ID], cursor: ["pengi"] });
+    expect(await exists(join(w.home, ".cursor", "plugins", "local", "pengi", "mine.txt"))).toBe(false);
+    expect(report.replaced.map((row) => row.targetId).sort()).toEqual(["claude", "cursor"]);
+    w.close();
+  });
+});

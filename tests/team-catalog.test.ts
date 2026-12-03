@@ -8,6 +8,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const fsHook = vi.hoisted(() => ({
   onStaging: null as null | (() => Promise<unknown>),
   afterStaged: null as null | (() => Promise<unknown>),
+  // Makes the next removal of a folder that was moved aside fail, as a tree the user cannot delete would.
+  failAsideRemoval: false,
 }));
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
@@ -20,6 +22,13 @@ vi.mock("node:fs/promises", async (importOriginal) => {
         await hook();
       }
       return actual.writeFile(...args);
+    },
+    rm: async (...args: Parameters<typeof actual.rm>) => {
+      if (fsHook.failAsideRemoval && String(args[0]).endsWith(".old")) {
+        fsHook.failAsideRemoval = false;
+        throw Object.assign(new Error("cannot remove"), { code: "EACCES" });
+      }
+      return actual.rm(...args);
     },
     realpath: async (...args: Parameters<typeof actual.realpath>) => {
       const out = await actual.realpath(...args);
@@ -56,7 +65,7 @@ let lifetime: AbortController;
 let logs: string[];
 
 beforeEach(async () => {
-  // A real path: a backup move refuses a folder reached through a link, and macOS links /var to /private/var.
+  // A real path: nothing is removed through a link, and macOS links /var to /private/var.
   tmp = await realpath(await mkdtemp(join(tmpdir(), "team-catalog-")));
   panel = await startFakePanel();
   lifetime = new AbortController();
@@ -71,6 +80,7 @@ beforeEach(async () => {
 afterEach(async () => {
   fsHook.onStaging = null;
   fsHook.afterStaged = null;
+  fsHook.failAsideRemoval = false;
   vi.restoreAllMocks();
   lifetime.abort();
   await panel.close();
@@ -139,6 +149,28 @@ async function fixture() {
     savedAt: "2026-01-01T00:00:00.000Z",
   };
   await store.writeCredential(credential);
+  // These members already pressed Install on every plugin the tests below publish.
+  await store.writeManaged({
+    version: 1,
+    symlinks: [],
+    agyPlugins: [],
+    cursorPlugins: [],
+    claudePlugins: [],
+    codexPlugins: [],
+    catalogItems: [],
+    optedIn: [
+      ["team-a", "alpha"],
+      ["team-b", "alpha"],
+      ["team-a", "beta"],
+      ["team-a", "fresh"],
+      ["team-a", "pack"],
+      ["team-b", "pack"],
+      ["team-a", "taken"],
+      ["team-a", "Pack"],
+      ["team-b", "PACK"],
+      ["team-b", "Pack"],
+    ].map(([teamId, name]) => ({ teamId: teamId!, name: name! })),
+  });
   const calls: string[][] = [];
   const runAgy: AgyRunner = async (run) => {
     calls.push([...run.argv]);
@@ -228,7 +260,7 @@ describe("team catalog sync", () => {
     expect(JSON.stringify(logs)).not.toContain(home);
   });
 
-  it("removes a team skill installed earlier, backs up one that was edited, and reconcile then removes the links", async () => {
+  it("removes a team skill installed earlier, edited or not, keeps no backup, and reconcile then removes the links", async () => {
     const { home, codexHome, store, catalog, managed } = await fixture();
     const record = (name: string, body: string) => {
       const files = [textFile("SKILL.md", body)];
@@ -243,7 +275,7 @@ describe("team catalog sync", () => {
       await mkdir(join(home, ".agent-memory", "skills", name), { recursive: true });
       await writeFile(join(home, ".agent-memory", "skills", name, "SKILL.md"), body);
     }
-    await store.writeManaged({ version: 1, symlinks: [], agyPlugins: [], cursorPlugins: [], catalogItems: [alpha.row, beta.row] });
+    await store.writeManaged({ version: 1, symlinks: [], agyPlugins: [], cursorPlugins: [], claudePlugins: [], codexPlugins: [], catalogItems: [alpha.row, beta.row] });
     await managed.reconcile();
     const links = [join(home, ".claude", "skills", "alpha"), join(codexHome, "skills", "alpha"), join(home, ".cursor", "skills", "alpha")];
     for (const link of links) expect(await readlink(link)).toBe(await realpath(join(home, ".agent-memory", "skills", "alpha")));
@@ -255,16 +287,13 @@ describe("team catalog sync", () => {
     expect(panel.count("team-catalog-get")).toBe(0);
     expect(await stat(join(home, ".agent-memory", "skills", "alpha")).then(() => true, () => false)).toBe(false);
     expect(await stat(join(home, ".agent-memory", "skills", "beta")).then(() => true, () => false)).toBe(false);
-    const backups = await readdir(join(home, ".agent-memory", "backups", "agent-memory"));
-    expect(backups).toHaveLength(1);
-    expect(backups[0]).toMatch(/^beta-\d{8}-\d{6}$/);
-    expect(await readFile(join(home, ".agent-memory", "backups", "agent-memory", backups[0]!, "SKILL.md"), "utf8")).toBe("beta, my edits");
+    expect(await stat(join(home, ".agent-memory", "backups")).then(() => true, () => false)).toBe(false);
     expect((await store.readManaged())?.catalogItems).toEqual([]);
     await managed.reconcile();
     for (const link of links) expect(await readlink(link).then(() => true, () => false)).toBe(false);
   });
 
-  it("backs up a recorded team copy that was edited before a new version replaces it", async () => {
+  it("replaces a recorded team copy that was edited with the new version and keeps no backup", async () => {
     const { home, catalog } = await fixture();
     const v1 = [MANIFEST, textFile("SKILL.md", "v1")];
     const v2 = [MANIFEST, textFile("SKILL.md", "v2")];
@@ -276,8 +305,8 @@ describe("team catalog sync", () => {
     await writeFile(join(home, ".agent-memory", "plugins", "alpha", "SKILL.md"), "v1 with my edits");
     expect((await catalog.syncOnce()).issues).toEqual([{ kind: "plugin", name: "alpha", teamId: "team-a", code: "replaced_local_copy" }]);
     expect(await readFile(join(home, ".agent-memory", "plugins", "alpha", "SKILL.md"), "utf8")).toBe("v2");
-    const backups = await readdir(join(home, ".agent-memory", "backups", "agent-memory"));
-    expect(await readFile(join(home, ".agent-memory", "backups", "agent-memory", backups[0]!, "SKILL.md"), "utf8")).toBe("v1 with my edits");
+    expect(await stat(join(home, ".agent-memory", "backups")).then(() => true, () => false)).toBe(false);
+    expect((await readdir(join(home, ".agent-memory", "plugins"))).sort()).toEqual(["alpha"]);
   });
 
   it("rejects a bad hash or an escaping path and keeps the previous directory", async () => {
@@ -339,7 +368,7 @@ describe("team catalog sync", () => {
     expect(JSON.stringify(logs)).not.toContain(SECRET_KEY);
   });
 
-  it("moves a folder it did not create to the backups and installs the team copy, only after a good download", async () => {
+  it("removes a folder it did not create and installs the team copy, only after a good download", async () => {
     const { home, store, catalog } = await fixture();
     const taken = join(home, ".agent-memory", "plugins", "taken");
     await mkdir(taken, { recursive: true });
@@ -352,27 +381,23 @@ describe("team catalog sync", () => {
     panel.queue("team-catalog-get", { status: 500, body: { code: 50000 } });
     expect((await catalog.syncOnce()).issues).toEqual([{ kind: "plugin", name: "taken", teamId: "team-a", code: "download_failed" }]);
     expect(await readFile(join(taken, "mine.txt"), "utf8")).toBe("user-copy");
-    expect(await stat(join(home, ".agent-memory", "backups")).then(() => true, () => false)).toBe(false);
 
     panel.queue("team-catalog-list", envelope({ items: [item] }));
     panel.queue("team-catalog-get", envelope({ item, files: files.map((file) => file.wire) }));
     expect((await catalog.syncOnce()).issues).toEqual([{ kind: "plugin", name: "taken", teamId: "team-a", code: "replaced_local_copy" }]);
     expect(await readFile(join(taken, "SKILL.md"), "utf8")).toBe("team-body");
     expect(await stat(join(taken, "mine.txt")).then(() => true, () => false)).toBe(false);
-    const backups = await readdir(join(home, ".agent-memory", "backups", "agent-memory"));
-    expect(backups).toHaveLength(1);
-    expect(backups[0]).toMatch(/^taken-\d{8}-\d{6}$/);
-    expect(await readFile(join(home, ".agent-memory", "backups", "agent-memory", backups[0]!, "mine.txt"), "utf8")).toBe("user-copy");
+    expect(await stat(join(home, ".agent-memory", "backups")).then(() => true, () => false)).toBe(false);
     expect((await store.readManaged())?.catalogItems.map((row) => row.name)).toEqual(["taken"]);
   });
 
-  it("keeps the folder and says folder_taken when it cannot be moved to the backups", async () => {
+  it("keeps the folder and says folder_taken when it cannot be removed", async () => {
     const { home, store, catalog } = await fixture();
     const taken = join(home, ".agent-memory", "plugins", "taken");
     await mkdir(taken, { recursive: true });
     await writeFile(join(taken, "mine.txt"), "user-copy");
-    // A file where the backups folder should be makes the move fail.
-    await writeFile(join(home, ".agent-memory", "backups"), "not a folder");
+    // The old folder cannot be deleted, so the team copy is not put in its place.
+    fsHook.failAsideRemoval = true;
     const files = [MANIFEST, textFile("SKILL.md", "team-body")];
     const item = summary(files.map((file) => file.prepared), { kind: "plugin", name: "taken", team_id: "team-a" });
     panel.queue("team-catalog-list", envelope({ items: [item] }));
@@ -382,7 +407,7 @@ describe("team catalog sync", () => {
     expect((await store.readManaged())?.catalogItems).toEqual([]);
   });
 
-  it("backs up an edit made to the recorded copy while the new version was being written", async () => {
+  it("replaces an edit made to the recorded copy while the new version was being written, without a backup", async () => {
     const { home, catalog } = await fixture();
     const v1 = [MANIFEST, textFile("SKILL.md", "v1")];
     const v2 = [MANIFEST, textFile("SKILL.md", "v2")];
@@ -396,11 +421,10 @@ describe("team catalog sync", () => {
     fsHook.onStaging = () => writeFile(installed, "v1 edited during the pull");
     expect((await catalog.syncOnce()).issues).toEqual([{ kind: "plugin", name: "alpha", teamId: "team-a", code: "replaced_local_copy" }]);
     expect(await readFile(installed, "utf8")).toBe("v2");
-    const backups = await readdir(join(home, ".agent-memory", "backups", "agent-memory"));
-    expect(await readFile(join(home, ".agent-memory", "backups", "agent-memory", backups[0]!, "SKILL.md"), "utf8")).toBe("v1 edited during the pull");
+    expect(await stat(join(home, ".agent-memory", "backups")).then(() => true, () => false)).toBe(false);
   });
 
-  it("backs up a folder that appeared at an empty destination while the team copy was being written", async () => {
+  it("replaces a folder that appeared at an empty destination while the team copy was being written, without a backup", async () => {
     const { home, catalog } = await fixture();
     const files = [MANIFEST, textFile("SKILL.md", "team-body")];
     const item = summary(files.map((file) => file.prepared), { kind: "plugin", name: "fresh", team_id: "team-a" });
@@ -413,8 +437,19 @@ describe("team catalog sync", () => {
     };
     expect((await catalog.syncOnce()).issues).toEqual([{ kind: "plugin", name: "fresh", teamId: "team-a", code: "replaced_local_copy" }]);
     expect(await readFile(join(dest, "SKILL.md"), "utf8")).toBe("team-body");
-    const backups = await readdir(join(home, ".agent-memory", "backups", "agent-memory"));
-    expect(await readFile(join(home, ".agent-memory", "backups", "agent-memory", backups[0]!, "mine.txt"), "utf8")).toBe("appeared meanwhile");
+    expect(await stat(join(dest, "mine.txt")).then(() => true, () => false)).toBe(false);
+    expect(await stat(join(home, ".agent-memory", "backups")).then(() => true, () => false)).toBe(false);
+  });
+
+  it("keeps the Claude Code and Codex plugin records through a pull", async () => {
+    const { store, catalog } = await fixture();
+    const provider = { pluginName: "pengi", contentHash: "a".repeat(64), treeHash: "b".repeat(64) };
+    await store.writeManaged({ version: 1, symlinks: [], agyPlugins: [], cursorPlugins: [], claudePlugins: [provider], codexPlugins: [provider], catalogItems: [] });
+    panel.queue("team-catalog-list", envelope({ items: [] }));
+    await catalog.sync();
+    const saved = await store.readManaged();
+    expect(saved?.claudePlugins).toEqual([provider]);
+    expect(saved?.codexPlugins).toEqual([provider]);
   });
 
   it("does not delete or replace through a linked catalog folder", async () => {
@@ -427,7 +462,7 @@ describe("team catalog sync", () => {
     const files = [textFile("SKILL.md", "alpha-body")];
     const skill = summary(files.map((file) => file.prepared), { kind: "skill", name: "alpha", team_id: "team-a" });
     const row = { kind: "skill" as const, name: "alpha", teamId: "team-a", itemId: skill.item_id, version: 1, contentHash: skill.content_hash, diskHash: hashDiskTree(files.map((file) => file.prepared)) };
-    await store.writeManaged({ version: 1, symlinks: [], agyPlugins: [], cursorPlugins: [], catalogItems: [row] });
+    await store.writeManaged({ version: 1, symlinks: [], agyPlugins: [], cursorPlugins: [], claudePlugins: [], codexPlugins: [], catalogItems: [row], optedIn: [{ teamId: "team-a", name: "fresh" }] });
     panel.queue("team-catalog-list", envelope({ items: [] }));
     await catalog.sync();
     expect(await readFile(join(outside, "alpha", "SKILL.md"), "utf8")).toBe("alpha-body");
@@ -592,7 +627,7 @@ describe("team catalog sync", () => {
     expect((await store.readManaged())?.catalogItems).toEqual([]);
   });
 
-  it("picks the newest team copy and the smaller team id when timestamps match", async () => {
+  it("picks the newest team copy, and never takes the name from the team whose copy is installed", async () => {
     const { home, store, catalog } = await fixture();
     const older = textFile("SKILL.md", "older-body");
     const newer = textFile("SKILL.md", "newer-body");
@@ -606,13 +641,15 @@ describe("team catalog sync", () => {
     expect(await readFile(join(home, ".agent-memory", "plugins", "alpha", "SKILL.md"), "utf8")).toBe("newer-body");
     expect((await store.readManaged())?.catalogItems[0]?.teamId).toBe("team-b");
 
+    // Both teams asked for the name: the team whose copy is installed keeps it, and the other one is a conflict.
     const lowItem = summary([MANIFEST.prepared, low.prepared], { kind: "plugin", name: "alpha", team_id: "team-a", updated_at_ms: 30 });
     const highItem = summary([MANIFEST.prepared, high.prepared], { kind: "plugin", name: "alpha", team_id: "team-b", updated_at_ms: 30 });
     panel.queue("team-catalog-list", envelope({ items: [highItem, lowItem] }));
-    panel.queue("team-catalog-get", envelope({ item: lowItem, files: [MANIFEST.wire, low.wire] }));
-    await catalog.sync();
-    expect(await readFile(join(home, ".agent-memory", "plugins", "alpha", "SKILL.md"), "utf8")).toBe("low-team");
-    expect((await store.readManaged())?.catalogItems[0]?.teamId).toBe("team-a");
+    panel.queue("team-catalog-get", envelope({ item: highItem, files: [MANIFEST.wire, high.wire] }));
+    const pass = await catalog.syncOnce();
+    expect(await readFile(join(home, ".agent-memory", "plugins", "alpha", "SKILL.md"), "utf8")).toBe("high-team");
+    expect((await store.readManaged())?.catalogItems.map((row) => row.teamId)).toEqual(["team-b"]);
+    expect(pass.issues).toEqual([{ kind: "plugin", name: "alpha", teamId: "team-a", code: "name_conflict" }]);
   });
 
   it("rejects a package with two paths that differ only by case, in a file or in a folder on the way to one", () => {
@@ -820,5 +857,201 @@ describe("team catalog sync", () => {
     await win.sync();
     expect(panel.count("team-catalog-get")).toBe(gets);
     expect((await stat(script)).mode & 0o111).toBe(0);
+  });
+
+  describe("plugins installed on request", () => {
+    /** A member who has not pressed Install on anything yet. */
+    async function nothingAsked() {
+      const f = await fixture();
+      const saved = (await f.store.readManaged())!;
+      await f.store.writeManaged({ ...saved, optedIn: [] });
+      return f;
+    }
+    const alphaFiles = [MANIFEST, textFile("SKILL.md", "alpha-body")];
+    const alpha = () => summary(alphaFiles.map((file) => file.prepared), { kind: "plugin", name: "alpha", team_id: "team-a" });
+    const serve = (item: TeamCatalogItemSummary, files = alphaFiles) => {
+      panel.queue("team-catalog-list", envelope({ items: [item] }));
+      panel.queue("team-catalog-get", envelope({ item, files: files.map((file) => file.wire) }));
+    };
+
+    it("lists a plugin that was not asked for but does not download or install it", async () => {
+      const { home, store, catalog } = await nothingAsked();
+      serve(alpha());
+      expect((await catalog.syncOnce()).issues).toEqual([]);
+      expect(panel.count("team-catalog-get")).toBe(0);
+      expect(await readdir(join(home, ".agent-memory", "plugins")).catch(() => [])).toEqual([]);
+      expect((await store.readManaged())?.catalogItems).toEqual([]);
+    });
+
+    it("installs the plugin after the member asked for it and updates it on every later sync", async () => {
+      const { home, store, catalog } = await nothingAsked();
+      panel.queue("team-catalog-list", envelope({ items: [alpha()] }));
+      await catalog.syncOnce();
+      await catalog.optIn({ teamId: "team-a", name: "alpha" });
+      expect((await store.readManaged())?.optedIn).toEqual([{ teamId: "team-a", name: "alpha", userId: "u1" }]);
+      serve(alpha());
+      await catalog.syncOnce();
+      expect(await readFile(join(home, ".agent-memory", "plugins", "alpha", "SKILL.md"), "utf8")).toBe("alpha-body");
+      expect((await store.readManaged())?.catalogItems.map((row) => `${row.name}@${row.version}`)).toEqual(["alpha@1"]);
+
+      const v2Files = [MANIFEST, textFile("SKILL.md", "alpha-v2")];
+      const v2 = summary(v2Files.map((file) => file.prepared), { kind: "plugin", name: "alpha", team_id: "team-a", version: 2 });
+      serve(v2, v2Files);
+      await catalog.syncOnce();
+      expect(await readFile(join(home, ".agent-memory", "plugins", "alpha", "SKILL.md"), "utf8")).toBe("alpha-v2");
+      expect((await store.readManaged())?.catalogItems[0]?.version).toBe(2);
+    });
+
+    it("removes the folder and the record when the member uninstalls, and does not install it again", async () => {
+      const { home, store, catalog } = await nothingAsked();
+      await catalog.optIn({ teamId: "team-a", name: "alpha" });
+      serve(alpha());
+      await catalog.syncOnce();
+      expect(await readdir(join(home, ".agent-memory", "plugins"))).toEqual(["alpha"]);
+
+      await catalog.changeOptIn({ teamId: "team-a", name: "alpha" }, false);
+      panel.queue("team-catalog-list", envelope({ items: [alpha()] }), envelope({ items: [alpha()] }));
+      await catalog.syncOnce();
+      expect(await readdir(join(home, ".agent-memory", "plugins"))).toEqual([]);
+      const saved = await store.readManaged();
+      expect(saved?.catalogItems).toEqual([]);
+      expect(saved?.optedIn).toEqual([]);
+      await catalog.syncOnce();
+      expect(panel.count("team-catalog-get")).toBe(1);
+      expect(await readdir(join(home, ".agent-memory", "plugins"))).toEqual([]);
+    });
+
+    it("keeps a plugin installed by an earlier version: a file without an opt-in list opts in what it installed", async () => {
+      const { home, store, catalog } = await nothingAsked();
+      serve(alpha());
+      await catalog.optIn({ teamId: "team-a", name: "alpha" });
+      await catalog.syncOnce();
+      // The file an earlier build wrote: the same records, no opt-in list.
+      const { optedIn: _gone, ...legacy } = (await store.readManaged())!;
+      await store.writeManaged(legacy);
+      const beta = summary([MANIFEST.prepared, textFile("SKILL.md", "beta-body").prepared], { kind: "plugin", name: "beta", team_id: "team-a" });
+      panel.queue("team-catalog-list", envelope({ items: [alpha(), beta] }));
+      expect((await catalog.syncOnce()).issues).toEqual([]);
+      // alpha stays and needs no download; beta was never installed, so it is not.
+      expect(panel.count("team-catalog-get")).toBe(1);
+      expect(await readdir(join(home, ".agent-memory", "plugins"))).toEqual(["alpha"]);
+      expect((await store.readManaged())?.optedIn).toEqual([{ teamId: "team-a", name: "alpha", userId: "u1" }]);
+    });
+
+    it("lets a plugin that was not asked for neither take the name of an installed one nor retire it", async () => {
+      const { home, store, catalog } = await nothingAsked();
+      await catalog.optIn({ teamId: "team-a", name: "alpha" });
+      const other = textFile("SKILL.md", "other-team");
+      const newer = summary([MANIFEST.prepared, other.prepared], { kind: "plugin", name: "alpha", team_id: "team-b", updated_at_ms: 99 });
+      panel.queue("team-catalog-list", envelope({ items: [alpha(), newer] }));
+      panel.queue("team-catalog-get", envelope({ item: alpha(), files: alphaFiles.map((file) => file.wire) }));
+      expect((await catalog.syncOnce()).issues).toEqual([]);
+      expect(await readFile(join(home, ".agent-memory", "plugins", "alpha", "SKILL.md"), "utf8")).toBe("alpha-body");
+      expect((await store.readManaged())?.catalogItems.map((row) => row.teamId)).toEqual(["team-a"]);
+    });
+
+    it("keeps what the member asked for when the list fails, and writes every other field back unchanged", async () => {
+      const { store, catalog } = await nothingAsked();
+      const provider = { pluginName: "pengi", contentHash: "a".repeat(64), treeHash: "b".repeat(64) };
+      const saved = (await store.readManaged())!;
+      await store.writeManaged({ ...saved, claudePlugins: [provider], optedIn: [{ teamId: "team-a", name: "alpha" }] });
+      panel.queue("team-catalog-list", { status: 500, body: { code: 50000 } });
+      expect((await catalog.syncOnce()).listFailed).toBe(true);
+      expect((await store.readManaged())?.optedIn).toEqual([{ teamId: "team-a", name: "alpha" }]);
+      panel.queue("team-catalog-list", envelope({ items: [] }));
+      await catalog.syncOnce();
+      const after = await store.readManaged();
+      expect(after?.claudePlugins).toEqual([provider]);
+      expect(after?.optedIn).toEqual([{ teamId: "team-a", name: "alpha", userId: "u1" }]);
+    });
+
+    it("saves a member's request only for a plugin in the current catalog of the signed-in account", async () => {
+      const { store, catalog } = await nothingAsked();
+      // The team or the name is not in the catalog: nothing is saved.
+      panel.queue("team-catalog-list", envelope({ items: [alpha()] }));
+      expect(await catalog.changeOptIn({ teamId: "/Users/secret/team", name: "alpha" }, true, true)).toEqual({ ok: false, reason: "not_in_catalog" });
+      panel.queue("team-catalog-list", envelope({ items: [alpha()] }));
+      expect(await catalog.changeOptIn({ teamId: "team-a", name: "unknown" }, true, true)).toEqual({ ok: false, reason: "not_in_catalog" });
+      // A catalog that cannot be read cannot vouch for the request.
+      panel.queue("team-catalog-list", { status: 500, body: { code: 50000 } });
+      expect(await catalog.changeOptIn({ teamId: "team-a", name: "alpha" }, true, true)).toEqual({ ok: false, reason: "catalog_unavailable" });
+      expect((await store.readManaged())?.optedIn).toEqual([]);
+      panel.queue("team-catalog-list", envelope({ items: [alpha()] }));
+      expect(await catalog.changeOptIn({ teamId: "team-a", name: "alpha" }, true, true)).toEqual({ ok: true });
+      expect((await store.readManaged())?.optedIn).toEqual([{ teamId: "team-a", name: "alpha", userId: "u1" }]);
+      // Cancel never needs the catalog.
+      expect(await catalog.changeOptIn({ teamId: "team-a", name: "alpha" }, false, true)).toEqual({ ok: true });
+    });
+
+    it("refuses a name that another team's installed copy holds, and never replaces that copy", async () => {
+      const { home, store, catalog } = await nothingAsked();
+      await catalog.optIn({ teamId: "team-a", name: "alpha" });
+      serve(alpha());
+      await catalog.syncOnce();
+      expect((await store.readManaged())?.catalogItems.map((row) => row.teamId)).toEqual(["team-a"]);
+
+      // Team B has a newer plugin of the same name. Install on it is refused and names team A.
+      const bFiles = [MANIFEST, textFile("SKILL.md", "b-body")];
+      const b = summary(bFiles.map((file) => file.prepared), { kind: "plugin", name: "alpha", team_id: "team-b", updated_at_ms: 99 });
+      expect(await catalog.optIn({ teamId: "team-b", name: "alpha" })).toEqual({ ok: false, reason: "name_taken", teamId: "team-a" });
+      expect((await store.readManaged())?.optedIn?.map((row) => row.teamId)).toEqual(["team-a"]);
+      panel.queue("team-catalog-list", envelope({ items: [alpha(), b] }));
+      await catalog.syncOnce();
+      expect(await readFile(join(home, ".agent-memory", "plugins", "alpha", "SKILL.md"), "utf8")).toBe("alpha-body");
+      expect((await store.readManaged())?.catalogItems.map((row) => row.teamId)).toEqual(["team-a"]);
+
+      // Once team A's copy is uninstalled the name is free.
+      await catalog.changeOptIn({ teamId: "team-a", name: "alpha" }, false);
+      panel.queue("team-catalog-list", envelope({ items: [alpha(), b] }));
+      await catalog.syncOnce();
+      expect(await catalog.optIn({ teamId: "team-b", name: "alpha" })).toEqual({ ok: true });
+    });
+
+    it("keeps the opt-ins of each account apart: another account neither inherits nor clears them", async () => {
+      const { home, store, catalog } = await nothingAsked();
+      await catalog.optIn({ teamId: "team-a", name: "alpha" });
+      serve(alpha());
+      await catalog.syncOnce();
+      const folder = join(home, ".agent-memory", "plugins", "alpha");
+      expect(await readFile(join(folder, "SKILL.md"), "utf8")).toBe("alpha-body");
+
+      const signInAs = async (userId: string) => {
+        const credential = (await store.readCredential())!;
+        await store.writeCredential({ ...credential, account: { ...credential.account, userId } });
+      };
+      await signInAs("u2");
+      panel.queue("team-catalog-list", envelope({ items: [alpha()] }));
+      const other = await catalog.syncOnce();
+      expect(other.userId).toBe("u2");
+      expect(panel.count("team-catalog-get")).toBe(1);
+      expect((await store.readManaged())?.catalogItems).toEqual([]);
+      await expect(readFile(join(folder, "SKILL.md"), "utf8")).rejects.toThrow();
+
+      await catalog.changeOptIn({ teamId: "team-a", name: "alpha" }, false);
+      expect((await store.readManaged())?.optedIn).toEqual([{ teamId: "team-a", name: "alpha", userId: "u1" }]);
+
+      await signInAs("u1");
+      serve(alpha());
+      await catalog.syncOnce();
+      expect(await readFile(join(folder, "SKILL.md"), "utf8")).toBe("alpha-body");
+    });
+
+    it("removes the previous account's copies on an account switch even when the catalog list fails", async () => {
+      const { home, store, catalog } = await nothingAsked();
+      await catalog.optIn({ teamId: "team-a", name: "alpha" });
+      serve(alpha());
+      await catalog.syncOnce();
+      const folder = join(home, ".agent-memory", "plugins", "alpha");
+      expect(await readFile(join(folder, "SKILL.md"), "utf8")).toBe("alpha-body");
+
+      const credential = (await store.readCredential())!;
+      await store.writeCredential({ ...credential, account: { ...credential.account, userId: "u2" } });
+      panel.queue("team-catalog-list", { status: 500, body: { code: 50000 } });
+      expect(await catalog.syncOnce()).toEqual({ userId: "u2", listFailed: true, issues: [] });
+      expect((await store.readManaged())?.catalogItems).toEqual([]);
+      await expect(readFile(join(folder, "SKILL.md"), "utf8")).rejects.toThrow();
+      // The first account's request is kept for its next sign-in.
+      expect((await store.readManaged())?.optedIn).toEqual([{ teamId: "team-a", name: "alpha", userId: "u1" }]);
+    });
   });
 });

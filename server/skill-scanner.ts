@@ -18,6 +18,7 @@ import {
   cursorSkillsDir,
   detectHarnesses,
   detectManagedTargets,
+  MARKETPLACE_NAME,
   ompAgentDir,
   type Paths,
 } from "./harness-paths";
@@ -408,11 +409,26 @@ async function pointsAt(link: string, expectedReal: string): Promise<boolean> {
   }
 }
 
+/** The most recently changed folder inside `dir`, or null. Codex keeps one folder per plugin version. */
+async function newestChild(dir: string): Promise<string | null> {
+  let best: { path: string; at: number } | null = null;
+  try {
+    for (const name of await readdir(dir)) {
+      const path = join(dir, name);
+      const info = await lstat(path);
+      if (info.isDirectory() && (best === null || info.mtimeMs > best.at)) best = { path, at: info.mtimeMs };
+    }
+  } catch {
+    return null;
+  }
+  return best?.path ?? null;
+}
+
 /**
  * Plugin skills are reported only when this catalog published them.
  * Claude: `~/.claude/skills/<plugin>` is a symlink to the catalog plugin, or `~/.claude/skills/<skill>`
  *   is a symlink to a child skill when the plugin has no Claude manifest.
- * Codex: `$CODEX_HOME/skills/<skill>` is a symlink to a child skill.
+ * Codex: `$CODEX_HOME/skills/<skill>` is a symlink to a child skill, or the plugin is in Codex's own plugin cache.
  * Antigravity: `~/.gemini/config/plugins/<installedName>` matches that plugin.
  * Cursor: `~/.cursor/plugins/local/<plugin>` matches that plugin.
  * Other plugin directories are not walked.
@@ -488,6 +504,14 @@ async function scanAgentMemoryPlugins(paths: Paths, push: (item: LocatedSkill) =
       await emitLinkedSkills("claude", claudeSkills);
     }
     await emitLinkedSkills("codex", join(codexDir(paths), "skills"));
+    // A plugin installed in Codex through the Agent-Memory marketplace lives in Codex's own cache, not behind a link.
+    const codexInstalled = await newestChild(join(codexDir(paths), "plugins", "cache", MARKETPLACE_NAME, entry.name));
+    if (codexInstalled) {
+      for (const skill of skills) {
+        const opened = join(codexInstalled, "skills", skill.name, "SKILL.md");
+        if (await lstat(opened).then((info) => info.isFile(), () => false)) await emitSkill("codex", skill, opened);
+      }
+    }
     const installedName = await readInstalledName(pluginReal);
     if (await installDirMatchesPlugin(join(agyPluginsDir(paths), installedName), pluginReal)) {
       await emit("agy", join(agyPluginsDir(paths), installedName));

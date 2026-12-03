@@ -45,7 +45,10 @@ export const agyUrlFile = (p: Paths) => join(p.home, ".agent-memory", "antigravi
 export const agentMemoryDir = (p: Paths) => join(p.home, ".agent-memory");
 export const agentMemorySkillsDir = (p: Paths) => join(agentMemoryDir(p), "skills");
 export const agentMemoryPluginsDir = (p: Paths) => join(agentMemoryDir(p), "plugins");
-export const agentMemoryBackupsDir = (p: Paths) => join(agentMemoryDir(p), "backups");
+/** The name the Agent-Memory marketplace has in Claude Code and in Codex. It is reserved for Agent-Memory. */
+export const MARKETPLACE_NAME = "agent-memory-team";
+/** The local marketplace Agent-Memory keeps for Claude Code or Codex. */
+export const providerMarketplaceDir = (p: Paths, tool: "claude" | "codex") => join(agentMemoryDir(p), "marketplaces", tool);
 export const cursorDir = (p: Paths) => join(p.home, ".cursor");
 export const cursorSkillsDir = (p: Paths) => join(cursorDir(p), "skills");
 export const cursorLocalPluginsDir = (p: Paths) => join(cursorDir(p), "plugins", "local");
@@ -208,12 +211,17 @@ export async function detectManagedTargets(
   return MANAGED_TARGET_IDS.filter((id) => present[id]);
 }
 
-/** First executable `agy` on the managed search path, or null when only data directories exist. */
-export async function findAgyBinary(
+/** First executable of `name` on the managed search path, or null when only data directories exist. */
+export async function findCliBinary(
+  name: "agy" | "claude" | "codex",
   env: NodeJS.ProcessEnv,
   p: Paths,
   options: PathSearchOptions = {},
 ): Promise<string | null> {
   const platform = options.platform ?? process.platform;
-  return findNamedExecutable(searchDirs(env, p, options), "agy", env, platform);
+  return findNamedExecutable(searchDirs(env, p, options), name, env, platform);
 }
+
+export const findAgyBinary = (env: NodeJS.ProcessEnv, p: Paths, options: PathSearchOptions = {}) => findCliBinary("agy", env, p, options);
+export const findClaudeBinary = (env: NodeJS.ProcessEnv, p: Paths, options: PathSearchOptions = {}) => findCliBinary("claude", env, p, options);
+export const findCodexBinary = (env: NodeJS.ProcessEnv, p: Paths, options: PathSearchOptions = {}) => findCliBinary("codex", env, p, options);

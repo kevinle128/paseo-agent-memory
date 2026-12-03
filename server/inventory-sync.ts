@@ -263,6 +263,8 @@ export function createInventorySync(deps: InventorySyncDeps) {
           cached?.state === "connected" &&
           !cached.error
         ) {
+          // Opening the hub again still syncs the team plugins: a new version installs without a scan.
+          await runBeforeScan();
           return cached;
         }
         return perform(current, workspaces, true);

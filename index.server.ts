@@ -14,7 +14,9 @@ import {
   skillPublishPreviewRpc,
   skillPublishRpc,
   statusRpc,
+  teamInstallRpc,
   teamPullRpc,
+  teamUninstallRpc,
 } from "./shared/rpc";
 import { connection, mcp } from "./shared/settings";
 import { mcpEnabled } from "./shared/view";
@@ -22,12 +24,13 @@ import { ensureDataDir, resolveDataDir } from "./server/data-dir";
 import { createDeviceApi } from "./server/device-api";
 import { createInventoryApi } from "./server/inventory-api";
 import { createInventorySync } from "./server/inventory-sync";
+import { localSkillNameError } from "./shared/inventory";
 import { createSkillUsageHook } from "./server/skill-usage";
 import { createTeamCatalogSync } from "./server/team-catalog";
 import { createLoginMachine, type MachineSettings } from "./server/login-machine";
 import { createHarnessSetup } from "./server/harness-setup";
 import { detectHarnesses, detectManagedTargets, resolvePaths } from "./server/harness-paths";
-import { createManagedHome } from "./server/managed-home";
+import { createManagedHome, type ManagedReport } from "./server/managed-home";
 import { createInstallerRunner } from "./server/hooks-installer";
 import { chainOpenSteps, createAgyGatewayEnvHook } from "./server/agy-gateway-env";
 import { createMcpAttachHook } from "./server/mcp-attach";
@@ -36,6 +39,7 @@ import { buildSyncReport, createSkillHub } from "./server/skill-hub";
 import type { HubSyncReport } from "./shared/skill-hub";
 import { createSkillPublish } from "./server/skill-publish";
 import { scanLocatedSkills } from "./server/skill-scanner";
+import { createPluginChange } from "./server/plugin-change";
 import { createStore } from "./server/store";
 import { createWorkQueue } from "./server/work-queue";
 
@@ -103,26 +107,29 @@ export default function contribute(server: PluginServerContext) {
   // Kept in memory with its user, so the hub can say why a team item is missing or only partly set up.
   let lastSync: { userId: string; report: HubSyncReport } | undefined;
   // One queue slot covers sync and reconcile, so a later publish cannot start during an earlier reconcile.
-  const publishLocal = () =>
-    enqueue(async () => {
-      try {
-        const pulled = await teamCatalog.syncOnce();
-        const report = await managedHome.reconcileOnce();
-        // The account the pull itself used, not one read before or after it.
-        const userId = pulled.userId;
-        if (!userId) {
-          lastSync = undefined;
-          return;
-        }
-        // Reconcile knows names only; the installed record says which team's copy is on disk.
-        const owners = new Map(((await store.readManaged())?.catalogItems ?? []).map((row) => [`${row.kind}\0${row.name}`, row.teamId]));
-        lastSync = { userId, report: buildSyncReport({ pulled: { ...pulled, userId }, report, owners, previous: lastSync }) };
-      } catch (error) {
-        // Cleared on failure, so a pull that throws does not leave an older report on screen.
+  const syncPass = async (options?: { force?: boolean }): Promise<ManagedReport | null> => {
+    try {
+      const pulled = await teamCatalog.syncOnce();
+      const report = await managedHome.reconcileOnce(options);
+      // The account the pull itself used, not one read before or after it.
+      const userId = pulled.userId;
+      if (!userId) {
         lastSync = undefined;
-        throw error;
+        return null;
       }
-    });
+      // Reconcile knows names only; the installed record says which team's copy is on disk.
+      const owners = new Map(((await store.readManaged())?.catalogItems ?? []).map((row) => [`${row.kind}\0${row.name}`, row.teamId]));
+      lastSync = { userId, report: buildSyncReport({ pulled: { ...pulled, userId }, report, owners, previous: lastSync }) };
+      return report;
+    } catch (error) {
+      // Cleared on failure, so a pull that throws does not leave an older report on screen.
+      lastSync = undefined;
+      throw error;
+    }
+  };
+  const publishLocal = (options?: { force?: boolean }) => enqueue(() => syncPass(options));
+  // The opt-in change and the sync that acts on it share one slot, so no other pass sees one without the other.
+  const changePlugin = createPluginChange({ enqueue, teamCatalog, sync: ({ force }) => syncPass({ force }), store });
   const inventory = createInventorySync({
     store,
     readSettings,
@@ -265,13 +272,27 @@ export default function contribute(server: PluginServerContext) {
   server.handle(teamPullRpc, async () => {
     await ready();
     try {
-      await publishLocal();
+      // A pull repairs what the user changed by hand, so it does not trust the last fingerprint.
+      await publishLocal({ force: true });
       return { ok: true };
     } catch (error) {
       console.error(`team pull failed (${error instanceof Error ? error.name : "unknown"})`);
       return { ok: false };
     }
   });
+  const handleChange = (on: boolean) => async (input: { teamId: string; name: string }) => {
+    await ready();
+    if (localSkillNameError(input.name) !== null) return { ok: false, problems: [{ code: "failed" as const }] };
+    try {
+      // Done only when every tool that can take the plugin holds it as asked; the problems say which did not.
+      return await changePlugin(input, on);
+    } catch (error) {
+      console.error(`team ${on ? "install" : "uninstall"} failed (${error instanceof Error ? error.name : "unknown"})`);
+      return { ok: false, problems: [{ code: "failed" as const }] };
+    }
+  };
+  server.handle(teamInstallRpc, handleChange(true));
+  server.handle(teamUninstallRpc, handleChange(false));
   // Local only: the list names plugins and skills, never a folder, and nothing here goes to Agent-Memory.
   const describePlugins = createPluginDescriber();
   server.handle(pluginsInstalledRpc, async (_input, context) => {
@@ -286,6 +307,10 @@ export default function contribute(server: PluginServerContext) {
       readSettings,
       api,
       paths,
+      // A name another team already holds here is refused: the upload stays, and the card says why.
+      markInstalled: async (item) => {
+        await teamCatalog.optIn(item);
+      },
       locateSkills: async () => {
         const workspaces = await workspaceDirs(context.paseo);
         if (workspaces === null) throw new Error("workspaces unavailable");

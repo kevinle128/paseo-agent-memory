@@ -996,6 +996,32 @@ exit 0
       expect(saved).toHaveLength(1);
       expect(await readFile(join(backups, saved[0]!, "mine.txt"), "utf8")).toBe("user-edit");
     });
+
+    it("drops the record when agy plugin uninstall fails after backing up an edited plugin on removal", async () => {
+      const { plugin, copy, backups, store, paths } = await installed();
+      await writeFile(join(copy, "mine.txt"), "user-edit");
+      await rm(plugin, { recursive: true });
+      const managed = (await store.readManaged())!;
+      await store.writeManaged({ ...managed, catalogItems: [] });
+      const failingUninstall = createManagedHome({
+        store,
+        paths,
+        env: { PATH: join(tmp, "no-such-bin") },
+        systemDirs: [],
+        detect: async () => ["agy"],
+        runAgy: async (run) => {
+          if (run.argv[1] === "uninstall") throw new Error("plugin not installed");
+        },
+        now: () => STAMP_AT,
+      });
+      const report = await failingUninstall.reconcile();
+      expect(report.limitations).toEqual([]);
+      expect((await store.readManaged())?.agyPlugins).toEqual([]);
+      expect(await lstat(copy).catch(() => null)).toBeNull();
+      const saved = await readdir(backups);
+      expect(saved).toHaveLength(1);
+      expect(await readFile(join(backups, saved[0]!, "mine.txt"), "utf8")).toBe("user-edit");
+    });
   });
 
   it("restores a backed-up user skill when symlink creation fails after override", async () => {

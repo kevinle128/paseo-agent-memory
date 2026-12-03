@@ -383,6 +383,25 @@ describe("a plugin Claude Code installed", () => {
     if (owned.state !== "ok") throw new Error("expected ok");
     expect(owned.otherCopies).toEqual([{ tool: "agy", folder: "~/.gemini/config/plugins/pengi", differ: 1, onlyThere: 1, managed: true }]);
   });
+
+  it("ignores managed cursorPlugins records whose targetDir is outside Cursor's local plugins directory", async () => {
+    const external = join(root, "outside-cursor-copy");
+    await mkdir(join(external, ".claude-plugin"), { recursive: true });
+    await mkdir(join(external, "skills", "pengi"), { recursive: true });
+    await writeFile(join(external, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "pengi" }));
+    await writeFile(join(external, "skills", "pengi", "SKILL.md"), "# pengi, external");
+    const managed: ManagedFile = {
+      version: 1,
+      symlinks: [],
+      agyPlugins: [],
+      cursorPlugins: [{ pluginName: "pengi", targetDir: external, contentHash: "a".repeat(64) }],
+      catalogItems: [],
+    };
+    const result = await withPlugin({ store: { readManaged: async () => managed } }).svc.preview({ kind: "plugin", source: claudeSource });
+    if (result.state !== "ok") throw new Error("expected ok");
+    expect(result.otherCopies).toBeUndefined();
+    expect(JSON.stringify(result)).not.toContain("outside-cursor-copy");
+  });
 });
 
 describe("adding a skill to a team plugin", () => {
@@ -764,5 +783,54 @@ describe("adding a skill to a team plugin", () => {
     await svc.publish(input());
     expect(JSON.stringify(upsert.mock.calls)).not.toContain("outside-secret");
     expect(await readlink(join(root, ".agent-memory", "backups", "personal", (await readdir(join(root, ".agent-memory", "backups", "personal")))[0]!, "leak.md"))).toBe(join(root, "outside.txt"));
+  });
+
+  it("prefers the real skill folder over a symlinked entry when HOME has a symlinked ancestor", async () => {
+    const realHome = join(root, "var-home", "alice");
+    const linkedParent = join(root, "home-link");
+    await mkdir(realHome, { recursive: true });
+    await symlink(join(root, "var-home"), linkedParent);
+    const linkedHome = join(linkedParent, "alice");
+    const linkedPaths = resolvePaths({ SHELL: "/bin/zsh" }, linkedHome);
+
+    const teamDir = join(linkedHome, ".agent-memory", "plugins", "pack");
+    await mkdir(join(teamDir, ".claude-plugin"), { recursive: true });
+    await mkdir(join(teamDir, "skills", "keep"), { recursive: true });
+    await writeFile(join(teamDir, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "pack" }));
+    await writeFile(join(teamDir, "skills", "keep", "SKILL.md"), "# keep");
+    const teamSeal = await sealTree(teamDir);
+
+    const realSkill = join(linkedHome, ".cursor", "skills", "cocos-build-ios");
+    await mkdir(join(realSkill, "scripts"), { recursive: true });
+    await writeFile(join(realSkill, "SKILL.md"), "# cocos build ios\n");
+    await writeFile(join(realSkill, "scripts", "build.sh"), "#!/bin/sh\n");
+    const linkSkill = join(linkedHome, ".claude", "skills", "cocos-build-ios");
+    await mkdir(join(linkedHome, ".claude", "skills"), { recursive: true });
+    await symlink(realSkill, linkSkill);
+    const realFile = await realpath(join(realSkill, "SKILL.md"));
+
+    const { svc } = team({
+      paths: linkedPaths,
+      home: () => linkedHome,
+      store: {
+        readManaged: async () => ({
+          version: 1,
+          symlinks: [],
+          agyPlugins: [],
+          cursorPlugins: [],
+          catalogItems: [{ kind: "plugin", name: "pack", teamId: "team-a", itemId: "item-pack", version: 3, ...teamSeal, executables: [] }],
+        }),
+      },
+      locateSkills: async () => [
+        { skill: { name: "cocos-build-ios", source: "user", harness: "claude" }, fileReal: realFile, openedFile: join(linkSkill, "SKILL.md") } as unknown as LocatedSkill,
+        { skill: { name: "cocos-build-ios", source: "user", harness: "cursor" }, fileReal: realFile, openedFile: join(realSkill, "SKILL.md") } as unknown as LocatedSkill,
+      ],
+    });
+    expect(await svc.publish(input())).toMatchObject({ state: "ok", personalCopy: "moved" });
+    expect(await stat(realSkill).catch(() => null)).toBeNull();
+    expect(await readlink(linkSkill)).toBe(realSkill);
+    const backups = await readdir(join(linkedHome, ".agent-memory", "backups", "personal"));
+    expect(backups).toHaveLength(1);
+    expect(await readFile(join(linkedHome, ".agent-memory", "backups", "personal", backups[0]!, "SKILL.md"), "utf8")).toBe("# cocos build ios\n");
   });
 });

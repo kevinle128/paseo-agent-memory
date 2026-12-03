@@ -1,5 +1,5 @@
-import { realpath } from "node:fs/promises";
-import { join } from "node:path";
+import { realpath, stat } from "node:fs/promises";
+import { basename, join } from "node:path";
 import { InventoryHarnessId, localSkillNameError, relativeSkillPathError } from "../shared/inventory";
 import {
   HUB_HARNESS_ORDER,
@@ -14,7 +14,7 @@ import {
 import { credentialMatchesOrigin } from "../shared/view";
 import { agentMemoryPluginsDir, type Paths } from "./harness-paths";
 import { InventoryApiError, UsageListUnsupported, type InventoryApi } from "./inventory-api";
-import { listContainedSkills } from "./local-tree";
+import { isStrictlyInside, listContainedSkills } from "./local-tree";
 import type { MachineSettings } from "./login-machine";
 import type { ManagedReport } from "./managed-home";
 import type { Store } from "./store";
@@ -132,16 +132,18 @@ async function acceptManaged(
   paths?: Paths,
 ): Promise<HubManagedItem[]> {
   if (!file) return [];
+  const pluginsRoot = paths ? await realpath(agentMemoryPluginsDir(paths)).catch(() => null) : null;
   const out: HubManagedItem[] = [];
   for (const item of file.catalogItems) {
     if (localSkillNameError(item.name) || !safeLabel(item.teamId, secret) || !safeLabel(item.itemId, secret) || hasSecret(item.name, secret)) continue;
     let skills: string[] | undefined;
-    if (paths && item.kind === "plugin") {
+    if (pluginsRoot && item.kind === "plugin") {
       try {
-        const pluginReal = await realpath(join(agentMemoryPluginsDir(paths), item.name));
-        const contained = await listContainedSkills(pluginReal, join(pluginReal, "skills"));
-        const names = contained.map((skill) => skill.name).filter((name) => !localSkillNameError(name) && !hasSecret(name, secret));
-        if (names.length > 0) skills = names;
+        const pluginReal = await realpath(join(pluginsRoot, item.name));
+        if (isStrictlyInside(pluginsRoot, pluginReal) && basename(pluginReal) === item.name && (await stat(pluginReal)).isDirectory()) {
+          const contained = await listContainedSkills(pluginReal, join(pluginReal, "skills"));
+          skills = contained.map((skill) => skill.name).filter((name) => !localSkillNameError(name) && !hasSecret(name, secret));
+        }
       } catch {
         // Missing or unreadable plugin directory leaves skills unset.
       }
@@ -152,7 +154,7 @@ async function acceptManaged(
       teamId: item.teamId,
       itemId: item.itemId,
       version: item.version,
-      ...(skills ? { skills } : {}),
+      ...(skills !== undefined ? { skills } : {}),
     });
   }
   return out;

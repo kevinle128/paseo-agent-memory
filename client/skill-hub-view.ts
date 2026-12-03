@@ -528,12 +528,14 @@ function teamState(
   ];
   if (holders.length === 0) return { managed: false, otherTeam: null };
   const copy = new Set<string>();
+  let hasManagedSkills = false;
   for (const item of hub.managed) {
-    if (item.kind === "plugin" && item.name === plugin.name && item.skills) {
+    if (item.kind === "plugin" && item.name === plugin.name && item.skills !== undefined) {
+      hasManagedSkills = true;
       for (const skill of item.skills) copy.add(skill);
     }
   }
-  if (copy.size === 0) {
+  if (!hasManagedSkills) {
     for (const row of inventoryItems(inventory)) {
       if (!isSafeInventoryRow(row) || row.root_kind === "claude_plugin") continue;
       const match = PLUGIN_SKILL_PATH.exec(row.relative_path);

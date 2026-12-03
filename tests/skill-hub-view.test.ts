@@ -692,6 +692,20 @@ describe("installed Claude Code plugins in the hub", () => {
       const model = buildHubScreen(input({ hub: hub({ catalog: [noName] }), installedPlugins: [plugin("pengi", ["a"])] }));
       expect(model.installed.groups[0]).toMatchObject({ managed: false, otherTeam: "t1" });
     });
+
+    it("does not fall back to stale inventory when a pulled managed plugin has zero skills", () => {
+      const model = buildHubScreen(
+        input({
+          inventory: withRows(pluginRow(60, "pengi", "a"), managedRow(62, "a")),
+          hub: hub({
+            catalog: [catalogItem],
+            managed: [{ kind: "plugin", name: "pengi", teamId: "t1", version: 4, skills: [] }],
+          }),
+          installedPlugins: [plugin("pengi", ["a"])],
+        }),
+      );
+      expect(model.installed.groups[0]).toMatchObject({ managed: false, otherTeam: "game-studio" });
+    });
   });
 
   it("reports how many skills were left out of the report", () => {

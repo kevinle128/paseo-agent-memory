@@ -1,7 +1,8 @@
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { resolvePaths } from "../server/harness-paths";
 import { createInventoryApi } from "../server/inventory-api";
 import { buildSyncReport, createSkillHub } from "../server/skill-hub";
 import { createStore, type CredentialFile } from "../server/store";
@@ -434,6 +435,55 @@ describe("skill.hub read", () => {
       const encoded = JSON.stringify(snapshot) + logs.join("\n");
       expect(encoded).not.toContain(SECRET);
       expect(encoded).not.toContain(PATH);
+    } finally {
+      lifetime.abort();
+    }
+  });
+
+  it("lists managed plugin skills only inside the catalog root and keeps empty arrays for zero-skill plugins", async () => {
+    const home = join(tmp, "home");
+    const storeDir = join(tmp, "store-paths");
+    await mkdir(storeDir, { recursive: true });
+    const pluginsDir = join(home, ".agent-memory", "plugins");
+    await mkdir(join(pluginsDir, "with-skill", "skills", "alpha"), { recursive: true });
+    await writeFile(join(pluginsDir, "with-skill", "skills", "alpha", "SKILL.md"), "# alpha\n");
+    await mkdir(join(pluginsDir, "empty-plugin"), { recursive: true });
+    const outside = join(tmp, "outside-plugin");
+    await mkdir(join(outside, "skills", "leaked"), { recursive: true });
+    await writeFile(join(outside, "skills", "leaked", "SKILL.md"), "# leaked\n");
+    await symlink(outside, join(pluginsDir, "escaped"));
+
+    const store = createStore(storeDir);
+    await store.writeCredential(credential());
+    await store.writeManaged({
+      version: 1,
+      symlinks: [],
+      agyPlugins: [],
+      cursorPlugins: [],
+      catalogItems: [
+        { kind: "plugin", name: "with-skill", teamId: "team-1", itemId: "i1", version: 1, contentHash: "a".repeat(64) },
+        { kind: "plugin", name: "empty-plugin", teamId: "team-1", itemId: "i2", version: 1, contentHash: "b".repeat(64) },
+        { kind: "plugin", name: "escaped", teamId: "team-1", itemId: "i3", version: 1, contentHash: "c".repeat(64) },
+      ],
+    });
+    const lifetime = new AbortController();
+    const hub = createSkillHub({
+      store,
+      paths: resolvePaths({ SHELL: "/bin/zsh" }, home),
+      readSettings: async () => ({ origin: "https://panel.example", deviceName: "laptop", instanceId: "inst-1" }),
+      api: createInventoryApi({ fetch: async () => jsonResponse({ code: 0, data: { items: [] } }), signal: lifetime.signal, timeoutMs: 1000 }),
+      readMcpEnabled: async () => true,
+      detectHarnesses: async () => ["claude"],
+      now: () => NOW,
+    });
+    try {
+      const snapshot = await hub.read();
+      if (snapshot.state !== "connected") throw new Error("expected connected");
+      expect(snapshot.managed).toEqual([
+        { kind: "plugin", name: "with-skill", teamId: "team-1", itemId: "i1", version: 1, skills: ["alpha"] },
+        { kind: "plugin", name: "empty-plugin", teamId: "team-1", itemId: "i2", version: 1, skills: [] },
+        { kind: "plugin", name: "escaped", teamId: "team-1", itemId: "i3", version: 1 },
+      ]);
     } finally {
       lifetime.abort();
     }

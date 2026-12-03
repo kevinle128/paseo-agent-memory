@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { realpath } from "node:fs/promises";
+import { lstat, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { localSkillNameError } from "../shared/inventory";
@@ -186,7 +186,21 @@ export function createSkillPublish(deps: SkillPublishDeps) {
     // Two folders with the same name can hold different versions, and the plugin cannot tell which one is meant.
     if (folders.size > 1) throw new Refused("ambiguous_skill");
     const [dir, found] = [...folders][0]!;
-    let moveDir = found.entries.find((entry) => entry === dir) ?? found.entries[0]!;
+    let moveDir = found.entries[0]!;
+    for (const entry of found.entries) {
+      if (entry === dir) {
+        moveDir = entry;
+        break;
+      }
+      try {
+        if (!(await lstat(entry)).isSymbolicLink()) {
+          moveDir = entry;
+          break;
+        }
+      } catch {
+        // Unreadable entry: try the next one.
+      }
+    }
     try {
       const skillsDir = agentMemorySkillsDir(deps.paths);
       if (dirname(dir) === (await realpath(skillsDir))) {
@@ -337,9 +351,14 @@ export function createSkillPublish(deps: SkillPublishDeps) {
   async function otherCopies(dir: string, name: string): Promise<PublishOtherCopy[]> {
     const managed = await deps.store.readManaged().catch(() => null);
     const agyRoot = agyPluginsDir(deps.paths);
+    const cursorRoot = cursorLocalPluginsDir(deps.paths);
+    const validCursor = (row: { pluginName: string; targetDir: string }) =>
+      localSkillNameError(row.pluginName) === null && row.targetDir === join(cursorRoot, row.pluginName);
     const oursRaw = [
-      ...(managed?.agyPlugins ?? []).map((row) => join(agyRoot, row.installedName)),
-      ...(managed?.cursorPlugins ?? []).map((row) => row.targetDir),
+      ...(managed?.agyPlugins ?? [])
+        .filter((row) => localSkillNameError(row.installedName) === null)
+        .map((row) => join(agyRoot, row.installedName)),
+      ...(managed?.cursorPlugins ?? []).filter(validCursor).map((row) => row.targetDir),
     ];
     const oursReal = new Set<string>();
     for (const entry of oursRaw) {
@@ -356,9 +375,9 @@ export function createSkillPublish(deps: SkillPublishDeps) {
         .map((row): [PublishOtherCopy["tool"], string] => ["agy", join(agyRoot, row.installedName)]),
       ["agy", join(agyRoot, name)],
       ...(managed?.cursorPlugins ?? [])
-        .filter((row) => row.pluginName.toLowerCase() === folded)
+        .filter((row) => row.pluginName.toLowerCase() === folded && validCursor(row))
         .map((row): [PublishOtherCopy["tool"], string] => ["cursor", row.targetDir]),
-      ["cursor", join(cursorLocalPluginsDir(deps.paths), name)],
+      ["cursor", join(cursorRoot, name)],
     ];
     const found: PublishOtherCopy[] = [];
     const seen = new Set<string>();

@@ -830,8 +830,10 @@ export function createManagedHome(deps: ManagedHomeDeps) {
           continue;
         }
         const dest = join(agyPluginsDir(paths), old.installedName);
-        if ((await pathExists(dest)) && !(await treeIsRecorded(dest, old, platform))) {
-          const saved = await moveAside("agy", dest, agyPluginsDir(paths));
+        const existed = await pathExists(dest);
+        let saved: string | null = null;
+        if (existed && !(await treeIsRecorded(dest, old, platform))) {
+          saved = await moveAside("agy", dest, agyPluginsDir(paths));
           if (!saved) {
             conflicts.push(agyConflict(old.installedName, old.pluginName));
             agyPlugins.push(old);
@@ -839,12 +841,17 @@ export function createManagedHome(deps: ManagedHomeDeps) {
             continue;
           }
         }
-        try {
-          await runAgy(["plugin", "uninstall", old.installedName], binary);
-        } catch {
-          pushLimitation(limitations, { code: "agy_plugin_command_failed", targetId: "agy", name: old.pluginName });
-          agyPlugins.push(old);
-          retainedNames.add(old.installedName);
+        if (saved || !existed) {
+          // The moved or missing folder may still be registered in agy under this name; a failure here means it was not.
+          await runAgy(["plugin", "uninstall", old.installedName], binary).catch(() => undefined);
+        } else {
+          try {
+            await runAgy(["plugin", "uninstall", old.installedName], binary);
+          } catch {
+            pushLimitation(limitations, { code: "agy_plugin_command_failed", targetId: "agy", name: old.pluginName });
+            agyPlugins.push(old);
+            retainedNames.add(old.installedName);
+          }
         }
       }
     }

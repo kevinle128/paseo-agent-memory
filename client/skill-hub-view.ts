@@ -432,11 +432,17 @@ function sameItem(row: { kind: string; name: string; teamId: string }, item: Hub
   return row.kind === item.kind && row.name === item.name && row.teamId === item.teamId;
 }
 
-function teamIssues(item: HubCatalogItem, managed: readonly HubManagedItem[], sync: HubSyncReport | undefined): TeamIssue[] {
+function teamIssues(
+  item: HubCatalogItem,
+  status: TeamSyncStatus,
+  managed: readonly HubManagedItem[],
+  sync: HubSyncReport | undefined,
+): TeamIssue[] {
   const seen = new Set<string>();
   const issues: TeamIssue[] = [];
   for (const issue of sync?.issues ?? []) {
     if (!sameItem(issue, item)) continue;
+    if (status === "missing" && issue.targetId !== undefined) continue;
     const key = `${issue.code}\0${issue.targetId ?? ""}`;
     if (seen.has(key)) continue;
     seen.add(key);
@@ -621,7 +627,7 @@ export function buildHubScreen(input: HubScreenInput): HubScreenModel {
     .map((item) => {
       const localVersion = localTeamVersion(item, managed);
       const status = teamSyncStatus(item.version, localVersion);
-      const issues = teamIssues(item, managed, sync);
+      const issues = teamIssues(item, status, managed, sync);
       return {
         itemId: item.itemId,
         kind: item.kind,

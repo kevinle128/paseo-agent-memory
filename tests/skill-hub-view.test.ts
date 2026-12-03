@@ -246,10 +246,29 @@ describe("Skill Hub view", () => {
     expect(rolledBack.team[0]).toMatchObject({ version: 1, localVersion: 3, status: "outdated" });
 
     const replaced = buildHubScreen({
-      ...homeInput(hub({ catalog: [{ ...teamCatalog[0]!, itemId: "item-new", version: 1 }], managed: [{ kind: "plugin", name: "alpha-plugin", teamId: "team-1", itemId: "item-1", version: 1 }] })),
+      ...homeInput(
+        hub({
+          catalog: [{ ...teamCatalog[0]!, itemId: "item-new", version: 1 }],
+          managed: [{ kind: "plugin", name: "alpha-plugin", teamId: "team-1", itemId: "item-1", version: 1 }],
+          sync: {
+            listFailed: false,
+            delivered: [{ kind: "plugin", name: "alpha-plugin", teamId: "team-1", targetId: "cursor" }],
+            issues: [
+              { kind: "plugin", name: "alpha-plugin", teamId: "team-1", code: "claude_plugin_skills_only", targetId: "claude" },
+              { kind: "plugin", name: "alpha-plugin", teamId: "team-1", code: "download_failed" },
+            ],
+          },
+        }),
+      ),
       tab: "team",
     });
-    expect(replaced.team[0]).toMatchObject({ version: 1, localVersion: null, status: "missing" });
+    expect(replaced.team[0]).toMatchObject({
+      version: 1,
+      localVersion: null,
+      status: "missing",
+      tools: [],
+      issues: [{ code: "download_failed" }],
+    });
 
     // Duplicate tool issues for the same item and tool are collapsed so UI keys stay unique.
     const dupIssues = buildHubScreen({

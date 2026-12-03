@@ -260,6 +260,7 @@ export function SkillHubScreen({
     setPublishOpen(false);
     setPublishSkill(null);
     setPublishPlugin(null);
+    setPullFailedKey((current) => (current === sessionKey ? current : null));
   }, [sessionKey]);
   const mountedRef = useRef(true);
   useEffect(() => {

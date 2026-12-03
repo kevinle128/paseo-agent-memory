@@ -376,6 +376,9 @@ describe("SkillHubScreen", () => {
       statusData = { state: "signed_out", origin: "https://panel.example" };
       team.rerender();
       expect(team.texts).not.toContain("hub.pullFailed");
+      statusData = connectedStatus;
+      team.rerender();
+      expect(team.texts).not.toContain("hub.pullFailed");
     } finally {
       statusData = connectedStatus;
       rescanHandler = async () => ({ state: "signed_out" });

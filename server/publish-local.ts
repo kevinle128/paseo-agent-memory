@@ -9,13 +9,13 @@ import {
   type PublishSkipReason,
 } from "../shared/publish";
 import { MANIFEST_FILES, isStrictlyInside } from "./local-tree";
-import { catalogPathError } from "./team-catalog";
+import { catalogPathError, hasCaseCollision, skillFolderRel } from "./team-catalog";
 
 const MAX_DEPTH = 8;
 // Skipped entries (dependencies, links) count too, so this sits well above PUBLISH_MAX_FILES.
 const MAX_VISITED = 10_000;
 
-export type PublishLocalCode = "not_found" | "not_a_folder" | "zip_unsupported" | "not_a_skill" | "not_a_plugin" | "too_many_files" | "too_large" | "unreadable";
+export type PublishLocalCode = "not_found" | "not_a_folder" | "zip_unsupported" | "not_a_skill" | "not_a_plugin" | "too_many_files" | "too_large" | "unreadable" | "case_collision";
 
 /** Fixed text only: a path or a file body never reaches the message. */
 export class PublishLocalError extends Error {
@@ -30,6 +30,8 @@ export interface CollectedFile {
   bytes: number;
   executable: boolean;
   skipped?: PublishSkipReason;
+  /** Read from this folder and path instead of the package root, for a file merged in from another folder. */
+  from?: { root: string; path: string };
 }
 
 // A Map, so a folder named like an Object property ("constructor") is not taken for an entry.
@@ -90,7 +92,7 @@ export async function resolveSourceDir(input: string, home: string = homedir()):
  * Walk one folder and decide, for every entry, whether it can be sent. A symbolic link is never
  * followed. The result is sorted by path; the limits and the kind are checked by the callers.
  */
-async function walkPublishFiles(rootReal: string): Promise<CollectedFile[]> {
+export async function walkPublishFiles(rootReal: string): Promise<CollectedFile[]> {
   const out: CollectedFile[] = [];
   let visited = 0;
 
@@ -163,18 +165,84 @@ async function hasValidManifest(rootReal: string, sentPaths: ReadonlySet<string>
  * with the first failing rule: file count, total size, then the skill file or plugin manifest.
  */
 export async function collectPublishFiles(rootReal: string, kind: PublishKind): Promise<CollectedFile[]> {
-  const out = await walkPublishFiles(rootReal);
+  return checkCollected(await walkPublishFiles(rootReal), kind, (paths) => hasValidManifest(rootReal, paths));
+}
+
+async function checkCollected(
+  out: CollectedFile[],
+  kind: PublishKind,
+  hasManifest: (sentPaths: ReadonlySet<string>) => Promise<boolean> | boolean,
+): Promise<CollectedFile[]> {
   const sent = out.filter((file) => !file.skipped);
   if (sent.length > PUBLISH_MAX_FILES) throw new PublishLocalError("too_many_files");
+  // Refused before anything is sent or moved: a disk that ignores case would merge such paths on install.
+  if (hasCaseCollision(sent.map((file) => file.path))) throw new PublishLocalError("case_collision");
   if (sent.reduce((sum, file) => sum + file.bytes, 0) > PUBLISH_MAX_TOTAL_BYTES) throw new PublishLocalError("too_large");
   if (kind === "skill") {
     const skillFile = sent.find((file) => file.path === "SKILL.md");
     if (!skillFile || skillFile.bytes === 0) throw new PublishLocalError("not_a_skill");
   }
-  if (kind === "plugin" && !(await hasValidManifest(rootReal, new Set(sent.map((file) => file.path))))) {
+  if (kind === "plugin" && !(await hasManifest(new Set(sent.map((file) => file.path))))) {
     throw new PublishLocalError("not_a_plugin");
   }
   return out;
+}
+
+const byPath = (a: CollectedFile, b: CollectedFile) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+
+/**
+ * A team plugin with one skill added: every file of the team copy except `skills/<skillName>/`, plus the
+ * skill folder under that path. The team copy is the snapshot that was read and verified (`team`); its folder
+ * is not walked again, so a file of the snapshot cannot drop out of the package. The merged list is checked
+ * like one plugin folder.
+ */
+export async function collectPluginWithSkill(team: readonly PublishPayloadFile[], skillReal: string, skillName: string): Promise<CollectedFile[]> {
+  const prefix = `skills/${skillName}/`;
+  const skill = await walkPublishFiles(skillReal);
+  const skillFile = skill.find((file) => file.path === "SKILL.md" && !file.skipped);
+  if (!skillFile || skillFile.bytes === 0) throw new PublishLocalError("not_a_skill");
+  const plugin: CollectedFile[] = team
+    // A team folder of the same name in another case is the same skill, so it goes too.
+    .filter((file) => skillFolderRel(file.path, skillName) === null)
+    .map((file) => ({ path: file.path, bytes: decodePayload(file).length, executable: file.is_executable }));
+  const added = skill.map((file) => ({ ...file, path: `${prefix}${file.path}`, from: { root: skillReal, path: file.path } }));
+  // Each merged path must still be a valid catalog path, so a long skill path is skipped, not sent.
+  const merged = [...plugin, ...added.map((file) => (catalogPathError(file.path.replace(/\/$/, "")) === null ? file : { ...file, skipped: "system" as const }))];
+  const manifestOk = (sent: ReadonlySet<string>) =>
+    team.some((file) => sent.has(file.path) && (MANIFEST_FILES as readonly string[]).includes(file.path) && isValidManifestText(decodePayload(file).toString("utf8")));
+  return checkCollected(merged.sort(byPath), "plugin", manifestOk);
+}
+
+/**
+ * Files that `other` adds, changes or removes compared with `base`, by sendable path. A file changes when its
+ * bytes or its executable bit differ. Throws a PublishLocalError when a folder cannot be walked.
+ */
+export async function diffFolders(baseReal: string, otherReal: string): Promise<{ added: string[]; changed: string[]; removed: string[] }> {
+  const sendable = async (root: string) => new Map((await walkPublishFiles(root)).filter((file) => !file.skipped).map((file) => [file.path, file] as const));
+  const [base, other] = await Promise.all([sendable(baseReal), sendable(otherReal)]);
+  const read = async (root: string, path: string) => {
+    try {
+      return await readFile(join(root, ...path.split("/")));
+    } catch {
+      return null;
+    }
+  };
+  const changed: string[] = [];
+  for (const [path, file] of other) {
+    const mine = base.get(path);
+    if (!mine) continue;
+    if (mine.bytes !== file.bytes || mine.executable !== file.executable) {
+      changed.push(path);
+      continue;
+    }
+    const [a, b] = await Promise.all([read(baseReal, path), read(otherReal, path)]);
+    if (!a || !b || !a.equals(b)) changed.push(path);
+  }
+  return {
+    added: [...other.keys()].filter((path) => !base.has(path)),
+    changed,
+    removed: [...base.keys()].filter((path) => !other.has(path)),
+  };
 }
 
 export interface PublishMeasure {
@@ -219,6 +287,11 @@ export interface PublishPayloadFile {
   is_executable: boolean;
 }
 
+/** The bytes of a file as `readPublishFiles` read them. */
+export function decodePayload(file: Pick<PublishPayloadFile, "content" | "encoding">): Buffer {
+  return Buffer.from(file.content, file.encoding === "base64" ? "base64" : "utf8");
+}
+
 /** utf-8 only when the bytes survive a round trip and hold no NUL; anything else goes as base64. */
 function encode(bytes: Buffer): { content: string; encoding: "utf-8" | "base64" } {
   if (!bytes.includes(0)) {
@@ -237,7 +310,9 @@ export async function readPublishFiles(rootReal: string, files: readonly Collect
   let totalBytes = 0;
   for (const file of files) {
     if (file.skipped) continue;
-    const abs = join(rootReal, ...file.path.split("/"));
+    // A merged file is checked against its own folder, never against the package root.
+    const root = file.from?.root ?? rootReal;
+    const abs = join(root, ...(file.from?.path ?? file.path).split("/"));
     let info;
     let real: string;
     try {
@@ -246,7 +321,7 @@ export async function readPublishFiles(rootReal: string, files: readonly Collect
     } catch {
       throw new PublishLocalError("unreadable");
     }
-    if (!info.isFile() || info.size > PUBLISH_MAX_FILE_BYTES || !isStrictlyInside(rootReal, real)) {
+    if (!info.isFile() || info.size > PUBLISH_MAX_FILE_BYTES || !isStrictlyInside(root, real)) {
       throw new PublishLocalError("unreadable");
     }
     let bytes: Buffer;

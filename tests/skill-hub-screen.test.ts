@@ -35,7 +35,7 @@ vi.mock("@getpaseo/plugin/client", () => ({
     locale: "en",
     t: (key: string, vars?: Record<string, unknown>) => (vars ? `${key} ${JSON.stringify(vars)}` : key),
   }),
-  useRpc: () => async (input?: unknown) => rescanHandler(input),
+  useRpc: (rpc: { name: string }) => async (input?: unknown) => rescanHandler(input, rpc.name),
   useSettings: () => ({
     status: "ready",
     values: { enabled: true },
@@ -92,7 +92,7 @@ import { ScoreCopy, SkillHubScreen } from "../client/skill-hub-screen";
 const seenQueryKeys: Array<{ queryKey: readonly unknown[]; enabled?: boolean }> = [];
 const setQueryDataCalls: Array<{ key: readonly unknown[]; value: unknown }> = [];
 const invalidateCalls: boolean[] = [];
-let rescanHandler: (input?: unknown) => Promise<unknown> = async () => ({ state: "signed_out" });
+let rescanHandler: (input?: unknown, name?: string) => Promise<unknown> = async () => ({ state: "signed_out" });
 const connectedStatus = {
   state: "connected" as const,
   origin: "https://panel.example",
@@ -293,15 +293,19 @@ describe("SkillHubScreen", () => {
       team.press.find((item) => item.testID === "hub-upload")?.onPress?.();
       team.rerender();
       expect(team.texts.join("\n")).toContain("publish.lead");
-      expect(team.texts.join("\n")).toContain("publish.kindLabel");
+      expect(team.texts.join("\n")).not.toContain("publish.kindLabel");
 
       const home = renderSurface(createElement(SkillHubScreen, screenProps as unknown as PluginScreenProps));
       home.press.find((item) => item.label === "alpha-skill")?.onPress?.();
       home.rerender();
-      home.press.find((item) => item.testID === "hub-publish-skill")?.onPress?.();
+      expect(home.press.find((item) => item.testID === "hub-publish-skill")).toBeUndefined();
+      home.press.find((item) => item.testID === "hub-add-to-plugin")?.onPress?.();
       home.rerender();
-      expect(preview).toHaveBeenCalledWith({ kind: "skill", source: { skillName: "alpha-skill" } });
       expect(home.texts.join("\n")).toContain("publish.fromSkill");
+      // The team plugins come from the catalog, whatever the Team's plugin search shows.
+      expect(home.texts).toContain("alpha-plugin · team-1");
+      home.press.find((item) => item.testID === "publish-check")?.onPress?.();
+      expect(preview).toHaveBeenCalledWith({ kind: "plugin", source: { skillName: "alpha-skill", teamPlugin: "alpha-plugin", teamId: "team-1" } }, "skill.publish-preview");
       // The detail dialog closes when the upload dialog opens.
       expect(home.texts.join("\n")).not.toContain("hub.detailUsage");
       await new Promise((resolve) => setTimeout(resolve, 0));
@@ -314,8 +318,9 @@ describe("SkillHubScreen", () => {
 
   it("shows both versions and pulls from the server when this machine is behind", async () => {
     const saved = hub.managed;
-    const rpcSpy = vi.fn(async () => inventory);
+    const rpcSpy = vi.fn(async (_input?: unknown, _name?: string) => ({ ok: true }));
     rescanHandler = rpcSpy;
+    invalidateCalls.length = 0;
     (hub as { managed: unknown }).managed = [{ kind: "plugin", name: "alpha-plugin", teamId: "team-1", version: 1 }];
     (hub as { sync?: unknown }).sync = {
       listFailed: false,
@@ -332,12 +337,99 @@ describe("SkillHubScreen", () => {
       expect(team.texts).toContain('hub.tools {"tools":"hub.harness.claude"}');
       team.press.find((item) => item.testID === "hub-team-pull")?.onPress?.();
       await new Promise((resolve) => setTimeout(resolve, 0));
-      expect(rpcSpy).toHaveBeenCalledTimes(1);
+      // Pull runs the team catalog pull only, not the workspace rescan, then reloads the hub.
+      expect(rpcSpy.mock.calls.map((call) => (call as unknown[])[1])).toEqual(["team.pull"]);
+      expect(invalidateCalls.length).toBeGreaterThan(0);
+      team.press.find((item) => item.testID === "hub-team-pull-item")?.onPress?.();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(rpcSpy.mock.calls.map((call) => (call as unknown[])[1])).toEqual(["team.pull", "team.pull"]);
     } finally {
       (hub as { managed: unknown }).managed = saved;
       delete (hub as { sync?: unknown }).sync;
       rescanHandler = async () => ({ state: "signed_out" });
     }
+  });
+
+  it("shows a failed pull on the Team's plugin tab and clears it on rescan or sign-out", async () => {
+    rescanHandler = async () => ({ ok: false });
+    try {
+      const team = renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab: "team" } } as unknown as PluginScreenProps));
+      expect(team.texts).not.toContain("hub.pullFailed");
+      team.press.find((item) => item.testID === "hub-team-pull")?.onPress?.();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      team.rerender();
+      expect(team.texts).toContain("hub.pullFailed");
+
+      // Rescan clears the stale pull error.
+      rescanHandler = async () => inventory;
+      team.press.find((item) => item.label === "hub.rescan")?.onPress?.();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      team.rerender();
+      expect(team.texts).not.toContain("hub.pullFailed");
+
+      // Session change (sign-out) also clears pullFailed.
+      rescanHandler = async () => ({ ok: false });
+      team.press.find((item) => item.testID === "hub-team-pull")?.onPress?.();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      team.rerender();
+      expect(team.texts).toContain("hub.pullFailed");
+      statusData = { state: "signed_out", origin: "https://panel.example" };
+      team.rerender();
+      expect(team.texts).not.toContain("hub.pullFailed");
+    } finally {
+      statusData = connectedStatus;
+      rescanHandler = async () => ({ state: "signed_out" });
+    }
+  });
+
+  it("pulls on this machine after a publish, then reloads the hub", async () => {
+    const calls: string[] = [];
+    rescanHandler = async (_input, name) => {
+      calls.push(name ?? "");
+      if (name === "skill.publish-preview") {
+        return { state: "ok", folder: "~/p", files: [{ path: "plugin.json", bytes: 2 }], sentBytes: 2, defaultName: "p", teams: [{ teamId: "team-1", name: "t" }] };
+      }
+      if (name === "skill.publish") return { state: "ok", version: 2, fileCount: 1, unchanged: false };
+      return { ok: true };
+    };
+    invalidateCalls.length = 0;
+    try {
+      const team = renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab: "team" } } as unknown as PluginScreenProps));
+      team.press.find((item) => item.testID === "hub-upload")?.onPress?.();
+      team.rerender();
+      team.inputs.find((item) => item.placeholder === "publish.sourcePlaceholder")?.onChangeText("~/p");
+      team.rerender();
+      team.press.find((item) => item.testID === "publish-check")?.onPress?.();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      team.rerender();
+      team.press.find((item) => item.testID === "publish-submit")?.onPress?.();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(calls).toEqual(["skill.publish-preview", "skill.publish", "team.pull"]);
+      expect(invalidateCalls.length).toBeGreaterThan(0);
+    } finally {
+      rescanHandler = async () => ({ state: "signed_out" });
+    }
+  });
+
+  it("counts team plugins under their own label in the team scope, and shows a replaced copy as a note", () => {
+    (hub as { sync?: unknown }).sync = {
+      listFailed: false,
+      delivered: [],
+      issues: [{ kind: "plugin", name: "alpha-plugin", teamId: "team-1", code: "replaced_local_copy", targetId: "cursor" }],
+    };
+    try {
+      const team = renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab: "team" } } as unknown as PluginScreenProps));
+      expect(team.texts).toContain("hub.issue.replaced_local_copy");
+      expect(team.texts.join("\n")).not.toContain("hub.issueCount");
+    } finally {
+      delete (hub as { sync?: unknown }).sync;
+    }
+    const home = renderSurface(createElement(SkillHubScreen, screenProps as unknown as PluginScreenProps));
+    expect(home.texts).toContain("hub.kpiSkills");
+    home.selects.find((item) => item.label === "hub.scopeLabel")?.onValueChange?.("team");
+    home.rerender();
+    expect(home.texts).toContain("hub.kpiTeamPlugins");
+    expect(home.texts).not.toContain("hub.kpiSkills");
   });
 
   it("shows a failed rescan on the Team's plugin tab, since the pull did not run", () => {
@@ -363,7 +455,7 @@ describe("SkillHubScreen", () => {
     const skills = renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab: "skills" } } as unknown as PluginScreenProps));
     skills.press.find((item) => item.label === "gamma-skill")?.onPress?.();
     skills.rerender();
-    expect(skills.press.find((item) => item.testID === "hub-publish-skill")).toBeUndefined();
+    expect(skills.press.find((item) => item.testID === "hub-add-to-plugin")).toBeUndefined();
 
     const team = renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab: "team" } } as unknown as PluginScreenProps));
     team.press.find((item) => item.testID === "hub-upload")?.onPress?.();
@@ -667,7 +759,7 @@ describe("SkillHubScreen installed plugins", () => {
     try {
       const surface = skillsTab();
       pressed(surface, "hub-publish-plugin-pengi");
-      expect(preview).toHaveBeenCalledWith({ kind: "plugin", source: { claudePlugin: "pengi@market" } });
+      expect(preview).toHaveBeenCalledWith({ kind: "plugin", source: { claudePlugin: "pengi@market" } }, "skill.publish-preview");
       expect(surface.texts.join("\n")).toContain('publish.fromPlugin {"name":"pengi"}');
     } finally {
       rescanHandler = async () => ({ state: "signed_out" });
@@ -689,7 +781,7 @@ describe("SkillHubScreen installed plugins", () => {
       expect(surface.texts.join("\n")).toContain('hub.installed.publishPlugin {"plugin":"pengi"}');
       expect(surface.press.find((item) => item.testID === "hub-publish-skill")).toBeUndefined();
       pressed(surface, "hub-publish-plugin");
-      expect(preview).toHaveBeenCalledWith({ kind: "plugin", source: { claudePlugin: "pengi@market" } });
+      expect(preview).toHaveBeenCalledWith({ kind: "plugin", source: { claudePlugin: "pengi@market" } }, "skill.publish-preview");
       // The detail dialog closes when the upload dialog opens.
       expect(surface.press.find((item) => item.testID === "hub-publish-plugin")).toBeUndefined();
     } finally {
@@ -740,6 +832,21 @@ describe("SkillHubScreen installed plugins", () => {
     const surface = skillsTab();
     expect(surface.texts.filter((text) => text === "hub.installed.loadFailed")).toHaveLength(1);
     expect(surface.press.find((item) => item.testID === "hub-plugin-pengi")).toBeDefined();
+  });
+
+  it("marks a Claude plugin as managed from hub.managed skills even before inventory rescans", () => {
+    const saved = hub.managed;
+    installedData = { plugins: [installed("alpha-plugin", ["a"])] };
+    (hub as { managed: unknown }).managed = [{ kind: "plugin", name: "alpha-plugin", teamId: "team-1", version: 2, skills: ["a"] }];
+    try {
+      const surface = skillsTab();
+      const text = surface.texts.join("\n");
+      expect(text).toContain("hub.installed.managed");
+      expect(text).not.toContain("hub.installed.otherTeam");
+      expect(surface.press.find((item) => item.testID === "hub-publish-plugin-alpha-plugin")).toBeUndefined();
+    } finally {
+      (hub as { managed: unknown }).managed = saved;
+    }
   });
 
   it("says how many plugin skills were not sent to Agent-Memory", () => {

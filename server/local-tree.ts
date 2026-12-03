@@ -41,6 +41,8 @@ export interface LocalPlugin {
   name: string;
   real: string;
   contentHash: string;
+  /** `contentHash` plus the executable bit, see `hashTree`. */
+  modeHash: string;
   installedName: string;
   hasClaudeManifest: boolean;
   skills: LocalSkill[];
@@ -247,23 +249,37 @@ async function walkTree(
   return "ok";
 }
 
-async function hashTree(rootReal: string): Promise<{ ok: true; hash: string } | { ok: false; reason: "escape" | "unreadable" }> {
+/**
+ * `hash` covers paths and bytes. `modeHash` also covers the executable bit (POSIX only; win32 keeps no such
+ * bit, so there it equals the bit-less case). A stored record without `modeHash` was written before the bit
+ * counted, and is compared by `hash` alone.
+ */
+export async function hashTree(
+  rootReal: string,
+  platform: NodeJS.Platform = process.platform,
+): Promise<{ ok: true; hash: string; modeHash: string } | { ok: false; reason: "escape" | "unreadable" }> {
   const files: { rel: string; abs: string }[] = [];
   const walked = await walkTree(rootReal, rootReal, "", files, new Set());
   if (walked !== "ok") return { ok: false, reason: walked };
   files.sort((left, right) => (left.rel < right.rel ? -1 : left.rel > right.rel ? 1 : 0));
   const hash = createHash("sha256");
+  const modeHash = createHash("sha256");
   for (const file of files) {
     try {
-      hash.update(file.rel);
-      hash.update("\0");
-      hash.update(await readFile(file.abs));
-      hash.update("\0");
+      const bytes = await readFile(file.abs);
+      const executable = platform !== "win32" && ((await stat(file.abs)).mode & 0o111) !== 0;
+      for (const target of [hash, modeHash]) {
+        target.update(file.rel);
+        target.update("\0");
+        target.update(bytes);
+        target.update("\0");
+      }
+      modeHash.update(executable ? "x" : "-");
     } catch (error) {
       return { ok: false, reason: (error as NodeJS.ErrnoException).code === "ENOENT" ? "escape" : "unreadable" };
     }
   }
-  return { ok: true, hash: hash.digest("hex") };
+  return { ok: true, hash: hash.digest("hex"), modeHash: modeHash.digest("hex") };
 }
 
 function partFlags(names: ReadonlySet<string>, manifests: readonly ManifestHit[]): { claude: boolean; codex: boolean } {
@@ -300,7 +316,7 @@ async function loadSkill(rootReal: string, name: string, skillPath: string): Pro
   return { name, real: skillReal };
 }
 
-async function loadPlugin(rootReal: string, name: string, pluginPath: string): Promise<LocalPlugin | "unreadable" | null> {
+async function loadPlugin(rootReal: string, name: string, pluginPath: string, platform: NodeJS.Platform): Promise<LocalPlugin | "unreadable" | null> {
   if (localSkillNameError(name)) return null;
   let pluginReal: string;
   try {
@@ -311,7 +327,7 @@ async function loadPlugin(rootReal: string, name: string, pluginPath: string): P
     return (error as NodeJS.ErrnoException).code === "ENOENT" ? null : "unreadable";
   }
   if (!isStrictlyInside(rootReal, pluginReal)) return null;
-  const hashed = await hashTree(pluginReal);
+  const hashed = await hashTree(pluginReal, platform);
   if (!hashed.ok) return hashed.reason === "unreadable" ? "unreadable" : null;
   const manifests = await readManifests(pluginReal);
   if (manifests.length === 0) return null;
@@ -327,6 +343,7 @@ async function loadPlugin(rootReal: string, name: string, pluginPath: string): P
     name,
     real: pluginReal,
     contentHash: hashed.hash,
+    modeHash: hashed.modeHash,
     installedName: (await readInstalledName(pluginReal)) || name,
     hasClaudeManifest,
     skills: await listContainedSkills(pluginReal, join(pluginReal, "skills")),
@@ -355,7 +372,7 @@ async function readRoot(dir: string): Promise<{ real: string; entries: { name: s
   }
 }
 
-export async function loadLocalCatalog(skillsDir: string, pluginsDir: string): Promise<LocalCatalog> {
+export async function loadLocalCatalog(skillsDir: string, pluginsDir: string, platform: NodeJS.Platform = process.platform): Promise<LocalCatalog> {
   const skillsRoot = await readRoot(skillsDir);
   const pluginsRoot = await readRoot(pluginsDir);
   const skills: LocalSkill[] = [];
@@ -368,7 +385,7 @@ export async function loadLocalCatalog(skillsDir: string, pluginsDir: string): P
     else if (loaded) skills.push(loaded);
   }
   for (const entry of pluginsRoot.entries) {
-    const loaded = await loadPlugin(pluginsRoot.real, entry.name, entry.path);
+    const loaded = await loadPlugin(pluginsRoot.real, entry.name, entry.path, platform);
     if (loaded === "unreadable") unreadablePlugins.add(entry.name);
     else if (loaded) plugins.push(loaded);
   }

@@ -1,3 +1,5 @@
+import { realpath, stat } from "node:fs/promises";
+import { basename, join } from "node:path";
 import { InventoryHarnessId, localSkillNameError, relativeSkillPathError } from "../shared/inventory";
 import {
   HUB_HARNESS_ORDER,
@@ -10,9 +12,13 @@ import {
   type HubUsageOutcome,
 } from "../shared/skill-hub";
 import { credentialMatchesOrigin } from "../shared/view";
+import { agentMemoryPluginsDir, type Paths } from "./harness-paths";
 import { InventoryApiError, UsageListUnsupported, type InventoryApi } from "./inventory-api";
+import { isStrictlyInside, listContainedSkills } from "./local-tree";
 import type { MachineSettings } from "./login-machine";
+import type { ManagedReport } from "./managed-home";
 import type { Store } from "./store";
+import type { CatalogSyncResult } from "./team-catalog";
 
 export interface SkillHubDeps {
   store: Pick<Store, "readCredential" | "readManaged">;
@@ -20,6 +26,8 @@ export interface SkillHubDeps {
   api: Pick<InventoryApi, "listTeamCatalog" | "listUsage"> & Partial<Pick<InventoryApi, "listTeams">>;
   readMcpEnabled(): Promise<boolean>;
   detectHarnesses(): Promise<readonly string[]>;
+  /** Local catalog paths, used to list the skills inside each managed plugin without a workspace scan. */
+  paths?: Paths;
   /** The last team catalog pull in this daemon and the user it ran for, or undefined before the first one. */
   readSyncReport?(): { userId: string; report: HubSyncReport } | undefined;
   now?: () => number;
@@ -99,7 +107,8 @@ function acceptCatalog(items: unknown, secret: string, teamNames: ReadonlyMap<st
     const itemId = typeof row.item_id === "string" ? row.item_id : "";
     const teamId = typeof row.team_id === "string" ? row.team_id : "";
     if (localSkillNameError(name) || hasSecret(name, secret) || !safeLabel(itemId, secret) || !safeLabel(teamId, secret)) continue;
-    if (row.kind !== "skill" && row.kind !== "plugin") continue;
+    // The team catalog holds plugins only; a skill item from before is not shown.
+    if (row.kind !== "plugin") continue;
     if (typeof row.version !== "number" || !Number.isFinite(row.version)) continue;
     const updatedAt = typeof row.updated_at_ms === "number" && Number.isFinite(row.updated_at_ms) ? row.updated_at_ms : 0;
     out.push({
@@ -117,12 +126,36 @@ function acceptCatalog(items: unknown, secret: string, teamNames: ReadonlyMap<st
   return out;
 }
 
-function acceptManaged(file: Awaited<ReturnType<Store["readManaged"]>>, secret: string): HubManagedItem[] {
+async function acceptManaged(
+  file: Awaited<ReturnType<Store["readManaged"]>>,
+  secret: string,
+  paths?: Paths,
+): Promise<HubManagedItem[]> {
   if (!file) return [];
+  const pluginsRoot = paths ? await realpath(agentMemoryPluginsDir(paths)).catch(() => null) : null;
   const out: HubManagedItem[] = [];
   for (const item of file.catalogItems) {
     if (localSkillNameError(item.name) || !safeLabel(item.teamId, secret) || !safeLabel(item.itemId, secret) || hasSecret(item.name, secret)) continue;
-    out.push({ kind: item.kind, name: item.name, teamId: item.teamId, itemId: item.itemId, version: item.version });
+    let skills: string[] | undefined;
+    if (pluginsRoot && item.kind === "plugin") {
+      try {
+        const pluginReal = await realpath(join(pluginsRoot, item.name));
+        if (isStrictlyInside(pluginsRoot, pluginReal) && basename(pluginReal) === item.name && (await stat(pluginReal)).isDirectory()) {
+          const contained = await listContainedSkills(pluginReal, join(pluginReal, "skills"));
+          skills = contained.map((skill) => skill.name).filter((name) => !localSkillNameError(name) && !hasSecret(name, secret));
+        }
+      } catch {
+        // Missing or unreadable plugin directory leaves skills unset.
+      }
+    }
+    out.push({
+      kind: item.kind,
+      name: item.name,
+      teamId: item.teamId,
+      itemId: item.itemId,
+      version: item.version,
+      ...(skills !== undefined ? { skills } : {}),
+    });
   }
   return out;
 }
@@ -189,7 +222,7 @@ export function createSkillHub(deps: SkillHubDeps) {
         return event ? [event] : [];
       }),
       ...(usage.error ? { usageError: usage.error } : {}),
-      managed: acceptManaged(managed.error ? null : managed.value, secret),
+      managed: await acceptManaged(managed.error ? null : managed.value, secret, deps.paths),
       ...(managed.error ? { managedError: managed.error } : {}),
       ...acceptSync(deps.readSyncReport?.(), credential.account.userId, secret),
     };
@@ -216,4 +249,40 @@ function acceptSync(
       issues: report.issues.filter(valid),
     },
   };
+}
+
+/**
+ * The report of one pull: the catalog sync and the link into each tool, named by the team whose copy is
+ * installed. A replaced local copy is reported once by the pull that moved it, so the note is carried
+ * into later pulls of the same user while that team copy stays installed.
+ */
+export function buildSyncReport(args: {
+  pulled: CatalogSyncResult & { userId: string };
+  report: ManagedReport;
+  owners: ReadonlyMap<string, string>;
+  previous: { userId: string; report: HubSyncReport } | undefined;
+}): HubSyncReport {
+  const { pulled, report, owners } = args;
+  const owned = <T extends { kind: "skill" | "plugin"; name: string }>(row: T): (T & { teamId: string })[] => {
+    const teamId = owners.get(`${row.kind}\0${row.name}`);
+    return teamId ? [{ ...row, teamId }] : [];
+  };
+  const carried =
+    args.previous?.userId === pulled.userId
+      ? args.previous.report.issues.filter((row) => row.code === "replaced_local_copy" && owners.get(`${row.kind}\0${row.name}`) === row.teamId)
+      : [];
+  const seen = new Set<string>();
+  const issues = [
+    ...pulled.issues,
+    ...report.limitations.flatMap((row) => owned({ kind: "plugin" as const, name: row.name, code: row.code, targetId: row.targetId })),
+    ...report.conflicts.flatMap((row) => owned({ kind: row.kind, name: row.item, code: "tool_folder_taken" as const, targetId: row.targetId })),
+    ...report.replaced.flatMap((row) => owned({ kind: row.kind, name: row.name, code: "replaced_local_copy" as const, targetId: row.targetId })),
+    ...carried,
+  ].filter((issue) => {
+    const key = `${issue.kind}\0${issue.name}\0${issue.teamId}\0${issue.code}\0${"targetId" in issue ? (issue.targetId ?? "") : ""}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  return { listFailed: pulled.listFailed, delivered: report.delivered.flatMap(owned), issues };
 }

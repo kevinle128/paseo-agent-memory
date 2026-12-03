@@ -1,5 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { CatalogWriteForbidden, CatalogWriteRejected, CatalogWriteTooLarge, createInventoryApi } from "../server/inventory-api";
+import {
+  CatalogWriteForbidden,
+  CatalogWriteRejected,
+  CatalogWriteStale,
+  CatalogWriteTooLarge,
+  CatalogWriteUnsupported,
+  createInventoryApi,
+} from "../server/inventory-api";
 
 const ORIGIN = "https://panel.example";
 const SECRET = "pam-test-key-9f3a/SECRET";
@@ -83,6 +90,21 @@ describe("upsertTeamCatalog", () => {
   it("maps a body over the limit of Core (413 or 41301) to too large", async () => {
     await expect(api(reply({ code: 41301, message: "body too large" }, 413)).api.upsertTeamCatalog(ORIGIN, "inst-1", SECRET, INPUT)).rejects.toBeInstanceOf(CatalogWriteTooLarge);
     await expect(api(reply({ code: 41301, message: "body too large" }, 200)).api.upsertTeamCatalog(ORIGIN, "inst-1", SECRET, INPUT)).rejects.toBeInstanceOf(CatalogWriteTooLarge);
+  });
+
+  it("sends expected_version, maps a stale answer, and fails closed when Core does not know the field", async () => {
+    const { api: client, calls } = api(reply({ code: 0, data: { item: { version: 4, file_count: 1 }, unchanged: false } }));
+    await client.upsertTeamCatalog(ORIGIN, "inst-1", SECRET, { ...INPUT, expectedVersion: 3 });
+    expect(calls[0]!.body).toMatchObject({ expected_version: 3 });
+    await expect(api(reply({ code: 40901, message: "version stale" }, 409)).api.upsertTeamCatalog(ORIGIN, "inst-1", SECRET, { ...INPUT, expectedVersion: 3 })).rejects.toBeInstanceOf(CatalogWriteStale);
+    await expect(api(reply({ code: 40901 }, 200)).api.upsertTeamCatalog(ORIGIN, "inst-1", SECRET, { ...INPUT, expectedVersion: 3 })).rejects.toBeInstanceOf(CatalogWriteStale);
+    const old = reply({ code: 40001, message: "Unrecognized key(s) in object: 'expected_version'" }, 400);
+    await expect(api(old).api.upsertTeamCatalog(ORIGIN, "inst-1", SECRET, { ...INPUT, expectedVersion: 3 })).rejects.toBeInstanceOf(CatalogWriteUnsupported);
+    await expect(api(reply({ code: 40001, message: "bad" }, 400)).api.upsertTeamCatalog(ORIGIN, "inst-1", SECRET, { ...INPUT, expectedVersion: 3 })).rejects.toBeInstanceOf(CatalogWriteRejected);
+    // Without an expected version the old mapping stays.
+    await expect(api(old).api.upsertTeamCatalog(ORIGIN, "inst-1", SECRET, INPUT)).rejects.toBeInstanceOf(CatalogWriteRejected);
+    await expect(api(reply({ code: 40901, message: "version stale" }, 409)).api.upsertTeamCatalog(ORIGIN, "inst-1", SECRET, INPUT)).rejects.toBeInstanceOf(CatalogWriteRejected);
+    expect(calls).toHaveLength(1);
   });
 
   it("never puts the key, the path or the Core message in errors or logs", async () => {

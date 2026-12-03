@@ -295,12 +295,21 @@ describe("Skill Hub view", () => {
     const health = buildHubScreen({ ...homeInput(connected), tab: "health" });
     expect(health.healthEmpty).toBe(true);
 
-    const teamScope = buildHubScreen({ ...homeInput(connected), scope: "team" });
+    // A skill item from an older server is neither listed nor counted: the team catalog holds plugins only.
+    const withSkillItem = hub({
+      ...(connected.state === "connected" ? connected : {}),
+      catalog: [
+        ...(connected.state === "connected" ? connected.catalog : []),
+        { itemId: "item-s", teamId: "team-1", kind: "skill", name: "old-skill", description: "", version: 1, updatedBy: "", updatedAtMs: 0 },
+      ],
+    });
+    const teamScope = buildHubScreen({ ...homeInput(withSkillItem), scope: "team" });
     expect(teamScope.kpis.teamNote).toBe(true);
     expect(teamScope.kpis.averageScore).toBe("—");
     expect(teamScope.kpis.sessions).toBe("—");
-    expect(teamScope.kpis.totalSkills).toBe("0");
+    expect(teamScope.kpis.totalSkills).toBe("1");
     expect(teamScope.top).toEqual([]);
+    expect(buildHubScreen({ ...homeInput(withSkillItem), tab: "team" }).team.map((item) => item.name)).toEqual(["alpha-plugin"]);
   });
 
   it("scores only judged uses and keeps unjudged uses in the count", () => {
@@ -682,6 +691,20 @@ describe("installed Claude Code plugins in the hub", () => {
       delete (noName as { teamName?: string }).teamName;
       const model = buildHubScreen(input({ hub: hub({ catalog: [noName] }), installedPlugins: [plugin("pengi", ["a"])] }));
       expect(model.installed.groups[0]).toMatchObject({ managed: false, otherTeam: "t1" });
+    });
+
+    it("does not fall back to stale inventory when a pulled managed plugin has zero skills", () => {
+      const model = buildHubScreen(
+        input({
+          inventory: withRows(pluginRow(60, "pengi", "a"), managedRow(62, "a")),
+          hub: hub({
+            catalog: [catalogItem],
+            managed: [{ kind: "plugin", name: "pengi", teamId: "t1", version: 4, skills: [] }],
+          }),
+          installedPlugins: [plugin("pengi", ["a"])],
+        }),
+      );
+      expect(model.installed.groups[0]).toMatchObject({ managed: false, otherTeam: "game-studio" });
     });
   });
 

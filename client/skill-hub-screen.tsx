@@ -36,7 +36,7 @@ import {
 import type { HubBranchCode, HubTab } from "../shared/skill-hub";
 import type { InventoryHarnessId } from "../shared/inventory";
 import type { AccountStatus } from "../shared/status";
-import { inventoryListRpc, inventoryRescanRpc, pluginsInstalledRpc, skillHubRpc, statusRpc } from "../shared/rpc";
+import { inventoryListRpc, inventoryRescanRpc, pluginsInstalledRpc, skillHubRpc, statusRpc, teamPullRpc } from "../shared/rpc";
 import { mcp } from "../shared/settings";
 import { mcpEnabled } from "../shared/view";
 
@@ -150,6 +150,11 @@ export function useStyles(theme: Theme, compact: boolean) {
 
 type Styles = ReturnType<typeof useStyles>;
 
+/** The issues that need action; a replaced local copy is only a note. */
+function problems(item: Pick<TeamCard, "issues">): TeamCard["issues"] {
+  return item.issues.filter((issue) => issue.code !== "replaced_local_copy");
+}
+
 function branchLabel(
   t: (key: "hub.unsupported" | `inventoryErrors.${Exclude<HubBranchCode, "unsupported">}`) => string,
   code: HubBranchCode,
@@ -210,6 +215,7 @@ export function SkillHubScreen({
   const listInventory = useRpc(inventoryListRpc);
   const rescanInventory = useRpc(inventoryRescanRpc);
   const listInstalled = useRpc(pluginsInstalledRpc);
+  const pullTeam = useRpc(teamPullRpc);
   const mcpState = useSettings(mcp);
   const [scope, setScope] = useState<ScopeFilter>("mine");
   const [periodDays, setPeriodDays] = useState<PeriodDays>(30);
@@ -229,6 +235,9 @@ export function SkillHubScreen({
   const [teamId, setTeamId] = useState<string | null>(null);
   const [detailTab, setDetailTab] = useState<"usage" | "changes">("usage");
   const [busy, setBusy] = useState(false);
+  // A pull reads no workspace, so it does not show the scanning line.
+  const [pulling, setPulling] = useState(false);
+  const [pullFailed, setPullFailed] = useState(false);
   const [publishOpen, setPublishOpen] = useState(false);
   // Set when the dialog opens from an installed skill; null when the admin types a folder.
   const [publishSkill, setPublishSkill] = useState<string | null>(null);
@@ -249,6 +258,7 @@ export function SkillHubScreen({
     setPublishOpen(false);
     setPublishSkill(null);
     setPublishPlugin(null);
+    setPullFailed(false);
   }, [sessionKey]);
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -340,6 +350,7 @@ export function SkillHubScreen({
     const capturedSessionKey = sessionKeyRef.current;
     if (capturedSessionKey === "signed_out") return;
     setBusy(true);
+    setPullFailed(false);
     try {
       await queryClient.cancelQueries({ queryKey: inventoryKey });
       if (!isSameActiveSession(capturedSessionKey)) return;
@@ -365,10 +376,61 @@ export function SkillHubScreen({
     }
   }, [hubData?.state, hubKey, installedKey, inventoryKey, isConnected, isSameActiveSession, queryClient, rescanInventory]);
 
-  const onPublished = useCallback(() => {
-    if (!isSameActiveSession(publishSessionRef.current)) return;
-    void queryClient.invalidateQueries({ queryKey: hubKey });
-  }, [hubKey, isSameActiveSession, queryClient]);
+  // The team catalog pull only: no workspace scan, so the new team copy shows in seconds.
+  const onPull = useCallback(async () => {
+    if (!isConnected) return;
+    const capturedSessionKey = sessionKeyRef.current;
+    if (capturedSessionKey === "signed_out") return;
+    setBusy(true);
+    setPulling(true);
+    setPullFailed(false);
+    try {
+      const result = await pullTeam({});
+      if (!isSameActiveSession(capturedSessionKey)) return;
+      if (!result.ok) setPullFailed(true);
+      await queryClient.invalidateQueries({ queryKey: hubKey });
+    } catch {
+      if (isSameActiveSession(capturedSessionKey)) setPullFailed(true);
+    } finally {
+      if (mountedRef.current) {
+        setBusy(false);
+        setPulling(false);
+      }
+    }
+  }, [hubKey, isConnected, isSameActiveSession, pullTeam, queryClient]);
+
+  // The pull runs even when the screen was left meanwhile, so this machine gets the version it just published.
+  const onPublished = useCallback(
+    (personalCopyMoved?: boolean) => {
+      const capturedSessionKey = publishSessionRef.current;
+      void pullTeam({})
+        .catch(() => undefined)
+        .then((result) => {
+          if (!isSameActiveSession(capturedSessionKey)) return;
+          if (result?.ok) setPullFailed(false);
+          void queryClient.invalidateQueries({ queryKey: hubKey });
+          if (personalCopyMoved) {
+            void rescanInventory({})
+              .then((next) => {
+                if (!isSameActiveSession(capturedSessionKey)) return;
+                queryClient.setQueryData(inventoryKey, next);
+                void queryClient.invalidateQueries({ queryKey: installedKey });
+              })
+              .catch(() => undefined);
+          }
+        });
+    },
+    [hubKey, installedKey, inventoryKey, isSameActiveSession, pullTeam, queryClient, rescanInventory],
+  );
+  const teamPlugins = useMemo(
+    () =>
+      hubData?.state === "connected"
+        ? hubData.catalog
+            .filter((item) => item.kind === "plugin")
+            .map((item) => ({ teamId: item.teamId, name: item.name, teamName: item.teamName ?? item.teamId, description: item.description }))
+        : [],
+    [hubData],
+  );
 
   const harnessLabel = (id: InventoryHarnessId) => t(`hub.harness.${id}`);
   const scoreLabel = (value: ScoreView) => {
@@ -424,7 +486,7 @@ export function SkillHubScreen({
         {model.kpis.teamNote ? <Text style={styles.muted}>{t("hub.teamScopeEmpty")}</Text> : null}
         <View style={styles.kpis}>
           <View style={styles.card}>
-            <Text style={styles.label}>{t("hub.kpiSkills")}</Text>
+            <Text style={styles.label}>{model.kpis.teamNote ? t("hub.kpiTeamPlugins") : t("hub.kpiSkills")}</Text>
             <Text style={styles.value}>{model.kpis.totalSkills}</Text>
           </View>
           <View style={styles.card}>
@@ -699,7 +761,7 @@ export function SkillHubScreen({
       <View style={{ gap: 12 }}>
         <View style={styles.row}>
           <Text style={[styles.lead, { flexGrow: 1, flexShrink: 1 }]}>{t("hub.teamLead")}</Text>
-          <Pressable testID="hub-team-pull" accessibilityRole="button" accessibilityLabel={t("hub.pull")} disabled={busy || !isConnected} onPress={() => void onRescan()} style={styles.ghost}>
+          <Pressable testID="hub-team-pull" accessibilityRole="button" accessibilityLabel={t("hub.pull")} disabled={busy || !isConnected} onPress={() => void onPull()} style={styles.ghost}>
             <Text style={styles.text}>{busy ? t("hub.pulling") : t("hub.pull")}</Text>
           </Pressable>
           <Pressable
@@ -718,6 +780,7 @@ export function SkillHubScreen({
           <Text style={styles.error}>{t("hub.catalogUnavailable")} {branchLabel(t, model.connection.catalogError)}</Text>
         ) : null}
         {model.teamPullListFailed ? <Text style={styles.error}>{t("hub.pullListFailed")}</Text> : null}
+        {pullFailed ? <Text style={styles.error}>{t("hub.pullFailed")}</Text> : null}
         {/* A rescan that fails before the pull leaves the cards unchanged, so its error belongs here too. */}
         {model.connection.inventoryError ? (
           <Text style={styles.error}>{t(`inventoryErrors.${model.connection.inventoryError}`)}</Text>
@@ -732,7 +795,8 @@ export function SkillHubScreen({
             <Text style={styles.muted}>{t("hub.updatedBy", { name: item.updatedBy || t("hub.dash") })}</Text>
             <Text style={item.status === "outdated" ? styles.error : styles.muted}>{teamStatusText(t, item)}</Text>
             {item.tools.length > 0 ? <Text style={styles.muted}>{t("hub.tools", { tools: item.tools.map(harnessLabel).join(", ") })}</Text> : null}
-            {item.issues.length > 0 ? <Text style={styles.error}>{t("hub.issueCount", { count: item.issues.length })}</Text> : null}
+            {problems(item).length > 0 ? <Text style={styles.error}>{t("hub.issueCount", { count: problems(item).length })}</Text> : null}
+            {problems(item).length < item.issues.length ? <Text style={styles.muted}>{t("hub.issue.replaced_local_copy")}</Text> : null}
           </Pressable>
         ))}
         </View>
@@ -805,7 +869,7 @@ export function SkillHubScreen({
           </Pressable>
         </View>
       ) : null}
-      {(isConnected && inventoryQuery.isFetching) || busy ? <Text style={styles.muted}>{t("localSkillsScanning")}</Text> : null}
+      {(isConnected && inventoryQuery.isFetching) || (busy && !pulling) ? <Text style={styles.muted}>{t("localSkillsScanning")}</Text> : null}
       {body}
       <Modal open={inboxOpen} title={t("hub.inbox")} onOpenChange={setInboxOpen}>
         <Modal.Content>
@@ -854,13 +918,13 @@ export function SkillHubScreen({
               <ScoreCopy score={selected.score} />
               {isConnected && selected.plugin === null && selected.sources.some((source) => source !== "third_party_plugin") ? (
                 <Pressable
-                  testID="hub-publish-skill"
+                  testID="hub-add-to-plugin"
                   accessibilityRole="button"
-                  accessibilityLabel={t("publish.publishToTeam")}
+                  accessibilityLabel={t("publish.addToTeamPlugin")}
                   onPress={() => { const name = selected.name; publishSessionRef.current = sessionKeyRef.current; setSkillKey(null); setPublishPlugin(null); setPublishSkill(name); setPublishOpen(true); }}
                   style={styles.ghost}
                 >
-                  <Text style={styles.text}>{t("publish.publishToTeam")}</Text>
+                  <Text style={styles.text}>{t("publish.addToTeamPlugin")}</Text>
                 </Pressable>
               ) : null}
               {selectedGroup ? (
@@ -917,13 +981,13 @@ export function SkillHubScreen({
                 <Text style={styles.muted}>{t("hub.tools", { tools: selectedTeam.tools.map(harnessLabel).join(", ") })}</Text>
               ) : null}
               {selectedTeam.issues.map((issue) => (
-                <Text key={`${issue.code}:${issue.targetId ?? ""}`} style={styles.error}>
+                <Text key={`${issue.code}:${issue.targetId ?? ""}`} style={issue.code === "replaced_local_copy" ? styles.muted : styles.error}>
                   {issue.targetId ? `${harnessLabel(issue.targetId)}: ` : ""}
                   {t(`hub.issue.${issue.code}`)}
                 </Text>
               ))}
               {selectedTeam.status === "current" ? null : (
-                <Pressable testID="hub-team-pull-item" accessibilityRole="button" accessibilityLabel={t("hub.pull")} disabled={busy || !isConnected} onPress={() => void onRescan()} style={styles.primary}>
+                <Pressable testID="hub-team-pull-item" accessibilityRole="button" accessibilityLabel={t("hub.pull")} disabled={busy || !isConnected} onPress={() => void onPull()} style={styles.primary}>
                   <Text style={styles.primaryText}>{busy ? t("hub.pulling") : t("hub.pull")}</Text>
                 </Pressable>
               )}
@@ -936,6 +1000,8 @@ export function SkillHubScreen({
         open={publishOpen && isConnected}
         skillName={publishSkill}
         pluginKey={publishPlugin}
+        teamPlugins={teamPlugins}
+        catalogError={model.connection.catalogError}
         styles={styles}
         onClose={() => setPublishOpen(false)}
         onPublished={onPublished}

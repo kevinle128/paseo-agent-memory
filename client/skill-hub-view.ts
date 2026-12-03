@@ -235,6 +235,7 @@ export interface InstalledPluginsModel {
 }
 
 export interface HubKpis {
+  /** Skills on this machine, or the team's plugins when the scope is the team (`teamNote`). */
   totalSkills: string;
   averageScore: string;
   sessions: string;
@@ -527,10 +528,19 @@ function teamState(
   ];
   if (holders.length === 0) return { managed: false, otherTeam: null };
   const copy = new Set<string>();
-  for (const row of inventoryItems(inventory)) {
-    if (!isSafeInventoryRow(row) || row.root_kind === "claude_plugin") continue;
-    const match = PLUGIN_SKILL_PATH.exec(row.relative_path);
-    if (match?.[1] === plugin.name) copy.add(match[2]!);
+  let hasManagedSkills = false;
+  for (const item of hub.managed) {
+    if (item.kind === "plugin" && item.name === plugin.name && item.skills !== undefined) {
+      hasManagedSkills = true;
+      for (const skill of item.skills) copy.add(skill);
+    }
+  }
+  if (!hasManagedSkills) {
+    for (const row of inventoryItems(inventory)) {
+      if (!isSafeInventoryRow(row) || row.root_kind === "claude_plugin") continue;
+      const match = PLUGIN_SKILL_PATH.exec(row.relative_path);
+      if (match?.[1] === plugin.name) copy.add(match[2]!);
+    }
   }
   const local = new Set(plugin.skills.map((skill) => skill.name));
   // Two plugins with no skills at all are not shown to be the same plugin, so an empty copy never counts.
@@ -598,14 +608,14 @@ export function buildHubScreen(input: HubScreenInput): HubScreenModel {
   const allGroups = buildInstalledGroups(local, states, cards);
   const groups = filterInstalledGroups(allGroups, input.skillQuery, input.sourceFilter);
   const stats = usageAvailable ? sessionStats(usage, input.now, input.periodDays) : { sessions: DASH, success: DASH };
-  const catalog = hub ? hub.catalog : [];
+  // The team catalog holds plugins only; a skill item from an older server is not shown or counted.
+  const catalog = hub ? hub.catalog.filter((item) => item.kind === "plugin") : [];
   const managed = hub ? hub.managed : [];
   const sync = hub ? hub.sync : undefined;
-  const teamSkills = catalog.filter((item) => item.kind === "skill").length;
   const kpis: HubKpis =
     input.scope === "team"
       ? {
-          totalSkills: hub && !hub.catalogError ? String(teamSkills) : DASH,
+          totalSkills: hub && !hub.catalogError ? String(catalog.length) : DASH,
           averageScore: DASH,
           sessions: DASH,
           success: DASH,

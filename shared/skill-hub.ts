@@ -57,6 +57,7 @@ export const HubManagedItem = z
     teamId: z.string(),
     itemId: z.string().optional(),
     version: z.number(),
+    skills: z.array(z.string()).optional(),
   })
   .strict();
 export type HubManagedItem = z.infer<typeof HubManagedItem>;
@@ -70,12 +71,16 @@ export const HubSyncIssueCode = z.enum([
   "download_failed",
   "write_failed",
   "folder_taken",
+  /** Two catalog items differ only in letter case, so they would share one folder. The other one is installed. */
+  "name_conflict",
   "tool_folder_taken",
   "agy_cli_missing",
   "agy_plugin_command_failed",
   "codex_plugin_requires_marketplace",
   "claude_plugin_skills_only",
   "cursor_plugin_copy_failed",
+  /** Informational: a copy Agent-Memory did not install was moved to ~/.agent-memory/backups and the team copy took its place. */
+  "replaced_local_copy",
 ]);
 export type HubSyncIssueCode = z.infer<typeof HubSyncIssueCode>;
 

@@ -45,6 +45,7 @@ export const agyUrlFile = (p: Paths) => join(p.home, ".agent-memory", "antigravi
 export const agentMemoryDir = (p: Paths) => join(p.home, ".agent-memory");
 export const agentMemorySkillsDir = (p: Paths) => join(agentMemoryDir(p), "skills");
 export const agentMemoryPluginsDir = (p: Paths) => join(agentMemoryDir(p), "plugins");
+export const agentMemoryBackupsDir = (p: Paths) => join(agentMemoryDir(p), "backups");
 export const cursorDir = (p: Paths) => join(p.home, ".cursor");
 export const cursorSkillsDir = (p: Paths) => join(cursorDir(p), "skills");
 export const cursorLocalPluginsDir = (p: Paths) => join(cursorDir(p), "plugins", "local");

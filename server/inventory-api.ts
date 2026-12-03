@@ -49,6 +49,22 @@ export class CatalogWriteRejected extends Error {
   }
 }
 
+/** The catalog item is no longer at the version the write was based on. */
+export class CatalogWriteStale extends Error {
+  constructor() {
+    super("catalog write stale");
+    this.name = "CatalogWriteStale";
+  }
+}
+
+/** Core does not know `expected_version`, so it cannot refuse a stale write; the write is not made. */
+export class CatalogWriteUnsupported extends Error {
+  constructor() {
+    super("catalog write unsupported");
+    this.name = "CatalogWriteUnsupported";
+  }
+}
+
 export interface InventoryApiOptions {
   fetch?: typeof fetch;
   timeoutMs?: number;
@@ -91,6 +107,8 @@ export interface CatalogUpsertInput {
   name: string;
   description: string;
   files: readonly { path: string; content: string; encoding: "utf-8" | "base64"; is_executable: boolean }[];
+  /** The version the package was built on. Core refuses the write when the stored version differs. */
+  expectedVersion?: number;
 }
 
 export const TeamCatalogFile = z.object({
@@ -294,11 +312,23 @@ export function createInventoryApi(opts: InventoryApiOptions) {
           name: input.name,
           description: input.description,
           files: input.files,
+          ...(input.expectedVersion !== undefined ? { expected_version: input.expectedVersion } : {}),
         },
         PUBLISH_UPSERT_TIMEOUT_MS,
       );
       const envelope = Envelope.safeParse(json);
       const code = envelope.success ? envelope.data.code : undefined;
+      // 40901 is Core's stable code for a write based on an older version.
+      if (input.expectedVersion !== undefined && (status === 409 || code === 40_901)) {
+        console.error("team-catalog/upsert failed (stale)");
+        throw new CatalogWriteStale();
+      }
+      // An older Core validates the body strictly and names the unknown key; only the key name is read, never logged.
+      const message = json && typeof json === "object" && typeof (json as { message?: unknown }).message === "string" ? (json as { message: string }).message : "";
+      if (input.expectedVersion !== undefined && code === 40_001 && message.includes("expected_version")) {
+        console.error("team-catalog/upsert failed (unsupported)");
+        throw new CatalogWriteUnsupported();
+      }
       if (status === 403 || code === 40_301) {
         console.error("team-catalog/upsert failed (forbidden)");
         throw new CatalogWriteForbidden();

@@ -35,6 +35,21 @@ export interface PreparedCatalogFile {
   executable: boolean;
 }
 
+export interface CatalogSyncIssue {
+  kind: "skill" | "plugin";
+  name: string;
+  teamId: string;
+  code: "package_rejected" | "download_failed" | "write_failed" | "folder_taken";
+}
+
+export interface CatalogSyncResult {
+  /** The account this pull ran for, or null when no session was usable and nothing ran. */
+  userId: string | null;
+  /** The catalog list failed, so no item was checked. */
+  listFailed: boolean;
+  issues: CatalogSyncIssue[];
+}
+
 export interface TeamCatalogDeps {
   store: Pick<Store, "readManaged" | "writeManaged" | "readCredential">;
   readSettings(): Promise<MachineSettings>;
@@ -352,26 +367,28 @@ export function createTeamCatalogSync(deps: TeamCatalogDeps) {
   const enqueue = deps.enqueue ?? createWorkQueue();
   const platform = deps.platform ?? process.platform;
 
-  async function session(): Promise<{ origin: string; instanceId: string; key: string } | null> {
+  async function session(): Promise<{ origin: string; instanceId: string; key: string; userId: string } | null> {
     const settings = await deps.readSettings();
     const credential = await deps.store.readCredential();
     if (!credential || !settings.origin) return null;
     if (!credentialMatchesOrigin(settings.origin, credential.origin)) return null;
     const expiresAt = Date.parse(credential.expiresAt);
     if (!(expiresAt > now())) return null;
-    return { origin: settings.origin, instanceId: settings.instanceId, key: credential.key };
+    return { origin: settings.origin, instanceId: settings.instanceId, key: credential.key, userId: credential.account.userId };
   }
 
-  async function syncOnce(): Promise<void> {
+  /** Returns why an item was not installed or updated. */
+  async function syncOnce(): Promise<CatalogSyncResult> {
+    const issues: CatalogSyncIssue[] = [];
     const current = await session();
-    if (!current) return;
+    if (!current) return { userId: null, listFailed: false, issues };
     let listed: TeamCatalogItemSummary[];
     try {
       listed = await deps.api.listTeamCatalog(current.origin, current.instanceId, current.key);
     } catch (error) {
       const name = error instanceof InventoryApiError ? error.kind : error instanceof Error ? error.name : "unknown";
       console.error(`team catalog list failed (${name})`);
-      return;
+      return { userId: current.userId, listFailed: true, issues };
     }
     const winners = selectWinners(listed);
     const winnerKeys = new Set(winners.map((item) => `${item.kind}\0${item.name}`));
@@ -381,13 +398,19 @@ export function createTeamCatalogSync(deps: TeamCatalogDeps) {
     for (const item of winners) {
       const prior = previous.catalogItems.find((entry) => entry.kind === item.kind && entry.name === item.name);
       const dest = catalogDest(deps.paths, item.kind, item.name);
+      const issue = (code: CatalogSyncIssue["code"]) =>
+        issues.push({ kind: item.kind, name: item.name, teamId: item.team_id, code });
       if (!dest) {
         if (prior) next.push(prior);
+        issue("package_rejected");
         console.error("team catalog package rejected");
         continue;
       }
       const exists = await pathExists(dest);
-      if (exists && !prior) continue;
+      if (exists && !prior) {
+        issue("folder_taken");
+        continue;
+      }
       const hash = item.content_hash.toLowerCase();
       if (
         prior?.diskHash &&
@@ -399,24 +422,38 @@ export function createTeamCatalogSync(deps: TeamCatalogDeps) {
         next.push(ownedRecord(item, prior.diskHash));
         continue;
       }
+      // A record without its folder would show a version that is not on disk; without it, the next pull downloads again.
+      const keepPrior = () => {
+        if (prior && exists) next.push(prior);
+      };
+      let pack: TeamCatalogPackage;
       try {
-        const pack = await deps.api.getTeamCatalogItem(current.origin, current.instanceId, current.key, {
+        pack = await deps.api.getTeamCatalogItem(current.origin, current.instanceId, current.key, {
           teamId: item.team_id,
           kind: item.kind,
           name: item.name,
         });
-        const files = verifyTeamPackage(item, pack);
-        if (!files) {
-          if (prior) next.push(prior);
-          console.error("team catalog package rejected");
-          continue;
-        }
+      } catch (error) {
+        keepPrior();
+        issue("download_failed");
+        const name = error instanceof InventoryApiError ? error.kind : error instanceof Error ? error.name : "unknown";
+        console.error(`team catalog get failed (${name})`);
+        continue;
+      }
+      const files = verifyTeamPackage(item, pack);
+      if (!files) {
+        keepPrior();
+        issue("package_rejected");
+        console.error("team catalog package rejected");
+        continue;
+      }
+      try {
         await installTree(dest, files);
         next.push(ownedRecord(item, hashDiskTree(files)));
       } catch (error) {
-        if (prior) next.push(prior);
-        const name = error instanceof InventoryApiError ? error.kind : error instanceof Error ? error.name : "unknown";
-        console.error(`team catalog get failed (${name})`);
+        keepPrior();
+        issue("write_failed");
+        console.error(`team catalog write failed (${error instanceof Error ? error.name : "unknown"})`);
       }
     }
 
@@ -443,6 +480,7 @@ export function createTeamCatalogSync(deps: TeamCatalogDeps) {
       cursorPlugins: latest.cursorPlugins,
       catalogItems: next,
     });
+    return { userId: current.userId, listFailed: false, issues };
   }
 
   return {

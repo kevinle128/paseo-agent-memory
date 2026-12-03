@@ -179,9 +179,116 @@ describe("Skill Hub view", () => {
 
     const team = buildHubScreen({ ...homeInput(connected), tab: "team", teamQuery: "alpha" });
     expect(team.team).toEqual([
-      expect.objectContaining({ name: "alpha-plugin", version: 4, updatedBy: "ada", synced: true }),
+      expect.objectContaining({ name: "alpha-plugin", version: 4, updatedBy: "ada", localVersion: 4, status: "current" }),
     ]);
     expect(buildHubScreen({ ...homeInput(connected), tab: "team", teamQuery: "missing" }).team).toEqual([]);
+
+    const teamCatalog = connected.state === "connected" ? connected.catalog : [];
+    // A failed download keeps the older copy, so the card must name both versions.
+    const older = buildHubScreen({
+      ...homeInput(hub({ catalog: teamCatalog, managed: [{ kind: "plugin", name: "alpha-plugin", teamId: "team-1", version: 3 }] })),
+      tab: "team",
+    });
+    expect(older.team[0]).toMatchObject({ version: 4, localVersion: 3, status: "outdated" });
+    const otherTeam = buildHubScreen({
+      ...homeInput(hub({ catalog: teamCatalog, managed: [{ kind: "plugin", name: "alpha-plugin", teamId: "team-2", version: 4 }] })),
+      tab: "team",
+    });
+    expect(otherTeam.team[0]).toMatchObject({ localVersion: null, status: "missing", tools: [], issues: [{ code: "other_team" }] });
+
+    // Tools are only those the last pull delivered to, for this team's copy. Reasons and
+    // deliveries of another team's item with the same name stay on that team's card.
+    const teamTwo = { ...teamCatalog[0]!, itemId: "item-2", teamId: "team-2" };
+    const pulled = buildHubScreen({
+      ...homeInput(
+        hub({
+          catalog: [...teamCatalog, teamTwo],
+          managed: [{ kind: "plugin", name: "alpha-plugin", teamId: "team-1", version: 4 }],
+          sync: {
+            listFailed: false,
+            delivered: [
+              { kind: "plugin", name: "alpha-plugin", teamId: "team-1", targetId: "codex" },
+              { kind: "plugin", name: "alpha-plugin", teamId: "team-1", targetId: "claude" },
+              { kind: "plugin", name: "alpha-plugin", teamId: "team-2", targetId: "cursor" },
+            ],
+            issues: [
+              { kind: "plugin", name: "alpha-plugin", teamId: "team-1", code: "claude_plugin_skills_only", targetId: "claude" },
+              { kind: "plugin", name: "alpha-plugin", teamId: "team-1", code: "agy_cli_missing", targetId: "agy" },
+              { kind: "plugin", name: "alpha-plugin", teamId: "team-2", code: "download_failed" },
+            ],
+          },
+        }),
+      ),
+      tab: "team",
+    });
+    expect(pulled.teamPullListFailed).toBe(false);
+    expect(pulled.team[0]).toMatchObject({
+      status: "current",
+      tools: ["claude", "codex"],
+      issues: [
+        { code: "claude_plugin_skills_only", targetId: "claude" },
+        { code: "agy_cli_missing", targetId: "agy" },
+      ],
+    });
+    expect(pulled.team[1]).toMatchObject({ status: "missing", tools: [], issues: [{ code: "download_failed" }, { code: "other_team" }] });
+    expect(older.team[0]).toMatchObject({ tools: [], issues: [] });
+    const listFailed = buildHubScreen({
+      ...homeInput(hub({ catalog: teamCatalog, sync: { listFailed: true, delivered: [], issues: [] } })),
+      tab: "team",
+    });
+    expect(listFailed.teamPullListFailed).toBe(true);
+
+    // Rolled-back version (local > server) is outdated; a replaced item with a different itemId is missing.
+    const rolledBack = buildHubScreen({
+      ...homeInput(hub({ catalog: [{ ...teamCatalog[0]!, version: 1 }], managed: [{ kind: "plugin", name: "alpha-plugin", teamId: "team-1", itemId: "item-1", version: 3 }] })),
+      tab: "team",
+    });
+    expect(rolledBack.team[0]).toMatchObject({ version: 1, localVersion: 3, status: "outdated" });
+
+    const replaced = buildHubScreen({
+      ...homeInput(
+        hub({
+          catalog: [{ ...teamCatalog[0]!, itemId: "item-new", version: 1 }],
+          managed: [{ kind: "plugin", name: "alpha-plugin", teamId: "team-1", itemId: "item-1", version: 1 }],
+          sync: {
+            listFailed: false,
+            delivered: [{ kind: "plugin", name: "alpha-plugin", teamId: "team-1", targetId: "cursor" }],
+            issues: [
+              { kind: "plugin", name: "alpha-plugin", teamId: "team-1", code: "claude_plugin_skills_only", targetId: "claude" },
+              { kind: "plugin", name: "alpha-plugin", teamId: "team-1", code: "download_failed" },
+            ],
+          },
+        }),
+      ),
+      tab: "team",
+    });
+    expect(replaced.team[0]).toMatchObject({
+      version: 1,
+      localVersion: null,
+      status: "missing",
+      tools: [],
+      issues: [{ code: "download_failed" }],
+    });
+
+    // Duplicate tool issues for the same item and tool are collapsed so UI keys stay unique.
+    const dupIssues = buildHubScreen({
+      ...homeInput(
+        hub({
+          catalog: teamCatalog,
+          managed: [{ kind: "plugin", name: "alpha-plugin", teamId: "team-1", itemId: "item-1", version: 4 }],
+          sync: {
+            listFailed: false,
+            delivered: [],
+            issues: [
+              { kind: "plugin", name: "alpha-plugin", teamId: "team-1", code: "tool_folder_taken", targetId: "codex" },
+              { kind: "plugin", name: "alpha-plugin", teamId: "team-1", code: "tool_folder_taken", targetId: "codex" },
+            ],
+          },
+        }),
+      ),
+      tab: "team",
+    });
+    expect(dupIssues.team[0]?.issues).toEqual([{ code: "tool_folder_taken", targetId: "codex" }]);
 
     const review = buildHubScreen({ ...homeInput(connected), tab: "review" });
     expect(review.reviewPending).toBe(0);

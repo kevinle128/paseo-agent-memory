@@ -312,6 +312,53 @@ describe("SkillHubScreen", () => {
     }
   });
 
+  it("shows both versions and pulls from the server when this machine is behind", async () => {
+    const saved = hub.managed;
+    const rpcSpy = vi.fn(async () => inventory);
+    rescanHandler = rpcSpy;
+    (hub as { managed: unknown }).managed = [{ kind: "plugin", name: "alpha-plugin", teamId: "team-1", version: 1 }];
+    (hub as { sync?: unknown }).sync = {
+      listFailed: false,
+      delivered: [{ kind: "plugin", name: "alpha-plugin", teamId: "team-1", targetId: "claude" }],
+      issues: [{ kind: "plugin", name: "alpha-plugin", teamId: "team-1", code: "download_failed" }],
+    };
+    try {
+      const team = renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab: "team" } } as unknown as PluginScreenProps));
+      expect(team.texts).toContain('hub.outdated {"local":1,"version":2}');
+      team.press.find((item) => item.label === "alpha-plugin")?.onPress?.();
+      team.rerender();
+      expect(team.press.find((item) => item.testID === "hub-team-pull-item")).toBeDefined();
+      expect(team.texts).toContain("hub.issue.download_failed");
+      expect(team.texts).toContain('hub.tools {"tools":"hub.harness.claude"}');
+      team.press.find((item) => item.testID === "hub-team-pull")?.onPress?.();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(rpcSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      (hub as { managed: unknown }).managed = saved;
+      delete (hub as { sync?: unknown }).sync;
+      rescanHandler = async () => ({ state: "signed_out" });
+    }
+  });
+
+  it("shows a failed rescan on the Team's plugin tab, since the pull did not run", () => {
+    const saved = inventoryData;
+    inventoryData = { state: "connected", scanning: false, items: [], error: "bad_response" };
+    try {
+      const team = renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab: "team" } } as unknown as PluginScreenProps));
+      expect(team.texts).toContain("inventoryErrors.bad_response");
+    } finally {
+      inventoryData = saved;
+    }
+  });
+
+  it("shows the local version and no pull button in the detail when this machine is current", () => {
+    const team = renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab: "team" } } as unknown as PluginScreenProps));
+    expect(team.texts).toContain('hub.synced {"version":2}');
+    team.press.find((item) => item.label === "alpha-plugin")?.onPress?.();
+    team.rerender();
+    expect(team.press.find((item) => item.testID === "hub-team-pull-item")).toBeUndefined();
+  });
+
   it("hides Publish to team for third_party_plugin skills and closes PublishDialog on sign-out", () => {
     const skills = renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab: "skills" } } as unknown as PluginScreenProps));
     skills.press.find((item) => item.label === "gamma-skill")?.onPress?.();

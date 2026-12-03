@@ -31,6 +31,7 @@ import {
   type ScopeFilter,
   type ScoreView,
   type SourceFilter,
+  type TeamCard,
 } from "./skill-hub-view";
 import type { HubBranchCode, HubTab } from "../shared/skill-hub";
 import type { InventoryHarnessId } from "../shared/inventory";
@@ -155,6 +156,15 @@ function branchLabel(
 ): string {
   if (code === "unsupported") return t("hub.unsupported");
   return t(`inventoryErrors.${code}`);
+}
+
+function teamStatusText(
+  t: (key: "hub.synced" | "hub.outdated" | "hub.notSynced", vars?: Record<string, number>) => string,
+  item: Pick<TeamCard, "status" | "version" | "localVersion">,
+): string {
+  if (item.status === "missing") return t("hub.notSynced");
+  if (item.status === "outdated") return t("hub.outdated", { local: item.localVersion ?? 0, version: item.version });
+  return t("hub.synced", { version: item.localVersion ?? item.version });
 }
 
 export function ScoreCopy({ score }: { score: ScoreView | "average" }) {
@@ -671,7 +681,7 @@ export function SkillHubScreen({
                     <Text style={styles.text}>{plugin.name}</Text>
                     <Text style={styles.muted}>{t("hub.version", { version: plugin.version })}</Text>
                   </View>
-                  <Text style={styles.muted}>{t("hub.synced")}</Text>
+                  <Text style={styles.muted}>{t("hub.synced", { version: plugin.version })}</Text>
                 </View>
               ))}
             </View>
@@ -689,6 +699,9 @@ export function SkillHubScreen({
       <View style={{ gap: 12 }}>
         <View style={styles.row}>
           <Text style={[styles.lead, { flexGrow: 1, flexShrink: 1 }]}>{t("hub.teamLead")}</Text>
+          <Pressable testID="hub-team-pull" accessibilityRole="button" accessibilityLabel={t("hub.pull")} disabled={busy || !isConnected} onPress={() => void onRescan()} style={styles.ghost}>
+            <Text style={styles.text}>{busy ? t("hub.pulling") : t("hub.pull")}</Text>
+          </Pressable>
           <Pressable
             testID="hub-upload"
             accessibilityRole="button"
@@ -704,6 +717,11 @@ export function SkillHubScreen({
         {model.connection.catalogError ? (
           <Text style={styles.error}>{t("hub.catalogUnavailable")} {branchLabel(t, model.connection.catalogError)}</Text>
         ) : null}
+        {model.teamPullListFailed ? <Text style={styles.error}>{t("hub.pullListFailed")}</Text> : null}
+        {/* A rescan that fails before the pull leaves the cards unchanged, so its error belongs here too. */}
+        {model.connection.inventoryError ? (
+          <Text style={styles.error}>{t(`inventoryErrors.${model.connection.inventoryError}`)}</Text>
+        ) : null}
         {model.team.length === 0 ? <Text style={styles.muted}>{t("hub.teamEmpty")}</Text> : null}
         <View style={styles.grid}>
         {model.team.map((item) => (
@@ -712,7 +730,9 @@ export function SkillHubScreen({
             <Text style={styles.muted}>{item.description}</Text>
             <Text style={styles.muted}>{t("hub.version", { version: item.version })}</Text>
             <Text style={styles.muted}>{t("hub.updatedBy", { name: item.updatedBy || t("hub.dash") })}</Text>
-            <Text style={styles.muted}>{item.synced ? t("hub.synced") : t("hub.notSynced")}</Text>
+            <Text style={item.status === "outdated" ? styles.error : styles.muted}>{teamStatusText(t, item)}</Text>
+            {item.tools.length > 0 ? <Text style={styles.muted}>{t("hub.tools", { tools: item.tools.map(harnessLabel).join(", ") })}</Text> : null}
+            {item.issues.length > 0 ? <Text style={styles.error}>{t("hub.issueCount", { count: item.issues.length })}</Text> : null}
           </Pressable>
         ))}
         </View>
@@ -892,7 +912,21 @@ export function SkillHubScreen({
               <Text style={styles.text}>{selectedTeam.description}</Text>
               <Text style={styles.muted}>{t("hub.version", { version: selectedTeam.version })}</Text>
               <Text style={styles.muted}>{t("hub.updatedBy", { name: selectedTeam.updatedBy || t("hub.dash") })}</Text>
-              <Text style={styles.muted}>{selectedTeam.synced ? t("hub.synced") : t("hub.notSynced")}</Text>
+              <Text style={selectedTeam.status === "outdated" ? styles.error : styles.muted}>{teamStatusText(t, selectedTeam)}</Text>
+              {selectedTeam.tools.length > 0 ? (
+                <Text style={styles.muted}>{t("hub.tools", { tools: selectedTeam.tools.map(harnessLabel).join(", ") })}</Text>
+              ) : null}
+              {selectedTeam.issues.map((issue) => (
+                <Text key={`${issue.code}:${issue.targetId ?? ""}`} style={styles.error}>
+                  {issue.targetId ? `${harnessLabel(issue.targetId)}: ` : ""}
+                  {t(`hub.issue.${issue.code}`)}
+                </Text>
+              ))}
+              {selectedTeam.status === "current" ? null : (
+                <Pressable testID="hub-team-pull-item" accessibilityRole="button" accessibilityLabel={t("hub.pull")} disabled={busy || !isConnected} onPress={() => void onRescan()} style={styles.primary}>
+                  <Text style={styles.primaryText}>{busy ? t("hub.pulling") : t("hub.pull")}</Text>
+                </Pressable>
+              )}
             </View>
           ) : null}
         </Modal.Content>

@@ -38,6 +38,15 @@ export interface ManagedConflict {
   targetId: ManagedTargetId;
   name: string;
   kind: "skill" | "plugin";
+  /** The team catalog item: the plugin name for a skill inside a plugin, else `name`. */
+  item: string;
+}
+
+/** A catalog item that this pass left set up in a tool. */
+export interface ManagedDelivery {
+  kind: "skill" | "plugin";
+  name: string;
+  targetId: ManagedTargetId;
 }
 
 export interface ManagedLimitation {
@@ -56,6 +65,7 @@ export interface ManagedReport {
   /** Destinations left untouched because they were not our symlink or copy. */
   conflicts: ManagedConflict[];
   limitations: ManagedLimitation[];
+  delivered: ManagedDelivery[];
 }
 
 export interface ManagedHomeDeps {
@@ -81,6 +91,7 @@ interface DesiredLink {
   targetId: ManagedTargetId;
   name: string;
   kind: "skill" | "plugin";
+  item: string;
 }
 
 const EMPTY_MANAGED: ManagedFile = {
@@ -347,7 +358,7 @@ function pushLimitation(list: ManagedLimitation[], item: ManagedLimitation): voi
 
 function rememberLink(desired: DesiredLink[], seen: Set<string>, link: DesiredLink, conflicts: ManagedConflict[]): void {
   if (seen.has(link.target)) {
-    conflicts.push({ target: link.target, targetId: link.targetId, name: link.name, kind: link.kind });
+    conflicts.push({ target: link.target, targetId: link.targetId, name: link.name, kind: link.kind, item: link.item });
     return;
   }
   seen.add(link.target);
@@ -412,19 +423,23 @@ export function createManagedHome(deps: ManagedHomeDeps) {
     const agyBinary = deps.runAgy ? "injected" : await findAgy(env, paths, searchOptions);
     const agyAvailable = agyBinary !== null;
 
-    const addSkillLink = (targetId: ManagedTargetId, skill: LocalSkill, kind: DesiredLink["kind"]) => {
+    const delivered = new Map<string, ManagedDelivery>();
+    const deliver = (kind: ManagedDelivery["kind"], name: string, targetId: ManagedTargetId) =>
+      delivered.set(`${kind}\0${name}\0${targetId}`, { kind, name, targetId });
+
+    const addSkillLink = (targetId: ManagedTargetId, skill: LocalSkill, kind: DesiredLink["kind"], item: string) => {
       const root = skillDir(paths, targetId);
       if (!root) return;
       rememberLink(
         desired,
         taken,
-        { target: join(root, skill.name), source: skill.real, targetId, name: skill.name, kind },
+        { target: join(root, skill.name), source: skill.real, targetId, name: skill.name, kind, item },
         conflicts,
       );
     };
 
     for (const targetId of targets) {
-      for (const skill of catalog.skills) addSkillLink(targetId, skill, "skill");
+      for (const skill of catalog.skills) addSkillLink(targetId, skill, "skill", skill.name);
     }
 
     for (const plugin of catalog.plugins) {
@@ -441,19 +456,20 @@ export function createManagedHome(deps: ManagedHomeDeps) {
                 targetId: "claude",
                 name: plugin.name,
                 kind: "plugin",
+                item: plugin.name,
               },
               conflicts,
             );
           }
         } else {
-          for (const skill of plugin.skills) addSkillLink("claude", skill, "plugin");
+          for (const skill of plugin.skills) addSkillLink("claude", skill, "plugin", plugin.name);
           if (plugin.claudeSkillsOnly) {
             pushLimitation(limitations, { code: "claude_plugin_skills_only", targetId: "claude", name: plugin.name });
           }
         }
       }
       if (targetSet.has("codex")) {
-        for (const skill of plugin.skills) addSkillLink("codex", skill, "plugin");
+        for (const skill of plugin.skills) addSkillLink("codex", skill, "plugin", plugin.name);
         if (plugin.codexNeedsMarketplace) {
           pushLimitation(limitations, {
             code: "codex_plugin_requires_marketplace",
@@ -468,10 +484,11 @@ export function createManagedHome(deps: ManagedHomeDeps) {
     for (const link of desired) {
       const outcome = await ensureSymlink(link.target, link.source);
       if (outcome === "conflict") {
-        conflicts.push({ target: link.target, targetId: link.targetId, name: link.name, kind: link.kind });
+        conflicts.push({ target: link.target, targetId: link.targetId, name: link.name, kind: link.kind, item: link.item });
         continue;
       }
       linked.push({ target: link.target, source: link.source });
+      deliver(link.kind, link.item, link.targetId);
     }
     const desiredTargets = new Set(desired.map((link) => link.target));
     const keptTargets = new Set(linked.map((link) => link.target));
@@ -506,16 +523,18 @@ export function createManagedHome(deps: ManagedHomeDeps) {
       const owned = previous.cursorPlugins.find((item) => item.pluginName === plugin.name && item.targetDir === targetDir);
       const exists = await pathExists(targetDir);
       if (exists && !owned) {
-        conflicts.push({ target: targetDir, targetId: "cursor", name: plugin.name, kind: "plugin" });
+        conflicts.push({ target: targetDir, targetId: "cursor", name: plugin.name, kind: "plugin", item: plugin.name });
         continue;
       }
       if (owned && exists && owned.contentHash === plugin.contentHash) {
         cursorPlugins.push(owned);
+        deliver("plugin", plugin.name, "cursor");
         continue;
       }
       try {
         await replaceDirectory(plugin.real, targetDir);
         cursorPlugins.push({ pluginName: plugin.name, targetDir, contentHash: plugin.contentHash });
+        deliver("plugin", plugin.name, "cursor");
       } catch {
         pushLimitation(limitations, { code: "cursor_plugin_copy_failed", targetId: "cursor", name: plugin.name });
         if (owned && exists) cursorPlugins.push(owned);
@@ -546,7 +565,11 @@ export function createManagedHome(deps: ManagedHomeDeps) {
       if (!agyAvailable) {
         agyPlans.push({ plugin, action: "missing-cli" });
         pushLimitation(limitations, { code: "agy_cli_missing", targetId: "agy", name: plugin.name });
-        if (previousInstall) claimedNames.add(previousInstall.installedName);
+        if (previousInstall) {
+          claimedNames.add(previousInstall.installedName);
+          // The earlier install stays in Antigravity; only its update is blocked.
+          deliver("plugin", plugin.name, "agy");
+        }
         continue;
       }
       const dest = join(agyPluginsDir(paths), plugin.installedName);
@@ -554,7 +577,7 @@ export function createManagedHome(deps: ManagedHomeDeps) {
       // A directory we do not already own, or a name an earlier catalog plugin took, stays untouched.
       if (claimedNames.has(plugin.installedName) || ((await pathExists(dest)) && !ownsName)) {
         agyPlans.push({ plugin, action: "conflict" });
-        conflicts.push({ target: dest, targetId: "agy", name: plugin.name, kind: "plugin" });
+        conflicts.push({ target: dest, targetId: "agy", name: plugin.name, kind: "plugin", item: plugin.name });
         continue;
       }
       claimedNames.add(plugin.installedName);
@@ -588,6 +611,7 @@ export function createManagedHome(deps: ManagedHomeDeps) {
       if (plan.action === "conflict") continue;
       if (plan.action === "keep" && previousInstall) {
         agyPlugins.push(previousInstall);
+        deliver("plugin", plan.plugin.name, "agy");
         continue;
       }
       try {
@@ -597,6 +621,7 @@ export function createManagedHome(deps: ManagedHomeDeps) {
           installedName: plan.plugin.installedName,
           contentHash: plan.plugin.contentHash,
         });
+        deliver("plugin", plan.plugin.name, "agy");
       } catch {
         pushLimitation(limitations, { code: "agy_plugin_command_failed", targetId: "agy", name: plan.plugin.name });
         if (previousInstall && previousInstall.installedName === plan.plugin.installedName && ownedNames.has(previousInstall.installedName)) {
@@ -630,7 +655,7 @@ export function createManagedHome(deps: ManagedHomeDeps) {
     });
     conflicts.sort((left, right) => left.target.localeCompare(right.target) || left.name.localeCompare(right.name));
     limitations.sort((left, right) => left.code.localeCompare(right.code) || left.name.localeCompare(right.name));
-    return { targets, conflicts, limitations };
+    return { targets, conflicts, limitations, delivered: [...delivered.values()] };
   }
 
   return {

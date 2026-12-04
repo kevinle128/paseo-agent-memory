@@ -47,8 +47,9 @@ vi.mock("@getpaseo/plugin/client", () => ({
 }));
 
 vi.mock("@tanstack/react-query", () => ({
-  useQuery: ({ queryKey, enabled }: { queryKey: readonly unknown[]; enabled?: boolean }) => {
+  useQuery: ({ queryKey, enabled, queryFn }: { queryKey: readonly unknown[]; enabled?: boolean; queryFn?: () => Promise<unknown> }) => {
     seenQueryKeys.push({ queryKey, enabled });
+    if (queryFn) seenQueryFns.set(String(queryKey[0]) + "/" + String(queryKey[1]), queryFn);
     const root = queryKey[0];
     if (root === "account-status") {
       return {
@@ -73,14 +74,17 @@ vi.mock("@tanstack/react-query", () => ({
     return { data: inventoryData, isError: false, isFetching: false };
   },
   useQueryClient: () => ({
-    cancelQueries: async () => undefined,
+    cancelQueries: async (filters: { queryKey: readonly unknown[] }) => {
+      queryCalls.push(`cancel:${String(filters.queryKey[0])}`);
+    },
     getQueryData(key: readonly unknown[]) {
       return key[0] === "account-status" ? statusData : undefined;
     },
     setQueryData(key: readonly unknown[], value: unknown) {
       setQueryDataCalls.push({ key, value });
     },
-    invalidateQueries: async () => {
+    invalidateQueries: async (filters?: { queryKey: readonly unknown[] }) => {
+      queryCalls.push(`invalidate:${String(filters?.queryKey[0])}`);
       invalidateCalls.push(true);
       hubPhase = "fresh";
     },
@@ -90,8 +94,10 @@ vi.mock("@tanstack/react-query", () => ({
 import { ScoreCopy, SkillHubScreen } from "../client/skill-hub-screen";
 
 const seenQueryKeys: Array<{ queryKey: readonly unknown[]; enabled?: boolean }> = [];
+const seenQueryFns = new Map<string, () => Promise<unknown>>();
 const setQueryDataCalls: Array<{ key: readonly unknown[]; value: unknown }> = [];
 const invalidateCalls: boolean[] = [];
+const queryCalls: string[] = [];
 let rescanHandler: (input?: unknown, name?: string) => Promise<unknown> = async () => ({ state: "signed_out" });
 const connectedStatus = {
   state: "connected" as const,
@@ -316,7 +322,7 @@ describe("SkillHubScreen", () => {
     }
   });
 
-  it("shows both versions and pulls from the server when this machine is behind", async () => {
+  it("shows both versions and offers Uninstall, with the problem lines of each tool, when this machine is behind", async () => {
     const saved = hub.managed;
     const rpcSpy = vi.fn(async (_input?: unknown, _name?: string) => ({ ok: true }));
     rescanHandler = rpcSpy;
@@ -325,24 +331,31 @@ describe("SkillHubScreen", () => {
     (hub as { sync?: unknown }).sync = {
       listFailed: false,
       delivered: [{ kind: "plugin", name: "alpha-plugin", teamId: "team-1", targetId: "claude" }],
-      issues: [{ kind: "plugin", name: "alpha-plugin", teamId: "team-1", code: "download_failed" }],
+      issues: [
+        { kind: "plugin", name: "alpha-plugin", teamId: "team-1", code: "download_failed" },
+        { kind: "plugin", name: "alpha-plugin", teamId: "team-1", code: "codex_plugin_command_failed", targetId: "codex" },
+      ],
     };
     try {
       const team = renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab: "team" } } as unknown as PluginScreenProps));
       expect(team.texts).toContain('hub.outdated {"local":1,"version":2}');
+      // No button pulls the whole catalog any more.
+      expect(team.press.find((item) => item.testID === "hub-team-pull")).toBeUndefined();
+      expect(team.texts.join("\n")).not.toContain("hub.pull ");
       team.press.find((item) => item.label === "alpha-plugin")?.onPress?.();
       team.rerender();
-      expect(team.press.find((item) => item.testID === "hub-team-pull-item")).toBeDefined();
+      expect(team.press.find((item) => item.testID === "hub-team-pull-item")).toBeUndefined();
       expect(team.texts).toContain("hub.issue.download_failed");
+      expect(team.texts).toContain("hub.harness.codex: ");
+      expect(team.texts).toContain("hub.issue.codex_plugin_command_failed");
       expect(team.texts).toContain('hub.tools {"tools":"hub.harness.claude"}');
-      team.press.find((item) => item.testID === "hub-team-pull")?.onPress?.();
+      const uninstall = team.press.find((item) => item.testID === "hub-team-action-item");
+      expect(uninstall?.label).toBe("hub.uninstallPlugin");
+      uninstall?.onPress?.();
       await new Promise((resolve) => setTimeout(resolve, 0));
-      // Pull runs the team catalog pull only, not the workspace rescan, then reloads the hub.
-      expect(rpcSpy.mock.calls.map((call) => (call as unknown[])[1])).toEqual(["team.pull"]);
+      // Only that plugin is removed, then the hub reloads. No workspace rescan runs.
+      expect(rpcSpy.mock.calls.map((call) => [(call as unknown[])[1], (call as unknown[])[0]])).toEqual([["team.uninstall", { teamId: "team-1", name: "alpha-plugin" }]]);
       expect(invalidateCalls.length).toBeGreaterThan(0);
-      team.press.find((item) => item.testID === "hub-team-pull-item")?.onPress?.();
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      expect(rpcSpy.mock.calls.map((call) => (call as unknown[])[1])).toEqual(["team.pull", "team.pull"]);
     } finally {
       (hub as { managed: unknown }).managed = saved;
       delete (hub as { sync?: unknown }).sync;
@@ -350,36 +363,148 @@ describe("SkillHubScreen", () => {
     }
   });
 
-  it("shows a failed pull on the Team's plugin tab and clears it on rescan or sign-out", async () => {
+  it("shows Not installed with an Install button, then Installing, and installs only that plugin", async () => {
+    const saved = hub.managed;
+    (hub as { managed: unknown }).managed = [];
+    let release!: (value: unknown) => void;
+    const rpcSpy = vi.fn(
+      (_input?: unknown, _name?: string) =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    );
+    rescanHandler = rpcSpy;
+    try {
+      const team = renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab: "team" } } as unknown as PluginScreenProps));
+      expect(team.texts).toContain("hub.notSynced");
+      const install = team.press.find((item) => item.testID?.startsWith("hub-team-action:"));
+      expect(install?.label).toBe("hub.installPlugin");
+      install?.onPress?.();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      team.rerender();
+      expect(rpcSpy.mock.calls.map((call) => [(call as unknown[])[1], (call as unknown[])[0]])).toEqual([["team.install", { teamId: "team-1", name: "alpha-plugin" }]]);
+      expect(team.texts).toContain("hub.installingPlugin");
+      expect(team.press.find((item) => item.testID?.startsWith("hub-team-action:"))?.disabled).toBe(true);
+      release({ ok: true });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      team.rerender();
+      expect(team.texts).not.toContain("hub.installingPlugin");
+    } finally {
+      (hub as { managed: unknown }).managed = saved;
+      rescanHandler = async () => ({ state: "signed_out" });
+    }
+  });
+
+  it("offers Retry and Cancel, not Install alone, for a requested plugin that has no copy here, and Cancel clears the request", async () => {
+    const saved = hub.managed;
+    (hub as { managed: unknown }).managed = [];
+    (hub as { requested?: unknown }).requested = [{ teamId: "team-1", name: "alpha-plugin" }];
+    (hub as { sync?: unknown }).sync = {
+      listFailed: false,
+      delivered: [],
+      issues: [{ kind: "plugin", name: "alpha-plugin", teamId: "team-1", code: "download_failed" }],
+    };
+    const rpcSpy = vi.fn(async (_input?: unknown, _name?: string) => ({ ok: true }));
+    rescanHandler = rpcSpy;
+    try {
+      const team = renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab: "team" } } as unknown as PluginScreenProps));
+      expect(team.texts).toContain('hub.issueCount {"count":1}');
+      expect(team.press.find((item) => item.testID === "hub-team-action:item-1")?.label).toBe("hub.retryPlugin");
+      const cancel = team.press.find((item) => item.testID === "hub-team-action:item-1-cancel");
+      expect(cancel?.label).toBe("hub.cancelPlugin");
+      cancel?.onPress?.();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(rpcSpy.mock.calls.map((call) => [(call as unknown[])[1], (call as unknown[])[0]])).toEqual([["team.uninstall", { teamId: "team-1", name: "alpha-plugin" }]]);
+
+      // A plugin nobody asked for keeps the plain Install button.
+      delete (hub as { requested?: unknown }).requested;
+      const plain = renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab: "team" } } as unknown as PluginScreenProps));
+      expect(plain.press.find((item) => item.testID === "hub-team-action:item-1")?.label).toBe("hub.installPlugin");
+      expect(plain.press.find((item) => item.testID === "hub-team-action:item-1-cancel")).toBeUndefined();
+    } finally {
+      (hub as { managed: unknown }).managed = saved;
+      delete (hub as { requested?: unknown }).requested;
+      delete (hub as { sync?: unknown }).sync;
+      rescanHandler = async () => ({ state: "signed_out" });
+    }
+  });
+
+  it("offers Retry and Cancel for a requested plugin whose folder is here but no tool took it, and Uninstall once a tool did", async () => {
+    const saved = hub.managed;
+    (hub as { managed: unknown }).managed = [{ kind: "plugin", name: "alpha-plugin", teamId: "team-1", version: 2 }];
+    (hub as { requested?: unknown }).requested = [{ teamId: "team-1", name: "alpha-plugin" }];
+    (hub as { sync?: unknown }).sync = {
+      listFailed: false,
+      delivered: [],
+      issues: [{ kind: "plugin", name: "alpha-plugin", teamId: "team-1", code: "claude_plugin_command_failed", targetId: "claude" }],
+    };
+    try {
+      const failed = renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab: "team" } } as unknown as PluginScreenProps));
+      expect(failed.press.find((item) => item.testID === "hub-team-action:item-1")?.label).toBe("hub.retryPlugin");
+      expect(failed.press.find((item) => item.testID === "hub-team-action:item-1-cancel")?.label).toBe("hub.cancelPlugin");
+
+      (hub as { sync?: unknown }).sync = {
+        listFailed: false,
+        delivered: [{ kind: "plugin", name: "alpha-plugin", teamId: "team-1", targetId: "codex" }],
+        issues: [{ kind: "plugin", name: "alpha-plugin", teamId: "team-1", code: "claude_plugin_command_failed", targetId: "claude" }],
+      };
+      const partly = renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab: "team" } } as unknown as PluginScreenProps));
+      expect(partly.press.find((item) => item.testID === "hub-team-action:item-1")?.label).toBe("hub.uninstallPlugin");
+    } finally {
+      (hub as { managed: unknown }).managed = saved;
+      delete (hub as { requested?: unknown }).requested;
+      delete (hub as { sync?: unknown }).sync;
+    }
+  });
+
+  it("cancels a hub read in flight before Rescan reloads the hub", async () => {
+    rescanHandler = async () => ({ state: "connected", scanning: false, items: [] });
+    try {
+      const surface = renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab: "skills" } } as unknown as PluginScreenProps));
+      queryCalls.length = 0;
+      surface.press.find((item) => item.label === "hub.rescan")?.onPress?.();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      const hubCalls = queryCalls.filter((call) => call.endsWith(":skill-hub"));
+      expect(hubCalls).toEqual(["cancel:skill-hub", "invalidate:skill-hub"]);
+    } finally {
+      rescanHandler = async () => ({ state: "signed_out" });
+      hubPhase = "mount";
+    }
+  });
+
+  it("shows a failed install or uninstall on its card and clears it on the next try or sign-out", async () => {
+    const saved = hub.managed;
+    (hub as { managed: unknown }).managed = [];
     rescanHandler = async () => ({ ok: false });
     try {
       const team = renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab: "team" } } as unknown as PluginScreenProps));
-      expect(team.texts).not.toContain("hub.pullFailed");
-      team.press.find((item) => item.testID === "hub-team-pull")?.onPress?.();
+      expect(team.texts).not.toContain("hub.installFailed");
+      team.press.find((item) => item.testID?.startsWith("hub-team-action:"))?.onPress?.();
       await new Promise((resolve) => setTimeout(resolve, 0));
       team.rerender();
-      expect(team.texts).toContain("hub.pullFailed");
+      expect(team.texts).toContain("hub.installFailed");
 
-      // Rescan clears the stale pull error.
-      rescanHandler = async () => inventory;
-      team.press.find((item) => item.label === "hub.rescan")?.onPress?.();
+      // A new try clears the old message first.
+      let release!: (value: unknown) => void;
+      rescanHandler = () => new Promise((resolve) => { release = resolve; });
+      team.press.find((item) => item.testID?.startsWith("hub-team-action:"))?.onPress?.();
       await new Promise((resolve) => setTimeout(resolve, 0));
       team.rerender();
-      expect(team.texts).not.toContain("hub.pullFailed");
+      expect(team.texts).not.toContain("hub.installFailed");
+      release({ ok: true });
+      await new Promise((resolve) => setTimeout(resolve, 0));
 
-      // Session change (sign-out) also clears pullFailed.
+      // A session change (sign-out) clears it too.
       rescanHandler = async () => ({ ok: false });
-      team.press.find((item) => item.testID === "hub-team-pull")?.onPress?.();
+      team.press.find((item) => item.testID?.startsWith("hub-team-action:"))?.onPress?.();
       await new Promise((resolve) => setTimeout(resolve, 0));
       team.rerender();
-      expect(team.texts).toContain("hub.pullFailed");
+      expect(team.texts).toContain("hub.installFailed");
       statusData = { state: "signed_out", origin: "https://panel.example" };
       team.rerender();
-      expect(team.texts).not.toContain("hub.pullFailed");
-      statusData = connectedStatus;
-      team.rerender();
-      expect(team.texts).not.toContain("hub.pullFailed");
+      expect(team.texts).not.toContain("hub.installFailed");
     } finally {
+      (hub as { managed: unknown }).managed = saved;
       statusData = connectedStatus;
       rescanHandler = async () => ({ state: "signed_out" });
     }
@@ -409,6 +534,23 @@ describe("SkillHubScreen", () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
       expect(calls).toEqual(["skill.publish-preview", "skill.publish", "team.pull"]);
       expect(invalidateCalls.length).toBeGreaterThan(0);
+    } finally {
+      rescanHandler = async () => ({ state: "signed_out" });
+    }
+  });
+
+  it("reloads the hub once the inventory list, which syncs the team plugins first, has finished", async () => {
+    const view = { state: "connected", scanning: false, items: [] };
+    rescanHandler = async (_input, name) => (name === "inventory.list" ? view : { state: "signed_out" });
+    try {
+      seenQueryKeys.length = 0;
+      renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab: "team" } } as unknown as PluginScreenProps));
+      invalidateCalls.length = 0;
+      queryCalls.length = 0;
+      expect(await seenQueryFns.get("local-inventory/hub")?.()).toBe(view);
+      expect(invalidateCalls.length).toBe(1);
+      // A hub read already in flight is cancelled first, so the reload cannot be answered by it.
+      expect(queryCalls).toEqual(["cancel:skill-hub", "invalidate:skill-hub"]);
     } finally {
       rescanHandler = async () => ({ state: "signed_out" });
     }
@@ -446,12 +588,12 @@ describe("SkillHubScreen", () => {
     }
   });
 
-  it("shows the local version and no pull button in the detail when this machine is current", () => {
+  it("shows the local version and Uninstall in the detail when this machine is current", () => {
     const team = renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab: "team" } } as unknown as PluginScreenProps));
     expect(team.texts).toContain('hub.synced {"version":2}');
     team.press.find((item) => item.label === "alpha-plugin")?.onPress?.();
     team.rerender();
-    expect(team.press.find((item) => item.testID === "hub-team-pull-item")).toBeUndefined();
+    expect(team.press.find((item) => item.testID === "hub-team-action-item")?.label).toBe("hub.uninstallPlugin");
   });
 
   it("hides Publish to team for third_party_plugin skills and closes PublishDialog on sign-out", () => {

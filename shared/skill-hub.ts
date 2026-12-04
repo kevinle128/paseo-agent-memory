@@ -65,7 +65,7 @@ export type HubManagedItem = z.infer<typeof HubManagedItem>;
 export const HubSyncTarget = z.enum(["claude", "codex", "agy", "cursor"]);
 export type HubSyncTarget = z.infer<typeof HubSyncTarget>;
 
-/** Why a team item is not, or only partly, set up on this machine after the last pull. */
+/** Why a team item is not, or only partly, set up on this machine after the last sync. */
 export const HubSyncIssueCode = z.enum([
   "package_rejected",
   "download_failed",
@@ -76,10 +76,15 @@ export const HubSyncIssueCode = z.enum([
   "tool_folder_taken",
   "agy_cli_missing",
   "agy_plugin_command_failed",
-  "codex_plugin_requires_marketplace",
-  "claude_plugin_skills_only",
+  /** The claude or codex command was not found, or failed, so the plugin is not installed there (or not updated). */
+  "claude_cli_missing",
+  "claude_plugin_command_failed",
+  "codex_cli_missing",
+  "codex_plugin_command_failed",
+  /** The plugin has hooks, commands or MCP servers but no `.codex-plugin/plugin.json`, so only its skills reach Codex. */
+  "codex_manifest_missing",
   "cursor_plugin_copy_failed",
-  /** Informational: a copy Agent-Memory did not install was moved to ~/.agent-memory/backups and the team copy took its place. */
+  /** Informational: a copy Agent-Memory did not install was removed and the team copy took its place. */
   "replaced_local_copy",
 ]);
 export type HubSyncIssueCode = z.infer<typeof HubSyncIssueCode>;
@@ -139,6 +144,8 @@ export const SkillHubSnapshot = z.discriminatedUnion("state", [
       usageError: HubBranchCode.optional(),
       managed: z.array(HubManagedItem),
       managedError: HubBranchCode.optional(),
+      /** Team plugins the signed-in account asked to install, whether or not a copy is on this machine yet. */
+      requested: z.array(z.object({ teamId: z.string(), name: z.string() }).strict()).optional(),
       sync: HubSyncReport.optional(),
     })
     .strict(),

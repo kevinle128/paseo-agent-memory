@@ -167,6 +167,7 @@ export interface RecentUse {
 
 export interface TeamCard {
   itemId: string;
+  teamId: string;
   kind: "skill" | "plugin";
   name: string;
   description: string;
@@ -174,6 +175,10 @@ export interface TeamCard {
   updatedBy: string;
   /** Version of the copy Agent-Memory installed on this machine, or null when there is none. */
   localVersion: number | null;
+  /** Installed on this machine: the card offers Uninstall. Otherwise it offers Install. */
+  installed: boolean;
+  /** The member asked to install it. Without a copy here, the install did not finish, so the card offers Retry and Cancel. */
+  requested: boolean;
   /** `outdated` also covers a failed download: sync keeps the previous copy in place. */
   status: TeamSyncStatus;
   /** Tools the last pull set this item up in. Empty before the first pull or when the item is missing. */
@@ -638,16 +643,23 @@ export function buildHubScreen(input: HubScreenInput): HubScreenModel {
       const localVersion = localTeamVersion(item, managed);
       const status = teamSyncStatus(item.version, localVersion);
       const issues = teamIssues(item, status, managed, sync);
+      const tools = teamTools(item, status, sync);
+      const requested = hub?.requested?.some((row) => row.teamId === item.teamId && row.name === item.name) ?? false;
+      // A folder with no tool that took it, and a reported problem, is a failed install: it needs Retry and Cancel.
+      const failedInTools = requested && sync !== undefined && tools.length === 0 && issues.some((issue) => issue.code !== "replaced_local_copy" && issue.code !== "other_team");
       return {
         itemId: item.itemId,
+        teamId: item.teamId,
         kind: item.kind,
         name: item.name,
         description: item.description,
         version: item.version,
         updatedBy: item.updatedBy,
         localVersion,
+        installed: localVersion !== null && !failedInTools,
+        requested,
         status,
-        tools: teamTools(item, status, sync),
+        tools,
         issues,
       };
     });

@@ -4,8 +4,11 @@ import { basename, join, sep } from "node:path";
 import { localSkillNameError } from "../shared/inventory";
 
 /** Manifests a local plugin may use. Claude's file is the marketplace-free plugin link. */
+export const CODEX_MANIFEST = ".codex-plugin/plugin.json";
+
 export const MANIFEST_FILES = [
   ".claude-plugin/plugin.json",
+  CODEX_MANIFEST,
   ".antigravity-plugin/plugin.json",
   ".gemini-plugin/plugin.json",
   ".cursor-plugin/plugin.json",
@@ -45,11 +48,13 @@ export interface LocalPlugin {
   modeHash: string;
   installedName: string;
   hasClaudeManifest: boolean;
+  /** The only manifest is the Codex one: no other tool can install the plugin as a plugin. */
+  codexOnly: boolean;
   skills: LocalSkill[];
-  /** Valid plugin without `.claude-plugin/plugin.json` that still has hooks, MCP, commands, agents, rules, or lsp. */
-  claudeSkillsOnly: boolean;
-  /** Codex has no marketplace-free plugin install, so these parts cannot be published. */
-  codexNeedsMarketplace: boolean;
+  /** `.codex-plugin/plugin.json` exists: Codex installs a plugin from a marketplace only with it. */
+  hasCodexManifest: boolean;
+  /** The plugin has hooks, MCP, commands, agents, or rules, which a link of its skills does not carry to Codex. */
+  hasCodexParts: boolean;
 }
 
 export interface LocalCatalog {
@@ -282,15 +287,20 @@ export async function hashTree(
   return { ok: true, hash: hash.digest("hex"), modeHash: modeHash.digest("hex") };
 }
 
-function partFlags(names: ReadonlySet<string>, manifests: readonly ManifestHit[]): { claude: boolean; codex: boolean } {
+function hasCodexParts(names: ReadonlySet<string>, manifests: readonly ManifestHit[]): boolean {
   const keys = new Set(manifests.flatMap((hit) => manifestKeys(hit.value)));
-  const claude =
-    ["hooks", "commands", "agents", "rules", "lsp", ".mcp.json", "mcp.json"].some((name) => names.has(name)) ||
-    ["hooks", "mcpServers", "commands", "agents", "rules", "lsp"].some((key) => keys.has(key));
-  const codex =
+  return (
     ["hooks", "commands", "agents", "rules", ".mcp.json", "mcp.json"].some((name) => names.has(name)) ||
-    ["hooks", "mcpServers", "commands", "agents", "rules"].some((key) => keys.has(key));
-  return { claude, codex };
+    ["hooks", "mcpServers", "commands", "agents", "rules"].some((key) => keys.has(key))
+  );
+}
+
+async function isRegularFileInside(root: string, file: string): Promise<boolean> {
+  try {
+    return (await lstat(file)).isFile() && isStrictlyInside(root, await realpath(file));
+  } catch {
+    return false;
+  }
 }
 
 async function loadSkill(rootReal: string, name: string, skillPath: string): Promise<LocalSkill | "unreadable" | null> {
@@ -337,7 +347,6 @@ async function loadPlugin(rootReal: string, name: string, pluginPath: string, pl
   } catch {
     return "unreadable";
   }
-  const parts = partFlags(names, manifests);
   const hasClaudeManifest = manifests.some((hit) => hit.rel === ".claude-plugin/plugin.json");
   return {
     name,
@@ -346,9 +355,10 @@ async function loadPlugin(rootReal: string, name: string, pluginPath: string, pl
     modeHash: hashed.modeHash,
     installedName: (await readInstalledName(pluginReal)) || name,
     hasClaudeManifest,
+    codexOnly: manifests.every((hit) => hit.rel === CODEX_MANIFEST),
     skills: await listContainedSkills(pluginReal, join(pluginReal, "skills")),
-    claudeSkillsOnly: !hasClaudeManifest && parts.claude,
-    codexNeedsMarketplace: parts.codex,
+    hasCodexManifest: await isRegularFileInside(pluginReal, join(pluginReal, ".codex-plugin", "plugin.json")),
+    hasCodexParts: hasCodexParts(names, manifests),
   };
 }
 

@@ -415,6 +415,32 @@ describe("inventory sync", () => {
     expect(logged).not.toContain(MARKER);
   });
 
+  it("syncs the team plugins each time the hub is opened, also when the scan is cached and not repeated", async () => {
+    const { home, workspace, installId, store } = await fixture();
+    await store.writeCredential(credential(installId, "2099-01-01T00:00:00.000Z"));
+    let syncs = 0;
+    const sync = createInventorySync({
+      store,
+      readSettings: async () => ({ origin: panel.origin, deviceName: "laptop", instanceId: "inst-1" }),
+      api: createInventoryApi({ signal: lifetime.signal }),
+      paths: resolvePaths({ PATH: "" }, home),
+      env: { PATH: "" },
+      systemDirs: [],
+      beforeScan: async () => {
+        syncs += 1;
+      },
+      now: () => Date.parse("2026-06-01T00:00:00.000Z"),
+    });
+    queueExchange([userRow(installId, "user-skill", 1)]);
+    const first = await sync.list([workspace]);
+    expect(syncs).toBe(1);
+    const replaces = panel.count("inventory-replace");
+    // The second open is answered from the cache: no scan, no upload, but the team plugins are synced.
+    expect(await sync.list([workspace])).toEqual(first);
+    expect(panel.count("inventory-replace")).toBe(replaces);
+    expect(syncs).toBe(2);
+  });
+
   it("publishes once on renewal and leaves project skills until the next workspace list", async () => {
     const { home, workspace, installId, store } = await fixture();
     await store.writeCredential(credential(installId, "2099-01-01T00:00:00.000Z"));

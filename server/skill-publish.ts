@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { lstat, realpath } from "node:fs/promises";
+import { lstat, realpath, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { localSkillNameError } from "../shared/inventory";
@@ -41,10 +41,10 @@ import { hashDiskTree, hashTeamCatalogFiles, skillFolderRel } from "./team-catal
 import type { ClaudePlugin } from "./claude-plugins";
 import { agentMemoryPluginsDir, agentMemorySkillsDir, agyPluginsDir, cursorLocalPluginsDir, type Paths } from "./harness-paths";
 import { MANIFEST_FILES, isStrictlyInside } from "./local-tree";
-import { moveToBackup, ownParentInside } from "./backup";
+import { ownParentInside } from "./own-parent";
 import type { MachineSettings } from "./login-machine";
 import type { LocatedSkill } from "./skill-scanner";
-import type { Store } from "./store";
+import type { OptedInPlugin, Store } from "./store";
 
 export interface SkillPublishDeps {
   store: Pick<Store, "readCredential" | "readManaged">;
@@ -55,6 +55,11 @@ export interface SkillPublishDeps {
   locateSkills(): Promise<readonly LocatedSkill[]>;
   /** The plugins Claude Code installed. A `claudePlugin` source resolves only through this list. */
   claudePlugins?(): Promise<readonly ClaudePlugin[]>;
+  /**
+   * A publish that went through installs the plugin on this machine: the uploader counts as having asked for it.
+   * A failure here does not undo the publish; the member can press Install.
+   */
+  markInstalled?(item: OptedInPlugin): Promise<void>;
   now?: () => number;
   /** `win32` does not keep the executable bit on disk, so the team copy takes it from its install record. */
   platform?: NodeJS.Platform;
@@ -77,7 +82,7 @@ interface Resolved {
   name: string;
   /**
    * Set when an installed skill is added to the team plugin at `dir`. `skillDir` is read, `moveDir` is the
-   * folder entry moved to the backups after the publish.
+   * folder entry deleted after the publish.
    */
   add?: { skillDir: string; moveDir: string; skillName: string; teamId: string; project: boolean; team: TeamCopy };
 }
@@ -354,13 +359,13 @@ export function createSkillPublish(deps: SkillPublishDeps) {
     const managed = await deps.store.readManaged().catch(() => null);
     const agyRoot = agyPluginsDir(deps.paths);
     const cursorRoot = cursorLocalPluginsDir(deps.paths);
-    const validCursor = (row: { pluginName: string; targetDir: string }) =>
-      localSkillNameError(row.pluginName) === null && row.targetDir === join(cursorRoot, row.pluginName);
+    const agySlot = (row: { pluginName: string; installedName?: string }) => row.installedName ?? row.pluginName;
+    const validCursor = (row: { pluginName: string }) => localSkillNameError(row.pluginName) === null;
     const oursRaw = [
       ...(managed?.agyPlugins ?? [])
-        .filter((row) => localSkillNameError(row.installedName) === null)
-        .map((row) => join(agyRoot, row.installedName)),
-      ...(managed?.cursorPlugins ?? []).filter(validCursor).map((row) => row.targetDir),
+        .filter((row) => localSkillNameError(agySlot(row)) === null)
+        .map((row) => join(agyRoot, agySlot(row))),
+      ...(managed?.cursorPlugins ?? []).filter(validCursor).map((row) => join(cursorRoot, row.pluginName)),
     ];
     const oursReal = new Set<string>();
     for (const entry of oursRaw) {
@@ -373,12 +378,12 @@ export function createSkillPublish(deps: SkillPublishDeps) {
     const folded = name.toLowerCase();
     const candidates: [PublishOtherCopy["tool"], string][] = [
       ...(managed?.agyPlugins ?? [])
-        .filter((row) => row.pluginName.toLowerCase() === folded && localSkillNameError(row.installedName) === null)
-        .map((row): [PublishOtherCopy["tool"], string] => ["agy", join(agyRoot, row.installedName)]),
+        .filter((row) => row.pluginName.toLowerCase() === folded && localSkillNameError(agySlot(row)) === null)
+        .map((row): [PublishOtherCopy["tool"], string] => ["agy", join(agyRoot, agySlot(row))]),
       ["agy", join(agyRoot, name)],
       ...(managed?.cursorPlugins ?? [])
         .filter((row) => row.pluginName.toLowerCase() === folded && validCursor(row))
-        .map((row): [PublishOtherCopy["tool"], string] => ["cursor", row.targetDir]),
+        .map((row): [PublishOtherCopy["tool"], string] => ["cursor", join(cursorRoot, row.pluginName)]),
       ["cursor", join(cursorRoot, name)],
     ];
     const found: PublishOtherCopy[] = [];
@@ -444,6 +449,16 @@ export function createSkillPublish(deps: SkillPublishDeps) {
     }
   }
 
+  async function deletePersonalCopy(entry: string): Promise<boolean> {
+    if (!(await ownParentInside(entry, undefined, false, deps.paths))) return false;
+    try {
+      await rm(entry, { recursive: true, force: true });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async function publish(raw: unknown): Promise<PublishResult> {
     const parsed = PublishInput.safeParse(raw);
     if (!parsed.success) return { state: "error", code: "bad_response" };
@@ -490,14 +505,15 @@ export function createSkillPublish(deps: SkillPublishDeps) {
         // Core refuses the write when another publish changed the plugin since this team copy was installed.
         ...(add ? { expectedVersion: add.team.version } : {}),
       });
+      try {
+        await deps.markInstalled?.({ teamId: input.teamId, name: input.name });
+      } catch {
+        console.error("skill publish could not record the install");
+      }
       if (!add) return PublishResult.parse({ state: "ok", ...result });
-      // The skill now lives in the team plugin. The user's own folder goes to the backups so the pull can link
-      // the team copy in its place. A project skill belongs to its repository and stays.
-      const personalCopy = add.project
-        ? "kept_project"
-        : (await moveToBackup(deps.paths, "personal", add.moveDir, now)) !== null
-          ? "moved"
-          : "move_failed";
+      // The skill now lives in the team plugin, so the user's own folder is deleted and the pull installs the team
+      // copy. A project skill belongs to its repository and stays. Nothing is deleted through a linked folder.
+      const personalCopy = add.project ? "kept_project" : (await deletePersonalCopy(add.moveDir)) ? "deleted" : "delete_failed";
       return PublishResult.parse({ state: "ok", ...result, personalCopy });
     } catch (error) {
       return { state: "error", code: codeFor(error) };

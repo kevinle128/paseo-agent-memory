@@ -17,7 +17,7 @@ import { InventoryApiError, UsageListUnsupported, type InventoryApi } from "./in
 import { isStrictlyInside, listContainedSkills } from "./local-tree";
 import type { MachineSettings } from "./login-machine";
 import type { ManagedReport } from "./managed-home";
-import type { Store } from "./store";
+import { optedInOf, type Store } from "./store";
 import type { CatalogSyncResult } from "./team-catalog";
 
 export interface SkillHubDeps {
@@ -224,6 +224,13 @@ export function createSkillHub(deps: SkillHubDeps) {
       ...(usage.error ? { usageError: usage.error } : {}),
       managed: await acceptManaged(managed.error ? null : managed.value, secret, deps.paths),
       ...(managed.error ? { managedError: managed.error } : {}),
+      ...(managed.value
+        ? {
+            requested: optedInOf(managed.value, credential.account.userId)
+              .filter((row) => !localSkillNameError(row.name) && !hasSecret(row.name, secret) && safeLabel(row.teamId, secret))
+              .map(({ teamId, name }) => ({ teamId, name })),
+          }
+        : {}),
       ...acceptSync(deps.readSyncReport?.(), credential.account.userId, secret),
     };
     return SkillHubSnapshot.parse(snapshot);

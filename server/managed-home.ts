@@ -1,32 +1,40 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { cp, lstat, mkdir, readdir, readlink, realpath, rename, rm, symlink, unlink } from "node:fs/promises";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { lstat, mkdir, readdir, readlink, realpath, rename, rm, symlink, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { WINDOWS_ENV } from "./hooks-installer";
 import {
   agyConfigSkillsDir,
-  agyPluginsDir,
   agentMemoryDir,
   agentMemoryPluginsDir,
   agentMemorySkillsDir,
   claudeDir,
+  codexConfigFile,
   codexDir,
-  cursorLocalPluginsDir,
   cursorSkillsDir,
   detectManagedTargets,
   findAgyBinary,
+  findClaudeBinary,
+  findCodexBinary,
+  providerMarketplaceDir,
   searchDirs,
   type ManagedTargetId,
   type Paths,
 } from "./harness-paths";
-import { moveToBackup, ownParentInside } from "./backup";
-import { hashTree, isStrictlyInside, loadLocalCatalog, type LocalSkill } from "./local-tree";
-import { installedTreeMatches, sameFolder } from "./team-catalog";
+import { ownParentInside } from "./own-parent";
+import { createClaudeAdapter, createCodexAdapter, type ProviderRun, type ProviderTool } from "./provider-marketplace";
+import { isStrictlyInside, loadLocalCatalog, type LocalSkill } from "./local-tree";
+import { installedTreeMatches } from "./team-catalog";
 import type { ManagedFile, Store } from "./store";
+import { createAgyAdapter, createCursorAdapter } from "./tool-adapters";
+import { syncTool, type ToolAdapter, type ToolFailure, type ToolPassResult, type ToolPlugin } from "./tool-flow";
 import type { WorkQueue } from "./work-queue";
 
 const AGY_TIMEOUT_MS = 60_000;
+/** A plugin list is small. Output past this is not one. */
+const MAX_STDOUT_BYTES = 4_000_000;
 
 export interface AgyRun {
   argv: ["plugin", "install", string] | ["plugin", "uninstall", string];
@@ -34,6 +42,14 @@ export interface AgyRun {
 }
 
 export type AgyRunner = (run: AgyRun) => Promise<void>;
+
+export interface ProviderCliRun {
+  argv: string[];
+  signal: AbortSignal;
+}
+
+/** Runs `claude` or `codex` and returns its stdout. Rejects on a non-zero exit. */
+export type ProviderCliRunner = (run: ProviderCliRun) => Promise<string>;
 
 export interface ManagedConflict {
   target: string;
@@ -55,20 +71,32 @@ export interface ManagedLimitation {
   code:
     | "agy_cli_missing"
     | "agy_plugin_command_failed"
-    | "codex_plugin_requires_marketplace"
-    | "claude_plugin_skills_only"
+    | "claude_cli_missing"
+    | "claude_plugin_command_failed"
+    | "codex_cli_missing"
+    | "codex_plugin_command_failed"
+    | "codex_manifest_missing"
     | "cursor_plugin_copy_failed";
   targetId: ManagedTargetId;
   name: string;
 }
 
+/** What one tool did for one plugin of the catalog: `done` (it is installed and on), `unsupported` (the tool cannot take it), or `problem`. */
+export interface ManagedToolOutcome {
+  targetId: ManagedTargetId;
+  name: string;
+  state: "done" | "unsupported" | "problem";
+}
+
 export interface ManagedReport {
   targets: ManagedTargetId[];
+  /** One row per active tool and catalog plugin. */
+  tools: ManagedToolOutcome[];
   /** Destinations left untouched because they were not our symlink or copy. */
   conflicts: ManagedConflict[];
   limitations: ManagedLimitation[];
   delivered: ManagedDelivery[];
-  /** Team items whose destination held a copy we did not install: that copy went to the backups folder. */
+  /** Team items whose destination held a copy we did not install: that copy was removed and the team copy took its place. */
   replaced: ManagedDelivery[];
 }
 
@@ -81,14 +109,17 @@ export interface ManagedHomeDeps {
   /** Replaces the `agy` process. When omitted, the binary is spawned directly. */
   runAgy?: AgyRunner;
   findAgy?: typeof findAgyBinary;
+  /** Replace the `claude` and `codex` processes. When omitted, the binary is found and spawned directly. */
+  runClaude?: ProviderCliRunner;
+  runCodex?: ProviderCliRunner;
+  findClaude?: typeof findClaudeBinary;
+  findCodex?: typeof findCodexBinary;
   agyTimeoutMs?: number;
   platform?: NodeJS.Platform;
   /** Passed to binary search. Production leaves this unset so the usual system directories stay. */
   systemDirs?: readonly string[];
   /** Shared with team-catalog sync so the two cannot interleave on disk or `managed.json`. */
   enqueue?: WorkQueue;
-  /** Names the backup folders. */
-  now?: () => number;
 }
 
 interface DesiredLink {
@@ -105,6 +136,8 @@ const EMPTY_MANAGED: ManagedFile = {
   symlinks: [],
   agyPlugins: [],
   cursorPlugins: [],
+  claudePlugins: [],
+  codexPlugins: [],
   catalogItems: [],
 };
 
@@ -122,6 +155,17 @@ function skillDir(paths: Paths, target: ManagedTargetId): string | null {
   if (target === "cursor") return cursorSkillsDir(paths);
   return null;
 }
+
+/** What the card says when a tool could not take a plugin. Cursor has no command, so only its copy can fail. */
+const TOOL_LIMITATION: Record<ManagedTargetId, Record<ToolFailure, ManagedLimitation["code"]>> = {
+  claude: { cli_missing: "claude_cli_missing", command_failed: "claude_plugin_command_failed" },
+  codex: { cli_missing: "codex_cli_missing", command_failed: "codex_plugin_command_failed" },
+  agy: { cli_missing: "agy_cli_missing", command_failed: "agy_plugin_command_failed" },
+  cursor: { cli_missing: "cursor_plugin_copy_failed", command_failed: "cursor_plugin_copy_failed" },
+};
+
+const TOOL_RECORDS = { claude: "claudePlugins", codex: "codexPlugins", agy: "agyPlugins", cursor: "cursorPlugins" } as const;
+const TOOLS: readonly ManagedTargetId[] = ["claude", "codex", "agy", "cursor"];
 
 const KILL_GRACE_MS = 1_000;
 
@@ -159,34 +203,44 @@ export function agyProcessEnv(
   return out;
 }
 
+/** An npm shim names the script it runs as `"%dp0%\path\to\script.js"`, next to the node it runs it with. */
+const SHIM_SCRIPT = /"%(?:~dp0|dp0%)\\([^"%\r\n]+\.(?:c|m)?js)"/i;
+
+/** The node program and the script a `.cmd` shim wraps, or null when the shim is not of that shape or they are not there. */
+function shimTarget(shim: string, nodeDirs: readonly string[]): { node: string; script: string } | null {
+  let text: string;
+  try {
+    if (statSync(shim).size > 64_000) return null;
+    text = readFileSync(shim, "utf8");
+  } catch {
+    return null;
+  }
+  const found = SHIM_SCRIPT.exec(text);
+  if (!found?.[1]) return null;
+  const dir = dirname(shim);
+  const script = join(dir, ...found[1].split(/[\\/]/));
+  if (!existsSync(script)) return null;
+  const node = [dir, ...nodeDirs].map((folder) => join(folder, "node.exe")).find((candidate) => existsSync(candidate));
+  return node ? { node, script } : null;
+}
+
 /**
- * `.exe` is spawned directly. `.cmd` and `.bat` go through `cmd.exe /d /s /c` with every
- * argument quoted, because Node refuses `shell: false` for those extensions (EINVAL) and a
- * shell string would interpret `&`, `|`, and `%`.
+ * A program is spawned directly with its arguments as an array, never through a shell: a shell string would
+ * interpret `&`, `|` and `%`. A `.cmd` or `.bat` file cannot be spawned that way (Node refuses it), so a npm shim is
+ * replaced by the node script it wraps. A shim of another shape yields null: the command does not run.
  */
 export function agySpawnPlan(
   binary: string,
   argv: readonly string[],
   platform: NodeJS.Platform,
-  env: NodeJS.ProcessEnv,
-): { file: string; args: string[]; shell: false; verbatim: boolean } | null {
+  nodeDirs: readonly string[] = [],
+): { file: string; args: string[]; shell: false } | null {
   if ([binary, ...argv].some((part) => /[\0\r\n]/.test(part))) return null;
   if (platform === "win32" && /\.(cmd|bat)$/i.test(binary)) {
-    const quoted = [binary, ...argv].map(quoteCmdArgument);
-    if (quoted.some((part) => part === null)) return null;
-    return {
-      file: envValue(env, "ComSpec") ?? envValue(env, "COMSPEC") ?? "cmd.exe",
-      args: ["/d", "/s", "/c", quoted.join(" ")],
-      shell: false,
-      verbatim: true,
-    };
+    const wrapped = shimTarget(binary, nodeDirs);
+    return wrapped ? { file: wrapped.node, args: [wrapped.script, ...argv], shell: false } : null;
   }
-  return { file: binary, args: [...argv], shell: false, verbatim: false };
-}
-
-function quoteCmdArgument(value: string): string | null {
-  if (/[\0\r\n]/.test(value)) return null;
-  return `"${value.replace(/[%!^"&|<>()]/g, (char) => `^${char}`)}"`;
+  return { file: binary, args: [...argv], shell: false };
 }
 
 function signalChild(child: ChildProcess, signalName: NodeJS.Signals, platform: NodeJS.Platform): void {
@@ -203,31 +257,35 @@ function signalChild(child: ChildProcess, signalName: NodeJS.Signals, platform: 
   }
 }
 
-function spawnAgy(
+/** Runs a tool CLI with the minimal environment. Resolves with stdout, which is kept only when `capture` is set. */
+function spawnCli(
   binary: string,
-  argv: AgyRun["argv"],
+  argv: readonly string[],
   env: NodeJS.ProcessEnv,
   paths: Paths,
   signal: AbortSignal,
   timeoutMs: number,
   platform: NodeJS.Platform,
   systemDirs?: readonly string[],
-): Promise<void> {
+  extraEnv: NodeJS.ProcessEnv = {},
+  capture = false,
+): Promise<string> {
   if (signal.aborted) return Promise.reject(new ManagedCommandError("aborted"));
-  const plan = agySpawnPlan(binary, argv, platform, env);
+  const plan = agySpawnPlan(binary, argv, platform, searchDirs(env, paths, { platform, ...(systemDirs !== undefined ? { systemDirs } : {}) }));
   if (!plan) return Promise.reject(new ManagedCommandError("spawn"));
   return new Promise((resolve, reject) => {
     const child = spawn(plan.file, plan.args, {
-      env: agyProcessEnv(env, paths, platform, systemDirs),
+      env: { ...agyProcessEnv(env, paths, platform, systemDirs), ...extraEnv },
       shell: false,
-      stdio: "ignore",
+      stdio: ["ignore", capture ? "pipe" : "ignore", "ignore"],
       windowsHide: true,
       detached: platform !== "win32",
-      windowsVerbatimArguments: plan.verbatim,
     });
     let settled = false;
     let failure: ManagedCommandError | null = null;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
+    const chunks: Buffer[] = [];
+    let size = 0;
     const finish = (error?: ManagedCommandError) => {
       if (settled) return;
       settled = true;
@@ -235,7 +293,7 @@ function spawnAgy(
       clearTimeout(killTimer);
       signal.removeEventListener("abort", onAbort);
       if (error) reject(error);
-      else resolve();
+      else resolve(Buffer.concat(chunks).toString("utf8"));
     };
     const stop = (reason: "timeout" | "aborted") => {
       if (failure || settled) return;
@@ -247,21 +305,19 @@ function spawnAgy(
     const timer = setTimeout(() => stop("timeout"), timeoutMs);
     if (signal.aborted) onAbort();
     else signal.addEventListener("abort", onAbort, { once: true });
+    child.stdout?.on("data", (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > MAX_STDOUT_BYTES) {
+        failure ??= new ManagedCommandError("exit");
+        signalChild(child, "SIGTERM", platform);
+      } else chunks.push(chunk);
+    });
     child.on("error", () => finish(failure ?? new ManagedCommandError("spawn")));
     child.on("close", (code) => {
       if (failure) finish(failure);
       else finish(code === 0 ? undefined : new ManagedCommandError("exit"));
     });
   });
-}
-
-async function pathExists(target: string): Promise<boolean> {
-  try {
-    await lstat(target);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 /**
@@ -276,40 +332,22 @@ async function isSameLinkEntry(left: string, right: string): Promise<boolean> {
     return false;
   }
 }
-
-/**
- * True when `dir` is a real folder whose tree is the recorded install. A record from before the executable bit
- * counted holds the bytes-only hash, and is compared by that.
- */
-async function treeIsRecorded(dir: string, expected: { contentHash: string; treeHash?: string }, platform: NodeJS.Platform): Promise<boolean> {
-  try {
-    const info = await lstat(dir);
-    if (!info.isDirectory() || info.isSymbolicLink()) return false;
-    // hashTree wants the resolved path: a respelled name on a case-insensitive disk is not the on-disk spelling.
-    const hashed = await hashTree(await realpath(dir), platform);
-    return hashed.ok && (expected.treeHash ? hashed.modeHash === expected.treeHash : hashed.hash === expected.contentHash);
-  } catch {
-    return false;
-  }
-}
-
 /**
  * Link `target` to `source`. Without `override`, anything else at `target` is a conflict. With it, a
- * stale link into the catalog is ours and is replaced, and anything else is handed to `override`
- * (the backup move) first.
+ * stale link into the catalog is ours and is replaced, and anything else there is removed first. Nothing is
+ * removed through a linked tool folder.
  */
 async function ensureSymlink(
   target: string,
   source: string,
-  override?: { catalogReal: string; paths: Paths; moveAside: (target: string) => Promise<string | null> },
+  override?: { catalogReal: string; paths: Paths },
 ): Promise<"linked" | "replaced" | "conflict"> {
   try {
     await mkdir(dirname(target), { recursive: true });
   } catch {
     return "conflict";
   }
-  let replaced = false;
-  let backup: string | null = null;
+  let aside: string | null = null;
   try {
     const info = await lstat(target);
     if (info.isSymbolicLink()) {
@@ -320,7 +358,6 @@ async function ensureSymlink(
       }
     }
     if (!override) return "conflict";
-    // Nothing is replaced through a linked tool folder: it may be a repository the user works in.
     if (!(await ownParentInside(target, undefined, false, override.paths))) return "conflict";
     if (await isCatalogLink(target, override.catalogReal)) {
       try {
@@ -329,20 +366,27 @@ async function ensureSymlink(
         return "conflict";
       }
     } else {
-      backup = await override.moveAside(target);
-      if (!backup) return "conflict";
-      replaced = true;
+      // Moved beside it first, and deleted only once the link stands. A link moves as a link: its target is not touched.
+      aside = join(dirname(target), `.${randomBytes(6).toString("hex")}.old`);
+      try {
+        await rename(target, aside);
+      } catch {
+        return "conflict";
+      }
     }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") return "conflict";
   }
   try {
     await symlink(source, target);
-    return replaced ? "replaced" : "linked";
   } catch {
-    if (backup && !(await pathExists(target))) await rename(backup, target).catch(() => undefined);
+    // The entry that was moved aside goes back, so the tool is not left without it.
+    if (aside && !(await lstat(target).then(() => true, () => false))) await rename(aside, target).catch(() => undefined);
     return "conflict";
   }
+  if (!aside) return "linked";
+  await rm(aside, { recursive: true, force: true }).catch(() => undefined);
+  return "replaced";
 }
 
 function pointsInside(candidate: string, rootReal: string): boolean {
@@ -381,57 +425,6 @@ async function removeSymlinkInside(target: string, rootReal: string): Promise<vo
   if (await isCatalogLink(target, rootReal)) await unlink(target);
 }
 
-
-/**
- * Replace `targetDir` with a copy of `sourceReal`. The old folder is moved aside first and `settleOld` decides
- * about it there: it returns true once the folder was verified and removed, or kept in the backups. It is never
- * deleted otherwise: when `settleOld` returns false the old folder goes back and the call throws.
- */
-async function replaceDirectory(sourceReal: string, targetDir: string, settleOld: (aside: string) => Promise<boolean>): Promise<void> {
-  const parent = dirname(targetDir);
-  await mkdir(parent, { recursive: true });
-  const token = randomBytes(6).toString("hex");
-  const temp = join(parent, `.${token}.tmp`);
-  const backup = join(parent, `.${token}.bak`);
-  await cp(sourceReal, temp, { recursive: true, dereference: true });
-  let moved = false;
-  try {
-    await rename(targetDir, backup);
-    moved = true;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-      await rm(temp, { recursive: true, force: true });
-      throw error;
-    }
-  }
-  try {
-    await rename(temp, targetDir);
-  } catch (error) {
-    await rm(temp, { recursive: true, force: true });
-    if (moved) await rename(backup, targetDir).catch(() => undefined);
-    throw error;
-  }
-  if (!moved || (await settleOld(backup))) return;
-  try {
-    await rename(targetDir, `${temp}.new`);
-    await rename(backup, targetDir);
-    await rm(`${temp}.new`, { recursive: true, force: true });
-  } catch {
-    console.error("cursor plugin could not put a replaced folder back");
-  }
-  throw new Error("old folder kept");
-}
-
-async function directoryInside(parent: string, target: string): Promise<boolean> {
-  try {
-    const parentReal = await realpath(parent);
-    const targetReal = await realpath(target);
-    return targetReal === parentReal || isStrictlyInside(parentReal, targetReal);
-  } catch {
-    return false;
-  }
-}
-
 function pushLimitation(list: ManagedLimitation[], item: ManagedLimitation): void {
   if (list.some((entry) => entry.code === item.code && entry.targetId === item.targetId && entry.name === item.name)) return;
   list.push(item);
@@ -447,11 +440,9 @@ function rememberLink(desired: DesiredLink[], seen: Set<string>, link: DesiredLi
 }
 
 /**
- * Publishes `~/.agent-memory/skills` and `~/.agent-memory/plugins` to the tools
- * installed on this machine. One reconcile runs at a time.
- *
- * shortcut: Codex `plugin add` requires a marketplace, so only child skills are linked.
- * shortcut: Cursor rejects a plugin symlink that leaves `~/.cursor/plugins/local`, so the directory is copied.
+ * Publishes `~/.agent-memory/skills` and `~/.agent-memory/plugins` to the tools installed on this machine. One
+ * reconcile runs at a time. Plugins reach every tool through the same steps (`syncTool`); a tool only supplies
+ * how to list, install and remove (`ToolAdapter`).
  */
 export function createManagedHome(deps: ManagedHomeDeps) {
   const env = deps.env ?? process.env;
@@ -460,7 +451,6 @@ export function createManagedHome(deps: ManagedHomeDeps) {
   const findAgy = deps.findAgy ?? findAgyBinary;
   const timeoutMs = deps.agyTimeoutMs ?? AGY_TIMEOUT_MS;
   const platform = deps.platform ?? process.platform;
-  const now = deps.now ?? Date.now;
   const searchOptions = {
     platform,
     ...(deps.systemDirs !== undefined ? { systemDirs: deps.systemDirs } : {}),
@@ -478,17 +468,61 @@ export function createManagedHome(deps: ManagedHomeDeps) {
 
   const enqueue = deps.enqueue ?? localEnqueue;
 
-  async function runAgy(argv: AgyRun["argv"], binary: string | null): Promise<void> {
-    if (signal.aborted) throw new ManagedCommandError("aborted");
-    if (deps.runAgy) {
-      await deps.runAgy({ argv, signal });
-      return;
+  /** The runner for `claude` or `codex`, or null when its binary is not on the search path. */
+  async function providerRunner(tool: ProviderTool): Promise<ProviderRun | null> {
+    const injected = tool === "claude" ? deps.runClaude : deps.runCodex;
+    if (injected) {
+      return async (argv) => {
+        if (signal.aborted) throw new ManagedCommandError("aborted");
+        return injected({ argv, signal });
+      };
     }
-    if (!binary) throw new ManagedCommandError("spawn");
-    await spawnAgy(binary, argv, env, deps.paths, signal, timeoutMs, platform, deps.systemDirs);
+    const find = tool === "claude" ? (deps.findClaude ?? findClaudeBinary) : (deps.findCodex ?? findCodexBinary);
+    const binary = await find(env, deps.paths, searchOptions);
+    if (!binary) return null;
+    // Codex reads its home from this variable, so the child must see the folder this plugin writes to.
+    const extra = tool === "codex" ? { CODEX_HOME: codexDir(deps.paths) } : {};
+    return (argv) => spawnCli(binary, argv, env, deps.paths, signal, timeoutMs, platform, deps.systemDirs, extra, true);
   }
 
-  async function reconcileOnce(): Promise<ManagedReport> {
+  async function adapterFor(tool: ManagedTargetId): Promise<ToolAdapter> {
+    const paths = deps.paths;
+    if (tool === "cursor") return createCursorAdapter({ paths });
+    if (tool === "agy") {
+      const binary = deps.runAgy ? null : await findAgy(env, paths, searchOptions);
+      return createAgyAdapter({
+        paths,
+        available: deps.runAgy !== undefined || binary !== null,
+        run: async (argv) => {
+          if (signal.aborted) throw new ManagedCommandError("aborted");
+          if (deps.runAgy) return deps.runAgy({ argv, signal });
+          if (!binary) throw new ManagedCommandError("spawn");
+          await spawnCli(binary, argv, env, paths, signal, timeoutMs, platform, deps.systemDirs);
+        },
+      });
+    }
+    const root = providerMarketplaceDir(paths, tool);
+    // The folders the tool's own commands write plugin state in.
+    const stateDirs = [join(tool === "claude" ? claudeDir(paths) : codexDir(paths), "plugins")];
+    const marketplace = {
+      stateGuard: async () => {
+        for (const dir of stateDirs) if (!(await ownParentInside(join(dir, "probe"), undefined, true, paths))) return false;
+        return true;
+      },
+      run: await providerRunner(tool),
+      root,
+      guard: (target: string) => ownParentInside(target, root, true, paths),
+      platform,
+    };
+    return tool === "claude"
+      ? createClaudeAdapter({
+          ...marketplace,
+          stateFiles: ["settings.json", join("plugins", "installed_plugins.json"), join("plugins", "known_marketplaces.json")].map((name) => join(claudeDir(paths), name)),
+        })
+      : createCodexAdapter({ ...marketplace, stateFiles: [codexConfigFile(paths)] });
+  }
+
+  async function reconcileOnce(options: { force?: boolean } = {}): Promise<ManagedReport> {
     if (signal.aborted) throw new ManagedCommandError("aborted");
     const paths = deps.paths;
     await mkdir(agentMemorySkillsDir(paths), { recursive: true });
@@ -502,15 +536,15 @@ export function createManagedHome(deps: ManagedHomeDeps) {
     const limitations: ManagedLimitation[] = [];
     const desired: DesiredLink[] = [];
     const taken = new Set<string>();
-    const agyBinary = deps.runAgy ? "injected" : await findAgy(env, paths, searchOptions);
-    const agyAvailable = agyBinary !== null;
 
+    const tools: ManagedToolOutcome[] = [];
     const delivered = new Map<string, ManagedDelivery>();
     const deliver = (kind: ManagedDelivery["kind"], name: string, targetId: ManagedTargetId) =>
       delivered.set(`${kind}\0${name}\0${targetId}`, { kind, name, targetId });
     const replaced: ManagedDelivery[] = [];
-    // Only an item the team catalog installed, whose folder is still that install, takes over a destination.
-    // An entry the user put in ~/.agent-memory by hand, or a team folder edited since, leaves the tool folder alone.
+    // Only an item the team catalog installed, whose folder is still that install, may take a destination from a copy
+    // that Agent-Memory did not install. An entry the user put in ~/.agent-memory by hand, or a team folder edited
+    // since, leaves the tool alone.
     const teamItems = new Set<string>();
     const onDisk = new Map<string, Set<string>>();
     for (const item of previous.catalogItems) {
@@ -525,38 +559,6 @@ export function createManagedHome(deps: ManagedHomeDeps) {
       if (intact) teamItems.add(`${item.kind}\0${item.name}`);
     }
     const fromTeam = (kind: ManagedDelivery["kind"], item: string) => teamItems.has(`${kind}\0${item}`);
-    const moveAside = (targetId: ManagedTargetId, target: string, root: string) => moveToBackup(paths, targetId, target, now, root);
-    const cursorRoot = cursorLocalPluginsDir(paths);
-    /**
-     * A Cursor copy moved aside: deleted only when its tree is the recorded install, else kept in the backups.
-     * Returns false when it could not be removed or backed up. `note.backedUp` tells which one happened.
-     */
-    const settleCursorCopy = (name: string, expected: { contentHash: string; treeHash?: string } | undefined, note: { backedUp: boolean }) => async (aside: string): Promise<boolean> => {
-      if (expected && (await treeIsRecorded(aside, expected, platform))) {
-        try {
-          await rm(aside, { recursive: true, force: true });
-          return true;
-        } catch {
-          // A tree that cannot be removed is not proven to be ours: it goes to the backups below.
-        }
-      }
-      if ((await moveToBackup(paths, "cursor", aside, now, cursorRoot, name)) === null) return false;
-      note.backedUp = true;
-      return true;
-    };
-    /** Antigravity folders are never touched through a linked parent. A parent that does not exist yet is fine. */
-    const agyGuard = async (installedName: string) => {
-      const root = agyPluginsDir(paths);
-      const dest = join(root, installedName);
-      return dirname(dest) === root && (await ownParentInside(dest, root, true, paths));
-    };
-    const agyConflict = (installedName: string, name: string): ManagedConflict => ({
-      target: join(agyPluginsDir(paths), installedName),
-      targetId: "agy",
-      name,
-      kind: "plugin",
-      item: name,
-    });
 
     const addSkillLink = (targetId: ManagedTargetId, skill: LocalSkill, kind: DesiredLink["kind"], item: string) => {
       const root = skillDir(paths, targetId);
@@ -569,53 +571,67 @@ export function createManagedHome(deps: ManagedHomeDeps) {
       );
     };
 
+    // Every tool goes through the same steps. A failure stays with its tool.
+    const plugins: ToolPlugin[] = catalog.plugins.map((plugin) => ({ ...plugin, team: fromTeam("plugin", plugin.name) }));
+    const adapters = new Map<ManagedTargetId, ToolAdapter>();
+    const passes = new Map<ManagedTargetId, ToolPassResult>();
+    const fingerprints: NonNullable<ManagedFile["providerFingerprints"]> = {};
+    for (const tool of TOOLS) {
+      const adapter = await adapterFor(tool);
+      adapters.set(tool, adapter);
+      const known = tool === "claude" || tool === "codex" ? previous.providerFingerprints?.[tool] : undefined;
+      const pass = await syncTool({
+        adapter,
+        active: targetSet.has(tool),
+        plugins,
+        records: previous[TOOL_RECORDS[tool]],
+        unreadable: catalog.unreadablePlugins,
+        ...(known ? { fingerprint: known } : {}),
+        force: options.force === true,
+      });
+      passes.set(tool, pass);
+      // A tool that is not on this machine keeps what it measured last.
+      const measured = pass.fingerprint ?? (targetSet.has(tool) ? undefined : known);
+      if ((tool === "claude" || tool === "codex") && measured) fingerprints[tool] = measured;
+      if (!targetSet.has(tool)) continue;
+      for (const plugin of plugins) {
+        const done = pass.installed.has(plugin.name) && !pass.failed.has(plugin.name) && !pass.conflicts.has(plugin.name);
+        tools.push({ targetId: tool, name: plugin.name, state: pass.unsupported.has(plugin.name) ? "unsupported" : done ? "done" : "problem" });
+      }
+      for (const name of pass.installed) deliver("plugin", name, tool);
+      for (const name of pass.replaced) replaced.push({ kind: "plugin", name, targetId: tool });
+      for (const [name, slot] of pass.conflicts) conflicts.push({ target: adapter.where(slot), targetId: tool, name, kind: "plugin", item: name });
+      for (const [name, reason] of pass.failed) pushLimitation(limitations, { code: TOOL_LIMITATION[tool][reason], targetId: tool, name });
+      for (const [name, code] of pass.unsupported) if (code) pushLimitation(limitations, { code, targetId: tool, name });
+    }
+
     for (const targetId of targets) {
       for (const skill of catalog.skills) addSkillLink(targetId, skill, "skill", skill.name);
     }
-
-    for (const plugin of catalog.plugins) {
-      if (targetSet.has("claude")) {
-        if (plugin.hasClaudeManifest) {
-          const root = skillDir(paths, "claude");
-          if (root) {
-            rememberLink(
-              desired,
-              taken,
-              {
-                target: join(root, plugin.name),
-                source: plugin.real,
-                targetId: "claude",
-                name: plugin.name,
-                kind: "plugin",
-                item: plugin.name,
-              },
-              conflicts,
-            );
-          }
-        } else {
-          for (const skill of plugin.skills) addSkillLink("claude", skill, "plugin", plugin.name);
-          if (plugin.claudeSkillsOnly) {
-            pushLimitation(limitations, { code: "claude_plugin_skills_only", targetId: "claude", name: plugin.name });
-          }
-        }
-      }
-      if (targetSet.has("codex")) {
-        for (const skill of plugin.skills) addSkillLink("codex", skill, "plugin", plugin.name);
-        if (plugin.codexNeedsMarketplace) {
-          pushLimitation(limitations, {
-            code: "codex_plugin_requires_marketplace",
-            targetId: "codex",
-            name: plugin.name,
-          });
+    // A tool that cannot take a plugin in full (its command is missing, or the plugin does not fit it) gets the skills
+    // linked instead. A failed command does not: the plugin may still be there, and a link would load it twice.
+    for (const plugin of plugins) {
+      for (const targetId of targets) {
+        const adapter = adapters.get(targetId)!;
+        const pass = passes.get(targetId)!;
+        if (!adapter.fallbackLinks || pass.installed.has(plugin.name)) continue;
+        if (!pass.unsupported.has(plugin.name) && pass.failed.get(plugin.name) !== "cli_missing") continue;
+        const root = skillDir(paths, targetId);
+        if (!root) continue;
+        for (const item of adapter.fallbackLinks(plugin)) {
+          rememberLink(
+            desired,
+            taken,
+            { target: join(root, item.name), source: item.source, targetId, name: item.name, kind: "plugin", item: plugin.name },
+            conflicts,
+          );
         }
       }
     }
 
     const linked: ManagedFile["symlinks"] = [];
     for (const link of desired) {
-      const override = fromTeam(link.kind, link.item)
-        ? { catalogReal: memoryReal, paths, moveAside: (target: string) => moveAside(link.targetId, target, dirname(link.target)) }
-        : undefined;
+      const override = fromTeam(link.kind, link.item) ? { catalogReal: memoryReal, paths } : undefined;
       const outcome = await ensureSymlink(link.target, link.source, override);
       if (outcome === "conflict") {
         conflicts.push({ target: link.target, targetId: link.targetId, name: link.name, kind: link.kind, item: link.item });
@@ -655,306 +671,29 @@ export function createManagedHome(deps: ManagedHomeDeps) {
       await removeSymlinkInside(old.target, memoryReal);
     }
 
-    const cursorPlugins: ManagedFile["cursorPlugins"] = [];
-    for (const plugin of catalog.plugins) {
-      const previousCopy = previous.cursorPlugins.find((item) => item.pluginName === plugin.name);
-      if (!targetSet.has("cursor")) {
-        if (previousCopy) cursorPlugins.push(previousCopy);
-        continue;
-      }
-      const targetDir = join(cursorRoot, plugin.name);
-      const exists = await pathExists(targetDir);
-      let owned = previous.cursorPlugins.find((item) => item.pluginName === plugin.name && item.targetDir === targetDir);
-      // The record of another spelling of this name is ours only when its folder is this very entry.
-      if (!owned && exists) {
-        for (const item of previous.cursorPlugins) {
-          if (item.pluginName.toLowerCase() !== plugin.name.toLowerCase() || item.targetDir === targetDir) continue;
-          if (catalog.plugins.some((other) => other.name === item.pluginName)) continue;
-          if (await sameFolder(item.targetDir, targetDir)) {
-            owned = item;
-            break;
-          }
-        }
-      }
-      const conflict = () => conflicts.push({ target: targetDir, targetId: "cursor", name: plugin.name, kind: "plugin", item: plugin.name });
-      if (
-        owned &&
-        exists &&
-        owned.pluginName === plugin.name &&
-        owned.targetDir === targetDir &&
-        owned.contentHash === plugin.contentHash &&
-        owned.treeHash === plugin.modeHash
-      ) {
-        cursorPlugins.push(owned);
-        deliver("plugin", plugin.name, "cursor");
-        continue;
-      }
-      // Our own copy is replaced in place too, so the same rule applies: never through a linked folder.
-      await mkdir(cursorRoot, { recursive: true }).catch(() => undefined);
-      if (!(await ownParentInside(targetDir, cursorRoot, false, paths))) {
-        if (owned && exists) cursorPlugins.push(owned);
-        conflict();
-        continue;
-      }
-      let backup: string | null = null;
-      if (exists && !owned) {
-        backup = fromTeam("plugin", plugin.name) ? await moveAside("cursor", targetDir, cursorRoot) : null;
-        if (!backup) {
-          conflict();
-          continue;
-        }
-      }
-      // Our own earlier copy is replaced only after its tree matched the record; an edited one goes to the backups.
-      const note = { backedUp: false };
-      try {
-        await replaceDirectory(plugin.real, targetDir, settleCursorCopy(plugin.name, owned, note));
-        cursorPlugins.push({ pluginName: plugin.name, targetDir, contentHash: plugin.contentHash, treeHash: plugin.modeHash });
-        deliver("plugin", plugin.name, "cursor");
-        if (backup || note.backedUp) replaced.push({ kind: "plugin", name: plugin.name, targetId: "cursor" });
-      } catch {
-        pushLimitation(limitations, { code: "cursor_plugin_copy_failed", targetId: "cursor", name: plugin.name });
-        if (owned && exists) cursorPlugins.push(owned);
-        // The user's copy goes back, so Cursor is not left without the plugin.
-        if (backup && !(await pathExists(targetDir))) await rename(backup, targetDir).catch(() => undefined);
-      }
-    }
-    for (const old of previous.cursorPlugins) {
-      if (cursorPlugins.some((item) => item.pluginName === old.pluginName && item.targetDir === old.targetDir)) continue;
-      // A record of another spelling whose folder is a current copy: that folder is not removed or backed up.
-      let current = false;
-      for (const item of cursorPlugins) current ||= await sameFolder(item.targetDir, old.targetDir);
-      if (current) continue;
-      if (catalog.unreadablePlugins.has(old.pluginName)) {
-        cursorPlugins.push(old);
-        continue;
-      }
-      if (old.targetDir !== join(cursorRoot, old.pluginName)) continue;
-      if ((await ownParentInside(old.targetDir, cursorRoot, false, paths)) && (await directoryInside(cursorRoot, old.targetDir))) {
-        // Moved aside first, so the check sees the tree that is removed. A tree that is not the recorded
-        // install goes to the backups, and when that fails it goes back and the record stays for the next pass.
-        const aside = join(cursorRoot, `.${randomBytes(6).toString("hex")}.bak`);
-        try {
-          await rename(old.targetDir, aside);
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ENOENT") cursorPlugins.push(old);
-          continue;
-        }
-        if (!(await settleCursorCopy(old.pluginName, old, { backedUp: false })(aside))) {
-          await rename(aside, old.targetDir).catch(() => undefined);
-          cursorPlugins.push(old);
-        }
-      }
-    }
-
-    // `override`: a folder we did not install was moved aside; agy forgets that plugin before the install.
-    type AgyAction = "keep" | "install" | "override" | "conflict" | "missing-cli" | "inactive";
-    const agyPlans: { plugin: (typeof catalog.plugins)[number]; action: AgyAction; backup?: string; previousInstall: ManagedFile["agyPlugins"][number] | undefined }[] = [];
-    const claimedNames = new Set<string>();
-    // The record of this plugin, or of another spelling of its name whose folder is this very entry.
-    const priorAgy = async (plugin: (typeof catalog.plugins)[number]) => {
-      const exact = previous.agyPlugins.find((item) => item.pluginName === plugin.name);
-      if (exact) return exact;
-      const dest = join(agyPluginsDir(paths), plugin.installedName);
-      for (const item of previous.agyPlugins) {
-        if (item.pluginName.toLowerCase() !== plugin.name.toLowerCase() || catalog.plugins.some((other) => other.name === item.pluginName)) continue;
-        if (await sameFolder(join(agyPluginsDir(paths), item.installedName), dest)) return item;
-      }
-      return undefined;
-    };
-    for (const plugin of catalog.plugins) {
-      const previousInstall = await priorAgy(plugin);
-      if (!targetSet.has("agy")) {
-        agyPlans.push({ plugin, previousInstall, action: "inactive" });
-        if (previousInstall) claimedNames.add(previousInstall.installedName);
-        continue;
-      }
-      if (!agyAvailable) {
-        agyPlans.push({ plugin, previousInstall, action: "missing-cli" });
-        pushLimitation(limitations, { code: "agy_cli_missing", targetId: "agy", name: plugin.name });
-        if (previousInstall) {
-          claimedNames.add(previousInstall.installedName);
-          // The earlier install stays in Antigravity; only its update is blocked.
-          deliver("plugin", plugin.name, "agy");
-        }
-        continue;
-      }
-      const dest = join(agyPluginsDir(paths), plugin.installedName);
-      const ownsName =
-        previousInstall !== undefined &&
-        (previousInstall.installedName === plugin.installedName || (await sameFolder(join(agyPluginsDir(paths), previousInstall.installedName), dest)));
-      // A name an earlier catalog plugin took stays with it. A directory we do not own is moved aside for
-      // a team plugin, and stays untouched for anything else.
-      const foreign = !ownsName && (await pathExists(dest));
-      const backup =
-        foreign && !claimedNames.has(plugin.installedName) && fromTeam("plugin", plugin.name)
-          ? await moveAside("agy", dest, agyPluginsDir(paths))
-          : null;
-      if (claimedNames.has(plugin.installedName) || (foreign && !backup)) {
-        agyPlans.push({ plugin, previousInstall, action: "conflict" });
-        conflicts.push({ target: dest, targetId: "agy", name: plugin.name, kind: "plugin", item: plugin.name });
-        continue;
-      }
-      claimedNames.add(plugin.installedName);
-      if (backup) {
-        agyPlans.push({ plugin, previousInstall, action: "override", backup });
-        continue;
-      }
-      const unchanged =
-        ownsName &&
-        previousInstall !== undefined &&
-        previousInstall.pluginName === plugin.name &&
-        previousInstall.installedName === plugin.installedName &&
-        previousInstall.contentHash === plugin.contentHash &&
-        previousInstall.treeHash === plugin.modeHash &&
-        (await pathExists(dest));
-      agyPlans.push({ plugin, previousInstall, action: unchanged ? "keep" : "install" });
-    }
-    const ownedNames = new Set<string>(claimedNames);
-    const agyPlugins: ManagedFile["agyPlugins"] = [];
-    const retainedNames = new Set<string>();
-    const binary = agyBinary === "injected" ? null : agyBinary;
-    if (agyAvailable && targetSet.has("agy")) {
-      for (const old of previous.agyPlugins) {
-        if (catalog.unreadablePlugins.has(old.pluginName)) continue;
-        if (ownedNames.has(old.installedName) || retainedNames.has(old.installedName)) continue;
-        // Another spelling of a name this pass installs or keeps: the same folder, so it is not uninstalled.
-        let sameEntry = false;
-        for (const name of ownedNames) {
-          if (name.toLowerCase() === old.installedName.toLowerCase()) sameEntry ||= await sameFolder(join(agyPluginsDir(paths), name), join(agyPluginsDir(paths), old.installedName));
-        }
-        if (sameEntry) continue;
-        if (!(await agyGuard(old.installedName))) {
-          conflicts.push(agyConflict(old.installedName, old.pluginName));
-          agyPlugins.push(old);
-          retainedNames.add(old.installedName);
-          continue;
-        }
-        const dest = join(agyPluginsDir(paths), old.installedName);
-        const existed = await pathExists(dest);
-        let saved: string | null = null;
-        if (existed && !(await treeIsRecorded(dest, old, platform))) {
-          saved = await moveAside("agy", dest, agyPluginsDir(paths));
-          if (!saved) {
-            conflicts.push(agyConflict(old.installedName, old.pluginName));
-            agyPlugins.push(old);
-            retainedNames.add(old.installedName);
-            continue;
-          }
-        }
-        if (saved || !existed) {
-          // The moved or missing folder may still be registered in agy under this name; a failure here means it was not.
-          await runAgy(["plugin", "uninstall", old.installedName], binary).catch(() => undefined);
-        } else {
-          try {
-            await runAgy(["plugin", "uninstall", old.installedName], binary);
-          } catch {
-            pushLimitation(limitations, { code: "agy_plugin_command_failed", targetId: "agy", name: old.pluginName });
-            agyPlugins.push(old);
-            retainedNames.add(old.installedName);
-          }
-        }
-      }
-    }
-    for (const plan of agyPlans) {
-      const { previousInstall } = plan;
-      if (plan.action === "inactive" || plan.action === "missing-cli") {
-        if (previousInstall) agyPlugins.push(previousInstall);
-        continue;
-      }
-      if (plan.action === "conflict") continue;
-      if (plan.action === "keep" && previousInstall) {
-        agyPlugins.push(previousInstall);
-        deliver("plugin", plan.plugin.name, "agy");
-        continue;
-      }
-      const keepRecord = () => {
-        if (previousInstall && previousInstall.installedName === plan.plugin.installedName && ownedNames.has(previousInstall.installedName)) {
-          agyPlugins.push(previousInstall);
-        }
-      };
-      if (!(await agyGuard(plan.plugin.installedName))) {
-        // agy is not run through a linked folder. A user copy moved aside for this plugin stays in the backups.
-        conflicts.push(agyConflict(plan.plugin.installedName, plan.plugin.name));
-        keepRecord();
-        continue;
-      }
-      if (plan.action === "install" && previousInstall) {
-        // Our own earlier copy is replaced only when its tree is the recorded install; an edited one goes to the backups.
-        const dest = join(agyPluginsDir(paths), plan.plugin.installedName);
-        if ((await pathExists(dest)) && !(await treeIsRecorded(dest, previousInstall, platform))) {
-          const saved = await moveAside("agy", dest, agyPluginsDir(paths));
-          if (!saved) {
-            conflicts.push(agyConflict(plan.plugin.installedName, plan.plugin.name));
-            keepRecord();
-            continue;
-          }
-          plan.action = "override";
-          plan.backup = saved;
-        }
-      }
-      if (plan.action === "override") {
-        // The moved folder may still be registered in agy under this name; a failure here means it was not.
-        await runAgy(["plugin", "uninstall", plan.plugin.installedName], binary).catch(() => undefined);
-      }
-      try {
-        await runAgy(["plugin", "install", plan.plugin.real], binary);
-        agyPlugins.push({
-          pluginName: plan.plugin.name,
-          installedName: plan.plugin.installedName,
-          contentHash: plan.plugin.contentHash,
-          treeHash: plan.plugin.modeHash,
-        });
-        deliver("plugin", plan.plugin.name, "agy");
-        if (plan.action === "override") replaced.push({ kind: "plugin", name: plan.plugin.name, targetId: "agy" });
-      } catch {
-        pushLimitation(limitations, { code: "agy_plugin_command_failed", targetId: "agy", name: plan.plugin.name });
-        keepRecord();
-        // The user's copy goes back, so Antigravity is not left without the plugin. Whatever a failed install
-        // left at the destination is not the user's (their copy was moved away) and goes first.
-        if (plan.backup) {
-          const dest = join(agyPluginsDir(paths), plan.plugin.installedName);
-          if ((await pathExists(dest)) && (await agyGuard(plan.plugin.installedName))) {
-            await rm(dest, { recursive: true, force: true }).catch(() => undefined);
-          }
-          if (!(await pathExists(dest)) && (await agyGuard(plan.plugin.installedName))) {
-            await rename(plan.backup, dest).catch(() => console.error("antigravity plugin copy could not be put back"));
-          }
-        }
-      }
-    }
-    if (!agyAvailable || !targetSet.has("agy")) {
-      for (const old of previous.agyPlugins) {
-        if (agyPlugins.some((item) => item.pluginName === old.pluginName)) continue;
-        agyPlugins.push(old);
-        if (!agyAvailable && !catalog.unreadablePlugins.has(old.pluginName)) {
-          pushLimitation(limitations, { code: "agy_cli_missing", targetId: "agy", name: old.pluginName });
-        }
-      }
-    }
-    for (const old of previous.agyPlugins) {
-      if (!catalog.unreadablePlugins.has(old.pluginName)) continue;
-      if (agyPlugins.some((item) => item.pluginName === old.pluginName)) continue;
-      agyPlugins.push(old);
-    }
-
-    // Re-read so a team-catalog write that landed during this pass is not dropped.
+    // Re-read so a team-catalog write that landed during this pass is not dropped. Fields this pass does not own
+    // (the catalog items and the opt-in list, present or absent) pass through as they are.
     const latest = (await deps.store.readManaged()) ?? previous;
+    const { providerFingerprints: _stale, ...rest } = latest;
     await deps.store.writeManaged({
+      ...rest,
       version: 1,
       symlinks: linked,
-      agyPlugins,
-      cursorPlugins,
-      catalogItems: latest.catalogItems,
+      claudePlugins: passes.get("claude")!.records,
+      codexPlugins: passes.get("codex")!.records,
+      agyPlugins: passes.get("agy")!.records,
+      cursorPlugins: passes.get("cursor")!.records,
+      ...(fingerprints.claude || fingerprints.codex ? { providerFingerprints: fingerprints } : {}),
     });
     conflicts.sort((left, right) => left.target.localeCompare(right.target) || left.name.localeCompare(right.name));
     limitations.sort((left, right) => left.code.localeCompare(right.code) || left.name.localeCompare(right.name));
-    return { targets, conflicts, limitations, delivered: [...delivered.values()], replaced };
+    return { targets, tools, conflicts, limitations, delivered: [...delivered.values()], replaced };
   }
 
   return {
     /** Unqueued body. Callers that already hold `enqueue` use this; `reconcile` takes the queue. */
     reconcileOnce,
-    reconcile: () => enqueue(() => reconcileOnce()),
+    reconcile: (options?: { force?: boolean }) => enqueue(() => reconcileOnce(options)),
   };
 }
 

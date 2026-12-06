@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ensureDataDir, resolveDataDir } from "../server/data-dir";
-import { createStore, type CredentialFile, type PendingFile } from "../server/store";
+import { adoptOptIns, createStore, optedInOf, type CredentialFile, type PendingFile } from "../server/store";
 
 let dir: string;
 beforeEach(async () => {
@@ -160,7 +160,10 @@ describe("store", () => {
       symlinks: [{ target: "/tmp/target", source: "/tmp/source" }],
       agyPlugins: [{ pluginName: "demo", installedName: "demo-installed", contentHash: "a".repeat(64) }],
       cursorPlugins: [{ pluginName: "demo", targetDir: "/tmp/cursor", contentHash: "b".repeat(64) }],
+      claudePlugins: [{ pluginName: "demo", contentHash: "c".repeat(64) }],
+      codexPlugins: [{ pluginName: "demo", contentHash: "d".repeat(64), treeHash: "e".repeat(64) }],
       catalogItems: [],
+      optedIn: [{ teamId: "team-a", name: "demo" }],
     };
     const store = createStore(dir);
     await store.writeManaged(record);
@@ -176,11 +179,35 @@ describe("store", () => {
       symlinks: [],
       agyPlugins: [],
       cursorPlugins: [],
+      claudePlugins: [],
+      codexPlugins: [],
       catalogItems: [],
     });
     await store.deleteManaged();
     await store.deleteManaged();
     expect(await store.readManaged()).toBeNull();
+  });
+
+  it("opts in what an older file installed, and keeps an empty opt-in list empty", () => {
+    const item = (name: string, kind: "skill" | "plugin") => ({
+      kind,
+      name,
+      teamId: "team-a",
+      itemId: `item-${name}`,
+      version: 1,
+      contentHash: "a".repeat(64),
+    });
+    const catalogItems = [item("alpha", "plugin"), item("beta", "skill")];
+    // The older file has no list: its plugins count for the account signed in at the first load, a skill item does not.
+    expect(optedInOf({ catalogItems }, "u1")).toEqual([{ teamId: "team-a", name: "alpha", userId: "u1" }]);
+    expect(optedInOf({ catalogItems, optedIn: [] }, "u1")).toEqual([]);
+    // Opt-ins are per account: another account neither sees nor takes them.
+    const optedIn = [{ teamId: "team-b", name: "gamma", userId: "u1" }, { teamId: "team-b", name: "delta" }];
+    expect(optedInOf({ catalogItems, optedIn }, "u2")).toEqual([{ teamId: "team-b", name: "delta", userId: "u2" }]);
+    expect(adoptOptIns({ catalogItems, optedIn }, "u2")).toEqual([
+      { teamId: "team-b", name: "gamma", userId: "u1" },
+      { teamId: "team-b", name: "delta", userId: "u2" },
+    ]);
   });
 
   it("returns null for a missing file and deletes idempotently", async () => {

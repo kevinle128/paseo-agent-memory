@@ -212,7 +212,7 @@ describe("Skill Hub view", () => {
               { kind: "plugin", name: "alpha-plugin", teamId: "team-2", targetId: "cursor" },
             ],
             issues: [
-              { kind: "plugin", name: "alpha-plugin", teamId: "team-1", code: "claude_plugin_skills_only", targetId: "claude" },
+              { kind: "plugin", name: "alpha-plugin", teamId: "team-1", code: "claude_plugin_command_failed", targetId: "claude" },
               { kind: "plugin", name: "alpha-plugin", teamId: "team-1", code: "agy_cli_missing", targetId: "agy" },
               { kind: "plugin", name: "alpha-plugin", teamId: "team-2", code: "download_failed" },
             ],
@@ -226,7 +226,7 @@ describe("Skill Hub view", () => {
       status: "current",
       tools: ["claude", "codex"],
       issues: [
-        { code: "claude_plugin_skills_only", targetId: "claude" },
+        { code: "claude_plugin_command_failed", targetId: "claude" },
         { code: "agy_cli_missing", targetId: "agy" },
       ],
     });
@@ -254,7 +254,7 @@ describe("Skill Hub view", () => {
             listFailed: false,
             delivered: [{ kind: "plugin", name: "alpha-plugin", teamId: "team-1", targetId: "cursor" }],
             issues: [
-              { kind: "plugin", name: "alpha-plugin", teamId: "team-1", code: "claude_plugin_skills_only", targetId: "claude" },
+              { kind: "plugin", name: "alpha-plugin", teamId: "team-1", code: "claude_plugin_command_failed", targetId: "claude" },
               { kind: "plugin", name: "alpha-plugin", teamId: "team-1", code: "download_failed" },
             ],
           },

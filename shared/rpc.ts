@@ -47,11 +47,43 @@ export const skillHubRpc = defineRpc({
   input: empty,
   output: SkillHubSnapshot,
 });
-/** The team catalog pull and the link into each tool, without the workspace scan that Rescan runs. */
+/**
+ * The team catalog sync and the install into each tool, without the workspace scan that Rescan runs. It runs even
+ * when nothing changed, so a copy that was changed by hand is repaired. After a publish it installs the new version.
+ */
 export const teamPullRpc = defineRpc({
   name: "team.pull",
   input: empty,
   output: z.object({ ok: z.boolean() }),
+});
+/** One team plugin on one team: the member presses Install or Uninstall on its card. */
+const TeamPlugin = z.object({ teamId: z.string().min(1).max(128), name: z.string().min(1).max(128) }).strict();
+/**
+ * The result of Install or Uninstall. `ok` only when every tool that can take the plugin reached the asked state;
+ * otherwise `problems` says what did not (`targetId`: the tool, `teamId`: the team that holds the name).
+ */
+const TeamChange = z.object({
+  ok: z.boolean(),
+  problems: z.array(
+    z.object({
+      code: z.enum(["not_signed_in", "name_taken", "not_in_catalog", "still_in_catalog", "tool_not_done", "link_retained", "failed"]),
+      targetId: z.enum(["claude", "codex", "agy", "cursor"]).optional(),
+      teamId: z.string().optional(),
+    }),
+  ),
+});
+export type TeamChangeResult = z.infer<typeof TeamChange>;
+/** The member asks for this plugin on this machine: it is installed in every tool, then kept up to date. */
+export const teamInstallRpc = defineRpc({
+  name: "team.install",
+  input: TeamPlugin,
+  output: TeamChange,
+});
+/** The plugin is removed from every tool and from ~/.agent-memory, and is not installed again until Install. */
+export const teamUninstallRpc = defineRpc({
+  name: "team.uninstall",
+  input: TeamPlugin,
+  output: TeamChange,
 });
 export const pluginsInstalledRpc = defineRpc({
   name: "plugins.installed",

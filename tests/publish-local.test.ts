@@ -138,6 +138,12 @@ describe("collectPublishFiles", () => {
     expect(await codeOf(() => collectPublishFiles(root, "plugin"))).toBe("not_a_plugin");
   });
 
+  it("accepts a plugin whose only manifest is the Codex one", async () => {
+    await put(".codex-plugin/plugin.json", JSON.stringify({ name: "codex-only" }));
+    const files = await collectPublishFiles(root, "plugin");
+    expect(files.filter((file) => !file.skipped).map((file) => file.path)).toEqual([".codex-plugin/plugin.json"]);
+  });
+
   it("refuses an empty SKILL.md and invalid plugin manifests", async () => {
     await put("SKILL.md", "");
     expect(await codeOf(() => collectPublishFiles(root, "skill"))).toBe("not_a_skill");

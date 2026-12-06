@@ -79,21 +79,28 @@ const ManagedLink = z.object({
   source: z.string().min(1),
 });
 
-const ManagedAgyPlugin = z.object({
+/**
+ * A team plugin that Agent-Memory installed in one tool. `installedName` is where the tool holds it: the name the
+ * tool gives it (Antigravity reads it from the manifest), or the id with the marketplace in Claude Code and Codex.
+ * Without it the plugin name is used. `targetDir` is written by older builds for Cursor and is not read: the folder
+ * is always derived from the name.
+ */
+const ManagedToolPlugin = z.object({
   pluginName: z.string().min(1),
-  installedName: z.string().min(1),
+  installedName: z.string().min(1).optional(),
+  targetDir: z.string().min(1).optional(),
   contentHash: z.string().regex(/^[0-9a-f]{64}$/),
   /** `contentHash` plus the executable bit. A record without it was written before the bit counted. */
   treeHash: z.string().regex(/^[0-9a-f]{64}$/).optional(),
 });
+export type ManagedToolPlugin = z.infer<typeof ManagedToolPlugin>;
 
-const ManagedCursorPlugin = z.object({
-  pluginName: z.string().min(1),
-  targetDir: z.string().min(1),
-  contentHash: z.string().regex(/^[0-9a-f]{64}$/),
-  /** `contentHash` plus the executable bit. A record without it was written before the bit counted. */
-  treeHash: z.string().regex(/^[0-9a-f]{64}$/).optional(),
-});
+/**
+ * This account asked for this team plugin on this machine (Install), or uploaded it. `userId` is absent in a record
+ * written before opt-ins were kept per account: the account that is signed in at the first load takes it (`adoptOptIns`).
+ */
+const OptedInPlugin = z.object({ teamId: z.string().min(1), name: z.string().min(1), userId: z.string().min(1).optional() });
+export type OptedInPlugin = z.infer<typeof OptedInPlugin>;
 
 /** One team-catalog directory this plugin installed under `~/.agent-memory`. No secrets. */
 const ManagedCatalogItem = z.object({
@@ -116,15 +123,39 @@ const ManagedCatalogItem = z.object({
 });
 export type ManagedCatalogItem = z.infer<typeof ManagedCatalogItem>;
 
-/** Symlinks, tool copies, and team-catalog ownership. No secrets. `catalogItems` defaults so a Phase 1 file still loads. */
+/** Symlinks, tool copies, team-catalog ownership and the plugins this member asked for. No secrets. */
 const ManagedFile = z.object({
   version: z.literal(1),
   symlinks: z.array(ManagedLink),
-  agyPlugins: z.array(ManagedAgyPlugin),
-  cursorPlugins: z.array(ManagedCursorPlugin),
+  agyPlugins: z.array(ManagedToolPlugin),
+  cursorPlugins: z.array(ManagedToolPlugin),
+  /** Absent in a file written before the provider marketplaces existed. */
+  claudePlugins: z.array(ManagedToolPlugin).default([]),
+  codexPlugins: z.array(ManagedToolPlugin).default([]),
+  /** Per tool: what the last complete sync left behind, so an unchanged pass can skip the CLI. */
+  providerFingerprints: z.object({ claude: z.string().optional(), codex: z.string().optional() }).optional(),
   catalogItems: z.array(ManagedCatalogItem).default([]),
+  /**
+   * Team plugins this machine installs, keyed by account, team and name. Absent in a file written before plugins
+   * were installed on request: every plugin installed then counts as opted in (see `adoptOptIns`).
+   */
+  optedIn: z.array(OptedInPlugin).optional(),
 });
 export type ManagedFile = z.infer<typeof ManagedFile>;
+
+/**
+ * Every opt-in of the file, each with its account. A file that has no list yet (an older build wrote it) opts in what
+ * it installed, and a record without an account goes to `userId`, the account that is signed in now. Opt-ins of other
+ * accounts are returned unchanged.
+ */
+export function adoptOptIns(file: Pick<ManagedFile, "catalogItems" | "optedIn">, userId: string): (OptedInPlugin & { userId: string })[] {
+  const rows: OptedInPlugin[] = file.optedIn ?? file.catalogItems.filter((item) => item.kind === "plugin").map((item) => ({ teamId: item.teamId, name: item.name }));
+  return rows.map((row) => ({ ...row, userId: row.userId ?? userId }));
+}
+
+/** The plugins this account asked for. */
+export const optedInOf = (file: Pick<ManagedFile, "catalogItems" | "optedIn">, userId: string): OptedInPlugin[] =>
+  adoptOptIns(file, userId).filter((row) => row.userId === userId);
 
 export type Store = ReturnType<typeof createStore>;
 

@@ -46,7 +46,7 @@ export interface PublishDialogProps {
   catalogError?: HubBranchCode;
   styles: ReturnType<typeof useStyles>;
   /** Called after a package was accepted, so this machine pulls it and the hub reloads the team catalog. */
-  onPublished: (personalCopyMoved?: boolean) => void;
+  onPublished: (personalCopyDeleted?: boolean) => void;
 }
 
 const NO_PLUGINS: readonly TeamPluginChoice[] = [];
@@ -166,7 +166,7 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, teamPlugins
     }
     if (activePublish.current === mine) activePublish.current = null;
     // The package may be live even when the dialog was closed meanwhile, so the hub reloads either way.
-    if (result.state === "ok") onPublishedRef.current(result.personalCopy === "moved");
+    if (result.state === "ok") onPublishedRef.current(result.personalCopy === "deleted");
     if (mine !== round.current) return;
     setBusy(false);
     if (result.state === "error") {

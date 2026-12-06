@@ -485,7 +485,7 @@ describe("PublishDialog adding a skill to a team plugin", () => {
 
   it("picks a team plugin, checks the merged package, and publishes it under the plugin's name", async () => {
     previewHandler = vi.fn(async () => ADD_READY);
-    publishHandler = vi.fn(async () => ({ state: "ok", version: 4, fileCount: 2, unchanged: false, personalCopy: "moved" }) as PublishResult);
+    publishHandler = vi.fn(async () => ({ state: "ok", version: 4, fileCount: 2, unchanged: false, personalCopy: "deleted" }) as PublishResult);
     const { surface, onPublished } = mount({ skillName: "cocos-build-ios", teamPlugins: [PACK, OTHER] });
     // Nothing is read until a plugin is picked and checked.
     expect(previewHandler).not.toHaveBeenCalled();
@@ -509,7 +509,7 @@ describe("PublishDialog adding a skill to a team plugin", () => {
     expect(publishHandler).toHaveBeenCalledWith(
       expect.objectContaining({ kind: "plugin", name: "pack", description: "team pack", teamId: "team-a", source: { skillName: "cocos-build-ios", teamPlugin: "pack", teamId: "team-a" } }),
     );
-    expect(surface.texts).toContain('publish.personal.moved {"name":"cocos-build-ios"}');
+    expect(surface.texts).toContain('publish.personal.deleted {"name":"cocos-build-ios"}');
     expect(onPublished).toHaveBeenCalledTimes(1);
   });
 

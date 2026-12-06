@@ -184,6 +184,7 @@ async function pass(
     return undefined;
   };
   const claimed = new Set<string>();
+  const claimedSlots: string[] = [];
 
   for (const plugin of wanted) {
     const slot = adapter.slot(plugin);
@@ -213,6 +214,7 @@ async function pass(
       continue;
     }
     claimed.add(slot.toLowerCase());
+    claimedSlots.push(slot);
 
     // 1. The slot holds a copy that Agent-Memory did not install, and the same plugin may sit in another source.
     const unmanaged: ToolCopy[] = [];
@@ -296,7 +298,10 @@ async function pass(
       continue;
     }
     const slot = slotOf(old);
-    if (claimed.has(slot.toLowerCase())) continue;
+    // Another spelling of a claimed slot is the same copy only when the disk says so: Pack and pack are two folders on a case-sensitive disk.
+    let taken = false;
+    for (const mine of claimedSlots) taken ||= mine === slot || (await adapter.sameSlot(mine, slot));
+    if (taken) continue;
     const copy = await findSlotCopy(slot);
     if (!copy) continue;
     if (!(await adapter.guard(slot))) {

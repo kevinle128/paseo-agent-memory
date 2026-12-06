@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { LocalInventoryRow } from "../shared/inventory";
 import type { InstalledPlugin } from "../shared/plugins";
-import type { HubUsageEvent, SkillHubSnapshot } from "../shared/skill-hub";
+import type { HubRequest, HubUsageEvent, SkillHubSnapshot } from "../shared/skill-hub";
 import en from "../client/locales/en.json";
 import {
   HUB_TABS,
@@ -85,11 +85,11 @@ const inventory = {
 };
 
 describe("Skill Hub view", () => {
-  it("keeps the five tabs and opens the hub on Dashboard", () => {
-    expect(HUB_TABS).toEqual(["home", "skills", "team", "review", "health"]);
+  it("keeps four tabs, opens the hub on Dashboard, and sends an old approvals route to the team tab", () => {
+    expect(HUB_TABS).toEqual(["home", "skills", "team", "health"]);
     expect(hubTab(undefined)).toBe("home");
     expect(hubTab("nope")).toBe("home");
-    expect(hubTab("review")).toBe("review");
+    expect(hubTab("review")).toBe("team");
     expect(skillHubLocation()).toEqual({ screenId: "skill-hub", params: { tab: "home" } });
     expect(skillHubLocation("health").params).toEqual({ tab: "health" });
   });
@@ -120,7 +120,7 @@ describe("Skill Hub view", () => {
     expect(en.hub.scoreBody).toContain("Score = Effectiveness × 100");
   });
 
-  it("builds every tab from real rows and leaves team health and approvals empty", () => {
+  it("builds every tab from real rows and leaves team health empty", () => {
     const usage: HubUsageEvent[] = [
       ...Array.from({ length: 8 }, (_, index) => ({
         skillName: "alpha-skill",
@@ -290,8 +290,9 @@ describe("Skill Hub view", () => {
     });
     expect(dupIssues.team[0]?.issues).toEqual([{ code: "tool_folder_taken", targetId: "codex" }]);
 
-    const review = buildHubScreen({ ...homeInput(connected), tab: "review" });
-    expect(review.reviewPending).toBe(0);
+    // The approvals live in the team tab: a snapshot without a request list shows none.
+    expect(buildHubScreen({ ...homeInput(connected), tab: "review" }).tab).toBe("team");
+    expect(buildHubScreen({ ...homeInput(connected), tab: "team" }).requests).toEqual({ review: [], mine: [], pending: 0 });
     const health = buildHubScreen({ ...homeInput(connected), tab: "health" });
     expect(health.healthEmpty).toBe(true);
 
@@ -377,6 +378,29 @@ describe("Skill Hub view", () => {
     expect(model.kpis.averageScore).toBe("—");
     expect(model.kpis.success).toBe("—");
     expect(model.kpis.sessions).toBe("6");
+  });
+
+  it("counts the requests that wait for this account, and passes the account's own uploads on", () => {
+    const request = (extra: Partial<HubRequest> = {}): HubRequest => ({
+      requestId: "tcreq-AbCdEf123456",
+      teamId: "team-1",
+      name: "pack",
+      description: "",
+      fileCount: 2,
+      totalBytes: 10,
+      submittedBy: "ann",
+      submittedAtMs: 1,
+      status: "pending",
+      ...extra,
+    });
+    const waiting = [request(), request({ requestId: "tcreq-ZzYyXx987654", name: "other" })];
+    const mine = [request({ status: "rejected", rejectReason: "too big" })];
+    const model = buildHubScreen({ ...homeInput(hub({ requests: { review: waiting, mine } })), tab: "team" });
+    expect(model.requests).toEqual({ review: waiting, mine, pending: 2 });
+    const failed = buildHubScreen({ ...homeInput(hub({ requestsError: "unsupported" })), tab: "team" });
+    expect(failed.requests).toEqual({ review: [], mine: [], pending: 0, error: "unsupported" });
+    // Signed out: nothing is shown.
+    expect(buildHubScreen({ ...homeInput({ state: "signed_out" }), tab: "team" }).requests.pending).toBe(0);
   });
 
   it("keeps the inbox empty for both filters", () => {

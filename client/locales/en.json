@@ -171,8 +171,8 @@
       "home": "Dashboard",
       "skills": "My skills",
       "team": "Team's plugin",
-      "review": "Approvals",
-      "health": "Team health"
+      "health": "Team health",
+      "teamWaiting": "Team's plugin, {{count}} waiting for approval"
     },
     "scopeLabel": "Scope",
     "periodLabel": "Period",
@@ -263,8 +263,6 @@
     },
     "version": "Version {{version}}",
     "updatedBy": "Updated by {{name}}",
-    "reviewLead": "Requests that need a decision before a skill or plugin is shared.",
-    "reviewEmpty": "Nothing is waiting for approval.",
     "healthTitle": "Team health · 30 days",
     "healthLead": "How the team's skills are helping. This stays empty until Agent-Memory returns team results.",
     "healthEmpty": "No team results yet.",
@@ -313,7 +311,34 @@
       "omitted": "{{count}} plugin skills were not sent to Agent-Memory (limit 2000)."
     },
     "kpiTeamPlugins": "Team plugins",
-    "pullFailed": "The sync with the server failed. Try again."
+    "pullFailed": "The sync with the server failed. Try again.",
+    "requests": {
+      "queueTitle": "Waiting for approval ({{count}})",
+      "queueLead": "Members sent these plugins. Approving makes a new version for the whole team. Rejecting keeps the team copy as it is.",
+      "by": "Sent by {{name}}",
+      "files": "{{count}} files · {{size}}",
+      "sentAt": "Sent {{time}}",
+      "approve": "Approve",
+      "reject": "Reject",
+      "rejectConfirm": "Reject request",
+      "cancel": "Cancel",
+      "reasonPlaceholder": "Reason for the member (optional)",
+      "reasonCount": "{{count}} of {{max}} characters",
+      "working": "Working...",
+      "withdraw": "Withdraw",
+      "mineTitle": "Your uploads to the team",
+      "unavailable": "The requests could not be read.",
+      "status": {
+        "pending": "Waiting for a team admin",
+        "approved": "Approved · version {{version}}",
+        "approvedPlain": "Approved",
+        "rejected": "Rejected. The admin gave no reason.",
+        "rejectedReason": "Rejected: {{reason}}",
+        "stale": "Not used: the plugin changed in the team after you sent it. Send it again.",
+        "expired": "Expired: no admin decided within 30 days.",
+        "withdrawn": "Withdrawn"
+      }
+    }
   },
   "publish": {
     "title": "Upload to Team's plugin",
@@ -340,7 +365,7 @@
       "system": "system file"
     },
     "skipNote": "Secret files (dotenv files, keys), the git folder, dependencies, links and files over 500 KB are never sent.",
-    "adminNote": "Only a team admin can publish. It goes live for everyone in the team right away.",
+    "adminNote": "A team admin publishes at once, and it goes live for everyone in the team. A member's package goes to the admins first.",
     "publish": "Publish now",
     "publishing": "Publishing...",
     "back": "Back",
@@ -365,9 +390,17 @@
     "personal": {
       "deleted": "Your own copy of {{name}} was deleted. The team copy takes its place after the sync.",
       "kept_project": "{{name}} is a project skill, so it stays in its project. Remove it there if you want only the team copy.",
-      "delete_failed": "Your own copy of {{name}} could not be deleted. Remove it yourself."
+      "delete_failed": "Your own copy of {{name}} could not be deleted. Remove it yourself.",
+      "kept_pending": "Your own copy of {{name}} stays until an admin approves it and the team copy is installed here. If you changed the folder since, it stays for good."
     },
-    "otherCopyManaged": "{{tool}} has a copy of this plugin that Agent-Memory installed, and its files are not these: {{differ}} files differ, {{only}} files exist only there. It may have been edited there."
+    "otherCopyManaged": "{{tool}} has a copy of this plugin that Agent-Memory installed, and its files are not these: {{differ}} files differ, {{only}} files exist only there. It may have been edited there.",
+    "memberNote": "You are a member of this team, so your package goes to the team admins. It goes live when one of them approves it.",
+    "request": "Send for approval",
+    "requesting": "Sending...",
+    "requestedTitle": "Sent to the team admins for approval",
+    "requested": "{{name}} waits for a team admin. You can follow it under Your uploads to the team and withdraw it there. When it is approved, this machine gets the team copy on the next sync.",
+    "afterRequestTitle": "After an admin approves",
+    "afterRequestText": "Agent-Memory installs this plugin from the team catalog into Claude Code, Codex, Antigravity and Cursor, and keeps it up to date. Nothing changes on this machine before that. The copy that Claude Code installed is not touched."
   },
   "publishErrors": {
     "signed_out": "Log in to Agent-Memory first.",
@@ -382,7 +415,7 @@
     "no_team": "You are not in any team.",
     "team_unknown": "That team is not one of your teams.",
     "name_invalid": "The name is not valid. Use letters, digits, dots, dashes and underscores.",
-    "forbidden": "Only a team admin can publish now. Requests from members come in a later update.",
+    "forbidden": "You are not allowed to do this in this team.",
     "rejected": "Agent-Memory refused this package. Check the name and the files.",
     "auth_failed": "The connection to Agent-Memory failed. Log in again.",
     "network": "Could not reach Agent-Memory.",
@@ -397,6 +430,22 @@
     "replace_not_confirmed": "Confirm that the skill with this name in the team plugin is replaced.",
     "team_copy_modified": "The team copy of this plugin was changed on this machine, so the skill is not added on top of it. Press Rescan to restore the team copy, then try again.",
     "plugin_changed": "The plugin changed on the server since this machine last synced. Press Rescan and try again.",
-    "server_outdated": "The Agent-Memory server is too old to check that the plugin did not change meanwhile, so nothing was published. Ask an admin to update the server."
+    "server_outdated": "The Agent-Memory server is too old for this: it cannot check that the plugin did not change meanwhile, or take a request from a member. Nothing was sent. Ask an admin to update the server.",
+    "request_stale": "The plugin changed in the team since this machine last synced. Press Rescan, then send it again.",
+    "request_limit": "You already have 10 requests waiting in this team. Wait for a decision, or withdraw one under Your uploads to the team.",
+    "member_required": "You are not an active member of this team."
+  },
+  "requestErrors": {
+    "signed_out": "Log in to Agent-Memory first.",
+    "auth_failed": "The connection to Agent-Memory failed. Log in again.",
+    "network": "Could not reach Agent-Memory.",
+    "server_unavailable": "Agent-Memory is not available now.",
+    "bad_response": "Agent-Memory sent an unexpected answer.",
+    "server_outdated": "The Agent-Memory server is too old for requests. Ask an admin to update it.",
+    "request_stale": "The plugin changed in the team after this request was made, so the request was closed. It has to be sent again from the new version.",
+    "request_not_pending": "This request is no longer waiting for a decision. The list was updated.",
+    "request_forbidden": "Only a team admin can decide this request, and only the member who sent it can withdraw it.",
+    "member_required": "You are not an active member of this team.",
+    "rejected": "Agent-Memory refused this action."
   }
 }

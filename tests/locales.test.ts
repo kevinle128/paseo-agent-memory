@@ -108,7 +108,41 @@ describe("locale files", () => {
     for (const [key, text] of vietnamese) expect(text, key).not.toMatch(/backups|Kéo từ server/);
     for (const gone of ["publish.kindLabel", "publish.kindSkill", "publish.publishToTeam"]) expect(english.has(gone), gone).toBe(false);
     expect(english.get("hub.teamLead")).not.toMatch(/skill/i);
-    expect(english.get("publishErrors.forbidden")).toMatch(/later update/);
+    // Members can send requests now, so no text promises them "a later update", and the approvals tab is gone.
+    for (const [key, text] of english) expect(text, key).not.toMatch(/later update|Requests from members/);
+    for (const gone of ["hub.nav.review", "hub.reviewLead", "hub.reviewEmpty"]) expect(english.has(gone), gone).toBe(false);
+  });
+
+  it("cover every request status, request error and the texts a member and an admin read", async () => {
+    const { HubRequestStatus, TeamRequestErrorCode } = await import("../shared/skill-hub");
+    for (const status of HubRequestStatus.options) {
+      expect(english.has(`hub.requests.status.${status === "approved" ? "approved" : status}`), status).toBe(true);
+    }
+    for (const code of TeamRequestErrorCode.options) expect(english.has(`requestErrors.${code}`), code).toBe(true);
+    for (const key of [
+      "hub.nav.teamWaiting",
+      "hub.requests.queueTitle",
+      "hub.requests.mineTitle",
+      "hub.requests.approve",
+      "hub.requests.reject",
+      "hub.requests.rejectConfirm",
+      "hub.requests.withdraw",
+      "hub.requests.status.approvedPlain",
+      "hub.requests.status.rejectedReason",
+      "publish.memberNote",
+      "publish.request",
+      "publish.requestedTitle",
+      "publish.requested",
+      "publish.personal.kept_pending",
+      "publishErrors.request_stale",
+      "publishErrors.request_limit",
+      "publishErrors.member_required",
+      "publishErrors.server_outdated",
+    ]) {
+      expect(english.has(key), key).toBe(true);
+    }
+    expect(english.get("publish.requestedTitle")).toBe("Sent to the team admins for approval");
+    expect(english.get("publishErrors.request_limit")).toContain("10");
   });
 
   it("are accepted by the plugin translation runtime", async () => {

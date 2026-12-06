@@ -18,7 +18,7 @@ import {
 } from "@getpaseo/plugin/client/ui";
 import { INSTALLED_PLUGINS_QUERY_KEY, INVENTORY_HUB_QUERY_KEY, SKILL_HUB_QUERY_KEY, STATUS_QUERY_KEY } from "./query-keys";
 import { messages } from "./messages";
-import { PublishDialog } from "./publish-dialog";
+import { PublishDialog, formatBytes } from "./publish-dialog";
 import {
   HUB_TABS,
   buildHubScreen,
@@ -33,10 +33,10 @@ import {
   type SourceFilter,
   type TeamCard,
 } from "./skill-hub-view";
-import type { HubBranchCode, HubTab } from "../shared/skill-hub";
+import { TEAM_REQUEST_REASON_MAX, type HubBranchCode, type HubRequest, type HubTab, type TeamRequestErrorCode } from "../shared/skill-hub";
 import type { InventoryHarnessId } from "../shared/inventory";
 import type { AccountStatus } from "../shared/status";
-import { inventoryListRpc, inventoryRescanRpc, pluginsInstalledRpc, skillHubRpc, statusRpc, teamInstallRpc, teamPullRpc, teamUninstallRpc, type TeamChangeResult } from "../shared/rpc";
+import { inventoryListRpc, inventoryRescanRpc, pluginsInstalledRpc, skillHubRpc, statusRpc, teamInstallRpc, teamPullRpc, teamRequestRpc, teamUninstallRpc, type TeamChangeResult } from "../shared/rpc";
 import { mcp } from "../shared/settings";
 import { mcpEnabled } from "../shared/view";
 
@@ -58,8 +58,8 @@ export function useStyles(theme: Theme, compact: boolean) {
       top: { flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" },
       title: { color: theme.colors.foreground, fontSize: 22, fontWeight: "700", flexGrow: 1 },
       tabs: { flexDirection: compact ? "column" : "row", gap: 8, flexWrap: "wrap" },
-      tab: { ...button, borderWidth: 1, borderColor: theme.colors.border },
-      tabOn: { ...button, backgroundColor: theme.colors.accent },
+      tab: { ...button, flexDirection: "row", alignItems: "center", gap: 6, borderWidth: 1, borderColor: theme.colors.border },
+      tabOn: { ...button, flexDirection: "row", alignItems: "center", gap: 6, backgroundColor: theme.colors.accent },
       tabText: { color: theme.colors.foreground, fontWeight: "600" },
       tabTextOn: { color: theme.colors.accentForeground, fontWeight: "600" },
       lead: { color: theme.colors.foregroundMuted },
@@ -218,6 +218,7 @@ export function SkillHubScreen({
   const pullTeam = useRpc(teamPullRpc);
   const installTeam = useRpc(teamInstallRpc);
   const uninstallTeam = useRpc(teamUninstallRpc);
+  const decideRequest = useRpc(teamRequestRpc);
   const mcpState = useSettings(mcp);
   const [scope, setScope] = useState<ScopeFilter>("mine");
   const [periodDays, setPeriodDays] = useState<PeriodDays>(30);
@@ -242,6 +243,12 @@ export function SkillHubScreen({
   const [changeFailed, setChangeFailed] = useState<Readonly<Record<string, { action: "install" | "uninstall"; problems: TeamChangeResult["problems"] }>>>({});
   // Keyed by the session that failed, so the message is gone in the same draw that the session changes.
   const [pullFailedKey, setPullFailedKey] = useState<string | null>(null);
+  // Requests whose approve, reject or withdraw is running, and the reason the last one failed, by request id.
+  const [acting, setActing] = useState<Readonly<Record<string, true>>>({});
+  const [actFailed, setActFailed] = useState<Readonly<Record<string, TeamRequestErrorCode>>>({});
+  // The request an admin is rejecting, and the reason typed so far.
+  const [rejecting, setRejecting] = useState<string | null>(null);
+  const [rejectReason, setRejectReason] = useState("");
   const [publishOpen, setPublishOpen] = useState(false);
   // Set when the dialog opens from an installed skill; null when the admin types a folder.
   const [publishSkill, setPublishSkill] = useState<string | null>(null);
@@ -265,6 +272,9 @@ export function SkillHubScreen({
     setPublishPlugin(null);
     setPullFailedKey((current) => (current === sessionKey ? current : null));
     setChangeFailed({});
+    setActFailed({});
+    setRejecting(null);
+    setRejectReason("");
   }, [sessionKey]);
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -419,6 +429,37 @@ export function SkillHubScreen({
     [hubKey, installTeam, isConnected, isSameActiveSession, queryClient, uninstallTeam],
   );
 
+  // Core decides who may approve, reject or withdraw. The hub reloads either way: a refused request is usually one that changed.
+  const onRequest = useCallback(
+    async (row: Pick<HubRequest, "requestId">, action: "approve" | "reject" | "withdraw", reason?: string) => {
+      if (!isConnected) return;
+      const capturedSessionKey = sessionKeyRef.current;
+      if (capturedSessionKey === "signed_out") return;
+      const without = <T,>(current: Readonly<Record<string, T>>) => {
+        const { [row.requestId]: _gone, ...rest } = current;
+        return rest;
+      };
+      setActing((current) => ({ ...current, [row.requestId]: true }));
+      setActFailed(without);
+      try {
+        const trimmed = reason?.trim().slice(0, TEAM_REQUEST_REASON_MAX);
+        const result = await decideRequest({ action, requestId: row.requestId, ...(action === "reject" && trimmed ? { reason: trimmed } : {}) });
+        if (!isSameActiveSession(capturedSessionKey)) return;
+        if (result.state === "error") setActFailed((current) => ({ ...current, [row.requestId]: result.code }));
+        else if (action === "reject") {
+          setRejecting(null);
+          setRejectReason("");
+        }
+        await queryClient.invalidateQueries({ queryKey: hubKey });
+      } catch {
+        if (isSameActiveSession(capturedSessionKey)) setActFailed((current) => ({ ...current, [row.requestId]: "bad_response" }));
+      } finally {
+        if (mountedRef.current) setActing(without);
+      }
+    },
+    [decideRequest, hubKey, isConnected, isSameActiveSession, queryClient],
+  );
+
   // The sync runs even when the screen was left meanwhile, so this machine gets the version it just published.
   const onPublished = useCallback(
     (personalCopyDeleted?: boolean) => {
@@ -529,6 +570,133 @@ export function SkillHubScreen({
       <Text style={styles.link}>?</Text>
     </Pressable>
   );
+
+  const requestStatusText = (row: HubRequest) => {
+    if (row.status === "approved") {
+      return row.resultVersion !== undefined ? t("hub.requests.status.approved", { version: row.resultVersion }) : t("hub.requests.status.approvedPlain");
+    }
+    if (row.status === "rejected") return row.rejectReason ? t("hub.requests.status.rejectedReason", { reason: row.rejectReason }) : t("hub.requests.status.rejected");
+    return t(`hub.requests.status.${row.status}`);
+  };
+  const requestHead = (row: HubRequest) => (
+    <>
+      <Text style={styles.text}>{row.teamName ? `${row.name} · ${row.teamName}` : row.name}</Text>
+      {row.description ? <Text style={styles.muted}>{row.description}</Text> : null}
+    </>
+  );
+  const requestFailure = (row: HubRequest) =>
+    actFailed[row.requestId] ? <Text style={styles.error}>{t(`requestErrors.${actFailed[row.requestId]!}`)}</Text> : null;
+  // For a team admin: what waits for a decision, with the files it holds and who sent it.
+  const requestQueue =
+    model.requests.review.length > 0 ? (
+      <View testID="hub-requests-queue" style={{ gap: 8 }}>
+        <Text style={styles.text}>{t("hub.requests.queueTitle", { count: model.requests.review.length })}</Text>
+        <Text style={styles.lead}>{t("hub.requests.queueLead")}</Text>
+        <View style={styles.list}>
+          {model.requests.review.map((row) => {
+            const busyRow = acting[row.requestId] === true;
+            const open = rejecting === row.requestId;
+            return (
+              <View key={row.requestId} testID={`hub-request-${row.requestId}`} style={[styles.press, { paddingHorizontal: 12 }]}>
+                {requestHead(row)}
+                <Text style={styles.muted}>{t("hub.requests.by", { name: row.submittedBy || t("hub.dash") })}</Text>
+                <Text style={styles.muted}>{t("hub.requests.files", { count: row.fileCount, size: formatBytes(row.totalBytes) })}</Text>
+                <Text style={styles.muted}>{t("hub.requests.sentAt", { time: new Date(row.submittedAtMs).toLocaleString(locale) })}</Text>
+                {requestFailure(row)}
+                {open ? (
+                  <View style={{ gap: 8 }}>
+                    <TextInput
+                      testID={`hub-request-reason:${row.requestId}`}
+                      value={rejectReason}
+                      onChangeText={(value) => setRejectReason(value.slice(0, TEAM_REQUEST_REASON_MAX))}
+                      placeholder={t("hub.requests.reasonPlaceholder")}
+                      style={styles.input}
+                    />
+                    <Text style={styles.muted}>{t("hub.requests.reasonCount", { count: rejectReason.length, max: TEAM_REQUEST_REASON_MAX })}</Text>
+                    <View style={styles.row}>
+                      <Pressable
+                        testID={`hub-request-reject-confirm:${row.requestId}`}
+                        accessibilityRole="button"
+                        accessibilityLabel={t("hub.requests.rejectConfirm")}
+                        disabled={busyRow}
+                        onPress={() => void onRequest(row, "reject", rejectReason)}
+                        style={styles.primary}
+                      >
+                        <Text style={styles.primaryText}>{busyRow ? t("hub.requests.working") : t("hub.requests.rejectConfirm")}</Text>
+                      </Pressable>
+                      <Pressable
+                        testID={`hub-request-reject-cancel:${row.requestId}`}
+                        accessibilityRole="button"
+                        accessibilityLabel={t("hub.requests.cancel")}
+                        disabled={busyRow}
+                        onPress={() => { setRejecting(null); setRejectReason(""); }}
+                        style={styles.ghost}
+                      >
+                        <Text style={styles.text}>{t("hub.requests.cancel")}</Text>
+                      </Pressable>
+                    </View>
+                  </View>
+                ) : (
+                  <View style={styles.row}>
+                    <Pressable
+                      testID={`hub-request-approve:${row.requestId}`}
+                      accessibilityRole="button"
+                      accessibilityLabel={t("hub.requests.approve")}
+                      disabled={busyRow || !isConnected}
+                      onPress={() => void onRequest(row, "approve")}
+                      style={styles.primary}
+                    >
+                      <Text style={styles.primaryText}>{busyRow ? t("hub.requests.working") : t("hub.requests.approve")}</Text>
+                    </Pressable>
+                    <Pressable
+                      testID={`hub-request-reject:${row.requestId}`}
+                      accessibilityRole="button"
+                      accessibilityLabel={t("hub.requests.reject")}
+                      disabled={busyRow || !isConnected}
+                      onPress={() => { setRejecting(row.requestId); setRejectReason(""); }}
+                      style={styles.ghost}
+                    >
+                      <Text style={styles.text}>{t("hub.requests.reject")}</Text>
+                    </Pressable>
+                  </View>
+                )}
+              </View>
+            );
+          })}
+        </View>
+      </View>
+    ) : null;
+  // For every member: where their own uploads stand, with the admin's reason when one was rejected.
+  const requestsMine =
+    model.requests.mine.length > 0 ? (
+      <View testID="hub-requests-mine" style={{ gap: 8 }}>
+        <Text style={styles.text}>{t("hub.requests.mineTitle")}</Text>
+        <View style={styles.list}>
+          {model.requests.mine.map((row) => (
+            <View key={row.requestId} testID={`hub-upload-${row.requestId}`} style={[styles.press, { paddingHorizontal: 12 }]}>
+              {requestHead(row)}
+              <Text style={row.status === "rejected" || row.status === "stale" ? styles.error : styles.muted}>{requestStatusText(row)}</Text>
+              <Text style={styles.muted}>{t("hub.requests.sentAt", { time: new Date(row.submittedAtMs).toLocaleString(locale) })}</Text>
+              {requestFailure(row)}
+              {row.status === "pending" ? (
+                <View style={styles.row}>
+                  <Pressable
+                    testID={`hub-request-withdraw:${row.requestId}`}
+                    accessibilityRole="button"
+                    accessibilityLabel={t("hub.requests.withdraw")}
+                    disabled={acting[row.requestId] === true || !isConnected}
+                    onPress={() => void onRequest(row, "withdraw")}
+                    style={styles.ghost}
+                  >
+                    <Text style={styles.text}>{acting[row.requestId] === true ? t("hub.requests.working") : t("hub.requests.withdraw")}</Text>
+                  </Pressable>
+                </View>
+              ) : null}
+            </View>
+          ))}
+        </View>
+      </View>
+    ) : null;
 
   let body = null;
   if (model.tab === "home") {
@@ -853,6 +1021,11 @@ export function SkillHubScreen({
         {model.connection.inventoryError ? (
           <Text style={styles.error}>{t(`inventoryErrors.${model.connection.inventoryError}`)}</Text>
         ) : null}
+        {model.requests.error ? (
+          <Text style={styles.error}>{t("hub.requests.unavailable")} {branchLabel(t, model.requests.error)}</Text>
+        ) : null}
+        {requestQueue}
+        {requestsMine}
         {model.team.length === 0 ? <Text style={styles.muted}>{t("hub.teamEmpty")}</Text> : null}
         <View style={styles.grid}>
         {model.team.map((item) => (
@@ -873,13 +1046,6 @@ export function SkillHubScreen({
           </View>
         ))}
         </View>
-      </View>
-    );
-  } else if (model.tab === "review") {
-    body = (
-      <View style={{ gap: 12 }}>
-        <Text style={styles.lead}>{t("hub.reviewLead")}</Text>
-        <Text style={styles.text}>{model.reviewPending === 0 ? t("hub.reviewEmpty") : String(model.reviewPending)}</Text>
       </View>
     );
   } else {
@@ -925,9 +1091,23 @@ export function SkillHubScreen({
       <View style={styles.tabs}>
         {HUB_TABS.map((tab) => {
           const on = model.tab === tab;
+          // Admins see how many requests wait for them on the tab that holds them.
+          const waiting = tab === "team" ? model.requests.pending : 0;
           return (
-            <Pressable key={tab} testID={`hub-tab-${tab}`} accessibilityRole="button" accessibilityLabel={t(`hub.nav.${tab}`)} onPress={() => selectTab(tab)} style={on ? styles.tabOn : styles.tab}>
+            <Pressable
+              key={tab}
+              testID={`hub-tab-${tab}`}
+              accessibilityRole="button"
+              accessibilityLabel={waiting > 0 ? t("hub.nav.teamWaiting", { count: waiting }) : t(`hub.nav.${tab}`)}
+              onPress={() => selectTab(tab)}
+              style={on ? styles.tabOn : styles.tab}
+            >
               <Text style={on ? styles.tabTextOn : styles.tabText}>{t(`hub.nav.${tab}`)}</Text>
+              {waiting > 0 ? (
+                <View testID="hub-tab-badge" style={styles.chip}>
+                  <Text style={styles.chipText}>{waiting}</Text>
+                </View>
+              ) : null}
             </Pressable>
           );
         })}

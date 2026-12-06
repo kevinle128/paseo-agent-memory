@@ -14,7 +14,7 @@ import {
   type TeamCatalogItemSummary,
   type TeamCatalogPackage,
 } from "./inventory-api";
-import { adoptOptIns, optedInOf, type ManagedCatalogItem, type ManagedFile, type OptedInPlugin, type Store } from "./store";
+import { adoptOptIns, optedInOf, type ManagedCatalogItem, type ManagedFile, type OptedInPlugin, type PendingUpload, type Store } from "./store";
 import type { WorkQueue } from "./work-queue";
 import { createWorkQueue } from "./work-queue";
 
@@ -692,9 +692,19 @@ export function createTeamCatalogSync(deps: TeamCatalogDeps) {
     return { ok: true };
   }
 
+  /** Unqueued read-modify-write of the pending upload records: `change` returns the records that stay. */
+  async function changeUploads(change: (rows: readonly PendingUpload[]) => PendingUpload[]): Promise<void> {
+    const file = (await deps.store.readManaged()) ?? EMPTY_MANAGED;
+    await deps.store.writeManaged({ ...file, pendingUploads: change(file.pendingUploads ?? []) });
+  }
+
   return {
     /** Unqueued body. Callers that already hold `enqueue` use this; `sync` takes the queue. */
     syncOnce,
+    changeUploads,
+    /** A member's request is waiting: remember what to do on this machine when it is decided. */
+    trackUpload: (upload: PendingUpload) =>
+      enqueue(() => changeUploads((rows) => [...rows.filter((row) => row.requestId !== upload.requestId), upload])),
     changeOptIn,
     /** The member asked for this plugin on this machine. The next sync installs it. */
     optIn: (item: OptedInPlugin) => enqueue(() => changeOptIn(item, true)),

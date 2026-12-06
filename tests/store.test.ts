@@ -188,6 +188,20 @@ describe("store", () => {
     expect(await store.readManaged()).toBeNull();
   });
 
+  it("keeps the requests a member's upload waits on, and reads a file written before they existed", async () => {
+    const store = createStore(dir);
+    const pendingUploads = [
+      { requestId: "tcreq-AbCdEf123456", userId: "u1", teamId: "team-a", name: "demo", optIn: true },
+      { requestId: "tcreq-ZzYyXx987654", userId: "u1", teamId: "team-a", name: "demo", personal: { skillName: "s", dir: "/tmp/s" } },
+    ];
+    const record = { version: 1 as const, symlinks: [], agyPlugins: [], cursorPlugins: [], claudePlugins: [], codexPlugins: [], catalogItems: [], pendingUploads };
+    await store.writeManaged(record);
+    expect(await store.readManaged()).toEqual(record);
+    // A record with an id Core would never send is not a record: the file is moved aside, not half read.
+    await writeFile(join(dir, "managed.json"), JSON.stringify({ ...record, pendingUploads: [{ ...pendingUploads[0], requestId: "../x" }] }), { mode: 0o600 });
+    expect(await store.readManaged()).toBeNull();
+  });
+
   it("opts in what an older file installed, and keeps an empty opt-in list empty", () => {
     const item = (name: string, kind: "skill" | "plugin") => ({
       kind,

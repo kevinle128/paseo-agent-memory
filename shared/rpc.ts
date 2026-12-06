@@ -4,7 +4,7 @@ import { HarnessId } from "./harness";
 import { LocalInventoryView } from "./inventory";
 import { InstalledPlugins } from "./plugins";
 import { PublishInput, PublishPreview, PublishPreviewInput, PublishResult } from "./publish";
-import { SkillHubSnapshot } from "./skill-hub";
+import { SkillHubSnapshot, TeamRequestAct, TeamRequestResult } from "./skill-hub";
 import { AccountStatus } from "./status";
 
 const empty = z.object({});
@@ -84,6 +84,12 @@ export const teamUninstallRpc = defineRpc({
   name: "team.uninstall",
   input: TeamPlugin,
   output: TeamChange,
+});
+/** An admin approves or rejects a member's request, or the member withdraws it. */
+export const teamRequestRpc = defineRpc({
+  name: "team.request",
+  input: TeamRequestAct,
+  output: TeamRequestResult,
 });
 export const pluginsInstalledRpc = defineRpc({
   name: "plugins.installed",

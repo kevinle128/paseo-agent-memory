@@ -4,16 +4,19 @@ import { InventoryHarnessId, localSkillNameError, relativeSkillPathError } from 
 import {
   HUB_HARNESS_ORDER,
   SkillHubSnapshot,
+  TEAM_REQUEST_ID,
   type HubBranchCode,
   type HubCatalogItem,
   type HubManagedItem,
+  type HubRequest,
+  type HubRequests,
   type HubSyncReport,
   type HubUsageEvent,
   type HubUsageOutcome,
 } from "../shared/skill-hub";
 import { credentialMatchesOrigin } from "../shared/view";
 import { agentMemoryPluginsDir, type Paths } from "./harness-paths";
-import { InventoryApiError, UsageListUnsupported, type InventoryApi } from "./inventory-api";
+import { CatalogRequestRefused, InventoryApiError, UsageListUnsupported, type InventoryApi, type TeamCatalogRequestSummary } from "./inventory-api";
 import { isStrictlyInside, listContainedSkills } from "./local-tree";
 import type { MachineSettings } from "./login-machine";
 import type { ManagedReport } from "./managed-home";
@@ -23,7 +26,7 @@ import type { CatalogSyncResult } from "./team-catalog";
 export interface SkillHubDeps {
   store: Pick<Store, "readCredential" | "readManaged">;
   readSettings(): Promise<MachineSettings>;
-  api: Pick<InventoryApi, "listTeamCatalog" | "listUsage"> & Partial<Pick<InventoryApi, "listTeams">>;
+  api: Pick<InventoryApi, "listTeamCatalog" | "listUsage"> & Partial<Pick<InventoryApi, "listTeams" | "listTeamCatalogRequests">>;
   readMcpEnabled(): Promise<boolean>;
   detectHarnesses(): Promise<readonly string[]>;
   /** Local catalog paths, used to list the skills inside each managed plugin without a workspace scan. */
@@ -40,6 +43,8 @@ interface Branch<T> {
 
 function branchCode(error: unknown): HubBranchCode {
   if (error instanceof UsageListUnsupported) return "unsupported";
+  // A Panel or Core without the request routes: the screen says the server does not list that data yet.
+  if (error instanceof CatalogRequestRefused) return error.reason === "server_outdated" ? "unsupported" : "bad_response";
   if (error instanceof InventoryApiError) return error.kind;
   return "bad_response";
 }
@@ -49,7 +54,7 @@ async function guard<T>(label: string, fn: () => Promise<T>): Promise<Branch<T>>
     return { value: await fn() };
   } catch (error) {
     const code = branchCode(error);
-    if (!(error instanceof InventoryApiError) && !(error instanceof UsageListUnsupported)) {
+    if (!(error instanceof InventoryApiError) && !(error instanceof UsageListUnsupported) && !(error instanceof CatalogRequestRefused)) {
       console.error(`skill hub ${label} failed (${error instanceof Error ? error.name : "unknown"})`);
     }
     return { value: null, error: code };
@@ -71,6 +76,39 @@ function publicText(value: string, secret: string, max: number): string {
   if (hasSecret(value, secret)) return "";
   const cleaned = value.replace(/[\p{C}]/gu, "").slice(0, max);
   return hasSecret(cleaned, secret) ? "" : cleaned;
+}
+
+function acceptRequest(row: TeamCatalogRequestSummary, secret: string, teamNames: ReadonlyMap<string, string>): HubRequest | null {
+  const count = (value: number) => Number.isFinite(value) && value >= 0;
+  if (!TEAM_REQUEST_ID.test(row.request_id) || !safeLabel(row.team_id, secret)) return null;
+  if (localSkillNameError(row.name) || hasSecret(row.name, secret)) return null;
+  if (!count(row.file_count) || !count(row.total_bytes) || !Number.isFinite(row.submitted_at_ms)) return null;
+  // The reason is the admin's own text for the member: control characters and the key are stripped like any label.
+  const reason = row.status === "rejected" && row.reject_reason ? publicText(row.reject_reason, secret, 1000) : "";
+  return {
+    requestId: row.request_id,
+    teamId: row.team_id,
+    ...(teamNames.has(row.team_id) ? { teamName: teamNames.get(row.team_id) } : {}),
+    name: row.name,
+    description: publicText(row.description, secret, 400),
+    fileCount: row.file_count,
+    totalBytes: row.total_bytes,
+    submittedBy: publicText(row.submitted_by, secret, 128),
+    submittedAtMs: row.submitted_at_ms,
+    status: row.status,
+    ...(row.status === "approved" && typeof row.result_version === "number" && Number.isFinite(row.result_version) ? { resultVersion: row.result_version } : {}),
+    ...(reason ? { rejectReason: reason } : {}),
+  };
+}
+
+function acceptRequests(
+  raw: { review: readonly TeamCatalogRequestSummary[]; mine: readonly TeamCatalogRequestSummary[] },
+  secret: string,
+  teamNames: ReadonlyMap<string, string>,
+): HubRequests {
+  const take = (rows: readonly TeamCatalogRequestSummary[]) => rows.flatMap((row) => acceptRequest(row, secret, teamNames) ?? []);
+  // The queue holds what still waits for a decision, whatever the list sent.
+  return { review: take(raw.review).filter((row) => row.status === "pending"), mine: take(raw.mine) };
 }
 
 function acceptUsage(row: unknown, secret: string): HubUsageEvent | null {
@@ -179,7 +217,7 @@ export function createSkillHub(deps: SkillHubDeps) {
     if (!(expiresAt > now())) return { state: "signed_out" };
 
     const secret = credential.key;
-    const [catalog, usage, managed, mcpFlag, harnesses, teamList] = await Promise.all([
+    const [catalog, usage, managed, mcpFlag, harnesses, teamList, requests] = await Promise.all([
       guard("catalog", () => deps.api.listTeamCatalog(origin, settings.instanceId, secret)),
       guard("usage", () => deps.api.listUsage(origin, settings.instanceId, secret)),
       guard("managed", () => deps.store.readManaged()),
@@ -187,6 +225,7 @@ export function createSkillHub(deps: SkillHubDeps) {
       guard("harnesses", () => deps.detectHarnesses()),
       // Only names a team in a note, so a failure leaves the id to show instead.
       guard("teams", async () => (await deps.api.listTeams?.(origin, settings.instanceId, secret, credential.account.userId)) ?? []),
+      guard("requests", async () => (await deps.api.listTeamCatalogRequests?.(origin, settings.instanceId, secret)) ?? null),
     ]);
     const teamNames = new Map<string, string>();
     for (const team of teamList.value ?? []) {
@@ -222,6 +261,8 @@ export function createSkillHub(deps: SkillHubDeps) {
         return event ? [event] : [];
       }),
       ...(usage.error ? { usageError: usage.error } : {}),
+      ...(requests.value ? { requests: acceptRequests(requests.value, secret, teamNames) } : {}),
+      ...(requests.error ? { requestsError: requests.error } : {}),
       managed: await acceptManaged(managed.error ? null : managed.value, secret, deps.paths),
       ...(managed.error ? { managedError: managed.error } : {}),
       ...(managed.value

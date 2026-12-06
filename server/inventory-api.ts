@@ -33,6 +33,9 @@ export class CatalogWriteForbidden extends Error {
   }
 }
 
+/** Core says the caller is not an admin of the team (`TEAM_CATALOG_ADMIN_REQUIRED`): the package can be sent as a request. */
+export class CatalogAdminRequired extends CatalogWriteForbidden {}
+
 /** The request body was over the limit of Core (HTTP 413). */
 export class CatalogWriteTooLarge extends Error {
   constructor() {
@@ -65,11 +68,32 @@ export class CatalogWriteUnsupported extends Error {
   }
 }
 
+export type CatalogRequestFailure =
+  | "request_stale"
+  | "request_limit"
+  | "request_not_pending"
+  | "request_forbidden"
+  | "member_required"
+  | "server_outdated"
+  | "too_large"
+  | "rejected";
+
+/** Core refused a team plugin request call. The reason is a fixed word: no request data is in it. */
+export class CatalogRequestRefused extends Error {
+  constructor(readonly reason: CatalogRequestFailure) {
+    super(`catalog request refused ${reason}`);
+    this.name = "CatalogRequestRefused";
+  }
+}
+
 export interface InventoryApiOptions {
   fetch?: typeof fetch;
   timeoutMs?: number;
   signal: AbortSignal;
 }
+
+/** Most requests Core returns per list: the admin queue badge counts what it holds. */
+const REQUEST_LIST_LIMIT = 200;
 
 const Envelope = z.object({
   code: z.number(),
@@ -111,6 +135,29 @@ export interface CatalogUpsertInput {
   expectedVersion?: number;
 }
 
+/** A member's package in the request queue. Core also sends the staged file list on `get`, which is not read here. */
+export const TeamCatalogRequestSummary = z
+  .object({
+    request_id: z.string(),
+    team_id: z.string(),
+    name: z.string(),
+    description: z.string(),
+    file_count: z.number(),
+    total_bytes: z.number(),
+    submitted_by: z.string(),
+    submitted_at_ms: z.number(),
+    status: z.enum(["pending", "approved", "rejected", "withdrawn", "stale", "expired"]),
+    reject_reason: z.string().nullable().optional(),
+    result_version: z.number().nullable().optional(),
+  })
+  .loose();
+export type TeamCatalogRequestSummary = z.infer<typeof TeamCatalogRequestSummary>;
+
+export interface CatalogRequestInput extends Omit<CatalogUpsertInput, "expectedVersion" | "kind"> {
+  /** The catalog version of the plugin the package was built on; 0 when it is new. */
+  baseVersion: number;
+}
+
 export const TeamCatalogFile = z.object({
   path: z.string(),
   content: z.string(),
@@ -146,6 +193,37 @@ function kindFor(status: number, json: unknown): InventoryErrorCode | "ok" {
   if (status >= 500 || (code !== undefined && code >= 50_000)) return "server_unavailable";
   if (status === 200 && code === 0) return "ok";
   return "bad_response";
+}
+
+/** Core's stable `data.error_code` of a request call, as the reason the caller reports. */
+const REQUEST_ERROR_CODES: Record<string, CatalogRequestFailure> = {
+  TEAM_CATALOG_REQUEST_STALE: "request_stale",
+  TEAM_CATALOG_REQUEST_LIMIT: "request_limit",
+  TEAM_CATALOG_REQUEST_NOT_PENDING: "request_not_pending",
+  // A request that was purged is as closed as one that was decided.
+  TEAM_CATALOG_REQUEST_NOT_FOUND: "request_not_pending",
+  TEAM_CATALOG_REQUEST_FORBIDDEN: "request_forbidden",
+  TEAM_CATALOG_ADMIN_REQUIRED: "request_forbidden",
+  TEAM_CATALOG_MEMBER_REQUIRED: "member_required",
+};
+
+/**
+ * Why Core refused a request call, or null when the answer is not a refusal (a success, a sign-in problem, an
+ * outage). The Panel hands Core errors on as HTTP 502, so the body decides, never the status alone. The same
+ * numeric code carries several meanings (40301, 40901, 40401), so `data.error_code` is read first.
+ */
+function requestRefusal(status: number, json: unknown): CatalogRequestFailure | null {
+  const envelope = Envelope.safeParse(json);
+  const code = envelope.success ? envelope.data.code : undefined;
+  if (status === 401 || code === 401) return null;
+  const data = envelope.success ? envelope.data.data : undefined;
+  const errorCode = data && typeof data === "object" ? (data as { error_code?: unknown }).error_code : undefined;
+  if (typeof errorCode === "string" && REQUEST_ERROR_CODES[errorCode]) return REQUEST_ERROR_CODES[errorCode]!;
+  // An unknown route: an older Panel or Core has no request API.
+  if (status === 404 || code === 404) return "server_outdated";
+  if (status === 413 || code === 41_301) return "too_large";
+  if ((status >= 400 && status < 500) || (code !== undefined && code >= 40_000 && code < 50_000)) return "rejected";
+  return null;
 }
 
 export function createInventoryApi(opts: InventoryApiOptions) {
@@ -208,6 +286,31 @@ export function createInventoryApi(opts: InventoryApiOptions) {
       throw new InventoryApiError("bad_response");
     }
     return parsed.data;
+  }
+
+  /** One request call: a refusal of Core becomes `CatalogRequestRefused`, anything else follows `interpret`. */
+  async function requestCall(
+    route: string,
+    origin: string,
+    instanceId: string,
+    key: string,
+    body: Record<string, unknown>,
+    routeTimeoutMs?: number,
+  ): Promise<z.infer<typeof Envelope>> {
+    const { status, json } = await send(
+      route,
+      `${origin}/api/v1/skill/${route}`,
+      instanceId,
+      key,
+      { user_key: key, ...body },
+      routeTimeoutMs,
+    );
+    const refused = requestRefusal(status, json);
+    if (refused) {
+      console.error(`${route} failed (${refused})`);
+      throw new CatalogRequestRefused(refused);
+    }
+    return interpret(route, status, json);
   }
 
   return {
@@ -331,7 +434,9 @@ export function createInventoryApi(opts: InventoryApiOptions) {
       }
       if (status === 403 || code === 40_301) {
         console.error("team-catalog/upsert failed (forbidden)");
-        throw new CatalogWriteForbidden();
+        const data = envelope.success ? envelope.data.data : undefined;
+        const errorCode = data && typeof data === "object" ? (data as { error_code?: unknown }).error_code : undefined;
+        throw errorCode === "TEAM_CATALOG_ADMIN_REQUIRED" ? new CatalogAdminRequired() : new CatalogWriteForbidden();
       }
       if (status === 413 || code === 41_301) {
         console.error("team-catalog/upsert failed (too_large)");
@@ -352,6 +457,77 @@ export function createInventoryApi(opts: InventoryApiOptions) {
         fileCount: result.data.item.file_count,
         unchanged: result.data.unchanged === true,
       };
+    },
+
+    /**
+     * A member sends a plugin package to the admins of the team. Core builds the request from the same package rules
+     * as an upsert and refuses it as stale when `baseVersion` is not the catalog version of the plugin.
+     */
+    async submitTeamCatalogRequest(
+      origin: string,
+      instanceId: string,
+      key: string,
+      input: CatalogRequestInput,
+    ): Promise<{ requestId: string; fileCount: number }> {
+      const envelope = await requestCall(
+        "team-catalog/request/submit",
+        origin,
+        instanceId,
+        key,
+        {
+          team_id: input.teamId,
+          kind: "plugin",
+          name: input.name,
+          description: input.description,
+          base_version: input.baseVersion,
+          files: input.files,
+        },
+        PUBLISH_UPSERT_TIMEOUT_MS,
+      );
+      const parsed = z.object({ request: z.object({ request_id: z.string(), file_count: z.number() }).loose() }).safeParse(envelope.data);
+      if (!parsed.success) {
+        console.error("team-catalog/request/submit failed (bad_response)");
+        throw new InventoryApiError("bad_response");
+      }
+      return { requestId: parsed.data.request.request_id, fileCount: parsed.data.request.file_count };
+    },
+
+    /** `review`: pending requests of the teams where the user is an admin. `mine`: the user's own, in any status. */
+    async listTeamCatalogRequests(
+      origin: string,
+      instanceId: string,
+      key: string,
+    ): Promise<{ review: TeamCatalogRequestSummary[]; mine: TeamCatalogRequestSummary[] }> {
+      const envelope = await requestCall("team-catalog/request/list", origin, instanceId, key, { limit: REQUEST_LIST_LIMIT });
+      const page = z.object({ review: z.array(z.unknown()), mine: z.array(z.unknown()) }).safeParse(envelope.data);
+      if (!page.success) {
+        console.error("team-catalog/request/list failed (bad_response)");
+        throw new InventoryApiError("bad_response");
+      }
+      // One malformed row must not hide the others.
+      const rows = (items: unknown[]) => items.flatMap((item) => {
+        const row = TeamCatalogRequestSummary.safeParse(item);
+        return row.success ? [row.data] : [];
+      });
+      return { review: rows(page.data.review), mine: rows(page.data.mine) };
+    },
+
+    /** Approve or reject (a team admin), or withdraw (the submitter). A reason is sent with a rejection only. */
+    async actOnTeamCatalogRequest(
+      origin: string,
+      instanceId: string,
+      key: string,
+      input: { action: "approve" | "reject" | "withdraw"; requestId: string; reason?: string },
+    ): Promise<void> {
+      const reason = input.action === "reject" && input.reason ? { reason: input.reason } : {};
+      await requestCall(
+        `team-catalog/request/${input.action}`,
+        origin,
+        instanceId,
+        key,
+        { request_id: input.requestId, ...reason },
+        input.action === "approve" ? PUBLISH_UPSERT_TIMEOUT_MS : undefined,
+      );
     },
 
     async getTeamCatalogItem(

@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { scoreFromCounts } from "../client/skill-hub-view";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import type { InstalledPlugin } from "../shared/plugins";
-import type { SkillHubSnapshot } from "../shared/skill-hub";
+import type { HubRequest, SkillHubSnapshot } from "../shared/skill-hub";
 import { renderSurface } from "./render-surface";
 
 vi.mock("react-native", () => ({
@@ -219,12 +219,14 @@ describe("SkillHubScreen", () => {
     expect(rendered.texts.join("\n")).toContain('"score":"80.0"');
   });
 
-  it("renders all five tabs from inventory and catalog, and hides unsafe paths", () => {
+  it("renders the four tabs from inventory and catalog, and hides unsafe paths", () => {
     const home = textsFor("home").join("\n");
     expect(home).toContain("hub.nav.home");
     expect(home).toContain("hub.nav.skills");
     expect(home).toContain("hub.nav.team");
-    expect(home).toContain("hub.nav.review");
+    // No separate Approvals tab: the approvals live in the team tab.
+    expect(home).not.toContain("hub.nav.review");
+    expect(home).not.toContain("hub.reviewLead");
     expect(home).toContain("hub.nav.health");
     expect(home).toContain("hub.kpiScore");
     expect(home).toContain("hub.whatIsScore");
@@ -248,10 +250,6 @@ describe("SkillHubScreen", () => {
     expect(team).toContain("hub.teamLead");
     expect(team).toContain("alpha-plugin");
     expect(team).toContain("hub.version");
-
-    const review = textsFor("review").join("\n");
-    expect(review).toContain("hub.reviewLead");
-    expect(review).toContain("hub.reviewEmpty");
 
     const health = textsFor("health").join("\n");
     expect(health).toContain("hub.healthTitle");
@@ -620,8 +618,9 @@ describe("SkillHubScreen", () => {
     const rendered = renderSurface(
       createElement(SkillHubScreen, { ...screenProps, openScreen } as unknown as PluginScreenProps),
     );
-    rendered.press.find((item) => item.testID === "hub-tab-review")?.onPress?.();
-    expect(openScreen).toHaveBeenCalledWith({ screenId: "skill-hub", params: { tab: "review" } });
+    expect(rendered.press.find((item) => item.testID === "hub-tab-review")).toBeUndefined();
+    rendered.press.find((item) => item.testID === "hub-tab-team")?.onPress?.();
+    expect(openScreen).toHaveBeenCalledWith({ screenId: "skill-hub", params: { tab: "team" } });
   });
 
   it("counts a use recorded after open when Rescan returns it", async () => {
@@ -1000,4 +999,185 @@ describe("SkillHubScreen installed plugins", () => {
     inventoryData = inventory;
     expect(skillsTab().texts.join("\n")).not.toContain("hub.installed.omitted");
   });
+});
+
+describe("SkillHubScreen team requests", () => {
+  const ID = "tcreq-AbCdEf123456";
+  const OTHER = "tcreq-ZzYyXx987654";
+  const request = (extra: Partial<HubRequest> = {}): HubRequest => ({
+    requestId: ID,
+    teamId: "team-1",
+    teamName: "studio",
+    name: "pack",
+    description: "pack text",
+    fileCount: 3,
+    totalBytes: 2048,
+    submittedBy: "usr-ann",
+    submittedAtMs: NOW,
+    status: "pending",
+    ...extra,
+  });
+  const teamTab = () => renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab: "team" } } as unknown as PluginScreenProps));
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+  const withRequests = async (requests: { review: HubRequest[]; mine: HubRequest[] } | undefined, run: () => Promise<void> | void) => {
+    (hub as { requests?: unknown }).requests = requests;
+    try {
+      await run();
+    } finally {
+      (hub as { requests?: unknown }).requests = undefined;
+      rescanHandler = async () => ({ state: "signed_out" });
+      queryCalls.length = 0;
+    }
+  };
+
+  it("shows an admin the queue at the top of the team tab, with the facts to decide on, and a count on the tab", () =>
+    withRequests({ review: [request(), request({ requestId: OTHER, name: "other" })], mine: [] }, () => {
+      const team = teamTab();
+      const text = team.texts.join("\n");
+      expect(text).toContain('hub.requests.queueTitle {"count":2}');
+      expect(text).toContain("pack · studio");
+      expect(text).toContain("pack text");
+      expect(text).toContain('hub.requests.by {"name":"usr-ann"}');
+      expect(text).toContain('"count":3,"size":"2.0 KB"');
+      expect(text).toContain("hub.requests.sentAt");
+      // The queue comes before the plugin cards.
+      expect(text.indexOf("hub.requests.queueTitle")).toBeLessThan(text.indexOf("alpha-plugin"));
+      expect(team.press.find((item) => item.testID === "hub-tab-team")?.label).toBe('hub.nav.teamWaiting {"count":2}');
+      expect(team.texts).toContain("2");
+      // Not on the other tabs, and not for a member with nothing to decide.
+      expect(renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab: "skills" } } as unknown as PluginScreenProps)).texts.join("\n")).not.toContain("hub.requests.queueTitle");
+    }));
+
+  it("shows no queue, no badge and no uploads when there is nothing", () =>
+    withRequests({ review: [], mine: [] }, () => {
+      const team = teamTab();
+      expect(team.texts.join("\n")).not.toContain("hub.requests.");
+      expect(team.press.find((item) => item.testID === "hub-tab-team")?.label).toBe("hub.nav.team");
+      expect(team.press.some((item) => item.testID === "hub-tab-badge")).toBe(false);
+    }));
+
+  it("approves a request with its id, then reloads the hub", () =>
+    withRequests({ review: [request()], mine: [] }, async () => {
+      const rpcSpy = vi.fn(async (_input?: unknown, _name?: string) => ({ state: "ok" }));
+      rescanHandler = rpcSpy;
+      const team = teamTab();
+      team.press.find((item) => item.testID === `hub-request-approve:${ID}`)?.onPress?.();
+      await settle();
+      expect(rpcSpy.mock.calls.map((call) => [(call as unknown[])[1], (call as unknown[])[0]])).toEqual([["team.request", { action: "approve", requestId: ID }]]);
+      expect(queryCalls).toContain("invalidate:skill-hub");
+    }));
+
+  it("rejects with an optional reason typed in a bounded box, and sends nothing before the confirmation", () =>
+    withRequests({ review: [request()], mine: [] }, async () => {
+      const rpcSpy = vi.fn(async (_input?: unknown, _name?: string) => ({ state: "ok" }));
+      rescanHandler = rpcSpy;
+      const team = teamTab();
+      team.press.find((item) => item.testID === `hub-request-reject:${ID}`)?.onPress?.();
+      team.rerender();
+      expect(rpcSpy).not.toHaveBeenCalled();
+      const box = team.inputs.find((input) => input.placeholder === "hub.requests.reasonPlaceholder");
+      expect(box).toBeDefined();
+      box?.onChangeText("x".repeat(1500));
+      team.rerender();
+      expect(team.inputs.find((input) => input.placeholder === "hub.requests.reasonPlaceholder")?.value).toHaveLength(1000);
+      expect(team.texts.join("\n")).toContain('hub.requests.reasonCount {"count":1000,"max":1000}');
+      team.inputs.find((input) => input.placeholder === "hub.requests.reasonPlaceholder")?.onChangeText("too big");
+      team.rerender();
+      team.press.find((item) => item.testID === `hub-request-reject-confirm:${ID}`)?.onPress?.();
+      await settle();
+      expect(rpcSpy.mock.calls.map((call) => [(call as unknown[])[1], (call as unknown[])[0]])).toEqual([["team.request", { action: "reject", requestId: ID, reason: "too big" }]]);
+      team.rerender();
+      expect(team.inputs.find((input) => input.placeholder === "hub.requests.reasonPlaceholder")).toBeUndefined();
+    }));
+
+  it("rejects without a reason when the box is left empty, and Cancel sends nothing", () =>
+    withRequests({ review: [request()], mine: [] }, async () => {
+      const rpcSpy = vi.fn(async (_input?: unknown, _name?: string) => ({ state: "ok" }));
+      rescanHandler = rpcSpy;
+      const team = teamTab();
+      team.press.find((item) => item.testID === `hub-request-reject:${ID}`)?.onPress?.();
+      team.rerender();
+      team.press.find((item) => item.testID === `hub-request-reject-cancel:${ID}`)?.onPress?.();
+      team.rerender();
+      expect(team.press.some((item) => item.testID === `hub-request-approve:${ID}`)).toBe(true);
+      team.press.find((item) => item.testID === `hub-request-reject:${ID}`)?.onPress?.();
+      team.rerender();
+      team.press.find((item) => item.testID === `hub-request-reject-confirm:${ID}`)?.onPress?.();
+      await settle();
+      expect(rpcSpy.mock.calls.map((call) => (call as unknown[])[0])).toEqual([{ action: "reject", requestId: ID }]);
+    }));
+
+  it("says why Core refused, and disables the buttons of a request while it is being decided", () =>
+    withRequests({ review: [request()], mine: [] }, async () => {
+      let release!: (value: unknown) => void;
+      rescanHandler = () => new Promise((resolve) => { release = resolve; });
+      const team = teamTab();
+      team.press.find((item) => item.testID === `hub-request-approve:${ID}`)?.onPress?.();
+      await settle();
+      team.rerender();
+      expect(team.press.find((item) => item.testID === `hub-request-approve:${ID}`)?.disabled).toBe(true);
+      expect(team.press.find((item) => item.testID === `hub-request-reject:${ID}`)?.disabled).toBe(true);
+      release({ state: "error", code: "request_stale" });
+      await settle();
+      team.rerender();
+      expect(team.texts).toContain("requestErrors.request_stale");
+      expect(team.press.find((item) => item.testID === `hub-request-approve:${ID}`)?.disabled).toBe(false);
+    }));
+
+  it("shows a member where each upload stands, with the reason of a rejection, and Withdraw only while it waits", () =>
+    withRequests(
+      {
+        review: [],
+        mine: [
+          request({ status: "pending" }),
+          request({ requestId: OTHER, name: "two", status: "rejected", rejectReason: "needs tests" }),
+          request({ requestId: "tcreq-AAAAAAAAAAAA", name: "three", status: "approved", resultVersion: 5 }),
+          request({ requestId: "tcreq-BBBBBBBBBBBB", name: "four", status: "stale" }),
+          request({ requestId: "tcreq-CCCCCCCCCCCC", name: "five", status: "expired" }),
+          request({ requestId: "tcreq-DDDDDDDDDDDD", name: "six", status: "withdrawn" }),
+        ],
+      },
+      () => {
+        const team = teamTab();
+        const text = team.texts.join("\n");
+        expect(text).toContain("hub.requests.mineTitle");
+        expect(text).not.toContain("hub.requests.queueTitle");
+        for (const expected of [
+          "hub.requests.status.pending",
+          'hub.requests.status.rejectedReason {"reason":"needs tests"}',
+          'hub.requests.status.approved {"version":5}',
+          "hub.requests.status.stale",
+          "hub.requests.status.expired",
+          "hub.requests.status.withdrawn",
+        ]) {
+          expect(text, expected).toContain(expected);
+        }
+        expect(team.press.filter((item) => item.testID?.startsWith("hub-request-withdraw:")).map((item) => item.testID)).toEqual([`hub-request-withdraw:${ID}`]);
+        // A member decides nothing.
+        expect(team.press.some((item) => item.testID?.startsWith("hub-request-approve:"))).toBe(false);
+        expect(team.press.find((item) => item.testID === "hub-tab-team")?.label).toBe("hub.nav.team");
+      },
+    ));
+
+  it("withdraws a pending upload by its id", () =>
+    withRequests({ review: [], mine: [request()] }, async () => {
+      const rpcSpy = vi.fn(async (_input?: unknown, _name?: string) => ({ state: "ok" }));
+      rescanHandler = rpcSpy;
+      teamTab().press.find((item) => item.testID === `hub-request-withdraw:${ID}`)?.onPress?.();
+      await settle();
+      expect(rpcSpy.mock.calls.map((call) => [(call as unknown[])[1], (call as unknown[])[0]])).toEqual([["team.request", { action: "withdraw", requestId: ID }]]);
+    }));
+
+  it("says the server does not list requests yet, and still shows the plugins", () =>
+    withRequests(undefined, () => {
+      (hub as { requestsError?: unknown }).requestsError = "unsupported";
+      try {
+        const text = teamTab().texts.join("\n");
+        expect(text).toContain("hub.requests.unavailable");
+        expect(text).toContain("hub.unsupported");
+        expect(text).toContain("alpha-plugin");
+      } finally {
+        (hub as { requestsError?: unknown }).requestsError = undefined;
+      }
+    }));
 });

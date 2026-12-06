@@ -11,6 +11,7 @@ export type FakeRoute =
   | "inventory-list"
   | "team-catalog-list"
   | "team-catalog-get"
+  | "team-catalog-request-list"
   | "usage-record";
 
 const PATHS: Record<string, FakeRoute> = {
@@ -23,6 +24,7 @@ const PATHS: Record<string, FakeRoute> = {
   "/api/v1/skill/local-inventory/list": "inventory-list",
   "/api/v1/skill/team-catalog/list": "team-catalog-list",
   "/api/v1/skill/team-catalog/get": "team-catalog-get",
+  "/api/v1/skill/team-catalog/request/list": "team-catalog-request-list",
   "/api/v1/skill/usage/record": "usage-record",
 };
 
@@ -63,6 +65,7 @@ export async function startFakePanel(): Promise<FakePanel> {
     "inventory-list": [],
     "team-catalog-list": [],
     "team-catalog-get": [],
+    "team-catalog-request-list": [],
     "usage-record": [],
   };
   const requests: RecordedRequest[] = [];

@@ -171,8 +171,8 @@
       "home": "Bảng điều khiển",
       "skills": "Skill của tôi",
       "team": "Plugin của team",
-      "review": "Phê duyệt",
-      "health": "Sức khỏe team"
+      "health": "Sức khỏe team",
+      "teamWaiting": "Plugin của team, {{count}} đang chờ duyệt"
     },
     "scopeLabel": "Phạm vi",
     "periodLabel": "Kỳ",
@@ -263,8 +263,6 @@
     },
     "version": "Phiên bản {{version}}",
     "updatedBy": "Người cập nhật {{name}}",
-    "reviewLead": "Yêu cầu cần quyết định trước khi chia sẻ skill hoặc plugin.",
-    "reviewEmpty": "Không có mục nào đang chờ phê duyệt.",
     "healthTitle": "Sức khỏe team · 30 ngày",
     "healthLead": "Skill của team đang giúp việc thế nào. Mục này để trống cho đến khi Agent-Memory trả kết quả team.",
     "healthEmpty": "Chưa có kết quả team.",
@@ -313,7 +311,34 @@
       "omitted": "{{count}} skill plugin chưa được gửi lên Agent-Memory (giới hạn 2000)."
     },
     "kpiTeamPlugins": "Plugin của team",
-    "pullFailed": "Đồng bộ với server thất bại. Hãy thử lại."
+    "pullFailed": "Đồng bộ với server thất bại. Hãy thử lại.",
+    "requests": {
+      "queueTitle": "Đang chờ duyệt ({{count}})",
+      "queueLead": "Các plugin này do thành viên gửi lên. Duyệt sẽ tạo phiên bản mới cho cả team. Từ chối thì bản của team giữ nguyên.",
+      "by": "Gửi bởi {{name}}",
+      "files": "{{count}} tệp · {{size}}",
+      "sentAt": "Gửi lúc {{time}}",
+      "approve": "Duyệt",
+      "reject": "Từ chối",
+      "rejectConfirm": "Từ chối yêu cầu",
+      "cancel": "Hủy",
+      "reasonPlaceholder": "Lý do gửi cho thành viên (không bắt buộc)",
+      "reasonCount": "{{count}} / {{max}} ký tự",
+      "working": "Đang xử lý...",
+      "withdraw": "Rút lại",
+      "mineTitle": "Bản bạn đã gửi lên team",
+      "unavailable": "Không đọc được danh sách yêu cầu.",
+      "status": {
+        "pending": "Đang chờ admin của team",
+        "approved": "Đã duyệt · phiên bản {{version}}",
+        "approvedPlain": "Đã duyệt",
+        "rejected": "Bị từ chối. Admin không ghi lý do.",
+        "rejectedReason": "Bị từ chối: {{reason}}",
+        "stale": "Không dùng được: plugin trong team đã đổi sau khi bạn gửi. Hãy gửi lại.",
+        "expired": "Hết hạn: không admin nào quyết định trong 30 ngày.",
+        "withdrawn": "Đã rút lại"
+      }
+    }
   },
   "publish": {
     "title": "Tải lên Team's plugin",
@@ -340,7 +365,7 @@
       "system": "file hệ thống"
     },
     "skipNote": "File bí mật (file dotenv, file key), thư mục git, thư viện phụ thuộc, liên kết và file lớn hơn 500 KB không bao giờ được gửi.",
-    "adminNote": "Chỉ admin của team mới đăng được. Bản đăng có hiệu lực ngay cho mọi người trong team.",
+    "adminNote": "Admin của team đăng ngay, và bản đăng có hiệu lực cho mọi người trong team. Gói của thành viên thì gửi cho admin trước.",
     "publish": "Đăng ngay",
     "publishing": "Đang đăng...",
     "back": "Quay lại",
@@ -365,9 +390,17 @@
     "personal": {
       "deleted": "Bản riêng của bạn cho {{name}} đã bị xóa. Sau khi đồng bộ, bản của team sẽ thế chỗ.",
       "kept_project": "{{name}} là skill của project nên vẫn nằm trong project. Nếu chỉ muốn giữ bản của team, hãy tự xóa nó ở đó.",
-      "delete_failed": "Không xóa được bản riêng của bạn cho {{name}}. Hãy tự xóa nó."
+      "delete_failed": "Không xóa được bản riêng của bạn cho {{name}}. Hãy tự xóa nó.",
+      "kept_pending": "Bản của chính bạn ở {{name}} được giữ lại cho đến khi admin duyệt và bản của team được cài trên máy này. Nếu bạn đã sửa thư mục sau đó, bản đó được giữ luôn."
     },
-    "otherCopyManaged": "{{tool}} có một bản của plugin này do Agent-Memory cài, và các file khác với bản này: {{differ}} file khác nhau, {{only}} file chỉ có ở bản đó. Có thể nó đã bị sửa ở đó."
+    "otherCopyManaged": "{{tool}} có một bản của plugin này do Agent-Memory cài, và các file khác với bản này: {{differ}} file khác nhau, {{only}} file chỉ có ở bản đó. Có thể nó đã bị sửa ở đó.",
+    "memberNote": "Bạn là thành viên của team này nên gói của bạn được gửi cho admin của team. Gói có hiệu lực khi một admin duyệt.",
+    "request": "Gửi để duyệt",
+    "requesting": "Đang gửi...",
+    "requestedTitle": "Đã gửi cho admin của team để duyệt",
+    "requested": "{{name}} đang chờ admin của team. Bạn theo dõi và rút lại được ở mục Bản bạn đã gửi lên team. Khi được duyệt, máy này nhận bản của team ở lần đồng bộ kế tiếp.",
+    "afterRequestTitle": "Sau khi admin duyệt",
+    "afterRequestText": "Agent-Memory cài plugin này từ catalog của team vào Claude Code, Codex, Antigravity và Cursor, rồi giữ cho nó luôn mới. Trước đó máy này không đổi gì. Bản Claude Code đã cài không bị đụng tới."
   },
   "publishErrors": {
     "signed_out": "Hãy đăng nhập Agent-Memory trước.",
@@ -382,7 +415,7 @@
     "no_team": "Bạn chưa thuộc team nào.",
     "team_unknown": "Team đó không nằm trong các team của bạn.",
     "name_invalid": "Tên không hợp lệ. Dùng chữ, số, dấu chấm, gạch ngang và gạch dưới.",
-    "forbidden": "Hiện chỉ admin của team mới đăng được. Tính năng gửi yêu cầu cho thành viên sẽ có trong bản cập nhật sau.",
+    "forbidden": "Bạn không được phép làm việc này trong team này.",
     "rejected": "Agent-Memory từ chối gói này. Hãy kiểm tra tên và các file.",
     "auth_failed": "Kết nối tới Agent-Memory thất bại. Hãy đăng nhập lại.",
     "network": "Không kết nối được tới Agent-Memory.",
@@ -397,6 +430,22 @@
     "replace_not_confirmed": "Hãy xác nhận thay skill cùng tên trong plugin của team.",
     "team_copy_modified": "Bản plugin của team trên máy này đã bị sửa, nên không thêm skill lên trên nó. Bấm Quét lại để lấy lại bản của team rồi thử lại.",
     "plugin_changed": "Plugin đã đổi trên server từ lần đồng bộ gần nhất của máy này. Bấm Quét lại rồi thử lại.",
-    "server_outdated": "Server Agent-Memory quá cũ, không kiểm tra được plugin có bị đổi trong lúc đó hay không, nên chưa đăng gì. Hãy nhờ admin cập nhật server."
+    "server_outdated": "Server Agent-Memory quá cũ cho việc này: không kiểm tra được plugin có bị đổi trong lúc đó hay không, và không nhận được yêu cầu từ thành viên. Chưa gửi gì. Hãy nhờ admin cập nhật server.",
+    "request_stale": "Plugin trong team đã đổi kể từ lần đồng bộ cuối của máy này. Hãy bấm Rescan rồi gửi lại.",
+    "request_limit": "Bạn đã có 10 yêu cầu đang chờ trong team này. Hãy chờ quyết định, hoặc rút lại một yêu cầu ở mục Bản bạn đã gửi lên team.",
+    "member_required": "Bạn không phải thành viên đang hoạt động của team này."
+  },
+  "requestErrors": {
+    "signed_out": "Hãy đăng nhập Agent-Memory trước.",
+    "auth_failed": "Kết nối tới Agent-Memory thất bại. Hãy đăng nhập lại.",
+    "network": "Không kết nối được tới Agent-Memory.",
+    "server_unavailable": "Agent-Memory hiện không dùng được.",
+    "bad_response": "Agent-Memory trả về câu trả lời không mong đợi.",
+    "server_outdated": "Server Agent-Memory quá cũ, chưa có tính năng yêu cầu. Hãy nhờ admin cập nhật.",
+    "request_stale": "Plugin trong team đã đổi sau khi yêu cầu này được tạo, nên yêu cầu đã bị đóng. Cần gửi lại từ phiên bản mới.",
+    "request_not_pending": "Yêu cầu này không còn chờ quyết định nữa. Danh sách đã được cập nhật.",
+    "request_forbidden": "Chỉ admin của team mới quyết định được yêu cầu này, và chỉ người gửi mới rút lại được.",
+    "member_required": "Bạn không phải thành viên đang hoạt động của team này.",
+    "rejected": "Agent-Memory từ chối thao tác này."
   }
 }

@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolvePaths } from "../server/harness-paths";
 import {
+  CatalogAdminRequired,
+  CatalogRequestRefused,
   CatalogWriteForbidden,
   CatalogWriteRejected,
   CatalogWriteStale,
@@ -17,6 +19,7 @@ import type { LocatedSkill } from "../server/skill-scanner";
 import type { CredentialFile, ManagedFile } from "../server/store";
 
 const SECRET = "pam-test-key-9f3a/SECRET";
+const REQUEST_ID = "tcreq-AbCdEf123456";
 const NOW = Date.parse("2026-06-01T00:00:00.000Z");
 const TEAMS = [
   { teamId: "team-a", name: "game-studio" },
@@ -65,6 +68,7 @@ type SetupOverrides = Omit<Partial<SkillPublishDeps>, "api" | "store"> & {
 
 function setup(overrides: SetupOverrides = {}) {
   const upsert = vi.fn(async () => ({ version: 2, fileCount: 2, unchanged: false }));
+  const submit = vi.fn(async () => ({ requestId: REQUEST_ID, fileCount: 2 }));
   const listTeams = vi.fn(async () => TEAMS);
   const { api, store, ...rest } = overrides;
   const deps: SkillPublishDeps = {
@@ -74,10 +78,10 @@ function setup(overrides: SetupOverrides = {}) {
     now: () => NOW,
     home: () => root,
     ...rest,
-    api: { listTeams, upsertTeamCatalog: upsert, listTeamCatalog: async () => [], ...api },
+    api: { listTeams, upsertTeamCatalog: upsert, submitTeamCatalogRequest: submit, listTeamCatalog: async () => [], ...api },
     store: { readCredential: async () => credential(), readManaged: async () => null, ...store },
   };
-  return { svc: createSkillPublish(deps), upsert, listTeams };
+  return { svc: createSkillPublish(deps), upsert, submit, listTeams };
 }
 
 const source = () => ({ path: dir });
@@ -582,6 +586,75 @@ describe("adding a skill to a team plugin", () => {
     expect(await readFile(join(dir, "SKILL.md"), "utf8")).toBe("# cocos build ios\n");
   });
 
+  describe("as a member of the team", () => {
+    const asMember = (extra: SetupOverrides = {}) =>
+      team({ store: { readManaged: async () => record(3), readCredential: async () => ({ ...credential(), teams: [{ name: "game-studio", role: "member" }] }) }, ...extra });
+
+    it("sends a request on the version of the team copy, keeps the folder, and records what to do once it is approved", async () => {
+      const trackUpload = vi.fn(async () => undefined);
+      const markInstalled = vi.fn(async () => undefined);
+      const { svc, upsert, submit } = asMember({ trackUpload, markInstalled });
+      expect(await svc.publish(input())).toEqual({ state: "requested", fileCount: 2, personalCopy: "kept_pending" });
+      expect(upsert).not.toHaveBeenCalled();
+      const [origin, instanceId, key, sent] = submit.mock.calls[0] as unknown as [string, string, string, { teamId: string; name: string; baseVersion: number; files: { path: string }[] }];
+      expect([origin, instanceId, key]).toEqual(["https://panel.example", "inst-1", SECRET]);
+      expect(sent).toMatchObject({ teamId: "team-a", name: "pack", baseVersion: 3 });
+      expect(sent.files.map((file) => file.path)).toEqual(merged);
+      // The skill folder is still there: nothing is deleted before the admins approve.
+      expect(await readFile(join(dir, "SKILL.md"), "utf8")).toBe("# cocos build ios\n");
+      expect(markInstalled).toHaveBeenCalledWith({ teamId: "team-a", name: "pack" });
+      expect(trackUpload).toHaveBeenCalledWith({
+        requestId: REQUEST_ID,
+        userId: "u1",
+        teamId: "team-a",
+        name: "pack",
+        personal: { skillName: "cocos-build-ios", dir },
+      });
+    });
+
+    it("tries to publish first when the role is not known, and sends a request when Core says an admin is required", async () => {
+      const refused = team({ api: { listTeamCatalog: async () => [TEAM_ITEM], upsertTeamCatalog: async () => { throw new CatalogAdminRequired(); } } });
+      expect(await refused.svc.publish(input())).toMatchObject({ state: "requested", personalCopy: "kept_pending" });
+      expect(refused.submit).toHaveBeenCalledTimes(1);
+      expect(await readFile(join(dir, "SKILL.md"), "utf8")).toBe("# cocos build ios\n");
+    });
+
+    it("keeps a project skill in its project and records nothing to delete", async () => {
+      const trackUpload = vi.fn(async () => undefined);
+      const { svc } = asMember({ trackUpload, locateSkills: async () => [at(dir, "project")] });
+      expect(await svc.publish(input())).toMatchObject({ state: "requested", personalCopy: "kept_project" });
+      expect(trackUpload).not.toHaveBeenCalled();
+    });
+
+    it("keeps the folder and does not record the install when Core refuses the request", async () => {
+      const trackUpload = vi.fn(async () => undefined);
+      const markInstalled = vi.fn(async () => undefined);
+      for (const [reason, code] of [
+        ["request_stale", "request_stale"],
+        ["request_limit", "request_limit"],
+        ["member_required", "member_required"],
+        ["server_outdated", "server_outdated"],
+      ] as const) {
+        const { svc } = asMember({
+          trackUpload,
+          markInstalled,
+          api: { listTeamCatalog: async () => [TEAM_ITEM], submitTeamCatalogRequest: async () => { throw new CatalogRequestRefused(reason); } },
+        });
+        expect(await svc.publish(input())).toEqual({ state: "error", code });
+      }
+      expect(trackUpload).not.toHaveBeenCalled();
+      expect(markInstalled).not.toHaveBeenCalled();
+      expect(await readFile(join(dir, "SKILL.md"), "utf8")).toBe("# cocos build ios\n");
+    });
+
+    it("lets an admin publish at once and never sends a request", async () => {
+      const { svc, upsert, submit } = team({ store: { readManaged: async () => record(3), readCredential: async () => ({ ...credential(), teams: [{ name: "game-studio", role: "admin" }] }) } });
+      expect(await svc.publish(input())).toMatchObject({ state: "ok", personalCopy: "deleted" });
+      expect(upsert).toHaveBeenCalledTimes(1);
+      expect(submit).not.toHaveBeenCalled();
+    });
+  });
+
   it("returns personalCopy: delete_failed and leaves the skill intact when the folder cannot be deleted", async () => {
     // A folder cannot be deleted from a parent that cannot be written.
     await chmod(root, 0o555);
@@ -907,5 +980,69 @@ describe("adding a skill to a team plugin", () => {
     expect(await svc.publish(input())).toMatchObject({ state: "ok", personalCopy: "deleted" });
     expect(await stat(realSkill).catch(() => null)).toBeNull();
     expect(await stat(join(linkedHome, ".agent-memory", "backups")).catch(() => null)).toBeNull();
+  });
+});
+
+describe("a member uploading a plugin", () => {
+  const member = (extra: SetupOverrides = {}) =>
+    setup({ store: { readCredential: async () => ({ ...credential(), teams: [{ name: "game-studio", role: "member" }] }) }, ...extra });
+  const input = (extra: Record<string, unknown> = {}) => ({
+    kind: "plugin",
+    source: { path: dir },
+    name: "cocos-build-ios",
+    description: "Build and sign the iOS bundle",
+    teamId: "team-a",
+    reviewedPaths: ["SKILL.md", "plugin.json", "scripts/build.sh"],
+    includePaths: ["SKILL.md", "plugin.json", "scripts/build.sh"],
+    ...extra,
+  });
+  const ITEM = { item_id: "item-1", team_id: "team-a", kind: "plugin", name: "cocos-build-ios", description: "d", version: 4, content_hash: "a".repeat(64), file_count: 1, total_bytes: 1, updated_by: "ann", created_at_ms: 1, updated_at_ms: 2 } as TeamCatalogItemSummary;
+
+  it("sends a request instead of publishing, with version 0 for a plugin the team does not have, and installs nothing before it is approved", async () => {
+    const markInstalled = vi.fn(async () => undefined);
+    const trackUpload = vi.fn(async () => undefined);
+    const { svc, upsert, submit } = member({ markInstalled, trackUpload });
+    expect(await svc.publish(input())).toEqual({ state: "requested", fileCount: 2 });
+    expect(upsert).not.toHaveBeenCalled();
+    const sent = (submit.mock.calls[0] as unknown as [string, string, string, { files: { path: string; content: string }[]; baseVersion: number; kind?: string }])[3];
+    expect(sent.baseVersion).toBe(0);
+    // The same safety checks as a publish: the secret file is never in the package.
+    expect(sent.files.map((file) => file.path)).toEqual(["SKILL.md", "plugin.json", "scripts/build.sh"]);
+    expect(JSON.stringify(sent)).not.toContain(SECRET);
+    // A request that is rejected or never decided must leave no opt-in behind: the install waits for the approval.
+    expect(markInstalled).not.toHaveBeenCalled();
+    expect(trackUpload).toHaveBeenCalledWith({ requestId: REQUEST_ID, userId: "u1", teamId: "team-a", name: "cocos-build-ios", optIn: true });
+  });
+
+  it("builds the request on the version the team has, and holds the install back until it is approved", async () => {
+    const markInstalled = vi.fn(async () => undefined);
+    const trackUpload = vi.fn(async () => undefined);
+    const { svc, submit } = member({ markInstalled, trackUpload, api: { listTeamCatalog: async () => [ITEM] } });
+    expect(await svc.publish(input())).toEqual({ state: "requested", fileCount: 2 });
+    expect((submit.mock.calls[0] as unknown as [string, string, string, { baseVersion: number }])[3].baseVersion).toBe(4);
+    // The team has this plugin already: installing it now would replace the copy the member uploaded from.
+    expect(markInstalled).not.toHaveBeenCalled();
+    expect(trackUpload).toHaveBeenCalledWith({ requestId: REQUEST_ID, userId: "u1", teamId: "team-a", name: "cocos-build-ios", optIn: true });
+  });
+
+  it("does not let a failed record of the request undo it", async () => {
+    const { svc } = member({ api: { listTeamCatalog: async () => [ITEM] }, trackUpload: async () => { throw new Error("disk full"); } });
+    expect(await svc.publish(input())).toMatchObject({ state: "requested" });
+  });
+
+  it("offers the role of each team in the preview, and none when two entries share a name", async () => {
+    const roles = (teams: { name: string; role?: string }[]) =>
+      setup({ store: { readCredential: async () => ({ ...credential(), teams }) } });
+    const read = async ({ svc }: ReturnType<typeof setup>) => {
+      const preview = await svc.preview({ kind: "plugin", source: { path: dir } });
+      if (preview.state !== "ok") throw new Error("expected ok");
+      return preview.teams;
+    };
+    expect(await read(roles([{ name: "game-studio", role: "member" }, { name: "tools", role: "admin" }]))).toEqual([
+      { teamId: "team-a", name: "game-studio", admin: false },
+      { teamId: "team-b", name: "tools", admin: true },
+    ]);
+    expect(await read(roles([{ name: "game-studio" }]))).toEqual(TEAMS);
+    expect(await read(roles([{ name: "game-studio", role: "member" }, { name: "game-studio", role: "admin" }]))).toEqual(TEAMS);
   });
 });

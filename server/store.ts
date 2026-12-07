@@ -102,6 +102,22 @@ export type ManagedToolPlugin = z.infer<typeof ManagedToolPlugin>;
 const OptedInPlugin = z.object({ teamId: z.string().min(1), name: z.string().min(1), userId: z.string().min(1).optional() });
 export type OptedInPlugin = z.infer<typeof OptedInPlugin>;
 
+/**
+ * What a member's request still has to do on this machine once the admins decide (see `team-requests.ts`). `optIn`:
+ * the plugin is in the catalog already and this machine did not ask for it, so it is installed only when the request
+ * is approved. `personal`: the skill folder added to a team plugin, deleted only after the approved copy is installed.
+ * `dir` is a path on this machine and never leaves the daemon.
+ */
+const PendingUpload = z.object({
+  requestId: z.string().regex(/^tcreq-[0-9A-Za-z]{12}$/),
+  userId: z.string().min(1),
+  teamId: z.string().min(1),
+  name: z.string().min(1),
+  optIn: z.boolean().optional(),
+  personal: z.object({ skillName: z.string().min(1), dir: z.string().min(1) }).optional(),
+});
+export type PendingUpload = z.infer<typeof PendingUpload>;
+
 /** One team-catalog directory this plugin installed under `~/.agent-memory`. No secrets. */
 const ManagedCatalogItem = z.object({
   kind: z.enum(["skill", "plugin"]),
@@ -140,6 +156,8 @@ const ManagedFile = z.object({
    * were installed on request: every plugin installed then counts as opted in (see `adoptOptIns`).
    */
   optedIn: z.array(OptedInPlugin).optional(),
+  /** Requests this machine's members sent and that still wait for a decision. Absent in a file of an older build. */
+  pendingUploads: z.array(PendingUpload).optional(),
 });
 export type ManagedFile = z.infer<typeof ManagedFile>;
 

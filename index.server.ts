@@ -16,6 +16,7 @@ import {
   statusRpc,
   teamInstallRpc,
   teamPullRpc,
+  teamRequestRpc,
   teamUninstallRpc,
 } from "./shared/rpc";
 import { connection, mcp } from "./shared/settings";
@@ -27,6 +28,7 @@ import { createInventorySync } from "./server/inventory-sync";
 import { localSkillNameError } from "./shared/inventory";
 import { createSkillUsageHook } from "./server/skill-usage";
 import { createTeamCatalogSync } from "./server/team-catalog";
+import { createTeamRequests } from "./server/team-requests";
 import { createLoginMachine, type MachineSettings } from "./server/login-machine";
 import { createHarnessSetup } from "./server/harness-setup";
 import { detectHarnesses, detectManagedTargets, resolvePaths } from "./server/harness-paths";
@@ -104,12 +106,23 @@ export default function contribute(server: PluginServerContext) {
     api,
     enqueue,
   });
+  // What a member's request still has to do here once the admins decide, done before and after the sync below.
+  const teamRequests = createTeamRequests({
+    store,
+    readSettings,
+    api,
+    paths,
+    optIn: (item) => teamCatalog.changeOptIn(item, true),
+    changeUploads: teamCatalog.changeUploads,
+  });
   // Kept in memory with its user, so the hub can say why a team item is missing or only partly set up.
   let lastSync: { userId: string; report: HubSyncReport } | undefined;
   // One queue slot covers sync and reconcile, so a later publish cannot start during an earlier reconcile.
   const syncPass = async (options?: { force?: boolean }): Promise<ManagedReport | null> => {
     try {
+      const round = await teamRequests.beforeSync();
       const pulled = await teamCatalog.syncOnce();
+      await teamRequests.afterSync(round);
       const report = await managedHome.reconcileOnce(options);
       // The account the pull itself used, not one read before or after it.
       const userId = pulled.userId;
@@ -311,6 +324,7 @@ export default function contribute(server: PluginServerContext) {
       markInstalled: async (item) => {
         await teamCatalog.optIn(item);
       },
+      trackUpload: teamCatalog.trackUpload,
       locateSkills: async () => {
         const workspaces = await workspaceDirs(context.paseo);
         if (workspaces === null) throw new Error("workspaces unavailable");
@@ -322,6 +336,10 @@ export default function contribute(server: PluginServerContext) {
         return listClaudePlugins({ paths, workspaces });
       },
     });
+  server.handle(teamRequestRpc, async (input) => {
+    await ready();
+    return teamRequests.act(input);
+  });
   server.handle(skillPublishPreviewRpc, async (input, context) => {
     await ready();
     return publisher(context).preview(input);

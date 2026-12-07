@@ -54,6 +54,7 @@ import {
   verifyTeamPackage,
   type PreparedCatalogFile,
 } from "../server/team-catalog";
+import { createTeamRequests } from "../server/team-requests";
 import { createWorkQueue } from "../server/work-queue";
 import { startFakePanel, type FakePanel } from "./fake-panel";
 
@@ -900,6 +901,97 @@ describe("team catalog sync", () => {
       await catalog.syncOnce();
       expect(await readFile(join(home, ".agent-memory", "plugins", "alpha", "SKILL.md"), "utf8")).toBe("alpha-v2");
       expect((await store.readManaged())?.catalogItems[0]?.version).toBe(2);
+    });
+
+    it("keeps the records of waiting requests through a sync, and records and forgets them in the queue", async () => {
+      const { store, catalog } = await nothingAsked();
+      const upload = { requestId: "tcreq-AbCdEf123456", userId: "u1", teamId: "team-a", name: "alpha", optIn: true };
+      await catalog.trackUpload(upload);
+      // The same request is one record, whatever the number of times it is written.
+      await catalog.trackUpload({ ...upload, personal: { skillName: "s", dir: "/tmp/s" } });
+      await catalog.trackUpload({ ...upload, requestId: "tcreq-ZzYyXx987654" });
+      expect((await store.readManaged())?.pendingUploads?.map((row) => [row.requestId, row.personal !== undefined])).toEqual([
+        ["tcreq-AbCdEf123456", true],
+        ["tcreq-ZzYyXx987654", false],
+      ]);
+      panel.queue("team-catalog-list", envelope({ items: [] }));
+      await catalog.syncOnce();
+      expect((await store.readManaged())?.pendingUploads).toHaveLength(2);
+      await catalog.changeUploads((rows) => rows.filter((row) => row.requestId !== "tcreq-AbCdEf123456"));
+      expect((await store.readManaged())?.pendingUploads?.map((row) => row.requestId)).toEqual(["tcreq-ZzYyXx987654"]);
+    });
+
+    describe("a member's skill added to a team plugin, through the real sync", () => {
+      const REQUEST = "tcreq-AbCdEf123456";
+      const keep = textFile("skills/keep/SKILL.md", "keep");
+      const manifest = textFile("plugin.json", JSON.stringify({ name: "pack" }));
+      const cocos = [textFile("skills/cocos/SKILL.md", "# cocos\n"), textFile("skills/cocos/scripts/build.sh", "#!/bin/sh\n", true)];
+      const v1Files = [manifest, keep];
+      const v2Files = [manifest, keep, ...cocos];
+      const version = (files: typeof v1Files, number: number) => summary(files.map((file) => file.prepared), { kind: "plugin", name: "pack", team_id: "team-a", version: number });
+      const row = (status: string, resultVersion: number | null) => ({
+        request_id: REQUEST,
+        team_id: "team-a",
+        kind: "plugin",
+        name: "pack",
+        description: "d",
+        file_count: 4,
+        total_bytes: 10,
+        base_version: 1,
+        submitted_by: "u1",
+        submitted_at_ms: 1,
+        status,
+        result_version: resultVersion,
+      });
+
+      it("keeps the folder while the request waits and while the approved version is not installed, then deletes it once it is", async () => {
+        const { home, store, catalog, paths } = await nothingAsked();
+        const personal = join(home, ".claude", "skills", "cocos");
+        await mkdir(join(personal, "scripts"), { recursive: true });
+        await writeFile(join(personal, "SKILL.md"), "# cocos\n");
+        await writeFile(join(personal, "scripts", "build.sh"), "#!/bin/sh\n");
+        await chmod(join(personal, "scripts", "build.sh"), 0o755);
+        const saved = (await store.readManaged())!;
+        await store.writeManaged({
+          ...saved,
+          optedIn: [{ teamId: "team-a", name: "pack", userId: "u1" }],
+          pendingUploads: [{ requestId: REQUEST, userId: "u1", teamId: "team-a", name: "pack", personal: { skillName: "cocos", dir: personal } }],
+        });
+        const requests = createTeamRequests({
+          store,
+          readSettings: async () => ({ origin: panel.origin, deviceName: "laptop", instanceId: "inst-1" }),
+          api: createInventoryApi({ signal: lifetime.signal }),
+          paths,
+          optIn: (item) => catalog.changeOptIn(item, true),
+          changeUploads: catalog.changeUploads,
+        });
+        // `download`: the pass meets a version it has not installed, so the package is fetched.
+        const pass = async (status: string, resultVersion: number | null, served: typeof v1Files, number: number, download: boolean) => {
+          panel.queue("team-catalog-request-list", envelope({ review: [], mine: [row(status, resultVersion)] }));
+          const item = version(served, number);
+          panel.queue("team-catalog-list", envelope({ items: [item] }));
+          if (download) panel.queue("team-catalog-get", envelope({ item, files: served.map((file) => file.wire) }));
+          const round = await requests.beforeSync();
+          expect((await catalog.syncOnce()).issues).toEqual([]);
+          await requests.afterSync(round);
+        };
+        const installed = join(home, ".agent-memory", "plugins", "pack", "skills", "cocos");
+
+        await pass("pending", null, v1Files, 1, true);
+        expect(await readFile(join(personal, "SKILL.md"), "utf8")).toBe("# cocos\n");
+        await pass("approved", 2, v1Files, 1, false);
+        expect((await store.readManaged())?.catalogItems.map((item) => `${item.name}@${item.version}`)).toEqual(["pack@1"]);
+        expect(await readFile(join(personal, "SKILL.md"), "utf8")).toBe("# cocos\n");
+        expect((await store.readManaged())?.pendingUploads).toHaveLength(1);
+
+        await pass("approved", 2, v2Files, 2, true);
+        expect((await store.readManaged())?.catalogItems.map((item) => `${item.name}@${item.version}`)).toEqual(["pack@2"]);
+        // The approved copy is there, with the executable bit, and only then is the user's own folder gone.
+        expect(await readFile(join(installed, "SKILL.md"), "utf8")).toBe("# cocos\n");
+        expect((await stat(join(installed, "scripts", "build.sh"))).mode & 0o111).not.toBe(0);
+        expect(await stat(personal).then(() => true, () => false)).toBe(false);
+        expect((await store.readManaged())?.pendingUploads).toEqual([]);
+      });
     });
 
     it("removes the folder and the record when the member uninstalls, and does not install it again", async () => {

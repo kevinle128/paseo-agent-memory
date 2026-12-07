@@ -16,6 +16,7 @@ import {
   type HubBranchCode,
   type HubCatalogItem,
   type HubManagedItem,
+  type HubRequest,
   type HubSyncIssueCode,
   type HubSyncReport,
   type HubSyncTarget,
@@ -26,7 +27,7 @@ import {
 } from "../shared/skill-hub";
 
 export { SKILL_HUB_SCREEN_ID };
-export const HUB_TABS: readonly HubTab[] = ["home", "skills", "team", "review", "health"];
+export const HUB_TABS: readonly HubTab[] = ["home", "skills", "team", "health"];
 
 /** A skill score needs this many uses. Below that the hub shows "Not enough data". */
 export const MIN_USES_FOR_SCORE = 5;
@@ -40,6 +41,8 @@ export type PeriodDays = 7 | 30;
 export type InboxFilter = "action" | "all";
 
 export function hubTab(value: string | undefined): HubTab {
+  // The approvals tab was folded into the team tab: an old route to it lands where the approvals are now.
+  if (value === "review") return "team";
   return (HUB_TABS as readonly string[]).includes(value ?? "") ? (value as HubTab) : "home";
 }
 
@@ -279,7 +282,14 @@ export interface HubScreenModel {
     usageError?: HubBranchCode;
     catalogError?: HubBranchCode;
   };
-  reviewPending: 0;
+  /** Requests that wait for this account to decide, and this account's own uploads to the team. */
+  requests: {
+    review: HubRequest[];
+    mine: HubRequest[];
+    /** The number the team tab shows. */
+    pending: number;
+    error?: HubBranchCode;
+  };
   healthEmpty: true;
 }
 
@@ -717,7 +727,12 @@ export function buildHubScreen(input: HubScreenInput): HubScreenModel {
       ...(hub?.usageError ? { usageError: hub.usageError } : {}),
       ...(hub?.catalogError ? { catalogError: hub.catalogError } : {}),
     },
-    reviewPending: 0,
+    requests: {
+      review: hub?.requests?.review ?? [],
+      mine: hub?.requests?.mine ?? [],
+      pending: hub?.requests?.review.length ?? 0,
+      ...(hub?.requestsError ? { error: hub.requestsError } : {}),
+    },
     healthEmpty: true,
   };
 }

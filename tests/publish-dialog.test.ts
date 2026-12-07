@@ -647,3 +647,65 @@ describe("PublishDialog adding a skill to a team plugin", () => {
     await flush();
   });
 });
+
+describe("PublishDialog as a member", () => {
+  const MEMBER: PublishPreview = { ...READY, teams: [{ teamId: "team-a", name: "game-studio", admin: false }] };
+  const start = async () => {
+    const mounted = mount();
+    mounted.surface.inputs.find((item) => item.placeholder === "publish.sourcePlaceholder")!.onChangeText("~/skills/cocos-build-ios");
+    mounted.surface.rerender();
+    press(mounted.surface, "publish-check");
+    await flush();
+    mounted.surface.rerender();
+    return mounted;
+  };
+
+  it("says the package goes to the admins, and the button sends it for approval", async () => {
+    previewHandler = vi.fn(async () => MEMBER);
+    const { surface } = await start();
+    const shown = surface.texts.join("\n");
+    expect(shown).toContain("publish.memberNote");
+    expect(shown).not.toContain("publish.adminNote");
+    expect(shown).toContain("publish.request");
+    expect(surface.press.find((item) => item.testID === "publish-submit")?.label).toBe("publish.request");
+  });
+
+  it("keeps the publish wording for an admin and for a role that is not known", async () => {
+    for (const admin of [true, undefined]) {
+      previewHandler = vi.fn(async () => ({ ...READY, teams: [{ teamId: "team-a", name: "game-studio", ...(admin === undefined ? {} : { admin }) }] }));
+      const { surface } = await start();
+      expect(surface.texts.join("\n")).toContain("publish.adminNote");
+      expect(surface.press.find((item) => item.testID === "publish-submit")?.label).toBe("publish.publish");
+    }
+  });
+
+  it("reports that the package was sent to the admins, and that the user's own copy stays", async () => {
+    previewHandler = vi.fn(async () => MEMBER);
+    publishHandler = vi.fn(async () => ({ state: "requested", fileCount: 2, personalCopy: "kept_pending" }) as PublishResult);
+    const { surface, onPublished } = await start();
+    press(surface, "publish-submit");
+    await flush();
+    surface.rerender();
+    const shown = surface.texts.join("\n");
+    expect(shown).toContain("publish.requestedTitle");
+    expect(shown).toContain('publish.requested {"name":"cocos-build-ios"}');
+    expect(shown).toContain("publish.personal.kept_pending");
+    expect(shown).not.toContain("publish.doneTitle");
+    // The hub reloads, and the personal folder was not deleted.
+    expect(onPublished).toHaveBeenCalledTimes(1);
+    expect(onPublished).toHaveBeenCalledWith(false);
+  });
+
+  it("shows why a request was refused", async () => {
+    previewHandler = vi.fn(async () => MEMBER);
+    for (const code of ["request_stale", "request_limit", "member_required", "server_outdated"] as const) {
+      publishHandler = vi.fn(async () => ({ state: "error", code }) as PublishResult);
+      const { surface, onPublished } = await start();
+      press(surface, "publish-submit");
+      await flush();
+      surface.rerender();
+      expect(surface.texts.join("\n")).toContain(`publishErrors.${code}`);
+      expect(onPublished).not.toHaveBeenCalled();
+    }
+  });
+});

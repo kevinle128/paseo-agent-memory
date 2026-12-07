@@ -300,6 +300,7 @@ describe("skill.hub read", () => {
       if (href.endsWith("/api/v1/meta/team/list")) {
         return jsonResponse({ code: 0, data: { items: [{ team_id: "team-1", name: `game-studio ${SECRET}`, status: "active" }, { team_id: "team-2", name: "tools" }] } });
       }
+      if (href.endsWith("/api/v1/skill/team-catalog/request/list")) return jsonResponse({ code: 0, data: { review: [], mine: [] } });
       if (href.endsWith("/api/v1/skill/usage/list")) {
         return jsonResponse({
           code: 0,
@@ -336,7 +337,8 @@ describe("skill.hub read", () => {
         "https://panel.example/api/v1/skill/usage/list",
         "https://panel.example/api/v1/meta/team/list",
       ]));
-      expect(seen).toHaveLength(3);
+      expect(seen).toHaveLength(4);
+      expect(snapshot.requests).toEqual({ review: [], mine: [] });
       // The team name only labels a note, and a name that holds the key is dropped.
       expect(snapshot.catalog[0]?.teamName).toBeUndefined();
     } finally {
@@ -527,6 +529,116 @@ describe("skill.hub read", () => {
       ]);
     } finally {
       lifetime.abort();
+    }
+  });
+});
+
+describe("skill.hub requests", () => {
+  const ID = "tcreq-AbCdEf123456";
+  const row = (extra: Record<string, unknown> = {}) => ({
+    request_id: ID,
+    team_id: "team-1",
+    kind: "plugin",
+    name: "pack",
+    description: "d",
+    file_count: 2,
+    total_bytes: 10,
+    base_version: 0,
+    submitted_by: "usr-ann",
+    submitted_at_ms: 1000,
+    status: "pending",
+    reject_reason: null,
+    result_version: null,
+    ...extra,
+  });
+  const fetchWith = (requests: () => Response) =>
+    vi.fn<typeof fetch>(async (input) => {
+      const href = String(input);
+      if (href.endsWith("/team-catalog/request/list")) return requests();
+      if (href.endsWith("/team-catalog/list") || href.endsWith("/usage/list")) return jsonResponse({ code: 0, data: { items: [] } });
+      if (href.endsWith("/meta/team/list")) return jsonResponse({ code: 0, data: { items: [{ team_id: "team-1", name: "studio", status: "active" }] } });
+      throw new Error(`unexpected ${href}`);
+    });
+
+  it("lists what waits for an admin and the account's own uploads, with the reason of a rejection", async () => {
+    const { hub, lifetime } = await fixture(
+      fetchWith(() =>
+        jsonResponse({
+          code: 0,
+          data: {
+            review: [row(), row({ request_id: "tcreq-ZzYyXx987654", status: "approved" })],
+            mine: [row({ status: "rejected", reject_reason: "too big" }), row({ request_id: "tcreq-ZzYyXx987654", status: "approved", result_version: 2 })],
+          },
+        }),
+      ),
+    );
+    try {
+      const snapshot = await hub.read();
+      if (snapshot.state !== "connected") throw new Error("expected connected");
+      // Only a pending request is in the admin queue, whatever the list sent.
+      expect(snapshot.requests?.review).toEqual([
+        { requestId: ID, teamId: "team-1", teamName: "studio", name: "pack", description: "d", fileCount: 2, totalBytes: 10, submittedBy: "usr-ann", submittedAtMs: 1000, status: "pending" },
+      ]);
+      expect(snapshot.requests?.mine).toEqual([
+        expect.objectContaining({ status: "rejected", rejectReason: "too big" }),
+        expect.objectContaining({ status: "approved", resultVersion: 2 }),
+      ]);
+      expect(snapshot.requestsError).toBeUndefined();
+    } finally {
+      lifetime.abort();
+    }
+  });
+
+  it("passes every field through the same filters as the catalog: no key, no control character, no path-like name", async () => {
+    const { hub, lifetime } = await fixture(
+      fetchWith(() =>
+        jsonResponse({
+          code: 0,
+          data: {
+            review: [
+              row({ description: `see ${SECRET}`, submitted_by: `u\u202Eser-${SECRET}` }),
+              row({ request_id: "tcreq-bad", name: "bad id" }),
+              row({ request_id: "tcreq-AAAAAAAAAAAA", name: "../evil" }),
+              row({ request_id: "tcreq-BBBBBBBBBBBB", team_id: `team-${SECRET}` }),
+              row({ request_id: "tcreq-CCCCCCCCCCCC", file_count: -1 }),
+            ],
+            mine: [row({ status: "rejected", reject_reason: `no\u0007 ${SECRET} please`.repeat(2) })],
+          },
+        }),
+      ),
+    );
+    try {
+      const snapshot = await hub.read();
+      if (snapshot.state !== "connected") throw new Error("expected connected");
+      expect(snapshot.requests?.review).toHaveLength(1);
+      expect(snapshot.requests?.review[0]).toMatchObject({ description: "", submittedBy: "" });
+      // A reason that holds the key is dropped whole; the row stays.
+      expect(snapshot.requests?.mine[0]?.rejectReason).toBeUndefined();
+      expect(JSON.stringify(snapshot)).not.toContain(SECRET);
+      expect(logs.join("\n")).not.toContain(SECRET);
+    } finally {
+      lifetime.abort();
+    }
+  });
+
+  it("reports a server without the request routes as unsupported, and any other failure by its kind, and keeps the rest of the snapshot", async () => {
+    const old = await fixture(fetchWith(() => jsonResponse({ code: 404, message: "UNKNOWN_SKILL_ACTION" }, 404)));
+    try {
+      const snapshot = await old.hub.read();
+      if (snapshot.state !== "connected") throw new Error("expected connected");
+      expect(snapshot.requestsError).toBe("unsupported");
+      expect(snapshot.requests).toBeUndefined();
+      expect(snapshot.catalogError).toBeUndefined();
+    } finally {
+      old.lifetime.abort();
+    }
+    const down = await fixture(fetchWith(() => jsonResponse({ code: 50_001, message: "boom" }, 502)));
+    try {
+      const snapshot = await down.hub.read();
+      if (snapshot.state !== "connected") throw new Error("expected connected");
+      expect(snapshot.requestsError).toBe("server_unavailable");
+    } finally {
+      down.lifetime.abort();
     }
   });
 });

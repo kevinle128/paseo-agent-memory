@@ -4,7 +4,7 @@ import { InventoryHarnessId, InventorySource } from "./inventory";
 /** Sidebar screen id. Tabs travel in `params.tab`. */
 export const SKILL_HUB_SCREEN_ID = "skill-hub";
 
-export const HubTab = z.enum(["home", "skills", "team", "review", "health"]);
+export const HubTab = z.enum(["home", "skills", "team", "health"]);
 export type HubTab = z.infer<typeof HubTab>;
 
 /** Claude Code, Codex, Antigravity, Cursor, omp — the order the hub prints. */
@@ -121,6 +121,76 @@ export const HubSyncReport = z
   .strict();
 export type HubSyncReport = z.infer<typeof HubSyncReport>;
 
+/** The id Core gives a team plugin request. */
+export const TEAM_REQUEST_ID = /^tcreq-[0-9A-Za-z]{12}$/;
+/** The longest reason an admin can give when rejecting a request. */
+export const TEAM_REQUEST_REASON_MAX = 1000;
+
+export const HubRequestStatus = z.enum(["pending", "approved", "rejected", "withdrawn", "stale", "expired"]);
+export type HubRequestStatus = z.infer<typeof HubRequestStatus>;
+
+/** A member's package that waits for, or has had, a decision of a team admin. */
+export const HubRequest = z
+  .object({
+    requestId: z.string().regex(TEAM_REQUEST_ID),
+    teamId: z.string(),
+    teamName: z.string().optional(),
+    name: z.string(),
+    description: z.string(),
+    fileCount: z.number(),
+    totalBytes: z.number(),
+    submittedBy: z.string(),
+    submittedAtMs: z.number(),
+    status: HubRequestStatus,
+    /** The catalog version an approval published. */
+    resultVersion: z.number().optional(),
+    /** The reason an admin gave when rejecting, shown to the member. */
+    rejectReason: z.string().optional(),
+  })
+  .strict();
+export type HubRequest = z.infer<typeof HubRequest>;
+
+export const HubRequests = z
+  .object({
+    /** Pending requests of the teams where the account is an admin. */
+    review: z.array(HubRequest),
+    /** Every request of the account, newest first. */
+    mine: z.array(HubRequest),
+  })
+  .strict();
+export type HubRequests = z.infer<typeof HubRequests>;
+
+/** What an admin or the submitter does with one request. A reason is read for `reject` only. */
+export const TeamRequestAct = z
+  .object({
+    action: z.enum(["approve", "reject", "withdraw"]),
+    requestId: z.string().regex(TEAM_REQUEST_ID),
+    reason: z.string().max(TEAM_REQUEST_REASON_MAX).optional(),
+  })
+  .strict();
+export type TeamRequestAct = z.infer<typeof TeamRequestAct>;
+
+export const TeamRequestErrorCode = z.enum([
+  "signed_out",
+  "auth_failed",
+  "network",
+  "server_unavailable",
+  "bad_response",
+  "server_outdated",
+  "request_stale",
+  "request_not_pending",
+  "request_forbidden",
+  "member_required",
+  "rejected",
+]);
+export type TeamRequestErrorCode = z.infer<typeof TeamRequestErrorCode>;
+
+export const TeamRequestResult = z.discriminatedUnion("state", [
+  z.object({ state: z.literal("ok") }).strict(),
+  z.object({ state: z.literal("error"), code: TeamRequestErrorCode }).strict(),
+]);
+export type TeamRequestResult = z.infer<typeof TeamRequestResult>;
+
 const HubTeam = z
   .object({
     name: z.string(),
@@ -147,6 +217,9 @@ export const SkillHubSnapshot = z.discriminatedUnion("state", [
       /** Team plugins the signed-in account asked to install, whether or not a copy is on this machine yet. */
       requested: z.array(z.object({ teamId: z.string(), name: z.string() }).strict()).optional(),
       sync: HubSyncReport.optional(),
+      /** Absent when the list could not be read (see `requestsError`). */
+      requests: HubRequests.optional(),
+      requestsError: HubBranchCode.optional(),
     })
     .strict(),
 ]);

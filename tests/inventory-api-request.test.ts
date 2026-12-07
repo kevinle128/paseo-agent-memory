@@ -1,0 +1,168 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  CatalogAdminRequired,
+  CatalogRequestRefused,
+  CatalogWriteForbidden,
+  InventoryApiError,
+  createInventoryApi,
+} from "../server/inventory-api";
+
+const ORIGIN = "https://panel.example";
+const SECRET = "pam-test-key-9f3a/SECRET";
+const ID = "tcreq-AbCdEf123456";
+const FILES = [{ path: "plugin.json", content: "{}", encoding: "utf-8" as const, is_executable: false }];
+const INPUT = { teamId: "team-a", name: "pack", description: "d", files: FILES, baseVersion: 0 };
+
+let logs: string[];
+
+beforeEach(() => {
+  logs = [];
+  vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+    logs.push(args.map(String).join(" "));
+  });
+});
+afterEach(() => vi.restoreAllMocks());
+
+function api(response: () => Response) {
+  const calls: { url: string; headers: Record<string, string>; body: Record<string, unknown> }[] = [];
+  const impl = (async (url: string, init: RequestInit) => {
+    calls.push({ url, headers: init.headers as Record<string, string>, body: JSON.parse(init.body as string) });
+    return response();
+  }) as unknown as typeof fetch;
+  return { api: createInventoryApi({ fetch: impl, signal: new AbortController().signal }), calls };
+}
+
+const reply = (body: unknown, status = 200) => () => new Response(JSON.stringify(body), { status });
+/** The Panel hands a Core refusal on as HTTP 502 and keeps the Core envelope in the body. */
+const refusal = (code: number, errorCode: string) => reply({ code, message: "m", data: { error_code: errorCode } }, 502);
+
+const summary = (extra: Record<string, unknown> = {}) => ({
+  request_id: ID,
+  team_id: "team-a",
+  kind: "plugin",
+  name: "pack",
+  description: "d",
+  content_hash: "a".repeat(64),
+  file_count: 2,
+  total_bytes: 10,
+  base_version: 0,
+  submitted_by: "usr-ann",
+  submitted_at_ms: 1000,
+  status: "pending",
+  decided_by: null,
+  decided_at_ms: null,
+  reject_reason: null,
+  result_version: null,
+  ...extra,
+});
+
+describe("submitTeamCatalogRequest", () => {
+  it("posts the package with the base version and returns the request id", async () => {
+    const { api: client, calls } = api(reply({ code: 0, data: { request: summary(), replaced_request_ids: [] } }));
+    expect(await client.submitTeamCatalogRequest(ORIGIN, "inst-1", SECRET, INPUT)).toEqual({ requestId: ID, fileCount: 2 });
+    expect(calls[0]!.url).toBe(`${ORIGIN}/api/v1/skill/team-catalog/request/submit`);
+    expect(calls[0]!.headers["x-tdai-user-key"]).toBe(SECRET);
+    expect(calls[0]!.body).toEqual({ user_key: SECRET, team_id: "team-a", kind: "plugin", name: "pack", description: "d", base_version: 0, files: FILES });
+  });
+
+  it("reads the code in the body of an HTTP 502, not the status", async () => {
+    const cases: [number, string, string][] = [
+      [40_901, "TEAM_CATALOG_REQUEST_STALE", "request_stale"],
+      [42_901, "TEAM_CATALOG_REQUEST_LIMIT", "request_limit"],
+      [40_301, "TEAM_CATALOG_MEMBER_REQUIRED", "member_required"],
+    ];
+    for (const [code, errorCode, reason] of cases) {
+      const error = await api(refusal(code, errorCode)).api.submitTeamCatalogRequest(ORIGIN, "inst-1", SECRET, INPUT).catch((e: unknown) => e);
+      expect(error, errorCode).toBeInstanceOf(CatalogRequestRefused);
+      expect((error as CatalogRequestRefused).reason).toBe(reason);
+    }
+  });
+
+  it("tells a route the server does not know from a refusal, and an outage from both", async () => {
+    const reason = async (response: () => Response) =>
+      ((await api(response).api.submitTeamCatalogRequest(ORIGIN, "inst-1", SECRET, INPUT).catch((e: unknown) => e)) as CatalogRequestRefused).reason;
+    expect(await reason(reply({ code: 404, message: "UNKNOWN_SKILL_ACTION", data: null }, 404))).toBe("server_outdated");
+    expect(await reason(() => new Response("<html>not found</html>", { status: 404 }))).toBe("server_outdated");
+    expect(await reason(reply({ code: 41_301, message: "big" }, 413))).toBe("too_large");
+    expect(await reason(reply({ code: 40_001, message: "bad name" }, 400))).toBe("rejected");
+
+    const down = await api(reply({ code: 50_001, message: "boom" }, 502)).api.submitTeamCatalogRequest(ORIGIN, "inst-1", SECRET, INPUT).catch((e: unknown) => e);
+    expect(down).toBeInstanceOf(InventoryApiError);
+    expect((down as InventoryApiError).kind).toBe("server_unavailable");
+    const html = await api(() => new Response("<html>bad gateway</html>", { status: 502 })).api.submitTeamCatalogRequest(ORIGIN, "inst-1", SECRET, INPUT).catch((e: unknown) => e);
+    expect((html as InventoryApiError).kind).toBe("server_unavailable");
+    const auth = await api(reply({ code: 401, message: "no" }, 401)).api.submitTeamCatalogRequest(ORIGIN, "inst-1", SECRET, INPUT).catch((e: unknown) => e);
+    expect((auth as InventoryApiError).kind).toBe("auth_failed");
+    expect(logs.join("\n")).not.toContain(SECRET);
+  });
+
+  it("fails on a success body without a request", async () => {
+    const error = await api(reply({ code: 0, data: {} })).api.submitTeamCatalogRequest(ORIGIN, "inst-1", SECRET, INPUT).catch((e: unknown) => e);
+    expect((error as InventoryApiError).kind).toBe("bad_response");
+  });
+});
+
+describe("listTeamCatalogRequests", () => {
+  it("asks for the most requests Core allows and returns both lists, leaving a malformed row out", async () => {
+    const { api: client, calls } = api(
+      reply({ code: 0, data: { review: [summary(), { nope: true }], mine: [summary({ status: "rejected", reject_reason: "no" })] } }),
+    );
+    const result = await client.listTeamCatalogRequests(ORIGIN, "inst-1", SECRET);
+    expect(result.review.map((row) => row.request_id)).toEqual([ID]);
+    expect(result.mine[0]).toMatchObject({ status: "rejected", reject_reason: "no" });
+    expect(calls[0]!.url).toBe(`${ORIGIN}/api/v1/skill/team-catalog/request/list`);
+    expect(calls[0]!.body).toEqual({ user_key: SECRET, limit: 200 });
+  });
+
+  it("reports a server without the route as outdated", async () => {
+    const error = await api(reply({ code: 404, message: "UNKNOWN_SKILL_ACTION" }, 404)).api.listTeamCatalogRequests(ORIGIN, "inst-1", SECRET).catch((e: unknown) => e);
+    expect((error as CatalogRequestRefused).reason).toBe("server_outdated");
+  });
+
+  it("fails on a body that is not two lists", async () => {
+    const error = await api(reply({ code: 0, data: { review: [] } })).api.listTeamCatalogRequests(ORIGIN, "inst-1", SECRET).catch((e: unknown) => e);
+    expect((error as InventoryApiError).kind).toBe("bad_response");
+  });
+});
+
+describe("actOnTeamCatalogRequest", () => {
+  it("calls the route of the action and sends a reason with a rejection only", async () => {
+    for (const action of ["approve", "reject", "withdraw"] as const) {
+      const { api: client, calls } = api(reply({ code: 0, data: { request: summary() } }));
+      await client.actOnTeamCatalogRequest(ORIGIN, "inst-1", SECRET, { action, requestId: ID, reason: "too big" });
+      expect(calls[0]!.url).toBe(`${ORIGIN}/api/v1/skill/team-catalog/request/${action}`);
+      expect(calls[0]!.body).toEqual(action === "reject" ? { user_key: SECRET, request_id: ID, reason: "too big" } : { user_key: SECRET, request_id: ID });
+    }
+    const { api: client, calls } = api(reply({ code: 0, data: { request: summary() } }));
+    await client.actOnTeamCatalogRequest(ORIGIN, "inst-1", SECRET, { action: "reject", requestId: ID, reason: "" });
+    expect(calls[0]!.body).toEqual({ user_key: SECRET, request_id: ID });
+  });
+
+  it("names why Core refused", async () => {
+    const cases: [number, string, string][] = [
+      [40_901, "TEAM_CATALOG_REQUEST_STALE", "request_stale"],
+      [40_902, "TEAM_CATALOG_REQUEST_NOT_PENDING", "request_not_pending"],
+      [40_401, "TEAM_CATALOG_REQUEST_NOT_FOUND", "request_not_pending"],
+      [40_301, "TEAM_CATALOG_REQUEST_FORBIDDEN", "request_forbidden"],
+      [40_301, "TEAM_CATALOG_ADMIN_REQUIRED", "request_forbidden"],
+    ];
+    for (const [code, errorCode, reason] of cases) {
+      const error = await api(refusal(code, errorCode)).api.actOnTeamCatalogRequest(ORIGIN, "inst-1", SECRET, { action: "approve", requestId: ID }).catch((e: unknown) => e);
+      expect((error as CatalogRequestRefused).reason, errorCode).toBe(reason);
+    }
+  });
+});
+
+describe("upsertTeamCatalog refusal for a member", () => {
+  const upsert = (response: () => Response) =>
+    api(response).api.upsertTeamCatalog(ORIGIN, "inst-1", SECRET, { teamId: "team-a", kind: "plugin", name: "pack", description: "", files: FILES }).catch((e: unknown) => e);
+
+  it("is an admin-required refusal only when Core says so, so a member's package can be sent as a request", async () => {
+    const admin = await upsert(refusal(40_301, "TEAM_CATALOG_ADMIN_REQUIRED"));
+    expect(admin).toBeInstanceOf(CatalogAdminRequired);
+    expect(admin).toBeInstanceOf(CatalogWriteForbidden);
+    const other = await upsert(reply({ code: 40_301, message: "no" }, 403));
+    expect(other).toBeInstanceOf(CatalogWriteForbidden);
+    expect(other).not.toBeInstanceOf(CatalogAdminRequired);
+  });
+});

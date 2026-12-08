@@ -34,7 +34,8 @@ import { createHarnessSetup } from "./server/harness-setup";
 import { detectHarnesses, detectManagedTargets, resolvePaths } from "./server/harness-paths";
 import { createManagedHome, type ManagedReport } from "./server/managed-home";
 import { createInstallerRunner } from "./server/hooks-installer";
-import { chainOpenSteps, createAgyGatewayEnvHook } from "./server/agy-gateway-env";
+import { chainOpenSteps } from "./server/agy-gateway-env";
+import { createDeviceAgent } from "./server/device-agent";
 import { createMcpAttachHook } from "./server/mcp-attach";
 import { createPluginDescriber, listClaudePlugins } from "./server/claude-plugins";
 import { buildSyncReport, createSkillHub } from "./server/skill-hub";
@@ -160,6 +161,15 @@ export default function contribute(server: PluginServerContext) {
     now: Date.now,
     signal: lifetime.signal,
   });
+  const deviceAgent = createDeviceAgent({
+    store,
+    dir,
+    paths,
+    env: process.env,
+    readSettingsOrigin: async () => toMachineSettings(await settings.read()).origin,
+    now: Date.now,
+    log: (message) => console.error(message),
+  });
   const machine = createLoginMachine({
     store,
     harness,
@@ -170,7 +180,10 @@ export default function contribute(server: PluginServerContext) {
     onConnected: () => {
       // New login and in-place renewal both publish once. A later list rescans real workspaces.
       void inventory.noteConnected();
+      void deviceAgent.onConnected();
     },
+    // The logins this machine holds copies of go with the key that fetched them.
+    onLoggedOut: () => deviceAgent.wipeLocal(),
     now: Date.now,
     setTimer: (fn, ms) => {
       const timer = setTimeout(fn, ms);
@@ -193,6 +206,7 @@ export default function contribute(server: PluginServerContext) {
       // workspaces: []. Project skills already on Core stay absent until
       // inventoryListRpc calls context.paseo.workspaces.list().
       void inventory.startup();
+      void deviceAgent.start();
     })
     .then(
       () => null,
@@ -213,16 +227,12 @@ export default function contribute(server: PluginServerContext) {
     now: Date.now,
     log: (message) => console.error(message),
   });
-  // Not behind the MCP switch: it is part of the Antigravity setup, which is not.
-  const injectAgyGateway = createAgyGatewayEnvHook({
-    readCredential: () => store.readCredential(),
-    readSettingsOrigin: async () => toMachineSettings(await settings.read()).origin,
-    readHarness: () => store.readHarness(),
-    now: Date.now,
-    log: (message) => console.error(message),
-  });
-  // One handler, so the second step sees the result of the first.
-  server.addHook("agent.open.before", chainOpenSteps(attachMcp, injectAgyGateway));
+  // One handler, so each step sees the result of the one before. The account step first: it may stop an open.
+  // The last step removes API keys and custom base URLs, including the Antigravity gateway URL, from every session.
+  server.addHook(
+    "agent.open.before",
+    chainOpenSteps(chainOpenSteps(deviceAgent.sessionOpenHook, attachMcp), deviceAgent.stripHook),
+  );
   server.addHook(
     "agent.turn.after",
     createSkillUsageHook({
@@ -351,5 +361,6 @@ export default function contribute(server: PluginServerContext) {
 
   return () => {
     machine.stop();
+    void deviceAgent.stop();
   };
 }

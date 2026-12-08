@@ -32,6 +32,8 @@ export interface MachineDeps {
   harness?: HarnessSetup;
   /** Best-effort folder scan after a login is stored. A failure must not reject the login. */
   onConnected?: () => void | Promise<void>;
+  /** Called after the credential is deleted (log out, or a key this device cannot prove it holds). Best effort. */
+  onLoggedOut?: () => void | Promise<void>;
 }
 
 interface Attempt {
@@ -87,6 +89,14 @@ export function createLoginMachine(deps: MachineDeps) {
   let lastError: ErrorCode | undefined;
   let lastReason: SignedOutReason | undefined;
   let stopped = false;
+  // A failure here must not stop a log out: the wipe is retried by the next one.
+  const loggedOut = async () => {
+    try {
+      await deps.onLoggedOut?.();
+    } catch {
+      console.error("device agent wipe failed");
+    }
+  };
   let cancelTimer: (() => void) | null = null;
   let chain: Promise<unknown> = Promise.resolve();
 
@@ -201,6 +211,7 @@ export function createLoginMachine(deps: MachineDeps) {
         // the tools is removed as a log out would.
         if (previous) await deps.harness?.beginRemoval();
         await deps.store.deleteCredential();
+        await loggedOut();
         await deps.store.deletePending();
         credential = null;
         pending = null;
@@ -445,6 +456,7 @@ export function createLoginMachine(deps: MachineDeps) {
             // The server may be unreachable. The key then expires on its own.
           }
           await deps.store.deleteCredential();
+          await loggedOut();
           credential = null;
           lastReason = "logged_out";
         }
@@ -557,6 +569,7 @@ export function createLoginMachine(deps: MachineDeps) {
               return derive();
             }
             await deps.store.deleteCredential();
+            await loggedOut();
             credential = null;
             lastReason = "logged_out";
           }

@@ -15,3 +15,6 @@ export const MCP_SERVER_NAME = "agent-memory";
 export const MCP_PATH = "/api/v1/mcp";
 // The clients Agent-Memory supports. Other Paseo providers get no MCP entry.
 export const MCP_PROVIDERS = ["claude", "codex", "omp"] as const;
+
+// The Core path of the device channel, which Core defines.
+export const DEVICE_CHANNEL_PATH = "/v1/devices/connect";

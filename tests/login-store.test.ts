@@ -1,0 +1,272 @@
+import { mkdir, mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { AGY_KEYCHAIN_PREFIX, createLoginStores, type Keychain } from "../server/login-store";
+
+class FakeKeychain implements Keychain {
+  items = new Map<string, string>();
+  accounts = new Map<string, string>();
+  failWrite = false;
+  /** Makes the next write store something else, as a failed write that did not throw would. */
+  corruptNext = false;
+  /** Runs before each read: a test changes the item here, as Claude Code does between two reads. */
+  beforeRead?: (count: number) => void;
+  reads = 0;
+  readError: Error | null = null;
+  async accountOf(service: string) {
+    return this.accounts.get(service) ?? null;
+  }
+  async read(service: string, account?: string) {
+    if (this.readError) throw this.readError;
+    this.beforeRead?.(++this.reads);
+    return this.items.get(`${service}/${account ?? ""}`) ?? this.items.get(service) ?? null;
+  }
+  written: { service: string; account: string }[] = [];
+  async write(service: string, account: string, value: string) {
+    if (this.failWrite) throw new Error("User interaction is not allowed");
+    this.written.push({ service, account });
+    const stored = this.corruptNext ? value.slice(0, value.length - 5) : value;
+    this.corruptNext = false;
+    this.items.set(`${service}/${account}`, stored);
+    this.items.set(service, stored);
+  }
+  async remove(service: string, account: string) {
+    this.items.delete(`${service}/${account}`);
+    this.items.delete(service);
+  }
+}
+
+const claudeBlob = (token = "a1") => ({
+  claudeAiOauth: { accessToken: token, refreshToken: "r1", expiresAt: 1_800_000_000_000, scopes: ["user:inference"] },
+});
+const codexBlob = (token = "a1") => ({
+  OPENAI_API_KEY: null,
+  tokens: { access_token: token, refresh_token: "r1", id_token: "i1", account_id: "acc" },
+});
+const agyBlob = (token = "a1") => ({
+  token: { access_token: token, token_type: "Bearer", refresh_token: "r1", expiry: "2027-01-01T00:00:00Z" },
+  auth_method: "consumer",
+  id_token_email: "x@y.z",
+});
+
+async function setup(platform: NodeJS.Platform) {
+  const home = await mkdtemp(join(tmpdir(), "pam-stores-"));
+  const backupDir = join(home, "backup");
+  const keychain = new FakeKeychain();
+  const stores = createLoginStores({ home, platform, keychain, backupDir, user: "dale", env: {} });
+  return { home, backupDir, keychain, stores };
+}
+
+const mode = async (file: string) => (await stat(file)).mode & 0o777;
+
+describe("claude store", () => {
+  it("reads null when no login exists", async () => {
+    const { stores } = await setup("linux");
+    expect(await stores.claude.read()).toBeNull();
+  });
+
+  it("writes the credentials file with mode 600 and keeps the other top-level keys", async () => {
+    const { home, stores } = await setup("linux");
+    await mkdir(join(home, ".claude"), { recursive: true });
+    await writeFile(join(home, ".claude", ".credentials.json"), JSON.stringify({ mcpOAuth: { s: 1 }, claudeAiOauth: { accessToken: "old" } }));
+    await stores.claude.write(claudeBlob("new"));
+    const file = join(home, ".claude", ".credentials.json");
+    const saved = JSON.parse(await readFile(file, "utf8"));
+    expect(saved.mcpOAuth).toEqual({ s: 1 });
+    expect(saved.claudeAiOauth.accessToken).toBe("new");
+    expect(await mode(file)).toBe(0o600);
+    expect(await stores.claude.read()).toMatchObject(claudeBlob("new"));
+  });
+
+  it("keeps the previous login as a backup with mode 600", async () => {
+    const { home, backupDir, stores } = await setup("linux");
+    await stores.claude.write(claudeBlob("one"));
+    await stores.claude.write(claudeBlob("two"));
+    const backup = join(backupDir, "claude.json");
+    expect(JSON.parse(await readFile(backup, "utf8")).claudeAiOauth.accessToken).toBe("one");
+    expect(await mode(backup)).toBe(0o600);
+    expect(home).toBeTruthy();
+  });
+
+  it("uses the keychain item on macOS and does not write the file", async () => {
+    const { home, keychain, stores } = await setup("darwin");
+    await stores.claude.write(claudeBlob("kc"));
+    expect(JSON.parse(keychain.items.get("Claude Code-credentials")!).claudeAiOauth.accessToken).toBe("kc");
+    await expect(stat(join(home, ".claude", ".credentials.json"))).rejects.toThrow();
+    expect((await stores.claude.read())?.claudeAiOauth).toMatchObject({ accessToken: "kc" });
+  });
+
+  it("falls back to the file when the keychain cannot be written (SSH session)", async () => {
+    const { home, keychain, stores } = await setup("darwin");
+    keychain.failWrite = true;
+    await stores.claude.write(claudeBlob("file"));
+    const saved = JSON.parse(await readFile(join(home, ".claude", ".credentials.json"), "utf8"));
+    expect(saved.claudeAiOauth.accessToken).toBe("file");
+  });
+
+  it("writes to the account the existing item has, not the OS user name (Claude Code may have made it as `unknown`)", async () => {
+    const { keychain, stores } = await setup("darwin");
+    keychain.accounts.set("Claude Code-credentials", "unknown");
+    keychain.items.set("Claude Code-credentials", JSON.stringify({ claudeAiOauth: { accessToken: "old" } }));
+    await stores.claude.write(claudeBlob("kc"));
+    expect(keychain.written).toEqual([{ service: "Claude Code-credentials", account: "unknown" }]);
+  });
+
+  it("does not fall back to the file when the keychain value is too large: Claude Code would still read the old item", async () => {
+    const { home, keychain, stores } = await setup("darwin");
+    keychain.write = async () => {
+      throw new Error("keychain_value_too_large");
+    };
+    await expect(stores.claude.write(claudeBlob("big"))).rejects.toThrow("keychain_value_too_large");
+    await expect(stat(join(home, ".claude", ".credentials.json"))).rejects.toThrow();
+  });
+
+  it("keeps every other key of a large item (more than 6 KB of MCP logins) and the account it has", async () => {
+    const { keychain, stores } = await setup("darwin");
+    const mcp = { server1: { token: "t".repeat(3000) }, server2: { token: "u".repeat(3000), nested: { a: [1, 2, { b: "é漢" }] } } };
+    keychain.accounts.set("Claude Code-credentials", "unknown");
+    keychain.items.set("Claude Code-credentials", JSON.stringify({ claudeAiOauth: { accessToken: "old" }, mcpOAuth: mcp }));
+    await stores.claude.write(claudeBlob("kc"));
+    const saved = JSON.parse(keychain.items.get("Claude Code-credentials")!);
+    expect(saved.mcpOAuth).toEqual(mcp);
+    expect(saved.claudeAiOauth.accessToken).toBe("kc");
+    expect(keychain.written).toEqual([{ service: "Claude Code-credentials", account: "unknown" }]);
+  });
+
+  it("reads the item back after the write, and puts the previous value back when it does not match", async () => {
+    const { keychain, stores, backupDir } = await setup("darwin");
+    const before = JSON.stringify({ mcpOAuth: { s: 1 }, claudeAiOauth: { accessToken: "old" } });
+    keychain.items.set("Claude Code-credentials", before);
+    keychain.corruptNext = true;
+    await expect(stores.claude.write(claudeBlob("kc"))).rejects.toThrow("keychain_verify_failed");
+    expect(keychain.items.get("Claude Code-credentials")).toBe(before);
+    expect(JSON.parse(await readFile(join(backupDir, "claude.json"), "utf8")).claudeAiOauth.accessToken).toBe("old");
+  });
+
+  describe("the merge uses the latest value of the item", () => {
+    const KEY = "Claude Code-credentials";
+    const item = (extra: Record<string, unknown> = {}) => JSON.stringify({ claudeAiOauth: { accessToken: "old" }, mcpOAuth: { s: 1 }, ...extra });
+
+    it("keeps a key that Claude Code added between the first read and the write", async () => {
+      const { keychain, stores } = await setup("darwin");
+      keychain.items.set(KEY, item());
+      keychain.beforeRead = (count) => {
+        // Claude Code adds an MCP login right after the plugin's first look at the item.
+        if (count === 2) keychain.items.set(KEY, item({ mcpOAuth: { s: 1, added: "new-login" } }));
+      };
+      await stores.claude.write(claudeBlob("kc"));
+      const saved = JSON.parse(keychain.items.get(KEY)!);
+      expect(saved.mcpOAuth).toEqual({ s: 1, added: "new-login" });
+      expect(saved.claudeAiOauth.accessToken).toBe("kc");
+    });
+
+    it("gives up after a bounded number of changes and writes nothing", async () => {
+      const { keychain, stores } = await setup("darwin");
+      keychain.items.set(KEY, item());
+      keychain.beforeRead = (count) => keychain.items.set(KEY, item({ n: count }));
+      await expect(stores.claude.write(claudeBlob("kc"))).rejects.toThrow("keychain_changed");
+      expect(keychain.written).toEqual([]);
+      expect(keychain.reads).toBeLessThanOrEqual(8);
+    });
+
+    it("treats a read that fails as an error, not as a missing item, and does not fall back to the file", async () => {
+      const { home, keychain, stores } = await setup("darwin");
+      keychain.readError = new Error("keychain_read_failed");
+      await expect(stores.claude.write(claudeBlob("kc"))).rejects.toThrow("keychain_read_failed");
+      expect(keychain.written).toEqual([]);
+      await expect(stat(join(home, ".claude", ".credentials.json"))).rejects.toThrow();
+    });
+
+    it("does not overwrite an item that is not JSON", async () => {
+      const { keychain, stores } = await setup("darwin");
+      keychain.items.set(KEY, "not json at all");
+      await expect(stores.claude.write(claudeBlob("kc"))).rejects.toThrow("keychain_value_unreadable");
+      expect(keychain.written).toEqual([]);
+    });
+
+    it("accepts a read-back where only other keys changed and the new login is in", async () => {
+      const { keychain, stores } = await setup("darwin");
+      keychain.items.set(KEY, item());
+      const write = keychain.write.bind(keychain);
+      keychain.write = async (service, account, value) => {
+        await write(service, account, value);
+        // Claude Code adds a key right after the write.
+        keychain.items.set(KEY, JSON.stringify({ ...JSON.parse(value), mcpOAuth: { s: 1, late: true } }));
+      };
+      await expect(stores.claude.write(claudeBlob("kc"))).resolves.toBeUndefined();
+      expect(JSON.parse(keychain.items.get(KEY)!).mcpOAuth.late).toBe(true);
+    });
+  });
+
+  it("merges into the keychain value instead of replacing it", async () => {
+    const { keychain, stores } = await setup("darwin");
+    keychain.items.set("Claude Code-credentials", JSON.stringify({ mcpOAuth: { s: 1 }, claudeAiOauth: { accessToken: "old" } }));
+    await stores.claude.write(claudeBlob("kc"));
+    const saved = JSON.parse(keychain.items.get("Claude Code-credentials")!);
+    expect(saved.mcpOAuth).toEqual({ s: 1 });
+    expect(saved.claudeAiOauth.accessToken).toBe("kc");
+  });
+});
+
+describe("codex store", () => {
+  it("writes auth.json in the codex home with mode 600, keeping unknown fields", async () => {
+    const { home, stores } = await setup("linux");
+    await mkdir(join(home, ".codex"), { recursive: true });
+    await writeFile(join(home, ".codex", "auth.json"), JSON.stringify({ OPENAI_API_KEY: null, extra: 1, tokens: { access_token: "old" } }));
+    await stores.codex.write(codexBlob("new"));
+    const file = join(home, ".codex", "auth.json");
+    const saved = JSON.parse(await readFile(file, "utf8"));
+    expect(saved.extra).toBe(1);
+    expect(saved.tokens).toEqual({ access_token: "new", refresh_token: "r1", id_token: "i1", account_id: "acc" });
+    expect(await mode(file)).toBe(0o600);
+  });
+
+  it("honours CODEX_HOME", async () => {
+    const home = await mkdtemp(join(tmpdir(), "pam-stores-"));
+    const codexHome = join(home, "elsewhere");
+    const stores = createLoginStores({ home, platform: "linux", keychain: new FakeKeychain(), backupDir: join(home, "b"), user: "u", env: { CODEX_HOME: codexHome } });
+    await stores.codex.write(codexBlob());
+    expect((await stat(join(codexHome, "auth.json"))).isFile()).toBe(true);
+  });
+
+  it("never writes an API key field", async () => {
+    const { home, stores } = await setup("linux");
+    await mkdir(join(home, ".codex"), { recursive: true });
+    await writeFile(join(home, ".codex", "auth.json"), JSON.stringify({ OPENAI_API_KEY: "sk-live", tokens: {} }));
+    await stores.codex.write(codexBlob());
+    expect(JSON.parse(await readFile(join(home, ".codex", "auth.json"), "utf8")).OPENAI_API_KEY).toBeNull();
+  });
+});
+
+describe("agy store", () => {
+  const decode = (raw: string) => JSON.parse(Buffer.from(raw.slice(AGY_KEYCHAIN_PREFIX.length), "base64").toString("utf8"));
+
+  it("writes the go-keyring item with a new writer_id on every write", async () => {
+    const { keychain, stores } = await setup("darwin");
+    await stores.agy.write(agyBlob("a"));
+    const first = keychain.items.get("gemini/antigravity")!;
+    expect(first.startsWith(AGY_KEYCHAIN_PREFIX)).toBe(true);
+    const one = decode(first);
+    expect(one.token.access_token).toBe("a");
+    expect(one.writer_id).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    await stores.agy.write(agyBlob("b"));
+    const two = decode(keychain.items.get("gemini/antigravity")!);
+    expect(two.writer_id).not.toBe(one.writer_id);
+    expect(two.token.access_token).toBe("b");
+  });
+
+  it("keeps unknown fields of the existing item and reads the login back", async () => {
+    const { keychain, stores } = await setup("darwin");
+    keychain.items.set("gemini/antigravity", AGY_KEYCHAIN_PREFIX + Buffer.from(JSON.stringify({ token: { access_token: "o" }, auth_method: "consumer", other: 7 })).toString("base64"));
+    await stores.agy.write(agyBlob("n"));
+    expect(decode(keychain.items.get("gemini/antigravity")!).other).toBe(7);
+    expect((await stores.agy.read())?.token).toMatchObject({ access_token: "n" });
+  });
+
+  it("is not supported off macOS and says so", async () => {
+    const { stores } = await setup("linux");
+    await expect(stores.agy.write(agyBlob())).rejects.toThrow("agy_store_unsupported");
+    expect(await stores.agy.read()).toBeNull();
+  });
+});

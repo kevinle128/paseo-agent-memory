@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { chmod, open, readFile, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
+import { emptyState, type AgentState } from "./account-sync";
 import { HarnessErrorCode, HarnessFailure, HarnessId, HarnessState, SetupError } from "../shared/harness";
 
 const InstallFile = z.object({
@@ -175,6 +176,39 @@ export function adoptOptIns(file: Pick<ManagedFile, "catalogItems" | "optedIn">,
 export const optedInOf = (file: Pick<ManagedFile, "catalogItems" | "optedIn">, userId: string): OptedInPlugin[] =>
   adoptOptIns(file, userId).filter((row) => row.userId === userId);
 
+const ToolId = z.enum(["claude", "codex", "agy"]);
+const LoginBlobSchema = z.record(z.string(), z.unknown());
+const AppliedSchema = z.object({
+  account: z.string(),
+  email: z.string(),
+  version: z.number().int(),
+  deliveryId: z.string().optional(),
+  runningSessionsKeepOldAccount: z.boolean().optional(),
+});
+
+/** What this machine holds of the accounts: login copies, the account in use, the journal. It holds secrets (mode 600). */
+const AgentStateFile = z.object({
+  version: z.literal(1),
+  accounts: z.record(z.string(), z.object({ tool: ToolId, email: z.string(), version: z.number().int(), blob: LoginBlobSchema })),
+  applied: z.partialRecord(ToolId, AppliedSchema),
+  appliedDeliveries: z.partialRecord(ToolId, z.string()),
+  journal: z.array(
+    z.object({
+      id: z.string(),
+      kind: z.enum(["refresh", "upload"]),
+      account: z.string(),
+      baseVersion: z.number().int(),
+      leaseId: z.string().optional(),
+      blob: LoginBlobSchema,
+    }),
+  ),
+  needsLogin: z.array(z.string()),
+  foreign: z.partialRecord(ToolId, z.object({ account: z.string(), reason: z.enum(["mismatch", "unidentified", "invalid"]) })).default({}),
+  needsApply: z.partialRecord(ToolId, z.object({ account: z.string() })).default({}),
+  superseded: z.record(z.string(), z.array(z.object({ fingerprint: z.string().regex(/^[0-9a-f]{64}$/), at: z.number() }))).default({}),
+  observed: z.record(z.string(), z.object({ tool: ToolId, variants: z.array(z.object({ blob: LoginBlobSchema, tries: z.number().int().min(0).optional() })) })).default({}),
+});
+
 export type Store = ReturnType<typeof createStore>;
 
 const INSTALL_NAME = "install.json";
@@ -182,6 +216,7 @@ const CREDENTIAL_NAME = "credential.json";
 const PENDING_NAME = "pending.json";
 const HARNESS_NAME = "harness.json";
 const MANAGED_NAME = "managed.json";
+const AGENT_STATE_NAME = "device-agent.json";
 
 export function createStore(dir: string) {
   // Temp file with mode 0600, fsync, then rename over the target: a reader never sees a partial file.
@@ -259,5 +294,11 @@ export function createStore(dir: string) {
     readManaged: () => readValidated(MANAGED_NAME, ManagedFile),
     writeManaged: (record: ManagedFile) => writePrivate(MANAGED_NAME, record),
     deleteManaged: () => rm(join(dir, MANAGED_NAME), { force: true }),
+    async readAgentState(): Promise<AgentState> {
+      const file = await readValidated(AGENT_STATE_NAME, AgentStateFile);
+      return file ? { accounts: file.accounts, applied: file.applied, appliedDeliveries: file.appliedDeliveries, journal: file.journal, needsLogin: file.needsLogin, foreign: file.foreign, needsApply: file.needsApply, observed: file.observed, superseded: file.superseded } : emptyState();
+    },
+    writeAgentState: (state: AgentState) => writePrivate(AGENT_STATE_NAME, { version: 1, ...state }),
+    deleteAgentState: () => rm(join(dir, AGENT_STATE_NAME), { force: true }),
   };
 }

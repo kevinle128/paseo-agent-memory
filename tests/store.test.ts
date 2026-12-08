@@ -234,3 +234,37 @@ describe("store", () => {
     expect(await store.readPending()).toBeNull();
   });
 });
+
+describe("agent state file", () => {
+  const state = {
+    accounts: { "claude:a@x.com": { tool: "claude" as const, email: "a@x.com", version: 2, blob: { claudeAiOauth: { accessToken: "a" } } } },
+    applied: { claude: { account: "claude:a@x.com", email: "a@x.com", version: 2, deliveryId: "d1" } },
+    appliedDeliveries: { claude: "d1" },
+    journal: [{ id: "L1", kind: "refresh" as const, account: "claude:a@x.com", baseVersion: 2, leaseId: "L1", blob: { claudeAiOauth: { accessToken: "n" } } }],
+    needsLogin: [],
+    foreign: { codex: { account: "codex:c@x.com", reason: "mismatch" as const } },
+    needsApply: { claude: { account: "claude:a@x.com" } },
+    observed: { "codex:a@x.com": { tool: "codex" as const, variants: [{ blob: { tokens: { access_token: "t" } }, tries: 3 }, { blob: { tokens: { access_token: "u" } } }] } },
+    superseded: { "codex:a@x.com": [{ fingerprint: "a".repeat(64), at: 1_800_000_000_000 }, { fingerprint: "b".repeat(64), at: 1_800_000_100_000 }] },
+  };
+
+  it("is empty when no file exists", async () => {
+    expect(await createStore(dir).readAgentState()).toEqual({ accounts: {}, applied: {}, appliedDeliveries: {}, journal: [], needsLogin: [], foreign: {}, needsApply: {}, observed: {}, superseded: {} });
+  });
+
+  it("round-trips with mode 600 and deletes", async () => {
+    const store = createStore(dir);
+    await store.writeAgentState(state);
+    expect(await store.readAgentState()).toEqual(state);
+    expect(await mode(join(dir, "device-agent.json"))).toBe(0o600);
+    await store.deleteAgentState();
+    expect((await store.readAgentState()).journal).toEqual([]);
+  });
+
+  it("moves an unreadable file aside and starts empty", async () => {
+    await writeFile(join(dir, "device-agent.json"), "{ not json");
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    expect((await createStore(dir).readAgentState()).accounts).toEqual({});
+    expect((await readdir(dir)).some((name) => name.startsWith("device-agent.json.corrupt-"))).toBe(true);
+  });
+});

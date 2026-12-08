@@ -61,7 +61,7 @@ let settings: MachineSettings;
 let logs: string[];
 let statuses: AccountStatus[];
 
-function build(harness?: HarnessSetup) {
+function build(harness?: HarnessSetup, onLoggedOut?: () => void | Promise<void>) {
   const store = createStore(dir);
   const machine = createLoginMachine({
     store,
@@ -78,6 +78,7 @@ function build(harness?: HarnessSetup) {
     hostName: () => "test-host",
     abort: () => controller.abort(),
     harness,
+    onLoggedOut,
   });
   const record = async (promise: Promise<AccountStatus>) => {
     const status = await promise;
@@ -529,6 +530,17 @@ describe("renewal and replacement", () => {
 });
 
 describe("logout", () => {
+  it("tells the device agent after the credential is gone, so it can wipe the logins it holds", async () => {
+    const onLoggedOut = vi.fn();
+    const machine = build(undefined, onLoggedOut);
+    await machine.init();
+    await connect(machine);
+    panel.queue("logout", { body: { ok: true } });
+    await machine.logout();
+    expect(onLoggedOut).toHaveBeenCalledTimes(1);
+    await expect(stat(join(dir, "credential.json"))).rejects.toThrow();
+  });
+
   it("deletes the credential when the server accepts, forgets the key or the device", async () => {
     const answers: Scripted[] = [
       { body: { ok: true } },

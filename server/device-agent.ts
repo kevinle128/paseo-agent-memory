@@ -38,6 +38,8 @@ export interface DeviceAgentDeps {
   openSocket?: (url: string, headers: Record<string, string>) => Sock;
   /** The local recorder service. Without it the machine keeps its direct connections (and a test installs no OS service). */
   recorder?: Pick<RecorderService, "start" | "stop" | "wipe" | "profile" | "subscribe">;
+  /** A native tool's end-of-turn hook, through the local endpoint. */
+  captureTurnEnd?(body: Record<string, unknown>): Promise<Record<string, unknown>>;
 }
 
 /**
@@ -155,6 +157,7 @@ export function createDeviceAgent(deps: DeviceAgentDeps) {
             .map(([account, seen]) => ({ account, tries: Math.max(...seen.variants.map((v) => v.tries ?? 0)) })),
         move: (tool, email) => sync.move(tool, email),
         recorderQuota: (body) => recorderBridge.handle(body),
+        captureTurnEnd: deps.captureTurnEnd,
       });
     }
     await writeProfileBlocks({ home: paths.home, platform, now: deps.now(), shell: paths.shell, recorder: recorderStarted ? deps.recorder?.profile() : undefined });

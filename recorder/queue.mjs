@@ -1,7 +1,7 @@
 // The disk queue of recorded exchanges: append-only JSON lines, numbered, mode 600 in a mode 700 directory.
 // Part B of the plan reads it with `readQueue(dir, afterSeq, limit)`; nothing here uploads. A line is written with one
 // write call, and a line cut by a kill is removed at the next start, so numbers never repeat and never skip.
-import { accessSync, chmodSync, closeSync, constants, existsSync, fstatSync, ftruncateSync, mkdirSync, openSync, readFileSync, readdirSync, statfsSync, truncateSync, writeSync } from "node:fs";
+import { unlinkSync, accessSync, chmodSync, closeSync, constants, existsSync, fstatSync, ftruncateSync, mkdirSync, openSync, readFileSync, readdirSync, statfsSync, truncateSync, writeSync } from "node:fs";
 import { join } from "node:path";
 
 const SEGMENT_BYTES = 64 * 1024 * 1024;
@@ -121,4 +121,53 @@ export function readQueue(dir, afterSeq, limit) {
     }
   }
   return rows;
+}
+
+/** The number of the newest row (0 when there is none). Part B of the plan reads it to place a turn end. */
+export function lastSeq(dir) {
+  const qdir = join(dir, "queue");
+  let files;
+  try {
+    files = segments(qdir);
+  } catch {
+    return 0;
+  }
+  for (let i = files.length - 1; i >= 0; i--) {
+    const lines = readFileSync(join(qdir, files[i]), "utf8").split("\n");
+    for (let j = lines.length - 1; j >= 0; j--) {
+      if (!lines[j]) continue;
+      try {
+        return JSON.parse(lines[j]).seq;
+      } catch {
+        // a cut last line: look one further back
+      }
+    }
+  }
+  return 0;
+}
+
+/**
+ * Deletes the segments that lie wholly at or below `seq` (every number in them has been acked by Core). The newest segment is
+ * never deleted: the recorder holds it open and appends to it. Returns how many files went.
+ */
+export function pruneBelow(dir, seq) {
+  const qdir = join(dir, "queue");
+  let files;
+  try {
+    files = segments(qdir);
+  } catch {
+    return 0;
+  }
+  let removed = 0;
+  for (let i = 0; i + 1 < files.length; i++) {
+    if (firstOf(files[i + 1]) - 1 <= seq) {
+      try {
+        unlinkSync(join(qdir, files[i]));
+        removed += 1;
+      } catch {
+        // a file that is already gone, or cannot be removed now: the next ack tries again
+      }
+    }
+  }
+  return removed;
 }

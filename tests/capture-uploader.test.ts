@@ -1,0 +1,343 @@
+import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { openQueue } from "../recorder/queue.mjs";
+import { createCaptureUploader, type CaptureBatchBody, type CaptureReply } from "../server/capture-uploader";
+import { redactRow } from "../server/capture-redact";
+
+const dirs: string[] = [];
+afterEach(() => {
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+
+/** What Core does with a batch, as far as the uploader can tell: one batch id once, a gap refused, a mark kept. */
+class FakeCore {
+  batches = new Map<string, CaptureBatchBody>();
+  rows = new Map<string, number[]>();
+  marks: { turn_id: string; end_seq: number; session_id: string; injected?: string | null }[] = [];
+  through = new Map<string, number>();
+  down = 0;
+  /** The next answers that never come back after the batch was stored (a lost ack). */
+  loseAcks = 0;
+  calls = 0;
+  /** An answer for a batch that Core refuses, or null to take it. */
+  refuse: (b: CaptureBatchBody) => number | null = () => null;
+  post = async (b: CaptureBatchBody): Promise<CaptureReply> => {
+    this.calls += 1;
+    if (this.down > 0) {
+      this.down -= 1;
+      throw new Error("offline");
+    }
+    const refused = this.refuse(b);
+    if (refused !== null) return { status: refused, code: refused === 400 ? "invalid_param" : undefined };
+    const dup = this.batches.has(b.batch_id);
+    const through = this.through.get(b.stream_id) ?? 0;
+    if (!dup && b.rows.length > 0 && b.from_seq > through + 1) return { status: 409, code: "gap", through };
+    if (!dup) {
+      this.batches.set(b.batch_id, b);
+      const seen = this.rows.get(b.stream_id) ?? [];
+      for (const r of b.rows) if (!seen.includes(r.seq)) seen.push(r.seq);
+      this.rows.set(b.stream_id, seen);
+      let t = through;
+      while (seen.includes(t + 1)) t += 1;
+      this.through.set(b.stream_id, t);
+      this.marks.push(...b.turns);
+    }
+    if (this.loseAcks > 0) {
+      this.loseAcks -= 1;
+      throw new Error("connection reset");
+    }
+    return { status: 200, duplicate: dup, through: this.through.get(b.stream_id) ?? 0 };
+  };
+  allRowSeqs = () => [...this.batches.values()].flatMap((b) => b.rows.map((r) => r.seq));
+}
+
+function setup(over: { batchRows?: number; settleMs?: number; segmentBytes?: number; injections?: { session: string; text: string; at: string }[] } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "cap-"));
+  dirs.push(dir);
+  const recorderData = join(dir, "recorder-data");
+  const queue = openQueue(recorderData, over.segmentBytes ? { segmentBytes: over.segmentBytes } : undefined);
+  const core = new FakeCore();
+  const clock = { now: Date.parse("2026-12-09T04:00:00Z") };
+  const timers: { fn: () => void; at: number }[] = [];
+  const make = () =>
+    createCaptureUploader({
+      dir,
+      queueDir: recorderData,
+      post: core.post,
+      injections: { list: async (session) => (over.injections ?? []).filter((i) => i.session === session).map((i, n) => ({ session, tool: "claude" as const, turn: n, text: i.text, position: "trailing-text-part" as const, at: i.at })) },
+      now: () => clock.now,
+      batchRows: over.batchRows ?? 200,
+      settleMs: over.settleMs ?? 0,
+      log: () => {},
+      setTimer: (fn, ms) => (timers.push({ fn, at: clock.now + ms }), () => {}),
+    });
+  const exchange = (agent: string, n = 1) => {
+    const seqs: number[] = [];
+    for (let i = 0; i < n; i++) {
+      seqs.push(queue.append({ kind: "open", ex: `${agent}-${i}`, tool: "claude", agent, pid: null }));
+      seqs.push(queue.append({ kind: "req", ex: `${agent}-${i}`, tool: "claude", host: "api.anthropic.com", agent, pid: null, raw: Buffer.from("POST /v1/messages HTTP/1.1\r\nauthorization: Bearer SECRET-TOKEN\r\ncookie: sid=SECRET-COOKIE\r\n\r\n{}").toString("base64") }));
+      seqs.push(queue.append({ kind: "res", ex: `${agent}-${i}`, tool: "claude", agent, pid: null, status: 200, raw: Buffer.from("HTTP/1.1 200 OK\r\nset-cookie: s=SECRET-SET\r\n\r\n{}").toString("base64") }));
+    }
+    return seqs;
+  };
+  return { dir, recorderData, queue, core, clock, make, exchange, timers };
+}
+
+const TURN = { tool: "claude" as const, session: "ag1", agent: "ag1" };
+
+describe("capture uploader", () => {
+  it("uploads the rows and the turn end in one batch, and the cursor moves only after the ack", async () => {
+    const h = setup();
+    const up = h.make();
+    h.exchange("ag1");
+    await up.noteTurnEnd(TURN);
+    await up.tick();
+    expect(h.core.allRowSeqs()).toEqual([1, 2, 3]);
+    expect(h.core.marks).toMatchObject([{ session_id: "ag1", end_seq: 3 }]);
+    expect(up.status().cursor).toBe(3);
+  });
+
+  it("never sends a login or a cookie: those header values are replaced before upload", async () => {
+    const h = setup();
+    const up = h.make();
+    h.exchange("ag1");
+    await up.noteTurnEnd(TURN);
+    await up.tick();
+    const sent = JSON.stringify([...h.core.batches.values()]);
+    // The rows are base64 of the wire bytes: decode every `raw` before looking.
+    const decoded = [...h.core.batches.values()].flatMap((b) => b.rows).map((r) => Buffer.from(String(r.raw ?? ""), "base64").toString("latin1")).join("\n");
+    for (const secret of ["SECRET-TOKEN", "SECRET-COOKIE", "SECRET-SET"]) {
+      expect(sent).not.toContain(secret);
+      expect(decoded).not.toContain(secret);
+    }
+    expect(decoded).toContain("authorization: [redacted]");
+  });
+
+  it("does not move the cursor when the answer is lost, and the second try is the same batch", async () => {
+    const h = setup();
+    const up = h.make();
+    h.exchange("ag1");
+    await up.noteTurnEnd(TURN);
+    h.core.loseAcks = 1;
+    await up.tick();
+    expect(up.status().cursor).toBe(0);
+    h.clock.now += 5_000; // the wait after a failed try
+    await up.tick();
+    expect(up.status().cursor).toBe(3);
+    expect(h.core.batches.size).toBe(1);
+    expect(h.core.allRowSeqs()).toEqual([1, 2, 3]);
+  });
+
+  it("the plugin is killed right after the turn end: the new process still sends the end mark", async () => {
+    const h = setup({ settleMs: 5_000 });
+    const first = h.make();
+    h.exchange("ag1");
+    await first.noteTurnEnd(TURN); // the end is only noted: the settle wait has not run out
+    // The process dies here. Another one starts with the same files.
+    const second = h.make();
+    await second.start();
+    await second.tick();
+    expect(h.core.marks).toMatchObject([{ session_id: "ag1", end_seq: 3 }]);
+    expect(h.core.allRowSeqs()).toEqual([1, 2, 3]);
+  });
+
+  it("two overlapping turns each get their own mark", async () => {
+    const h = setup();
+    const up = h.make();
+    h.exchange("ag1");
+    h.exchange("ag2");
+    await up.noteTurnEnd(TURN);
+    await up.noteTurnEnd({ tool: "claude", session: "ag2", agent: "ag2" });
+    await up.tick();
+    expect(h.core.marks.map((m) => m.session_id).sort()).toEqual(["ag1", "ag2"]);
+    expect(new Set(h.core.marks.map((m) => m.turn_id)).size).toBe(2);
+  });
+
+  it("offline for an hour: the tries back off, and the catch-up sends everything once, in order", async () => {
+    const h = setup({ batchRows: 4 });
+    const up = h.make();
+    h.exchange("ag1", 4);
+    await up.noteTurnEnd(TURN);
+    h.core.down = 1;
+    await up.tick();
+    const calls = h.core.calls;
+    await up.tick(); // too early: it does not even try
+    expect(h.core.calls).toBe(calls);
+    expect(up.status().nextTryInMs).toBeGreaterThan(1000);
+    h.clock.now += 3_600_000;
+    await up.tick();
+    expect(h.core.allRowSeqs()).toEqual(Array.from({ length: 12 }, (_, i) => i + 1));
+    expect(h.core.marks).toHaveLength(1);
+    expect(up.status().cursor).toBe(12);
+  });
+
+  it("one turn across two batches: the end mark rides the batch that holds its last row", async () => {
+    const h = setup({ batchRows: 2 });
+    const up = h.make();
+    h.exchange("ag1");
+    await up.noteTurnEnd(TURN);
+    await up.tick();
+    const carrying = [...h.core.batches.values()].filter((b) => b.turns.length > 0);
+    expect(carrying).toHaveLength(1);
+    expect(carrying[0]!.to_seq).toBe(3);
+    expect([...h.core.batches.values()].map((b) => [b.from_seq, b.to_seq])).toEqual([[1, 2], [3, 3]]);
+  });
+
+  it("a turn end after a reconnect goes alone in a batch with no rows", async () => {
+    const h = setup();
+    const up = h.make();
+    h.exchange("ag1");
+    await up.tick();
+    expect(up.status().cursor).toBe(3);
+    await up.noteTurnEnd(TURN);
+    await up.tick();
+    const alone = [...h.core.batches.values()].find((b) => b.rows.length === 0)!;
+    expect(alone.turns).toHaveLength(1);
+    expect(alone.from_seq).toBe(4);
+    expect(alone.to_seq).toBe(3);
+  });
+
+  it("the injected recall of the turn goes with the mark, the one of an earlier turn does not", async () => {
+    const h = setup({ injections: [{ session: "ag1", text: "<tdai_recalled_l1_memories>x</tdai_recalled_l1_memories>", at: "2026-12-09T04:00:00.500Z" }] });
+    const up = h.make();
+    h.exchange("ag1");
+    h.clock.now += 1000;
+    await up.noteTurnEnd(TURN);
+    h.exchange("ag1");
+    h.clock.now += 1000;
+    await up.noteTurnEnd(TURN);
+    await up.tick();
+    expect(h.core.marks.map((m) => m.injected ?? null)).toEqual(["<tdai_recalled_l1_memories>x</tdai_recalled_l1_memories>", null]);
+  });
+
+  it("a gap answer moves the cursor back to where Core stands", async () => {
+    const h = setup();
+    const up = h.make();
+    h.exchange("ag1");
+    await up.tick();
+    h.core.through.set(h.core.through.keys().next().value as string, 1);
+    h.core.batches.clear();
+    h.core.rows.clear();
+    h.exchange("ag1");
+    await up.tick(); // Core now says it holds only 1
+    await up.tick();
+    expect(up.status().cursor).toBe(6);
+    expect(h.core.allRowSeqs()).toEqual([2, 3, 4, 5, 6]);
+  });
+
+  it("a queue that starts again from 1 (new recorder data) is a new stream", async () => {
+    const h = setup();
+    const up = h.make();
+    h.exchange("ag1");
+    await up.tick();
+    const oldStream = up.status().streamId;
+    rmSync(h.recorderData, { recursive: true, force: true });
+    const queue2 = openQueue(h.recorderData);
+    queue2.append({ kind: "open", ex: "n", tool: "claude", agent: "ag1", pid: null });
+    await up.tick();
+    expect(up.status().streamId).not.toBe(oldStream);
+    expect(up.status().cursor).toBe(1);
+  });
+
+  it("the state file is private to the user and survives a restart with the cursor", async () => {
+    const h = setup();
+    const up = h.make();
+    h.exchange("ag1");
+    await up.tick();
+    const file = join(h.dir, "capture-state.json");
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    expect(JSON.parse(readFileSync(file, "utf8")).cursor).toBe(3);
+    const again = h.make();
+    await again.start();
+    expect(again.status().cursor).toBe(3);
+    expect(again.status().streamId).toBe(up.status().streamId);
+  });
+});
+
+describe("the queue on disk", () => {
+  it("segments that lie wholly below the acked cursor are deleted, the newest one never, and the rest still uploads after a restart", async () => {
+    const h = setup({ segmentBytes: 600 });
+    const up = h.make();
+    for (let i = 0; i < 6; i++) h.exchange(`ag${i}`);
+    const files = () => readdirSync(join(h.recorderData, "queue")).filter((f) => f.endsWith(".jsonl"));
+    expect(files().length).toBeGreaterThan(2);
+    await up.tick();
+    expect(up.status().cursor).toBe(18);
+    // Only the segment that holds the newest rows is left (the recorder keeps it open), and nothing above the cursor is gone.
+    expect(files()).toHaveLength(1);
+    h.exchange("late");
+    const again = h.make();
+    await again.start();
+    await again.tick();
+    expect(h.core.allRowSeqs().sort((a, b) => a - b)).toEqual(Array.from({ length: 21 }, (_, i) => i + 1));
+  });
+
+  it("nothing is deleted while Core has not acked", async () => {
+    const h = setup({ segmentBytes: 600 });
+    const up = h.make();
+    for (let i = 0; i < 6; i++) h.exchange(`ag${i}`);
+    const before = readdirSync(join(h.recorderData, "queue")).length;
+    h.core.down = 1;
+    await up.tick();
+    expect(readdirSync(join(h.recorderData, "queue")).length).toBe(before);
+  });
+});
+
+describe("a batch that Core refuses", () => {
+  const poisonRow = (h: ReturnType<typeof setup>) => h.queue.append({ kind: "req", ex: "p", tool: "claude", agent: "agp", pid: null, raw: Buffer.from("POISON").toString("base64") });
+
+  it("is cut down to the row that is refused, and that row alone is skipped with a placeholder so Core's numbers go on", async () => {
+    const h = setup({ batchRows: 8 });
+    h.exchange("ag1");
+    const poison = poisonRow(h);
+    h.exchange("ag2");
+    h.core.refuse = (b) => (b.rows.some((r) => String(r.raw ?? "") === Buffer.from("POISON").toString("base64")) ? 400 : null);
+    const up = h.make();
+    for (let i = 0; i < 40 && up.status().cursor < 7; i++) {
+      await up.tick();
+      h.clock.now += 70_000;
+    }
+    expect(up.status().cursor).toBe(7);
+    const sent = h.core.allRowSeqs().sort((a, b) => a - b);
+    expect(sent).toEqual(Array.from({ length: 7 }, (_, i) => i + 1));
+    const placeholder = [...h.core.batches.values()].flatMap((b) => b.rows).find((r) => r.seq === poison)!;
+    expect(placeholder.kind).toBe("skipped");
+    expect(placeholder.raw).toBeUndefined();
+    expect(h.core.through.values().next().value).toBe(7);
+  });
+
+  it("a batch that is too large (413) is halved until it goes, and nothing is skipped", async () => {
+    const h = setup({ batchRows: 16 });
+    for (let i = 0; i < 4; i++) h.exchange(`ag${i}`);
+    h.core.refuse = (b) => (b.rows.length > 3 ? 413 : null);
+    const up = h.make();
+    for (let i = 0; i < 20 && up.status().cursor < 12; i++) {
+      await up.tick();
+      h.clock.now += 70_000;
+    }
+    expect(up.status().cursor).toBe(12);
+    expect([...h.core.batches.values()].flatMap((b) => b.rows).every((r) => r.kind !== "skipped")).toBe(true);
+    expect(h.core.allRowSeqs().sort((a, b) => a - b)).toEqual(Array.from({ length: 12 }, (_, i) => i + 1));
+  });
+});
+
+describe("redaction", () => {
+  it("replaces secret header values in a request, a reply and an upgrade, and leaves frames and bodies as they are", () => {
+    const req = Buffer.from("POST /x HTTP/1.1\r\nAuthorization: Bearer abc\r\nX-Api-Key: k1\r\nx-goog-api-key: k2\r\nProxy-Authorization: Basic zzz\r\nchatgpt-account-id: acct\r\ncontent-length: 17\r\n\r\nauthorization: x1").toString("base64");
+    const row = redactRow({ seq: 1, t: 1, kind: "req", raw: req });
+    const text = Buffer.from(String(row.raw), "base64").toString("latin1");
+    expect(text).toContain("Authorization: [redacted]");
+    expect(text).toContain("X-Api-Key: [redacted]");
+    expect(text).toContain("x-goog-api-key: [redacted]");
+    expect(text).toContain("Proxy-Authorization: [redacted]");
+    expect(text).toContain("chatgpt-account-id: [redacted]");
+    // The body is not a header: a word in it stays.
+    expect(text.endsWith("authorization: x1")).toBe(true);
+    expect(redactRow({ seq: 2, t: 1, kind: "ws-frame", raw: "AAEC", dir: "c2s" }).raw).toBe("AAEC");
+    const open = redactRow({ seq: 3, t: 1, kind: "ws-open", req, res: Buffer.from("HTTP/1.1 101 x\r\nSet-Cookie: a=b\r\n\r\n").toString("base64") });
+    expect(Buffer.from(String(open.req), "base64").toString("latin1")).not.toContain("Bearer abc");
+    expect(Buffer.from(String(open.res), "base64").toString("latin1")).toContain("Set-Cookie: [redacted]");
+  });
+});

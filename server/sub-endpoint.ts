@@ -23,6 +23,8 @@ export interface SubEndpointDeps {
   move(tool: Tool, email: string): Promise<AssignOutcome>;
   /** The recorder's report of a quota answer, and its request for the next account. The reply holds login fields. */
   recorderQuota?(body: Record<string, unknown>): Promise<Record<string, unknown>>;
+  /** A native tool's end-of-turn hook: a turn ended for this session and process. */
+  captureTurnEnd?(body: Record<string, unknown>): Promise<Record<string, unknown>>;
 }
 
 /**
@@ -61,6 +63,15 @@ export async function createSubEndpoint(deps: SubEndpointDeps): Promise<{ port: 
         if (req.url === "/sub/show") return reply(200, await show());
         if (req.url === "/sub/switch") return switchAccount(body, reply);
         if (req.url === "/recorder/quota" && deps.recorderQuota) return reply(200, await deps.recorderQuota(body));
+        if (req.url === "/capture/turn-end" && deps.captureTurnEnd) {
+          const tool = typeof body.tool === "string" ? body.tool : "";
+          const session = typeof body.session === "string" ? body.session : "";
+          const pid = body.pid;
+          const agent = body.agent;
+          const named = (typeof pid === "number" && Number.isInteger(pid) && pid > 0) || (typeof agent === "string" && agent.length > 0 && agent.length <= 200);
+          if (!TOOLS.includes(tool) || session.length === 0 || session.length > 200 || !named) return reply(200, { ok: false, reason: "bad_request" });
+          return reply(200, await deps.captureTurnEnd({ tool, session, ...(typeof pid === "number" ? { pid } : {}), ...(typeof agent === "string" ? { agent } : {}) }));
+        }
         return reply(404, { ok: false, reason: "not_found" });
       })().catch(() => reply(500, { ok: false, reason: "internal_error" }));
     });
@@ -102,6 +113,7 @@ export async function createSubEndpoint(deps: SubEndpointDeps): Promise<{ port: 
   // Whole files moved into place, private to the user (the helper is run with `sh`, so it needs no execute bit).
   await writeAtomic(join(deps.dir, "sub-endpoint"), `port=${port}\ntoken=${token}\n`, true);
   await writeAtomic(join(deps.dir, "sub.sh"), SUB_SCRIPT, true);
+  await writeAtomic(join(deps.dir, "turn-end.sh"), TURN_END_SCRIPT, true);
 
   return {
     port,
@@ -121,4 +133,19 @@ if [ -z "$email" ]; then
 fi
 case "$email" in *[!A-Za-z0-9._%+@-]*) echo '{"ok":false,"reason":"bad_email"}'; exit 2 ;; esac
 exec curl -sS -X POST "http://127.0.0.1:$port/sub/switch" -H "x-pam-token: $token" -H 'content-type: application/json' -d "{\\"tool\\":\\"$tool\\",\\"email\\":\\"$email\\"}"
+`;
+
+// usage: turn-end.sh <claude|codex|agy>, with the hook payload (JSON) on stdin. The tool's own process is the parent of this
+// script, so $PPID names the process whose recorded requests make up the turn. It always exits 0: a hook must not break a tool.
+const TURN_END_SCRIPT = `#!/bin/sh
+here=$(cd "$(dirname "$0")" && pwd)
+. "$here/sub-endpoint" 2>/dev/null || exit 0
+tool=$1
+case "$tool" in claude|codex|agy) ;; *) exit 0 ;; esac
+payload=$(cat)
+session=$(printf '%s' "$payload" | sed -n 's/.*"session_id"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p' | head -n 1)
+[ -n "$session" ] || exit 0
+case "$session" in *[!A-Za-z0-9._:-]*) exit 0 ;; esac
+curl -sS -m 5 -X POST "http://127.0.0.1:$port/capture/turn-end" -H "x-pam-token: $token" -H 'content-type: application/json' -d "{\\"tool\\":\\"$tool\\",\\"session\\":\\"$session\\",\\"pid\\":$PPID}" >/dev/null 2>&1
+exit 0
 `;

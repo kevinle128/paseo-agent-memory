@@ -46,7 +46,11 @@ import { createInstallerRunner } from "./server/hooks-installer";
 import { codexHookCommand, createHooksList, migrateCodexHooks } from "./server/codex-hooks";
 import { chainOpenSteps } from "./server/agy-gateway-env";
 import { createDeviceAgent } from "./server/device-agent";
-import { RECORDER_PORT, createRecorderEnvHook, createRecorderService } from "./server/recorder-service";
+import { createCaptureTurnHook } from "./server/capture-hook";
+import { createCapturePost } from "./server/capture-transport";
+import { createCaptureUploader } from "./server/capture-uploader";
+import { createInjectionLog } from "./server/injection";
+import { RECORDER_PORT, createRecorderEnvHook, createRecorderService, recorderPaths } from "./server/recorder-service";
 import { fetchProbeHits, probeTool, removeScratch, runTool, writePrivate } from "./server/tool-probe";
 import { installWatchdog, readWatchdogState, watchdogStateFile } from "./server/watchdog";
 import { createMcpAttachHook } from "./server/mcp-attach";
@@ -211,11 +215,37 @@ export default function contribute(server: PluginServerContext) {
     },
     log: (message) => console.error(message),
   });
+  // What the recorder kept goes to Core: a cursor over its queue, the turn ends of Paseo and of native tools, the recall that was injected.
+  const capture = createCaptureUploader({
+    dir,
+    queueDir: recorderPaths(dir, paths.home).data,
+    post: createCapturePost({ readCredential: () => store.readCredential(), env: process.env }),
+    injections: createInjectionLog({ dir }),
+    now: Date.now,
+    log: (message) => console.error(message),
+    setTimer: (fn, ms) => {
+      const timer = setTimeout(fn, ms);
+      timer.unref?.();
+      return () => clearTimeout(timer);
+    },
+  });
+  const sendSoon = () => {
+    const timer = setTimeout(() => void capture.tick().catch(() => console.error("capture upload failed")), 1_700);
+    timer.unref?.();
+  };
+  const noteTurnEnd: typeof capture.noteTurnEnd = async (end) => {
+    await capture.noteTurnEnd(end);
+    sendSoon();
+  };
   const deviceAgent = createDeviceAgent({
     store,
     dir,
     paths,
     recorder,
+    captureTurnEnd: async (body) => {
+      await noteTurnEnd({ tool: body.tool as "claude" | "codex" | "agy", session: String(body.session), ...(typeof body.agent === "string" ? { agent: body.agent } : {}), ...(typeof body.pid === "number" ? { pid: body.pid } : {}) });
+      return { ok: true };
+    },
     env: process.env,
     readSettingsOrigin: async () => toMachineSettings(await settings.read()).origin,
     now: Date.now,
@@ -301,6 +331,7 @@ export default function contribute(server: PluginServerContext) {
       deviceAgent.stripHook,
     ),
   );
+  server.addHook("agent.turn.after", createCaptureTurnHook({ noteTurnEnd }));
   server.addHook(
     "agent.turn.after",
     createSkillUsageHook({
@@ -459,7 +490,14 @@ export default function contribute(server: PluginServerContext) {
     return publisher(context).publish(input);
   });
 
+  // Catch-up on start and on a schedule: a failed batch is sent again, and a cursor behind the queue moves on.
+  void capture.start().then(() => capture.tick()).catch(() => console.error("capture start failed"));
+  const captureTimer = setInterval(() => void capture.tick().catch(() => undefined), 5_000);
+  captureTimer.unref?.();
+
   return () => {
+    clearInterval(captureTimer);
+    capture.stop();
     machine.stop();
     void deviceAgent.stop();
   };

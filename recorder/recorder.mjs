@@ -242,7 +242,7 @@ function handle(cli, host, agent, pid) {
   };
   // Written at once, before anything later can happen to the process: a request killed in flight is a row without a reply.
   // A row that cannot be written ends the connection; the caller must not forward what the row is about.
-  const rec = (row, withWho = false) => {
+  const rec = (row, withWho = true) => {
     if (appendRow({ ...row, ...(withWho ? { tool, host, agent, pid } : {}) })) return true;
     abort();
     return false;

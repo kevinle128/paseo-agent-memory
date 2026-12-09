@@ -1,0 +1,276 @@
+import { randomUUID, createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { lastSeq, pruneBelow, readQueue, type QueueRow } from "../recorder/queue.mjs";
+import { redactRow } from "./capture-redact";
+import { writeAtomic } from "./harness-files";
+import type { InjectionEntry } from "./injection";
+import type { Tool } from "./login-store";
+
+/**
+ * Sends what the recorder kept to Core, exactly once.
+ *
+ * A cursor runs over the queue numbers. A batch is the rows after the cursor (at most `batchRows`, at most 4 MiB) and the turn
+ * marks whose last row is inside it; its id is made from the stream, the range and the marks, so the same batch has the same id
+ * whatever number of times it is sent. The cursor moves only after Core answers that it holds the batch, so a lost answer
+ * costs one more send, never a hole and never a second copy. A turn end is first written to the state file (before the
+ * short wait that lets the last rows of the turn reach the queue), so a plugin that dies right after a turn still sends it.
+ */
+
+export interface CaptureMark {
+  turn_id: string;
+  session_id: string;
+  tool: Tool;
+  key: { agent?: string | null; pid?: number | null };
+  end_seq: number;
+  ended_at: number;
+  injected?: string | null;
+}
+
+export interface CaptureBatchBody {
+  batch_id: string;
+  stream_id: string;
+  from_seq: number;
+  to_seq: number;
+  rows: QueueRow[];
+  turns: CaptureMark[];
+}
+
+/** Core's answer. A thrown error is a network failure. */
+export interface CaptureReply {
+  status: number;
+  code?: string;
+  duplicate?: boolean;
+  /** For a 409: the number Core holds the stream up to. */
+  through?: number;
+}
+
+export interface TurnEnd {
+  tool: Tool;
+  /** The Paseo agent id, or the session id a native hook reported. */
+  session: string;
+  agent?: string | null;
+  pid?: number | null;
+}
+
+interface PendingEnd extends TurnEnd {
+  at: number;
+}
+
+interface State {
+  streamId: string;
+  cursor: number;
+  pending: PendingEnd[];
+  marks: CaptureMark[];
+  lastEndAt: Record<string, number>;
+  turnCount: Record<string, number>;
+}
+
+export interface CaptureUploaderDeps {
+  /** The plugin's private data directory (the state file lives here). */
+  dir: string;
+  /** The recorder's data directory (the queue lives here). */
+  queueDir: string;
+  post(batch: CaptureBatchBody): Promise<CaptureReply>;
+  injections: { list(session: string): Promise<InjectionEntry[]> };
+  now(): number;
+  log(message: string): void;
+  batchRows?: number;
+  /** How long after a turn end the end number is taken: the last rows of the turn reach the queue in that time. */
+  settleMs?: number;
+  setTimer?(fn: () => void, ms: number): () => void;
+}
+
+const BATCH_BYTES = 4 * 1024 * 1024;
+const BACKOFF_START_MS = 2_000;
+const BACKOFF_MAX_MS = 60_000;
+const BAD_BATCH_TRIES = 5;
+
+export function createCaptureUploader(deps: CaptureUploaderDeps) {
+  const file = join(deps.dir, "capture-state.json");
+  const batchRows = deps.batchRows ?? 200;
+  const settleMs = deps.settleMs ?? 1500;
+  let state: State = { streamId: randomUUID(), cursor: 0, pending: [], marks: [], lastEndAt: {}, turnCount: {} };
+  let loaded = false;
+  let failures = 0;
+  let nextTryAt = 0;
+  let badTries = 0;
+  /** Rows in the next batch; cut down after a batch that Core refuses, built up again after each ack. */
+  let limit = batchRows;
+  let running: Promise<unknown> = Promise.resolve();
+  const settleTimers = new Set<() => void>();
+
+  const save = () => writeAtomic(file, JSON.stringify(state), true);
+  const serial = <T>(fn: () => Promise<T>): Promise<T> => {
+    const run = running.then(fn, fn);
+    running = run.catch(() => undefined);
+    return run;
+  };
+
+  async function load() {
+    if (loaded) return;
+    loaded = true;
+    try {
+      const parsed = JSON.parse(await readFile(file, "utf8")) as Partial<State>;
+      state = { ...state, ...parsed, pending: parsed.pending ?? [], marks: parsed.marks ?? [], lastEndAt: parsed.lastEndAt ?? {}, turnCount: parsed.turnCount ?? {} };
+    } catch {
+      // no state yet, or an unreadable one: a new stream starts, which Core takes as it is
+    }
+  }
+
+  /** The injected recall of the turn that ends now: the newest one noted for the session since the previous end. */
+  async function injectedFor(session: string, since: number, until: number): Promise<string | null> {
+    try {
+      const entries = (await deps.injections.list(session)).filter((e) => Date.parse(e.at) > since && Date.parse(e.at) <= until);
+      return entries.at(-1)?.text ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Pending ends whose wait is over become marks with the number of the newest queue row. */
+  async function finalize(all: boolean) {
+    const due = state.pending.filter((p) => all || deps.now() - p.at >= settleMs);
+    if (due.length === 0) return;
+    const end = lastSeq(deps.queueDir);
+    for (const p of due) {
+      const n = (state.turnCount[p.session] ?? 0) + 1;
+      state.turnCount[p.session] = n;
+      const since = state.lastEndAt[p.session] ?? 0;
+      state.marks.push({
+        turn_id: `${p.session}:${n}`, session_id: p.session, tool: p.tool, key: p.agent ? { agent: p.agent, pid: null } : { agent: null, pid: p.pid ?? null },
+        end_seq: end, ended_at: p.at, injected: await injectedFor(p.session, since, p.at),
+      });
+      state.lastEndAt[p.session] = p.at;
+    }
+    state.pending = state.pending.filter((p) => !due.includes(p));
+    await save();
+  }
+
+  async function resetIfQueueStartedOver() {
+    const newest = lastSeq(deps.queueDir);
+    if (newest < state.cursor) {
+      deps.log("capture: the queue starts again from 1; a new stream begins");
+      state = { ...state, streamId: randomUUID(), cursor: 0, marks: [], pending: state.pending };
+      await save();
+    }
+  }
+
+  const sizeOf = (r: QueueRow) => (r.raw?.length ?? 0) + (r.req?.length ?? 0) + (r.res?.length ?? 0) + 200;
+
+  /** Core holds the batch: the cursor moves, the marks in it are done, and the segments below the cursor can go. */
+  async function acked(to: number, turns: CaptureMark[]) {
+    state.cursor = to;
+    state.marks = state.marks.filter((m) => !turns.includes(m));
+    failures = 0;
+    badTries = 0;
+    limit = Math.min(batchRows, limit * 2);
+    await save();
+    pruneBelow(deps.queueDir, state.cursor);
+  }
+
+  /** Sends batches until nothing is left or one fails. */
+  async function pump(): Promise<"idle" | "sent" | "failed" | "waiting"> {
+    await load();
+    if (deps.now() < nextTryAt) return "waiting";
+    await finalize(false);
+    await resetIfQueueStartedOver();
+    let sent = false;
+    for (;;) {
+      const all = readQueue(deps.queueDir, state.cursor, limit);
+      const rows: QueueRow[] = [];
+      let bytes = 0;
+      for (const r of all) {
+        if (rows.length > 0 && bytes + sizeOf(r) > BATCH_BYTES) break;
+        rows.push(r);
+        bytes += sizeOf(r);
+      }
+      const to = rows.at(-1)?.seq ?? state.cursor;
+      // A mark rides the batch that holds its last row; one whose rows are already sent goes with the next batch.
+      const turns = state.marks.filter((m) => m.end_seq <= to);
+      if (rows.length === 0 && turns.length === 0) return sent ? "sent" : "idle";
+      const from = state.cursor + 1;
+      const marksHash = turns.length ? `:${createHash("sha256").update(turns.map((t) => t.turn_id).join("|")).digest("hex").slice(0, 12)}` : "";
+      const batch: CaptureBatchBody = { batch_id: `${state.streamId}:${from}-${to}${marksHash}`, stream_id: state.streamId, from_seq: from, to_seq: to, rows: rows.map(redactRow), turns };
+      let reply: CaptureReply;
+      try {
+        reply = await deps.post(batch);
+      } catch (error) {
+        return backoff(`could not reach Core (${(error as Error).message.slice(0, 40)})`);
+      }
+      if (reply.status === 200) {
+        await acked(to, turns);
+        continue;
+      }
+      if (reply.status === 409 && reply.code === "gap" && typeof reply.through === "number") {
+        deps.log(`capture: Core holds the stream up to ${reply.through}; sending again from there`);
+        state.cursor = Math.min(state.cursor, reply.through);
+        await save();
+        continue;
+      }
+      if (reply.status === 400 || reply.status === 413) {
+        // A batch that Core will not take. Cut it down first: one bad row, or a body over the limit, is found by halves.
+        if (rows.length > 1) {
+          limit = Math.max(1, Math.floor(rows.length / 2));
+          continue;
+        }
+        if (++badTries >= BAD_BATCH_TRIES) {
+          // One row, or marks alone, that Core refuses whatever is done. A placeholder takes its number so Core's count goes on;
+          // the row stays in the local queue. Without it every later batch would be a gap.
+          deps.log(`capture: Core refuses row ${from}${rows.length === 0 ? " (marks)" : ""}; a placeholder is sent for it`);
+          const holes: QueueRow[] = rows.map((r) => ({ seq: r.seq, t: r.t, kind: "skipped" }));
+          const skipped: CaptureBatchBody = { batch_id: `${state.streamId}:${from}-${to}:skipped`, stream_id: state.streamId, from_seq: from, to_seq: to, rows: holes, turns: rows.length === 0 ? [] : turns };
+          let answer: CaptureReply;
+          try {
+            answer = await deps.post(skipped);
+          } catch (error) {
+            return backoff(`could not reach Core (${(error as Error).message.slice(0, 40)})`);
+          }
+          if (answer.status === 200) {
+            if (rows.length === 0) state.marks = state.marks.filter((m) => !turns.includes(m));
+            badTries = 0;
+            await acked(to, rows.length === 0 ? [] : turns);
+            continue;
+          }
+        }
+      }
+      return backoff(`Core answered ${reply.status}`);
+    }
+  }
+
+  function backoff(why: string): "failed" {
+    failures += 1;
+    const wait = Math.min(BACKOFF_MAX_MS, BACKOFF_START_MS * 2 ** (failures - 1));
+    nextTryAt = deps.now() + wait;
+    if (failures === 1 || failures % 10 === 0) deps.log(`capture: ${why}; trying again in ${Math.round(wait / 1000)} s`);
+    return "failed";
+  }
+
+  return {
+    /** Loads the state; ends that were noted before a stop are finished at once. */
+    async start() {
+      await load();
+      await serial(() => finalize(true));
+    },
+    /** A turn ended. It is written down now; its end number is taken after the settle wait. */
+    noteTurnEnd(end: TurnEnd) {
+      return serial(async () => {
+        await load();
+        state.pending.push({ ...end, at: deps.now() });
+        await save();
+        if (settleMs > 0 && deps.setTimer) {
+          const cancel = deps.setTimer(() => void serial(() => finalize(false)).catch(() => undefined), settleMs + 50);
+          settleTimers.add(cancel);
+        } else await finalize(false);
+      });
+    },
+    tick: () => serial(pump),
+    status: () => ({ cursor: state.cursor, streamId: state.streamId, pendingMarks: state.marks.length + state.pending.length, nextTryInMs: Math.max(0, nextTryAt - deps.now()), failures }),
+    stop() {
+      for (const cancel of settleTimers) cancel();
+      settleTimers.clear();
+    },
+  };
+}
+
+export type CaptureUploader = ReturnType<typeof createCaptureUploader>;

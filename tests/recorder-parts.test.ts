@@ -6,7 +6,6 @@ import { readFileSync } from "node:fs";
 import { tmp } from "./support/recorder-harness";
 // @ts-expect-error plain ESM without types: the recorder runs as its own service
 import { classifyHttp, classifyWsFrame, resetFrom, usageSignal } from "../recorder/quota.mjs";
-// @ts-expect-error plain ESM without types
 import { openQueue, readQueue } from "../recorder/queue.mjs";
 // @ts-expect-error plain ESM without types
 import { WsDecoder } from "../recorder/ws.mjs";

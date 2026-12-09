@@ -1,5 +1,5 @@
 import { homedir, hostname } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import type { PluginHandlerContext, PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
 import { parseBaseUrl } from "./shared/base-url";
 import { PLACEHOLDER_ORIGIN } from "./shared/constants";
@@ -40,12 +40,14 @@ import { createTeamCatalogSync } from "./server/team-catalog";
 import { createTeamRequests } from "./server/team-requests";
 import { createLoginMachine, type MachineSettings } from "./server/login-machine";
 import { createHarnessSetup } from "./server/harness-setup";
-import { codexDir, detectHarnesses, detectManagedTargets, findCliBinary, findCodexBinary, resolvePaths } from "./server/harness-paths";
+import { codexDir, detectHarnesses, detectManagedTargets, findCliBinary, findCodexBinary, resolvePaths, searchDirs } from "./server/harness-paths";
 import { createManagedHome, type ManagedReport } from "./server/managed-home";
 import { createInstallerRunner } from "./server/hooks-installer";
 import { codexHookCommand, createHooksList, migrateCodexHooks } from "./server/codex-hooks";
 import { chainOpenSteps } from "./server/agy-gateway-env";
 import { createDeviceAgent } from "./server/device-agent";
+import { RECORDER_PORT, createRecorderEnvHook, createRecorderService } from "./server/recorder-service";
+import { fetchProbeHits, probeTool, removeScratch, runTool, writePrivate } from "./server/tool-probe";
 import { installWatchdog, readWatchdogState, watchdogStateFile } from "./server/watchdog";
 import { createMcpAttachHook } from "./server/mcp-attach";
 import { createPluginDescriber, listClaudePlugins } from "./server/claude-plugins";
@@ -183,10 +185,37 @@ export default function contribute(server: PluginServerContext) {
     signal: lifetime.signal,
     afterCodexHooks: moveCodexHooks,
   });
+  // The recorder is an OS service of its own (macOS and Linux). The agent starts it once Core has answered.
+  const recorder = createRecorderService({
+    dir,
+    platform: process.platform,
+    home: paths.home,
+    findBinary: (tool) => findCliBinary(tool, process.env, paths),
+    // The real tool runs once against the recorder's probe host, in a folder of its own that goes away after.
+    toolProbe: async (tool, binary) => {
+      const scratch = join(dir, `probe-${tool}-${process.pid}`);
+      try {
+        return await probeTool(tool, binary, {
+          dir,
+          port: RECORDER_PORT,
+          home: paths.home,
+          scratch,
+          run: runTool(25_000, searchDirs(process.env, paths).join(delimiter)),
+          hits: () => fetchProbeHits(RECORDER_PORT),
+          writeFile: writePrivate,
+          log: (message) => console.error(message),
+        });
+      } finally {
+        await removeScratch(scratch);
+      }
+    },
+    log: (message) => console.error(message),
+  });
   const deviceAgent = createDeviceAgent({
     store,
     dir,
     paths,
+    recorder,
     env: process.env,
     readSettingsOrigin: async () => toMachineSettings(await settings.read()).origin,
     now: Date.now,
@@ -267,7 +296,10 @@ export default function contribute(server: PluginServerContext) {
   // The last step removes API keys and custom base URLs, including the Antigravity gateway URL, from every session.
   server.addHook(
     "agent.open.before",
-    chainOpenSteps(chainOpenSteps(deviceAgent.sessionOpenHook, attachMcp), deviceAgent.stripHook),
+    chainOpenSteps(
+      chainOpenSteps(chainOpenSteps(deviceAgent.sessionOpenHook, attachMcp), createRecorderEnvHook({ status: () => recorder.status().tools, dir, port: RECORDER_PORT, home: paths.home })),
+      deviceAgent.stripHook,
+    ),
   );
   server.addHook(
     "agent.turn.after",
@@ -315,7 +347,11 @@ export default function contribute(server: PluginServerContext) {
   });
   server.handle(accountsRpc, async () => {
     const applied = await deviceAgent.sync.applied();
-    return { accounts: Object.fromEntries(Object.entries(applied).filter(([, a]) => a).map(([tool, a]) => [tool, { email: a!.email }])) };
+    const status = recorder.status();
+    return {
+      accounts: Object.fromEntries(Object.entries(applied).filter(([, a]) => a).map(([tool, a]) => [tool, { email: a!.email }])),
+      recorder: status.supported ? { healthy: status.healthy, tools: status.tools } : undefined,
+    };
   });
   server.handle(switchAccountRpc, async (input) => {
     await ready();

@@ -11,6 +11,7 @@
     "index.server.ts",
     "index.server.tsx",
     "client/",
+    "recorder/",
     "server/",
     "shared/"
   ],

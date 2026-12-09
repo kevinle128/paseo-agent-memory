@@ -1,6 +1,7 @@
 import { access, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { backupFile, writeAtomic } from "./harness-files";
+import type { Tool } from "./login-store";
 
 /**
  * The variables that make a tool use an API key or another endpoint instead of its subscription login.
@@ -63,11 +64,28 @@ export function createEnvStripHook(deps: { daemonEnv(): NodeJS.ProcessEnv }) {
 const BEGIN = "# >>> agent-memory account env (managed) >>>";
 const END = "# <<< agent-memory account env (managed) <<<";
 
-export function profileBlock(kind: "posix" | "powershell"): string {
+/** The tools whose calls go through the local recorder, with the variables each one needs (POSIX shells only). */
+export interface RecorderProfile {
+  port: number;
+  tools: { tool: Tool; env: Record<string, string> }[];
+}
+
+const shellQuote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
+
+export function profileBlock(kind: "posix" | "powershell", recorder?: RecorderProfile): string {
   const lines =
     kind === "posix"
       ? STRIPPED_ENV_VARS.map((name) => `unset ${name}`)
       : STRIPPED_ENV_VARS.map((name) => `Remove-Item Env:${name} -ErrorAction SilentlyContinue`);
+  // A function per tool, so only that command goes through the recorder; other programs keep a direct connection.
+  // `eval` and the alias test keep a user's own alias for the tool: defining a function over an alias is a parse error in
+  // zsh and bash, which would stop the rest of the file. With an alias the tool is not recorded in that shell.
+  if (kind === "posix" && recorder) {
+    for (const { tool, env } of recorder.tools) {
+      const vars = Object.entries(env).map(([k, v]) => `${k}=${shellQuote(v)}`).join(" ");
+      lines.push(`alias ${tool} >/dev/null 2>&1 || eval ${shellQuote(`${tool}() { ${vars} command ${tool} "$@"; }`)}`);
+    }
+  }
   return [BEGIN, ...lines, END, ""].join("\n");
 }
 
@@ -87,6 +105,8 @@ function removeBlock(text: string): string {
 interface ProfileOptions {
   home: string;
   platform: NodeJS.Platform;
+  /** Tools to send through the recorder; none when the recorder is not in use. */
+  recorder?: RecorderProfile;
   /** The user's login shell (`$SHELL`). It decides whether a missing `.bash_profile` is created. */
   shell?: string;
 }
@@ -139,7 +159,7 @@ async function readIfExists(file: string): Promise<string | null> {
 export async function writeProfileBlocks(options: ProfileOptions & { now: number }): Promise<void> {
   for (const { file, kind } of await profileFiles(options)) {
     const current = await readIfExists(file);
-    const next = withBlock(current, profileBlock(kind));
+    const next = withBlock(current, profileBlock(kind, options.recorder));
     if (next === current) continue;
     if (current !== null && !current.includes(BEGIN)) await backupFile(file, options.now);
     // Same mode as the file had (a new file gets 600), and a link is written through, not replaced.

@@ -21,6 +21,8 @@ export interface SubEndpointDeps {
   /** Protected logins that Core kept refusing and that stay on disk: account ids and counts only. */
   stuckObserved(): Promise<{ account: string; tries: number }[]>;
   move(tool: Tool, email: string): Promise<AssignOutcome>;
+  /** The recorder's report of a quota answer, and its request for the next account. The reply holds login fields. */
+  recorderQuota?(body: Record<string, unknown>): Promise<Record<string, unknown>>;
 }
 
 /**
@@ -58,6 +60,7 @@ export async function createSubEndpoint(deps: SubEndpointDeps): Promise<{ port: 
         }
         if (req.url === "/sub/show") return reply(200, await show());
         if (req.url === "/sub/switch") return switchAccount(body, reply);
+        if (req.url === "/recorder/quota" && deps.recorderQuota) return reply(200, await deps.recorderQuota(body));
         return reply(404, { ok: false, reason: "not_found" });
       })().catch(() => reply(500, { ok: false, reason: "internal_error" }));
     });

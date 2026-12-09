@@ -489,7 +489,13 @@ function SwitchAccountCard({ styles }: { styles: Styles }) {
   const doSwitch = useRpc(switchAccountRpc);
   const query = useQuery({ queryKey: ["accounts-in-use"], queryFn: () => read({}) });
   const [emails, setEmails] = useState<Record<string, string>>({});
-  const accounts = (query.data as { accounts?: Record<string, { email: string }> } | undefined)?.accounts ?? {};
+  const data = query.data as { accounts?: Record<string, { email: string }>; recorder?: { tools: Record<string, { proxied: boolean; reason?: string }> } } | undefined;
+  const accounts = data?.accounts ?? {};
+  // A tool that is not installed, or not checked yet, is not a failure; the other reasons are shown.
+  const recorderProblem = (tool: string) => {
+    const entry = data?.recorder?.tools[tool];
+    return entry && !entry.proxied && entry.reason && !["tool_not_found", "not_checked", "not_installed"].includes(entry.reason) ? entry.reason : null;
+  };
   const press = async (tool: (typeof ADD_TOOLS)[number]) => {
     try {
       const reply = (await doSwitch({ tool, email: emails[tool] ?? "" })) as { ok?: boolean; reason?: string; email?: string };
@@ -508,6 +514,7 @@ function SwitchAccountCard({ styles }: { styles: Styles }) {
           <SettingsRow label={t(`addTool.${tool}`)}>
             <Text style={styles.text}>{accounts[tool]?.email ?? t("swNone")}</Text>
           </SettingsRow>
+          {recorderProblem(tool) ? <Text style={styles.text}>{t("recNotProxied", { reason: recorderProblem(tool) })}</Text> : null}
           <SettingsInput label={t("swEmail")} initialValue="" onChangeText={(value) => setEmails((all) => ({ ...all, [tool]: value }))} />
           <Button label={`${t("swBtn")} ${t(`addTool.${tool}`)}`} onPress={() => void press(tool)} styles={styles} kind="secondary" />
         </View>

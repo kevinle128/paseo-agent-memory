@@ -1,0 +1,141 @@
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import type { AssignOutcome } from "../server/account-sync";
+import type { LoginBlob, Tool } from "../server/login-store";
+import { createRecorderBridge } from "../server/recorder-bridge";
+import { createSubEndpoint } from "../server/sub-endpoint";
+
+const NOW = Date.parse("2026-12-09T04:00:00Z");
+
+const blobs = {
+  claude: (t: string): LoginBlob => ({ claudeAiOauth: { accessToken: t, refreshToken: `refresh-${t}`, expiresAt: NOW + 3_600_000 } }),
+  codex: (t: string, id: string): LoginBlob => ({ tokens: { access_token: t, refresh_token: `refresh-${t}`, id_token: "i", account_id: id } }),
+  agy: (t: string, project: string): LoginBlob => ({ token: { access_token: t, refresh_token: `refresh-${t}` }, project, id_token_email: "a@x.com" }),
+};
+
+function setup(over: { applied?: Partial<Record<Tool, { account: string; email: string; version: number }>>; assign?: (tool: Tool) => Promise<AssignOutcome>; reportOk?: boolean } = {}) {
+  const calls: string[] = [];
+  const reports: Record<string, unknown>[] = [];
+  const stores: Record<Tool, { current: LoginBlob | null; read(): Promise<LoginBlob | null> }> = {
+    claude: { current: blobs.claude("old-claude"), read: async () => stores.claude.current },
+    codex: { current: blobs.codex("old-codex", "acct-old"), read: async () => stores.codex.current },
+    agy: { current: blobs.agy("old-agy", "projaaaaaaaaaaaa1"), read: async () => stores.agy.current },
+  };
+  const bridge = createRecorderBridge({
+    sync: {
+      applied: async () => over.applied ?? { claude: { account: "claude:a@x.com", email: "a@x.com", version: 1 }, codex: { account: "codex:a", email: "a@x.com", version: 1 }, agy: { account: "agy:a@x.com", email: "a@x.com", version: 1 } },
+      reportQuota: (r) => {
+        calls.push("quota");
+        reports.push(r as unknown as Record<string, unknown>);
+        return over.reportOk ?? true;
+      },
+      assign: async (tool) => {
+        calls.push("assign");
+        if (over.assign) return over.assign(tool);
+        if (tool === "claude") stores.claude.current = blobs.claude("new-claude");
+        if (tool === "codex") stores.codex.current = blobs.codex("new-codex", "acct-new");
+        if (tool === "agy") stores.agy.current = blobs.agy("new-agy", "projbbbbbbbbbbbb2");
+        return { kind: "use", account: `${tool}:b@x.com`, email: "b@x.com" };
+      },
+    },
+    stores,
+    log: () => {},
+  });
+  return { bridge, calls, reports, stores };
+}
+
+describe("recorder bridge", () => {
+  it("reports exhaustion first, then asks for the next account, and answers with its login fields", async () => {
+    const h = setup();
+    const reply = await h.bridge.handle({ tool: "claude", state: "exhausted", reset_at: NOW + 3_600_000, observed_at: NOW });
+    expect(h.calls).toEqual(["quota", "assign"]);
+    expect(h.reports[0]).toEqual({ account: "claude:a@x.com", tool: "claude", state: "exhausted", resetAt: NOW + 3_600_000, observedAt: NOW });
+    expect(reply).toEqual({ ok: true, account: "claude:b@x.com", email: "b@x.com", from: {}, to: { authorization: "Bearer new-claude" } });
+  });
+
+  it("Codex: the account header comes from the new login", async () => {
+    const reply = await setup().bridge.handle({ tool: "codex", state: "exhausted", reset_at: NOW + 1000, observed_at: NOW });
+    expect(reply).toMatchObject({ ok: true, to: { authorization: "Bearer new-codex", accountId: "acct-new" } });
+  });
+
+  it("agy: the old project id is read before the move and the new one after it", async () => {
+    const reply = await setup().bridge.handle({ tool: "agy", state: "exhausted", reset_at: NOW + 1000, observed_at: NOW });
+    expect(reply).toMatchObject({ ok: true, from: { project: "projaaaaaaaaaaaa1" }, to: { authorization: "Bearer new-agy", project: "projbbbbbbbbbbbb2" } });
+  });
+
+  it("never sends a refresh token to the recorder", async () => {
+    for (const tool of ["claude", "codex", "agy"] as const) {
+      const reply = await setup().bridge.handle({ tool, state: "exhausted", reset_at: NOW + 1000, observed_at: NOW });
+      expect(JSON.stringify(reply)).not.toMatch(/refresh|id_token/);
+    }
+  });
+
+  it("uses the account the recorder names, when it moved the tool before", async () => {
+    const h = setup();
+    await h.bridge.handle({ tool: "claude", state: "exhausted", reset_at: NOW + 1000, observed_at: NOW, account: "claude:b@x.com" });
+    expect(h.reports[0]).toMatchObject({ account: "claude:b@x.com" });
+  });
+
+  it("says no when no account has quota, and when the channel is down", async () => {
+    const none = setup({ assign: async () => ({ kind: "none", earliestResetAt: NOW + 5000 }) });
+    expect(await none.bridge.handle({ tool: "claude", state: "exhausted", reset_at: NOW + 1000, observed_at: NOW })).toEqual({ ok: false, reason: "none" });
+    const down = setup({ reportOk: false });
+    expect(await down.bridge.handle({ tool: "claude", state: "exhausted", reset_at: NOW + 1000, observed_at: NOW })).toEqual({ ok: false, reason: "offline" });
+    expect(down.calls).toEqual(["quota"]);
+  });
+
+  it("has nothing to move when the tool has no account on this machine", async () => {
+    const h = setup({ applied: {} });
+    expect(await h.bridge.handle({ tool: "claude", state: "exhausted", reset_at: NOW + 1000, observed_at: NOW })).toEqual({ ok: false, reason: "no_account" });
+    expect(h.calls).toEqual([]);
+  });
+
+  it("passes a served reply to Core as an ok report", async () => {
+    const h = setup();
+    expect(await h.bridge.handle({ tool: "codex", state: "ok", observed_at: NOW })).toEqual({ ok: true, account: "codex:a" });
+    expect(h.reports[0]).toEqual({ account: "codex:a", tool: "codex", state: "ok", observedAt: NOW });
+    expect(h.calls).toEqual(["quota"]);
+  });
+
+  it("refuses a request that is not well formed", async () => {
+    const h = setup();
+    for (const body of [{ tool: "gpt", state: "ok", observed_at: NOW }, { tool: "claude", state: "exhausted", observed_at: NOW }, { tool: "claude", state: "ok" }, { tool: "claude", state: "later", observed_at: NOW }]) {
+      expect(await h.bridge.handle(body as never)).toEqual({ ok: false, reason: "bad_request" });
+    }
+    expect(h.calls).toEqual([]);
+  });
+});
+
+describe("local endpoint route", () => {
+  const dirs: string[] = [];
+  afterEach(async () => {
+    for (const d of dirs.splice(0)) await rm(d, { recursive: true, force: true });
+  });
+  it("hands /recorder/quota to the bridge, behind the same token as /sub", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pam-ep-"));
+    dirs.push(dir);
+    const seen: unknown[] = [];
+    const ep = await createSubEndpoint({
+      dir,
+      applied: async () => ({}),
+      needsLogin: async () => [],
+      foreign: async () => ({}),
+      stuckObserved: async () => [],
+      move: async () => ({ kind: "none", earliestResetAt: null }),
+      recorderQuota: async (body) => {
+        seen.push(body);
+        return { ok: true, account: "x" };
+      },
+    });
+    const file = await readFile(join(dir, "sub-endpoint"), "utf8");
+    const token = /token=(\S+)/.exec(file)![1]!;
+    const call = (headers: Record<string, string>) => fetch(`http://127.0.0.1:${ep.port}/recorder/quota`, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify({ tool: "claude", state: "ok", observed_at: NOW }) });
+    expect((await call({})).status).toBe(401);
+    const ok = await call({ "x-pam-token": token });
+    expect(await ok.json()).toEqual({ ok: true, account: "x" });
+    expect(seen).toHaveLength(1);
+    await ep.close();
+  });
+});

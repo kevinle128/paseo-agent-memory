@@ -2007,3 +2007,26 @@ describe("addAccount", () => {
     expect(sock.of("upload")).toEqual([]);
   });
 });
+
+describe("quota report", () => {
+  it("sends the quota message with the time the provider answered", async () => {
+    const h = setup();
+    const sock = await h.connect();
+    expect(h.sync.reportQuota({ account: ACC, tool: "claude", state: "exhausted", resetAt: T0 + 3_600_000, observedAt: T0 })).toBe(true);
+    expect(sock.last("quota")).toEqual({ type: "quota", account: ACC, tool: "claude", state: "exhausted", reset_at: T0 + 3_600_000, observed_at: T0 });
+  });
+
+  it("an ok report has no reset time", async () => {
+    const h = setup();
+    const sock = await h.connect();
+    h.sync.reportQuota({ account: ACC, tool: "codex", state: "ok", observedAt: T0 });
+    expect(sock.last("quota")).toEqual({ type: "quota", account: ACC, tool: "codex", state: "ok", observed_at: T0 });
+  });
+
+  it("sends nothing and says so while the channel is down", async () => {
+    const h = setup({ connectNull: true });
+    h.sync.start();
+    await flush();
+    expect(h.sync.reportQuota({ account: ACC, tool: "claude", state: "ok", observedAt: T0 })).toBe(false);
+  });
+});

@@ -38,7 +38,7 @@ function fakeSock(): FakeSock {
   return sock as unknown as FakeSock;
 }
 
-async function setup(env: NodeJS.ProcessEnv = {}) {
+async function setup(env: NodeJS.ProcessEnv = {}, recorder?: import("../server/device-agent").DeviceAgentDeps["recorder"]) {
   const home = await mkdtemp(join(tmpdir(), "pam-agent-"));
   dirs.push(home);
   const dir = join(home, "data");
@@ -65,6 +65,7 @@ async function setup(env: NodeJS.ProcessEnv = {}) {
     paths: { home, shell: "/bin/zsh" },
     env,
     platform: "linux",
+    recorder,
     readSettingsOrigin: async () => credential.origin,
     now: Date.now,
     log: () => {},
@@ -149,6 +150,53 @@ describe("device agent", () => {
     expect(opened[0]!.sock.closed).toBe(true);
     await agent.onConnected();
     await until(() => opened.length === 2);
+    await agent.stop();
+  });
+
+  it("starts the recorder after Core answers, puts the proxied tools in the profile, and wipes the recorder with the logins", async () => {
+    const events: string[] = [];
+    let proxied = true;
+    const listeners: (() => void)[] = [];
+    const recorder = {
+      start: async () => void events.push("start"),
+      stop: () => void events.push("stop"),
+      wipe: async () => void events.push("wipe"),
+      subscribe: (cb: () => void) => void listeners.push(cb),
+      profile: () => ({ port: 18463, tools: proxied ? [{ tool: "claude" as const, env: { HTTPS_PROXY: "http://127.0.0.1:18463" } }] : [] }),
+    };
+    const { agent, home, opened } = await setup({}, recorder as never);
+    await agent.start();
+    await until(() => opened.length === 1);
+    expect(events).toEqual([]); // nothing before Core answers
+    opened[0]!.sock.open();
+    await until(() => opened[0]!.sock.sent.some((m) => m.type === "current"));
+    opened[0]!.sock.answerSync();
+    await until(async () => (await readFile(join(home, ".zshrc"), "utf8").catch(() => "")).includes("command claude"));
+    expect(events).toEqual(["start"]);
+    // A change in what the recorder can carry rewrites the block.
+    proxied = false;
+    for (const cb of listeners) cb();
+    await until(async () => !(await readFile(join(home, ".zshrc"), "utf8")).includes("command claude"));
+    await agent.wipeLocal();
+    expect(events).toContain("wipe");
+    expect(await readFile(join(home, ".zshrc"), "utf8")).not.toContain("unset ANTHROPIC_API_KEY");
+    await agent.stop();
+    expect(events.at(-1)).toBe("stop");
+  });
+
+  it("answers the recorder's request on the local endpoint", async () => {
+    const { agent, dir, opened } = await setup();
+    await agent.start();
+    await until(() => opened.length === 1);
+    opened[0]!.sock.open();
+    await until(() => opened[0]!.sock.sent.some((m) => m.type === "current"));
+    opened[0]!.sock.answerSync();
+    await until(() => stat(join(dir, "sub-endpoint")).then(() => true, () => false));
+    const file = await readFile(join(dir, "sub-endpoint"), "utf8");
+    const port = /port=(\d+)/.exec(file)![1];
+    const token = /token=(\S+)/.exec(file)![1]!;
+    const res = await fetch(`http://127.0.0.1:${port}/recorder/quota`, { method: "POST", headers: { "x-pam-token": token, "content-type": "application/json" }, body: JSON.stringify({ tool: "claude", state: "ok", observed_at: Date.now() }) });
+    expect(await res.json()).toEqual({ ok: false, reason: "no_account" });
     await agent.stop();
   });
 });

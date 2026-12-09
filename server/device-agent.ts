@@ -9,6 +9,8 @@ import { createLoginStores, type Keychain, type LoginBlob, type LoginStore, type
 import { findCliBinary, searchDirs, type Paths } from "./harness-paths";
 import { securityKeychain } from "./keychain-cli";
 import { readIdentity } from "./login-identity";
+import { createRecorderBridge } from "./recorder-bridge";
+import type { RecorderService } from "./recorder-service";
 import { createSessionOpenHook } from "./session-open";
 import { installSubCommands, removeSubCommands } from "./sub-commands";
 import { createSubEndpoint } from "./sub-endpoint";
@@ -34,6 +36,8 @@ export interface DeviceAgentDeps {
   watchMs?: number;
   /** Tests give a fake socket. */
   openSocket?: (url: string, headers: Record<string, string>) => Sock;
+  /** The local recorder service. Without it the machine keeps its direct connections (and a test installs no OS service). */
+  recorder?: Pick<RecorderService, "start" | "stop" | "wipe" | "profile" | "subscribe">;
 }
 
 /**
@@ -127,6 +131,7 @@ export function createDeviceAgent(deps: DeviceAgentDeps) {
   });
 
   let endpoint: Awaited<ReturnType<typeof createSubEndpoint>> | undefined;
+  const recorderBridge = createRecorderBridge({ sync, stores, log });
 
   /** The install that is running; `stop` waits for it, so nothing is written after it returns. */
   let installing: Promise<void> = Promise.resolve();
@@ -149,11 +154,35 @@ export function createDeviceAgent(deps: DeviceAgentDeps) {
             .filter(([, seen]) => seen.variants.length > 0 && seen.variants.every((v) => (v.tries ?? 0) >= OBSERVED_TRIES))
             .map(([account, seen]) => ({ account, tries: Math.max(...seen.variants.map((v) => v.tries ?? 0)) })),
         move: (tool, email) => sync.move(tool, email),
+        recorderQuota: (body) => recorderBridge.handle(body),
       });
     }
-    await writeProfileBlocks({ home: paths.home, platform, now: deps.now(), shell: paths.shell });
+    await writeProfileBlocks({ home: paths.home, platform, now: deps.now(), shell: paths.shell, recorder: recorderStarted ? deps.recorder?.profile() : undefined });
     await installSubCommands({ home: paths.home, dir: deps.dir, now: deps.now() });
+    // The recorder needs the endpoint above (its link to this plugin). It starts without holding the install: a service
+    // that is slow to come up must not delay the commands. The profile is written again once it knows what it can carry.
+    if (deps.recorder && !recorderStarting) {
+      recorderStarting = true;
+      deps.recorder.subscribe(() => void rewriteProfile().catch(() => log("device agent profile update failed")));
+      void deps.recorder
+        .start()
+        .then(() => {
+          recorderStarted = true;
+          return rewriteProfile();
+        })
+        .catch(() => log("recorder start failed"));
+    }
   }
+
+  let recorderStarting = false;
+  let recorderStarted = false;
+  const rewriteProfile = () => {
+    installing = installing.then(
+      () => writeProfileBlocks({ home: paths.home, platform, now: deps.now(), shell: paths.shell, recorder: deps.recorder?.profile() }),
+      () => writeProfileBlocks({ home: paths.home, platform, now: deps.now(), shell: paths.shell, recorder: deps.recorder?.profile() }),
+    );
+    return installing;
+  };
 
   const agent = {
     sync,
@@ -171,12 +200,16 @@ export function createDeviceAgent(deps: DeviceAgentDeps) {
     async wipeLocal() {
       await addAccount.cancel().catch(() => undefined);
       await sync.wipe();
+      recorderStarted = false;
+      recorderStarting = false;
+      await deps.recorder?.wipe().catch(() => log("recorder wipe failed"));
       await removeProfileBlocks({ home: paths.home, platform });
       await removeSubCommands({ home: paths.home });
     },
     async stop() {
       await addAccount.cancel().catch(() => undefined);
       sync.stop();
+      deps.recorder?.stop();
       await installing.catch(() => undefined);
       await endpoint?.close();
     },

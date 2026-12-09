@@ -489,5 +489,6 @@
   "swEmail": "E-mail của tài khoản",
   "swBtn": "Chuyển",
   "swDone": "Đã chuyển {{tool}} sang {{email}}. Phiên mới sẽ dùng tài khoản này.",
-  "swFail": "Chưa chuyển được ({{reason}})."
+  "swFail": "Chưa chuyển được ({{reason}}).",
+  "recNotProxied": "Chưa được ghi lại, và lượt đang chạy sẽ không tự chuyển tài khoản khi hết quota ({{reason}})."
 }

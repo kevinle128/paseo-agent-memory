@@ -489,5 +489,6 @@
   "swEmail": "E-mail of the account",
   "swBtn": "Switch",
   "swDone": "Switched {{tool}} to {{email}}. New sessions use it.",
-  "swFail": "Not switched ({{reason}})."
+  "swFail": "Not switched ({{reason}}).",
+  "recNotProxied": "Not recorded, and an account move in the middle of a turn will not be hidden ({{reason}})."
 }

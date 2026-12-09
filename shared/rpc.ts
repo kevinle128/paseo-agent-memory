@@ -116,7 +116,13 @@ const SwitchTool = z.enum(["claude", "codex", "agy"]);
 export const accountsRpc = defineRpc({
   name: "account.accounts",
   input: empty,
-  output: z.object({ accounts: z.partialRecord(SwitchTool, z.object({ email: z.string() })) }),
+  output: z.object({
+    accounts: z.partialRecord(SwitchTool, z.object({ email: z.string() })),
+    /** Whether each tool goes through the local recorder, and why not when it does not (a tool that is not installed is not a failure). */
+    recorder: z
+      .object({ healthy: z.boolean().nullable(), tools: z.partialRecord(SwitchTool, z.object({ proxied: z.boolean(), reason: z.string().optional() })) })
+      .optional(),
+  }),
 });
 /** `/sub <email>` from the Account screen (agy has no slash command in Paseo). */
 export const switchAccountRpc = defineRpc({

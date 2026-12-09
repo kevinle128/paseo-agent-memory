@@ -1194,6 +1194,22 @@ export function createAccountSync(deps: AccountSyncDeps) {
     },
     addAccount,
     assign: (tool: Tool) => request({ type: "assign", tool }),
+    /**
+     * What the provider said about an account's quota (from the recorder). `observedAt` is this device's time of that reply;
+     * Core ignores a report older than the newest one it has. False when the channel is down and nothing was sent.
+     */
+    reportQuota(report: { account: string; tool: Tool; state: "exhausted" | "ok"; resetAt?: number; observedAt: number }): boolean {
+      if (!sock) return false;
+      send({
+        type: "quota",
+        account: report.account,
+        tool: report.tool,
+        state: report.state,
+        ...(report.state === "exhausted" && report.resetAt ? { reset_at: report.resetAt } : {}),
+        observed_at: report.observedAt,
+      });
+      return true;
+    },
     move: (tool: Tool, email: string) => request({ type: "move", tool, email }),
     /** What this machine uses now, per tool. */
     async applied(): Promise<AgentState["applied"]> {

@@ -80,7 +80,7 @@ export const serviceName = (paseoHome: string) => `agent-memory-watchdog-${creat
 
 const xml = (text: string) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
-export function launchdPlist(o: { label: string; node: string; script: string; config: string; log: string; path: string }): string {
+export function launchdPlist(o: { label: string; node: string; script: string; config: string; log: string; path: string; throttle?: number }): string {
   const args = [o.node, o.script, o.config].map((a) => `    <string>${xml(a)}</string>`).join("\n");
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -95,7 +95,7 @@ ${args}
   <dict><key>PATH</key><string>${xml(o.path)}</string></dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
-  <key>ThrottleInterval</key><integer>10</integer>
+  <key>ThrottleInterval</key><integer>${o.throttle ?? 10}</integer>
   <key>StandardOutPath</key><string>${xml(o.log)}</string>
   <key>StandardErrorPath</key><string>${xml(o.log)}</string>
 </dict>
@@ -105,15 +105,15 @@ ${args}
 
 const quoteUnit = (a: string) => `"${a.replace(/(["\\$%])/g, (c) => (c === "%" ? "%%" : `\\${c}`))}"`;
 
-export function systemdUnit(o: { node: string; script: string; config: string; path: string }): string {
+export function systemdUnit(o: { node: string; script: string; config: string; path: string; description?: string; restartSec?: number }): string {
   return `[Unit]
-Description=Keeps the Agent-Memory Paseo plugin running
+Description=${o.description ?? "Keeps the Agent-Memory Paseo plugin running"}
 
 [Service]
 Environment=${quoteUnit(`PATH=${o.path}`)}
 ExecStart=${[o.node, o.script, o.config].map(quoteUnit).join(" ")}
 Restart=always
-RestartSec=5
+RestartSec=${o.restartSec ?? 5}
 
 [Install]
 WantedBy=default.target

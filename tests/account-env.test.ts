@@ -216,3 +216,41 @@ describe.skipIf(!hasShell("/bin/zsh"))("a real interactive login zsh", () => {
     expect(askShell("/bin/zsh", ["-l", "-i", "-c"], dir)).toBe("[unset][unset]");
   });
 });
+
+describe("recorder wrapper in real shells", () => {
+  const { execFileSync, spawnSync } = require("node:child_process") as typeof import("node:child_process"); // eslint-disable-line @typescript-eslint/no-require-imports
+  const fs = require("node:fs") as typeof import("node:fs"); // eslint-disable-line @typescript-eslint/no-require-imports
+  const os = require("node:os") as typeof import("node:os"); // eslint-disable-line @typescript-eslint/no-require-imports
+  const path = require("node:path") as typeof import("node:path"); // eslint-disable-line @typescript-eslint/no-require-imports
+  const have = (sh: string) => spawnSync("which", [sh]).status === 0;
+
+  function scratch() {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pam-sh-"));
+    // A stand-in tool that prints what the wrapper gave it.
+    fs.mkdirSync(path.join(dir, "bin"));
+    fs.writeFileSync(path.join(dir, "bin", "claude"), '#!/bin/sh\necho "tool: proxy=$HTTPS_PROXY ca=$NODE_EXTRA_CA_CERTS args=$*"\n', { mode: 0o755 });
+    const block = profileBlock("posix", { port: 18463, tools: [{ tool: "claude", env: { HTTPS_PROXY: "http://127.0.0.1:18463", NODE_EXTRA_CA_CERTS: "/tmp/it's a path/ca.pem" } }] });
+    fs.writeFileSync(path.join(dir, "block.sh"), block);
+    return dir;
+  }
+  const run = (sh: string, flags: string[], dir: string, script: string) =>
+    spawnSync(sh, [...flags, "-c", script], { env: { PATH: `${dir}/bin:/usr/bin:/bin`, HOME: dir, ZDOTDIR: dir }, encoding: "utf8" });
+
+  for (const [sh, flags] of [["zsh", ["-i"]], ["bash", ["-i"]], ["bash", []], ["sh", []]] as [string, string[]][]) {
+    const label = `${sh}${flags.length ? " -i" : ""}`;
+    it.skipIf(!have(sh))(`${label}: the tool runs with the proxy variables, and its other arguments pass`, () => {
+      const dir = scratch();
+      const out = run(sh, flags, dir, `. ${dir}/block.sh; claude --version`);
+      expect(out.stdout).toContain("tool: proxy=http://127.0.0.1:18463 ca=/tmp/it's a path/ca.pem args=--version");
+      expect(execFileSync("sh", ["-c", "echo ok"]).toString()).toBe("ok\n");
+    });
+    it.skipIf(!have(sh))(`${label}: a user's alias for the tool is left alone, and the file still loads to its end`, () => {
+      const dir = scratch();
+      const out = run(sh, flags, dir, `alias claude='echo ALIAS-RAN'\n. ${dir}/block.sh\necho after-block`);
+      expect(out.stderr).not.toMatch(/syntax error|parse error|defining function based on alias/i);
+      expect(out.stdout).toContain("after-block");
+      // The alias wins in an interactive shell; this session is not recorded (a known limit).
+      expect(out.stdout).not.toContain("tool: proxy=http://127.0.0.1:18463");
+    });
+  }
+});

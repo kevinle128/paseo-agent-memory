@@ -5,11 +5,13 @@ import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import type { AgentState, AssignOutcome } from "./account-sync";
 import { writeAtomic } from "./harness-files";
+import type { NativeRecallBody } from "./injection";
 import type { Tool } from "./login-store";
 
 const TOOLS: readonly string[] = ["claude", "codex", "agy"];
 const EMAIL = /^[^\s@]{1,128}@[^\s@]{1,190}$/;
-const MAX_BODY = 4_096;
+// A recall body carries the prompt, which the proxy accepts up to 20 000 characters.
+const MAX_BODY = 65_536;
 
 export interface SubEndpointDeps {
   /** The directory of the plugin's private files. */
@@ -21,6 +23,8 @@ export interface SubEndpointDeps {
   /** Protected logins that Core kept refusing and that stay on disk: account ids and counts only. */
   stuckObserved(): Promise<{ account: string; tries: number }[]>;
   move(tool: Tool, email: string): Promise<AssignOutcome>;
+  /** The recall for a native tool's hook: the object the hook prints, or null for nothing. */
+  recall?(body: NativeRecallBody): Promise<object | null>;
 }
 
 /**
@@ -58,6 +62,7 @@ export async function createSubEndpoint(deps: SubEndpointDeps): Promise<{ port: 
         }
         if (req.url === "/sub/show") return reply(200, await show());
         if (req.url === "/sub/switch") return switchAccount(body, reply);
+        if (req.url === "/recall") return recall(body, reply);
         return reply(404, { ok: false, reason: "not_found" });
       })().catch(() => reply(500, { ok: false, reason: "internal_error" }));
     });
@@ -76,6 +81,13 @@ export async function createSubEndpoint(deps: SubEndpointDeps): Promise<{ port: 
       };
     }
     return { ok: true, accounts, needsLogin: await deps.needsLogin(), foreign: await deps.foreign(), stuckObserved: await deps.stuckObserved() };
+  }
+
+  async function recall(body: Record<string, unknown>, reply: (status: number, body: unknown) => void) {
+    const { client, session_id, cwd, prompt } = body;
+    if ([client, session_id, cwd, prompt].some((value) => typeof value !== "string")) return reply(400, { ok: false, reason: "bad_body" });
+    const output = (await deps.recall?.({ client, session_id, cwd, prompt } as NativeRecallBody)) ?? null;
+    return reply(200, { ok: true, output });
   }
 
   async function switchAccount(body: Record<string, unknown>, reply: (status: number, body: unknown) => void) {

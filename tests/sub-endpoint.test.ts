@@ -12,7 +12,12 @@ afterEach(async () => {
   for (const close of closers.splice(0)) await close();
 });
 
-async function start(over: { move?: (tool: string, email: string) => Promise<AssignOutcome> } = {}) {
+async function start(
+  over: {
+    move?: (tool: string, email: string) => Promise<AssignOutcome>;
+    recall?: (body: { client: string; session_id: string; cwd: string; prompt: string }) => Promise<object | null>;
+  } = {},
+) {
   const dir = await mkdtemp(join(tmpdir(), "pam-sub-"));
   const move = vi.fn(over.move ?? (async () => ({ kind: "use", account: "claude:b@x.com", email: "b@x.com" }) as AssignOutcome));
   const endpoint = await createSubEndpoint({
@@ -22,6 +27,7 @@ async function start(over: { move?: (tool: string, email: string) => Promise<Ass
     foreign: async () => ({ codex: { account: "codex:c@x.com", reason: "mismatch" as const } }),
     stuckObserved: async () => [{ account: "codex:a@x.com", tries: 5 }],
     move,
+    ...(over.recall ? { recall: over.recall } : {}),
   });
   closers.push(endpoint.close);
   const info = Object.fromEntries((await readFile(join(dir, "sub-endpoint"), "utf8")).trim().split("\n").map((l) => l.split("=") as [string, string]));
@@ -37,6 +43,40 @@ async function start(over: { move?: (tool: string, email: string) => Promise<Ass
     });
   return { dir, info, call, move };
 }
+
+describe("recall route", () => {
+  const body = { client: "claude-code", session_id: "s1", cwd: "/p", prompt: "hi" };
+
+  it("answers with what the recall gives for the native hook to print", async () => {
+    const recall = vi.fn(async () => ({ injectSteps: [{ ephemeralMessage: "R" }] }));
+    const { call } = await start({ recall });
+    const { status, json } = await call("/recall", body);
+    expect(status).toBe(200);
+    expect(json).toEqual({ ok: true, output: { injectSteps: [{ ephemeralMessage: "R" }] } });
+    expect(recall).toHaveBeenCalledWith(body);
+  });
+
+  it("takes a prompt as long as the proxy allows", async () => {
+    const recall = vi.fn(async () => null);
+    const { call } = await start({ recall });
+    const long = { ...body, prompt: "x".repeat(20_000) };
+    expect((await call("/recall", long)).status).toBe(200);
+    expect(recall).toHaveBeenCalledWith(long);
+  });
+
+  it("answers with no output when no recall is wired", async () => {
+    const { call } = await start();
+    expect((await call("/recall", body)).json).toEqual({ ok: true, output: null });
+  });
+
+  it("refuses a body without the fields, and a call without the token", async () => {
+    const recall = vi.fn(async () => null);
+    const { call } = await start({ recall });
+    expect((await call("/recall", { client: "claude-code" })).status).toBe(400);
+    expect((await call("/recall", body, {})).status).toBe(401);
+    expect(recall).not.toHaveBeenCalled();
+  });
+});
 
 describe("sub endpoint", () => {
   it("writes the port and token to a private file", async () => {

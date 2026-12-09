@@ -34,6 +34,8 @@ export interface DeviceAgentDeps {
   watchMs?: number;
   /** Tests give a fake socket. */
   openSocket?: (url: string, headers: Record<string, string>) => Sock;
+  /** The recall for a native tool's hook, served on the local endpoint. */
+  recall?: Parameters<typeof createSubEndpoint>[0]["recall"];
 }
 
 /**
@@ -149,6 +151,7 @@ export function createDeviceAgent(deps: DeviceAgentDeps) {
             .filter(([, seen]) => seen.variants.length > 0 && seen.variants.every((v) => (v.tries ?? 0) >= OBSERVED_TRIES))
             .map(([account, seen]) => ({ account, tries: Math.max(...seen.variants.map((v) => v.tries ?? 0)) })),
         move: (tool, email) => sync.move(tool, email),
+        recall: deps.recall,
       });
     }
     await writeProfileBlocks({ home: paths.home, platform, now: deps.now(), shell: paths.shell });

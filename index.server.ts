@@ -48,6 +48,13 @@ import { chainOpenSteps } from "./server/agy-gateway-env";
 import { createDeviceAgent } from "./server/device-agent";
 import { installWatchdog, readWatchdogState, watchdogStateFile } from "./server/watchdog";
 import { createMcpAttachHook } from "./server/mcp-attach";
+import {
+  createInjectionLog,
+  createMemoryPromptHook,
+  createTurnContextHook,
+  recallForNativeHook,
+  type InjectionDeps,
+} from "./server/injection";
 import { createPluginDescriber, listClaudePlugins } from "./server/claude-plugins";
 import { buildSyncReport, createSkillHub } from "./server/skill-hub";
 import type { HubSyncReport } from "./shared/skill-hub";
@@ -56,6 +63,9 @@ import { scanLocatedSkills } from "./server/skill-scanner";
 import { createPluginChange } from "./server/plugin-change";
 import { createStore } from "./server/store";
 import { createWorkQueue } from "./server/work-queue";
+
+// Under the 2 s the Paseo fork gives one plugin for the hook.
+const RECALL_BUDGET_MS = 1_500;
 
 type SettingsRead = PluginSettingsState<typeof connection.schema>;
 
@@ -183,9 +193,17 @@ export default function contribute(server: PluginServerContext) {
     signal: lifetime.signal,
     afterCodexHooks: moveCodexHooks,
   });
+  const injection: InjectionDeps = {
+    // shortcut: no Core recall API is reachable from the plugin yet, so every turn adds nothing; put the source here.
+    source: async () => null,
+    log: createInjectionLog({ dir }),
+    budgetMs: RECALL_BUDGET_MS,
+    warn: (message) => console.error(message),
+  };
   const deviceAgent = createDeviceAgent({
     store,
     dir,
+    recall: (body) => recallForNativeHook(injection, body),
     paths,
     env: process.env,
     readSettingsOrigin: async () => toMachineSettings(await settings.read()).origin,
@@ -267,8 +285,20 @@ export default function contribute(server: PluginServerContext) {
   // The last step removes API keys and custom base URLs, including the Antigravity gateway URL, from every session.
   server.addHook(
     "agent.open.before",
-    chainOpenSteps(chainOpenSteps(deviceAgent.sessionOpenHook, attachMcp), deviceAgent.stripHook),
+    chainOpenSteps(
+      chainOpenSteps(chainOpenSteps(deviceAgent.sessionOpenHook, attachMcp), createMemoryPromptHook()),
+      deviceAgent.stripHook,
+    ),
   );
+  // Only a Paseo build with this hook knows it; an older daemon refuses the name and the plugin runs without per-turn recall.
+  try {
+    (server as unknown as { addHook(name: string, handler: unknown): unknown }).addHook(
+      "agent.turn.request",
+      createTurnContextHook(injection),
+    );
+  } catch {
+    console.error("this Paseo has no agent.turn.request hook; sessions get no per-turn recall");
+  }
   server.addHook(
     "agent.turn.after",
     createSkillUsageHook({

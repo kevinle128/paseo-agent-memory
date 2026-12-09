@@ -63,6 +63,7 @@ export async function createSubEndpoint(deps: SubEndpointDeps): Promise<{ port: 
         if (req.url === "/sub/show") return reply(200, await show());
         if (req.url === "/sub/switch") return switchAccount(body, reply);
         if (req.url === "/recall") return recall(body, reply);
+        if (req.url === "/recall/hook") return recallHook(body, res);
         return reply(404, { ok: false, reason: "not_found" });
       })().catch(() => reply(500, { ok: false, reason: "internal_error" }));
     });
@@ -88,6 +89,22 @@ export async function createSubEndpoint(deps: SubEndpointDeps): Promise<{ port: 
     if ([client, session_id, cwd, prompt].some((value) => typeof value !== "string")) return reply(400, { ok: false, reason: "bad_body" });
     const output = (await deps.recall?.({ client, session_id, cwd, prompt } as NativeRecallBody)) ?? null;
     return reply(200, { ok: true, output });
+  }
+
+  /** For the hook script: the line the tool's hook prints as plain text, or 204 when there is none. */
+  async function recallHook(body: Record<string, unknown>, res: http.ServerResponse) {
+    const { client, session_id, cwd, prompt } = body;
+    if ([client, session_id, cwd, prompt].some((value) => typeof value !== "string")) {
+      res.writeHead(400, { "content-type": "application/json" });
+      return res.end(JSON.stringify({ ok: false, reason: "bad_body" }));
+    }
+    const output = await deps.recall?.({ client, session_id, cwd, prompt } as NativeRecallBody);
+    if (!output) {
+      res.writeHead(204);
+      return res.end();
+    }
+    res.writeHead(200, { "content-type": "text/plain" });
+    res.end(JSON.stringify(output));
   }
 
   async function switchAccount(body: Record<string, unknown>, reply: (status: number, body: unknown) => void) {

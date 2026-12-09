@@ -41,7 +41,17 @@ async function start(
       req.on("error", reject);
       req.end(JSON.stringify(body));
     });
-  return { dir, info, call, move };
+  const raw = (path: string, payload: unknown) =>
+    new Promise<{ status: number; text: string }>((resolve, reject) => {
+      const req = http.request({ host: "127.0.0.1", port: Number(info.port), path, method: "POST", headers: { "content-type": "application/json", "x-pam-token": info.token! } }, (res) => {
+        let text = "";
+        res.on("data", (c) => (text += c));
+        res.on("end", () => resolve({ status: res.statusCode ?? 0, text }));
+      });
+      req.on("error", reject);
+      req.end(JSON.stringify(payload));
+    });
+  return { dir, info, call, move, raw };
 }
 
 describe("recall route", () => {
@@ -62,6 +72,16 @@ describe("recall route", () => {
     const long = { ...body, prompt: "x".repeat(20_000) };
     expect((await call("/recall", long)).status).toBe(200);
     expect(recall).toHaveBeenCalledWith(long);
+  });
+
+  it("serves the hook's own line as plain text, or 204 when there is nothing to print", async () => {
+    const hook = await start({ recall: async () => ({ injectSteps: [{ ephemeralMessage: "R" }] }) });
+    const line = await hook.raw("/recall/hook", body);
+    expect(line).toEqual({ status: 200, text: '{"injectSteps":[{"ephemeralMessage":"R"}]}' });
+    const none = await start({ recall: async () => null });
+    expect(await none.raw("/recall/hook", body)).toEqual({ status: 204, text: "" });
+    expect((await (await start()).raw("/recall/hook", body)).status).toBe(204);
+    expect((await hook.raw("/recall/hook", { client: "x" })).status).toBe(400);
   });
 
   it("answers with no output when no recall is wired", async () => {

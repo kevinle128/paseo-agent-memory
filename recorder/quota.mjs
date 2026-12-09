@@ -25,13 +25,13 @@ export function resetFrom(tool, res, now) {
   const body = json(res.body) ?? {};
   if (tool === "claude") {
     const reset = Number(h["anthropic-ratelimit-unified-reset"]);
-    if (Number.isFinite(reset) && reset > 0) return reset * 1000;
+    if (Number.isFinite(reset) && reset > 0) return Math.round(reset * 1000);
     const retry = Number(h["retry-after"]);
-    if (Number.isFinite(retry) && retry > 0) return now + retry * 1000;
+    if (Number.isFinite(retry) && retry > 0) return now + Math.round(retry * 1000);
   } else if (tool === "codex") {
     const e = body.error ?? {};
-    if (Number(e.resets_at) > 0) return Number(e.resets_at) * 1000;
-    if (Number(e.resets_in_seconds) > 0) return now + Number(e.resets_in_seconds) * 1000;
+    if (Number(e.resets_at) > 0) return Math.round(Number(e.resets_at) * 1000);
+    if (Number(e.resets_in_seconds) > 0) return now + Math.round(Number(e.resets_in_seconds) * 1000);
   } else {
     const details = body.error?.details ?? [];
     const retry = duration(details.find((d) => /RetryInfo/.test(d["@type"] ?? ""))?.retryDelay);

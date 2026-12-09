@@ -260,8 +260,6 @@ echo '{"oauthAccount":{"emailAddress":"e2e-claude@x.com","accountUuid":"u1"}}' >
     const pluginCopy = join(fake, "plugin");
     await cp(process.cwd(), pluginCopy, { recursive: true, filter: (src) => !/node_modules|\/\.git(\/|$)/.test(src) });
     await symlink(join(process.cwd(), "node_modules"), join(pluginCopy, "node_modules"));
-    const manifest = join(pluginCopy, "paseo-plugin.json");
-    await writeFile(manifest, (await readFile(manifest, "utf8")).replace(/>=0\.16\.0 <0\.1\d\.0/, ">=0.16.0 <0.18.0"));
     const daemon = spawn("paseo", ["daemon", "run", "--home", paseoHome], { env: { ...process.env, PATH, HOME: daemonHome, AGENT_MEMORY_CORE_URL: origin }, stdio: "ignore" });
     try {
       const cli = (...args: string[]) => sh("paseo", ["--home", paseoHome, ...args], { HOME: daemonHome });

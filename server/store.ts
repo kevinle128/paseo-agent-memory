@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { chmod, open, readFile, rename, rm } from "node:fs/promises";
+import { chmod, open, readdir, readFile, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import { emptyState, type AgentState } from "./account-sync";
@@ -300,6 +300,11 @@ export function createStore(dir: string) {
       return file ? { accounts: file.accounts, applied: file.applied, appliedDeliveries: file.appliedDeliveries, journal: file.journal, needsLogin: file.needsLogin, foreign: file.foreign, needsApply: file.needsApply, observed: file.observed, superseded: file.superseded } : emptyState();
     },
     writeAgentState: (state: AgentState) => writePrivate(AGENT_STATE_NAME, { version: 1, ...state }),
-    deleteAgentState: () => rm(join(dir, AGENT_STATE_NAME), { force: true }),
+    async deleteAgentState() {
+      await rm(join(dir, AGENT_STATE_NAME), { force: true });
+      // A corrupt copy holds the same OAuth tokens, so it goes too.
+      const names = await readdir(dir).catch(() => [] as string[]);
+      for (const name of names) if (name.startsWith(`${AGENT_STATE_NAME}.corrupt-`)) await rm(join(dir, name), { force: true });
+    },
   };
 }

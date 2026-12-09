@@ -317,6 +317,8 @@ export function createAccountSync(deps: AccountSyncDeps) {
       if (!synced || !sock) return { ok: false, reason: "not_synced" };
       if (addWaiters.has(account)) return { ok: false, reason: "already_adding" };
       const state = await deps.state.read();
+      // Core's ack names only the account and version, so a second pending result of the account would be ambiguous.
+      if (hasPending(state, account)) return { ok: false, reason: "already_adding" };
       const login = loginOnly(input.tool, input.blob);
       state.journal.push({
         id: `add-${randomUUID()}`,
@@ -775,6 +777,8 @@ export function createAccountSync(deps: AccountSyncDeps) {
     // already holds) or with a refresh-failed. The one case that ends later is a command deferred behind a result
     // that waits for its ack; `releaseDeferred` runs it or fails it.
     const prepared = await locked(async () => {
+      // A wipe or a stop that ran first leaves nothing to refresh: the provider is not asked after a log out.
+      if (stopped || started !== generation) return null;
       const state = await deps.state.read();
       const found = state.accounts[msg.account];
       if (!found) {
@@ -1116,6 +1120,7 @@ export function createAccountSync(deps: AccountSyncDeps) {
     } catch {
       target = null;
     }
+    if (stopped) return;
     loggedIn = target !== null;
     if (!target) {
       // Logged out or the address is not set: look again later, quietly.

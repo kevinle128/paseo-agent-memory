@@ -103,12 +103,23 @@ export function openQueue(dir, options = {}) {
 /** Rows with a number above `afterSeq`, at most `limit`, oldest first. A cut last line is skipped. */
 export function readQueue(dir, afterSeq, limit) {
   const qdir = join(dir, "queue");
-  const files = segments(qdir);
+  let files;
+  try {
+    files = segments(qdir);
+  } catch {
+    return [];
+  }
   const rows = [];
   for (let i = 0; i < files.length && rows.length < limit; i++) {
     const nextFirst = i + 1 < files.length ? firstOf(files[i + 1]) : Infinity;
     if (nextFirst - 1 <= afterSeq) continue;
-    for (const line of readFileSync(join(qdir, files[i]), "utf8").split("\n")) {
+    let text;
+    try {
+      text = readFileSync(join(qdir, files[i]), "utf8");
+    } catch {
+      continue;
+    }
+    for (const line of text.split("\n")) {
       if (!line) continue;
       let row;
       try {

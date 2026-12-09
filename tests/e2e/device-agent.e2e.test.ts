@@ -149,7 +149,7 @@ describe.skipIf(!CORE_DIR)("device agent against a real Core", () => {
     tokenStub?.close();
     core?.kill("SIGTERM");
     await new Promise((r) => setTimeout(r, 500));
-    if (core && !core.killed) core.kill("SIGKILL");
+    if (core && core.exitCode === null && core.signalCode === null) core.kill("SIGKILL");
     if (work) await rm(work, { recursive: true, force: true });
     if (home) await rm(home, { recursive: true, force: true });
   });

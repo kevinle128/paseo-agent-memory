@@ -26,8 +26,10 @@ export function createCapturePost(deps: CaptureTransportDeps) {
         headers: { "content-type": "application/json", "x-tdai-user-key": credential.key, "x-tdai-service-id": credential.instanceId },
         body: JSON.stringify(batch),
         signal: abort.signal,
+        redirect: "error",
       });
-      const json = (await res.json().catch(() => ({}))) as { message?: string; data?: { duplicate?: boolean; through?: number } | null };
+      // On a 200 a body that cannot be read or parsed is not a delivery: throwing makes the uploader send the batch again.
+      const json = (res.status === 200 ? await res.json() : await res.json().catch(() => ({}))) as { message?: string; data?: { duplicate?: boolean; through?: number } | null };
       if (res.status === 200) return { status: 200, duplicate: json.data?.duplicate === true, through: json.data?.through };
       const code = /^([a-z_]+):/.exec(json.message ?? "")?.[1];
       return { status: res.status, ...(code ? { code } : {}), ...(typeof json.data?.through === "number" ? { through: json.data.through } : {}) };

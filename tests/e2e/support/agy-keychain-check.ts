@@ -42,7 +42,7 @@ try {
 
   // Once with the variable empty (what the env strip returns) and once with it removed, to tell them apart.
   const run = (gateway: "empty" | "unset") =>
-    new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
+    new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
       const childEnv: NodeJS.ProcessEnv = { ...process.env };
       if (gateway === "empty") childEnv.AGY_LLM_GATEWAY_URL = "";
       else delete childEnv.AGY_LLM_GATEWAY_URL;
@@ -53,6 +53,10 @@ try {
       child.stdout.on("data", (chunk: Buffer) => (stdout += chunk.toString()));
       child.stderr.on("data", (chunk: Buffer) => (stderr += chunk.toString()));
       const timer = setTimeout(() => child.kill("SIGKILL"), 90_000);
+      child.on("error", (error) => {
+        clearTimeout(timer);
+        reject(error);
+      });
       child.on("close", (code) => {
         clearTimeout(timer);
         resolve({ code, stdout, stderr });

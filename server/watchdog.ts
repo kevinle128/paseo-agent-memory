@@ -55,6 +55,7 @@ async function tick() {
   absent = 0;
   if (entry.enabled === false || entry.status === "disabled") return save();
   if (entry.status === "running") { state.tries = []; delete state.gaveUpAt; return save(); }
+  if (state.gaveUpAt) return save();
   state.tries = (state.tries || []).filter((t) => now - t < cfg.windowMs);
   if (state.tries.length >= cfg.maxTries) { if (!state.gaveUpAt) { state.gaveUpAt = now; console.error("plugin " + cfg.pluginId + " is not running; gave up after " + cfg.maxTries + " reloads"); } return save(); }
   state.tries.push(now);
@@ -153,8 +154,12 @@ function paths(d: WatchdogDeps) {
 
 /** The command the script runs to remove its own service. */
 function removalCommand(d: WatchdogDeps, p: ReturnType<typeof paths>): string[] {
-  if (d.platform === "darwin") return ["/bin/launchctl", "bootout", `gui/${d.uid ?? process.getuid?.() ?? 501}/com.vtc.${p.name}`];
-  return ["/bin/sh", "-c", `systemctl --user disable --now ${p.name}.service; rm -f "${p.unit}"`];
+  // The file goes first: launchd would load a left plist again at the next login, and stopping the systemd unit kills
+  // this shell with the rest of the unit's processes.
+  if (d.platform === "darwin") {
+    return ["/bin/sh", "-c", 'rm -f "$1"; /bin/launchctl bootout "$2"', "--", p.plist, `gui/${d.uid ?? process.getuid?.() ?? 501}/com.vtc.${p.name}`];
+  }
+  return ["/bin/sh", "-c", 'systemctl --user disable "$1"; rm -f "$2"; systemctl --user stop "$1"', "--", `${p.name}.service`, p.unit];
 }
 
 /**

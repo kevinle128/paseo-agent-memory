@@ -137,7 +137,14 @@ describe.skipIf(!E2E)("recorder as an OS service with the real tools", () => {
   }, 120_000);
 
   afterAll(async () => {
-    for (const p of await codexProcesses()) if (!codexBefore.has(p.pid) && p.ppid === 1) process.kill(p.pid, "SIGTERM");
+    for (const p of await codexProcesses()) {
+      if (codexBefore.has(p.pid) || p.ppid !== 1) continue;
+      try {
+        process.kill(p.pid, "SIGTERM");
+      } catch {
+        // already gone
+      }
+    }
     service?.stop();
     await removeRecorder({ dir, platform, home: HOME, log: () => {} }).catch(() => undefined);
     await endpoint?.close();

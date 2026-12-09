@@ -79,12 +79,19 @@ function recover() {
 
 const contexts = new Map();
 const contextFor = (host) => {
-  if (!contexts.has(host)) contexts.set(host, tls.createSecureContext(pki.leaf(host)));
-  return contexts.get(host);
+  const leaf = pki.leaf(host);
+  const hit = contexts.get(host);
+  if (hit?.leaf === leaf) return hit.ctx;
+  const ctx = tls.createSecureContext(leaf);
+  contexts.set(host, { leaf, ctx });
+  return ctx;
 };
 
 const fingerprint = (value) => (value ? createHash("sha256").update(value).digest("hex").slice(0, 12) : null);
-const headersOfHead = (raw) => parseHeaders(raw.toString("latin1").split("\r\n").slice(1, -2));
+const headersOfHead = (raw) => {
+  const end = raw.indexOf("\r\n\r\n");
+  return parseHeaders((end < 0 ? raw : raw.subarray(0, end)).toString("latin1").split("\r\n").slice(1));
+};
 
 // ---------------------------------------------------------------------------------------------------
 // The plugin. It sends `quota` and `assign` to Core, applies `use`, and answers with the new login.
@@ -497,8 +504,10 @@ const server = http.createServer((req, res) => {
 
 server.on("connect", async (req, sock, head) => {
   sock.on("error", () => {});
-  const [host, portText] = String(req.url).split(":");
-  const port = Number(portText) || 443;
+  const target = String(req.url ?? "");
+  const colon = target.lastIndexOf(":");
+  const host = (colon > 0 ? target.slice(0, colon) : target).replace(/^\[|\]$/g, "");
+  const port = Number(colon > 0 ? target.slice(colon + 1) : "") || 443;
   const intercept = port === 443 && (host in TOOL_OF_HOST || host === PROBE_HOST);
   if (intercept && host !== PROBE_HOST) {
     recover();

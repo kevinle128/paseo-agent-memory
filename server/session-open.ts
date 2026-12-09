@@ -31,6 +31,8 @@ export function createSessionOpenHook(deps: SessionOpenDeps) {
     if (state === "off" || state === "unavailable") return undefined;
     const holds = async () => (await deps.sync.applied())[tool] !== undefined;
     if (!(await deps.sync.whenSynced(deps.budgetMs))) {
+      const after = deps.sync.state();
+      if (after === "off" || after === "unavailable") return undefined;
       if (await holds()) {
         deps.log(`${tool} sync is late; the session opens with the account it has`);
         return undefined;

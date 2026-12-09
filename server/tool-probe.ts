@@ -74,6 +74,7 @@ export function runTool(ms = RUN_MS, path = process.env.PATH ?? "") {
       const timer = setTimeout(stop, ms);
       child.on("close", () => (clearTimeout(timer), stop(), resolve()));
       child.on("error", () => (clearTimeout(timer), resolve()));
+      child.stdin?.on("error", () => undefined);
       if (input) child.stdin?.write(input);
       else child.stdin?.end();
     });

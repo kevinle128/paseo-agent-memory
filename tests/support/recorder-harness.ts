@@ -182,7 +182,7 @@ export async function startRecorder(o: RecorderOptions): Promise<RecorderProc> {
   const info = join(o.dir, "recorder.json");
   const started = Date.now();
   for (;;) {
-    if (proc.exitCode !== null) throw new Error(`recorder exited ${proc.exitCode}: ${out.slice(0, 500)}`);
+    if (proc.exitCode !== null || proc.signalCode !== null) throw new Error(`recorder exited ${proc.exitCode ?? proc.signalCode}: ${out.slice(0, 500)}`);
     try {
       const j = JSON.parse(readFileSync(info, "utf8")) as { pid: number; port: number };
       if (j.pid === proc.pid) {
@@ -202,7 +202,10 @@ export async function startRecorder(o: RecorderOptions): Promise<RecorderProc> {
     } catch {
       // not written yet
     }
-    if (Date.now() - started > 8000) throw new Error(`recorder did not start: ${out.slice(0, 500)}`);
+    if (Date.now() - started > 8000) {
+      proc.kill("SIGKILL");
+      throw new Error(`recorder did not start: ${out.slice(0, 500)}`);
+    }
     await sleep(25);
   }
 }

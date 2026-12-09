@@ -51,16 +51,19 @@ export async function createSubEndpoint(deps: SubEndpointDeps): Promise<{ port: 
     if (host !== `127.0.0.1:${port}` && host !== `localhost:${port}`) return reply(403, { ok: false, reason: "forbidden_host" });
     const sent = Buffer.from(String(req.headers["x-pam-token"] ?? ""));
     if (sent.length !== tokenBuffer.length || !timingSafeEqual(sent, tokenBuffer)) return reply(401, { ok: false, reason: "unauthorized" });
+    req.setEncoding("utf8");
     let raw = "";
-    req.on("data", (chunk: Buffer) => {
-      raw += chunk.toString("utf8");
+    req.on("data", (chunk: string) => {
+      raw += chunk;
       if (raw.length > MAX_BODY) req.destroy();
     });
     req.on("end", () => {
       void (async () => {
         let body: Record<string, unknown> = {};
         try {
-          body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+          const parsed: unknown = raw ? JSON.parse(raw) : {};
+          if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return reply(400, { ok: false, reason: "bad_json" });
+          body = parsed as Record<string, unknown>;
         } catch {
           return reply(400, { ok: false, reason: "bad_json" });
         }
@@ -123,7 +126,7 @@ export async function createSubEndpoint(deps: SubEndpointDeps): Promise<{ port: 
 
   async function switchAccount(body: Record<string, unknown>, reply: (status: number, body: unknown) => void) {
     const tool = typeof body.tool === "string" ? body.tool : "";
-    const email = typeof body.email === "string" ? body.email.trim() : "";
+    const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
     if (!TOOLS.includes(tool)) return reply(400, { ok: false, reason: "bad_tool" });
     if (!EMAIL.test(email)) return reply(400, { ok: false, reason: "bad_email" });
     const outcome = await deps.move(tool as Tool, email);

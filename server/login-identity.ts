@@ -51,6 +51,7 @@ export function identityMatches(tool: Tool, found: Identity | null, assigned: { 
     return found.id === have ? "match" : "mismatch";
   }
   const want = lower(assigned.email) || (tool === "agy" ? lower(str(assigned.blob.id_token_email)) : "");
-  if (!found.email || !want) return "unknown";
-  return found.email === want ? "match" : "mismatch";
+  const have = lower(found.email ?? "");
+  if (!have || !want) return "unknown";
+  return have === want ? "match" : "mismatch";
 }

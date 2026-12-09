@@ -67,7 +67,12 @@ export function createRefresher(options: RefresherOptions): (tool: Tool, blob: L
         // A body that is not JSON still gets classified by its status.
       }
       // Only a refused refresh token means the login is gone; any other failure may pass.
-      throw failure(code === "invalid_grant" || response.status === 401 ? "invalid_grant" : "error", `${tool}_refresh_http_${response.status}`);
+      // A 401 for a bad client, or one with no OAuth error at all (a proxy), says nothing about the refresh token.
+      const refused =
+        code === "invalid_grant" ||
+        code.startsWith("refresh_token_") ||
+        (response.status === 401 && code !== "" && code !== "invalid_client" && code !== "unauthorized_client");
+      throw failure(refused ? "invalid_grant" : "error", `${tool}_refresh_http_${response.status}`);
     }
     try {
       const parsed: unknown = await response.json();

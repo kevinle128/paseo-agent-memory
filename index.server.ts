@@ -344,28 +344,29 @@ export default function contribute(server: PluginServerContext) {
     now: Date.now,
     log: (message) => console.error(message),
   });
-  // One handler, so each step sees the result of the one before. The account step first: it may stop an open.
-  // The last step removes API keys and custom base URLs, including the Antigravity gateway URL, from every session.
-  server.addHook(
-    "agent.open.before",
-    chainOpenSteps(
-      chainOpenSteps(
-        chainOpenSteps(chainOpenSteps(deviceAgent.sessionOpenHook, attachMcp), createRecorderEnvHook({ status: () => recorder.status().tools, dir, port: RECORDER_PORT, home: paths.home })),
-        createMemoryPromptHook(),
-      ),
-      deviceAgent.stripHook,
-    ),
-  );
-  server.addHook("agent.turn.after", createCaptureTurnHook({ noteTurnEnd }));
   // Only a Paseo build with this hook knows it; an older daemon refuses the name and the plugin runs without per-turn recall.
+  let hasTurnRecall = false;
   try {
     (server as unknown as { addHook(name: string, handler: unknown): unknown }).addHook(
       "agent.turn.request",
       createTurnContextHook(injection),
     );
+    hasTurnRecall = true;
   } catch {
     console.error("this Paseo has no agent.turn.request hook; sessions get no per-turn recall");
   }
+  // One handler, so each step sees the result of the one before. The account step first: it may stop an open.
+  // The memory prompt step turns the native hook's recall off, so it runs only when the per-turn recall replaces it.
+  // The last step removes API keys and custom base URLs, including the Antigravity gateway URL, from every session.
+  const openWithRecorder = chainOpenSteps(
+    chainOpenSteps(deviceAgent.sessionOpenHook, attachMcp),
+    createRecorderEnvHook({ status: () => recorder.status().tools, dir, port: RECORDER_PORT, home: paths.home }),
+  );
+  server.addHook(
+    "agent.open.before",
+    chainOpenSteps(hasTurnRecall ? chainOpenSteps(openWithRecorder, createMemoryPromptHook()) : openWithRecorder, deviceAgent.stripHook),
+  );
+  server.addHook("agent.turn.after", createCaptureTurnHook({ noteTurnEnd }));
   server.addHook(
     "agent.turn.after",
     createSkillUsageHook({

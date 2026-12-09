@@ -4,9 +4,10 @@ import { DEVICE_CHANNEL_PATH } from "../shared/constants";
 /** The device channel address of a Core (or a Panel that forwards it): the http origin with the socket scheme. */
 export function channelUrl(origin: string): string {
   const url = new URL(origin);
-  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  url.protocol = url.protocol === "https:" || url.protocol === "wss:" ? "wss:" : "ws:";
   url.pathname = DEVICE_CHANNEL_PATH;
   url.search = "";
+  url.hash = "";
   return url.toString();
 }
 

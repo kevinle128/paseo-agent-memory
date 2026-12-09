@@ -33,7 +33,16 @@ export function createInjectionLog(opts: { dir: string; now?: () => Date }): Inj
   const now = opts.now ?? (() => new Date());
   const read = async (): Promise<InjectionEntry[]> => {
     const raw = await readFile(file, "utf8").catch(() => "");
-    return raw.split("\n").filter(Boolean).map((line) => JSON.parse(line) as InjectionEntry);
+    const entries: InjectionEntry[] = [];
+    for (const line of raw.split("\n")) {
+      if (!line) continue;
+      try {
+        entries.push(JSON.parse(line) as InjectionEntry);
+      } catch {
+        // A line cut by a crash is skipped, so one bad write does not break every later turn.
+      }
+    }
+    return entries;
   };
   const list = async (session: string) => (await read()).filter((entry) => entry.session === session);
   return {

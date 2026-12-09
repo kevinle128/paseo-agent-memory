@@ -127,6 +127,6 @@ export const accountsRpc = defineRpc({
 /** `/sub <email>` from the Account screen (agy has no slash command in Paseo). */
 export const switchAccountRpc = defineRpc({
   name: "account.switch",
-  input: z.object({ tool: SwitchTool, email: z.string().min(3).max(320) }),
+  input: z.object({ tool: SwitchTool, email: z.string().max(320) }),
   output: z.object({ ok: z.boolean(), reason: z.string().optional(), email: z.string().optional() }),
 });

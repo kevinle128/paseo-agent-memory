@@ -41,7 +41,8 @@ export function createPki(dir) {
       const hit = cache.get(host);
       if (hit && Date.now() - hit.at < LEAF_RENEW_MS) return hit.value;
       const base = join(dir, `leaf-${host.replace(/[^a-z0-9.-]/gi, "_")}`);
-      const fresh = existsSync(`${base}.pem`) && Date.now() - statSync(`${base}.pem`).mtimeMs < LEAF_RENEW_MS;
+      const made = existsSync(`${base}.pem`) && existsSync(`${base}.key`) ? statSync(`${base}.pem`).mtimeMs : 0;
+      const fresh = made > 0 && Date.now() - made < LEAF_RENEW_MS;
       if (!fresh) {
         const ext = `${base}.ext`;
         writeFileSync(ext, `subjectAltName=DNS:${host}\nextendedKeyUsage=serverAuth\nkeyUsage=digitalSignature\nbasicConstraints=CA:FALSE\n`, { mode: 0o600 });
@@ -50,7 +51,7 @@ export function createPki(dir) {
         chmodSync(`${base}.key`, 0o600);
       }
       const value = { key: readFileSync(`${base}.key`), cert: readFileSync(`${base}.pem`) };
-      cache.set(host, { at: Date.now(), value });
+      cache.set(host, { at: fresh ? made : Date.now(), value });
       return value;
     },
   };

@@ -204,7 +204,9 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
       }
       if (reply.status === 409 && reply.code === "gap" && typeof reply.through === "number") {
         deps.log(`capture: Core holds the stream up to ${reply.through}; sending again from there`);
-        state.cursor = Math.min(state.cursor, reply.through);
+        // Only a step back makes progress; the same gap again would loop at once.
+        if (reply.through >= state.cursor) return backoff(`Core reports a gap at ${reply.through}`);
+        state.cursor = reply.through;
         await save();
         continue;
       }
@@ -259,7 +261,10 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
         state.pending.push({ ...end, at: deps.now() });
         await save();
         if (settleMs > 0 && deps.setTimer) {
-          const cancel = deps.setTimer(() => void serial(() => finalize(false)).catch(() => undefined), settleMs + 50);
+          const cancel = deps.setTimer(() => {
+            settleTimers.delete(cancel);
+            void serial(() => finalize(false)).catch(() => undefined);
+          }, settleMs + 50);
           settleTimers.add(cancel);
         } else await finalize(false);
       });

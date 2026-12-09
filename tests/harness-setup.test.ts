@@ -38,6 +38,8 @@ let paths: Paths;
 let installs: Array<{ args: string[]; key?: string }>;
 let installFails: (run: InstallerRun) => boolean;
 let hold: Promise<void> | null;
+/** How many installer calls have reached the gate and wait there. */
+let atGate: number;
 let proxyAnswer: unknown;
 let modelsAnswer: unknown;
 
@@ -59,7 +61,10 @@ function fakeFetch(): typeof fetch {
 
 // Stands in for the Agent-Memory installer: it records the call and leaves the marker files the real one leaves.
 async function fakeInstaller(run: InstallerRun): Promise<InstallerResult> {
-  if (hold) await hold;
+  if (hold) {
+    atGate++;
+    await hold;
+  }
   installs.push({ args: run.args, key: run.key });
   if (installFails(run)) return { ok: false, reason: "exit", exitCode: 1 };
   const client = run.args[run.args.indexOf("--client") + 1];
@@ -91,6 +96,19 @@ function build(detected: HarnessId[] = ["claude", "codex", "omp", "agy"], extra:
   });
   return { store, setup };
 }
+
+/**
+ * The setup is running and an installer call is waiting at the gate. `running` turns true when the setup starts,
+ * before the steps that come first (the provider write), so it does not say that the installer step was reached.
+ */
+const reachedGate = (setup: ReturnType<typeof build>["setup"]) =>
+  vi.waitFor(
+    () => {
+      expect(setup.view().setup?.running).toBe(true);
+      expect(atGate).toBeGreaterThan(0);
+    },
+    { timeout: 5000 },
+  );
 
 const settled = (setup: ReturnType<typeof build>["setup"]) =>
   vi.waitFor(
@@ -124,6 +142,7 @@ beforeEach(async () => {
   installs = [];
   installFails = () => false;
   hold = null;
+  atGate = 0;
   proxyAnswer = { instances: [{ instance_id: "default", proxy_endpoint: PROXY }] };
   modelsAnswer = {
     data: [
@@ -280,6 +299,21 @@ describe("configure", () => {
     expect(await readFile(agyMcpFile(), "utf8")).toBe(own);
     expect(setup.view().removal).toBeUndefined();
     expect(await snapshot()).not.toHaveProperty([join(".agent-memory", "antigravity.url")]);
+  });
+
+  it("moves the Codex hooks out of config.toml after the Codex installer ran, and not after another installer", async () => {
+    const moved = vi.fn(async () => "migrated");
+    const { setup } = build(["claude", "codex"], { afterCodexHooks: moved });
+    setup.configure(credential());
+    await settled(setup);
+    expect(moved).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not fail the Codex setup when moving the hooks throws", async () => {
+    const { setup, store } = build(["codex"], { afterCodexHooks: async () => Promise.reject(new Error("boom")) });
+    setup.configure(credential());
+    await settled(setup);
+    expect(await store.readHarness()).toMatchObject({ harnesses: [{ id: "codex", state: "configured" }] });
   });
 
   it("records agy before the installer runs, also when the MCP step fails", async () => {
@@ -489,7 +523,7 @@ describe("removeAll", () => {
     const before = await snapshot();
     const { setup } = build(["claude"]);
     setup.configure(credential());
-    await vi.waitFor(() => expect(setup.view().setup?.running).toBe(true), { timeout: 5000 });
+    await reachedGate(setup);
     let removed = false;
     const removal = setup.beginRemoval().then(({ done }) => done).then(() => {
       removed = true;
@@ -687,7 +721,7 @@ describe("a removal that is interrupted", () => {
     });
     const { setup, store } = build(["claude"]);
     setup.configure(credential());
-    await vi.waitFor(() => expect(setup.view().setup?.running).toBe(true), { timeout: 5000 });
+    await reachedGate(setup);
     const removing = setup.beginRemoval({ requireMarker: true });
     // The setup commits its record while the installer is held; the marker is written after the setup, never in between.
     release();
@@ -717,7 +751,7 @@ describe("a removal that is interrupted", () => {
       const release = openGate();
       const { setup, store } = build(["claude", "codex"]);
       setup.configure(credential());
-      await vi.waitFor(() => expect(setup.view().setup?.running).toBe(true), { timeout: 5000 });
+      await reachedGate(setup);
       const begun = await setup.beginRemoval({ requireMarker: true });
       expect(begun.marked).toBe(true);
       expect(setup.view().setup?.running).toBe(true);
@@ -731,9 +765,10 @@ describe("a removal that is interrupted", () => {
       const release = openGate();
       const { setup, store } = build(["claude", "codex", "omp"]);
       setup.configure(credential());
-      await vi.waitFor(() => expect(setup.view().setup?.running).toBe(true), { timeout: 5000 });
-      // The claude provider is written; its installer is the step that is still running.
-      expect(await readFile(claudeFile(), "utf8")).toContain(KEY);
+      await reachedGate(setup);
+      // The claude provider is written; its installer is the step that is still running. `running` turns true when the
+      // setup starts, before that write, so the file itself is waited for.
+      await vi.waitFor(async () => expect(await readFile(claudeFile(), "utf8")).toContain(KEY), { timeout: 5000 });
       const begun = await setup.beginRemoval({ requireMarker: true });
       release();
       await begun.done;
@@ -759,7 +794,7 @@ describe("a removal that is interrupted", () => {
         }),
       });
       setup.configure(credential());
-      await vi.waitFor(() => expect(setup.view().setup?.running).toBe(true), { timeout: 5000 });
+      await reachedGate(setup);
       const begun = await setup.beginRemoval({ requireMarker: true });
       release();
       // The setup commits claude after its installer ends; the removal has started only once the setup is over.
@@ -827,7 +862,7 @@ describe("a removal that is interrupted", () => {
     const before = await snapshot();
     const { setup } = build(["claude"]);
     setup.configure(credential());
-    await vi.waitFor(() => expect(setup.view().setup?.running).toBe(true), { timeout: 5000 });
+    await reachedGate(setup);
     // The marker waits behind the running setup, so the removals are started without waiting for them.
     const firstBegun = setup.beginRemoval();
     const secondBegun = setup.beginRemoval();

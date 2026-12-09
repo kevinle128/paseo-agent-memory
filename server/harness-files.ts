@@ -79,7 +79,7 @@ async function resolveTarget(file: string): Promise<string> {
  * A symlink is resolved first, because a rename over the link would replace the link itself. The file keeps
  * its mode; a new file gets 0600 because it holds a key.
  */
-async function writeAtomic(file: string, content: string, ownerOnly = false): Promise<void> {
+export async function writeAtomic(file: string, content: string, ownerOnly = false): Promise<void> {
   const target = await resolveTarget(file);
   let mode = 0o600;
   try {

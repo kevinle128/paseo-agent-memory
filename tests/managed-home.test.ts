@@ -118,6 +118,17 @@ async function writeJson(dir: string, rel: string, value: unknown): Promise<void
   await writeFile(join(dir, rel), JSON.stringify(value));
 }
 
+/** The pid a test script wrote with `echo $$ > file`: waits until the file holds a number, or gives up with 0. */
+async function readPid(file: string, budgetMs = 10_000): Promise<number> {
+  const end = Date.now() + budgetMs;
+  while (Date.now() < end) {
+    const pid = Number((await readFile(file, "utf8").catch(() => "")).trim());
+    if (Number.isInteger(pid) && pid > 0) return pid;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  return 0;
+}
+
 describe("createManagedHome", () => {
   it("links a skill into all four tools and leaves an existing destination alone", async () => {
     const { home, codexHome, storeDir, reconcile } = await fixture();
@@ -429,10 +440,10 @@ exit 0
       env: { PATH: bin, TMPDIR: tmp },
       detect: async () => ["agy"],
       systemDirs: [],
-      agyTimeoutMs: 300,
+      agyTimeoutMs: 1500,
     }).reconcile();
-    const timedPid = Number(await readFile(join(tmp, "agy.pid"), "utf8"));
-    expect(Number.isInteger(timedPid)).toBe(true);
+    const timedPid = await readPid(join(tmp, "agy.pid"));
+    expect(timedPid).toBeGreaterThan(0);
     expect(() => process.kill(timedPid, 0)).toThrow();
     expect(timed.limitations).toContainEqual({ code: "agy_plugin_command_failed", targetId: "agy", name: "demo" });
 
@@ -447,16 +458,8 @@ exit 0
       signal: controller.signal,
       agyTimeoutMs: 5000,
     }).reconcile();
-    const started = Date.now();
-    let abortPid = 0;
-    while (Date.now() - started < 2000) {
-      try {
-        abortPid = Number(await readFile(join(tmp, "agy.pid"), "utf8"));
-        break;
-      } catch {
-        await new Promise((resolve) => setTimeout(resolve, 20));
-      }
-    }
+    // The shell creates the file before it writes the pid, so an empty file is "not yet", not pid 0.
+    const abortPid = await readPid(join(tmp, "agy.pid"));
     controller.abort();
     const aborted = await pending;
     expect(abortPid).toBeGreaterThan(0);

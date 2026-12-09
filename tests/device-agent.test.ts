@@ -1,0 +1,242 @@
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { Sock } from "../server/account-sync";
+import { createDeviceAgent } from "../server/device-agent";
+import { ensureDataDir } from "../server/data-dir";
+import { createStore, type CredentialFile } from "../server/store";
+
+const dirs: string[] = [];
+afterEach(async () => {
+  vi.useRealTimers();
+  for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true });
+});
+
+type FakeSock = Sock & {
+  closed: boolean;
+  sent: Record<string, unknown>[];
+  open(): void;
+  /** Core answers the `current` request that ends the sync. */
+  answerSync(): void;
+};
+
+function fakeSock(): FakeSock {
+  const handlers: Record<string, ((arg?: unknown) => void)[]> = {};
+  const sock = {
+    closed: false,
+    sent: [] as Record<string, unknown>[],
+    send(data: string) { sock.sent.push(JSON.parse(data)); },
+    close() { sock.closed = true; },
+    on(event: string, cb: (arg?: unknown) => void) { (handlers[event] ??= []).push(cb); },
+    open() { for (const cb of handlers.open ?? []) cb(); },
+    answerSync() {
+      const request = sock.sent.find((m) => m.type === "current");
+      for (const cb of handlers.message ?? []) cb(JSON.stringify({ type: "current-result", accounts: {}, request_id: request?.request_id }));
+    },
+  };
+  return sock as unknown as FakeSock;
+}
+
+async function setup(env: NodeJS.ProcessEnv = {}, recorder?: import("../server/device-agent").DeviceAgentDeps["recorder"], captureWipe?: () => Promise<void>) {
+  const home = await mkdtemp(join(tmpdir(), "pam-agent-"));
+  dirs.push(home);
+  const dir = join(home, "data");
+  // A machine with the tools installed: the /sub commands go only into the config directories that exist.
+  await mkdir(join(home, ".claude"), { recursive: true });
+  await mkdir(join(home, ".codex"), { recursive: true });
+  await ensureDataDir(dir);
+  const store = createStore(dir);
+  const credential: CredentialFile = {
+    version: 1,
+    origin: "https://am.example.net",
+    instanceId: "default",
+    installId: "11111111-2222-3333-4444-555555555555",
+    keyId: "key-abcd",
+    key: "fake-key-value-for-tests",
+    expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+    account: { userId: "u1", username: "an" },
+    teams: [],
+    deviceName: "laptop",
+    savedAt: new Date().toISOString(),
+  };
+  await store.writeCredential(credential);
+  const opened: { url: string; headers: Record<string, string>; sock: FakeSock }[] = [];
+  const agent = createDeviceAgent({
+    store,
+    dir,
+    paths: { home, shell: "/bin/zsh" },
+    env,
+    platform: "linux",
+    recorder,
+    captureWipe,
+    readSettingsOrigin: async () => credential.origin,
+    now: Date.now,
+    log: () => {},
+    openSocket: (url, headers) => {
+      const sock = fakeSock();
+      opened.push({ url, headers, sock });
+      return sock;
+    },
+  });
+  return { agent, store, home, dir, opened };
+}
+
+const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+async function until(check: () => Promise<boolean> | boolean, ms = 3_000) {
+  const end = Date.now() + ms;
+  while (!(await check())) {
+    if (Date.now() > end) throw new Error("timeout");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+describe("device agent", () => {
+  it("connects with the device key to the address of the login, as a socket address", async () => {
+    const { agent, opened } = await setup();
+    await agent.start();
+    await until(() => opened.length === 1);
+    expect(opened[0]!.url).toBe("wss://am.example.net/v1/devices/connect");
+    expect(opened[0]!.headers).toEqual({ "x-tdai-user-key": "fake-key-value-for-tests", "x-tdai-service-id": "default" });
+    await agent.stop();
+  });
+
+  it("uses AGENT_MEMORY_CORE_URL when it is set", async () => {
+    const { agent, opened } = await setup({ AGENT_MEMORY_CORE_URL: "http://127.0.0.1:18461" });
+    await agent.start();
+    await until(() => opened.length === 1);
+    expect(opened[0]!.url).toBe("ws://127.0.0.1:18461/v1/devices/connect");
+    await agent.stop();
+  });
+
+  it("writes the profile block and the /sub files only once Core has answered, and wipes them with the logins", async () => {
+    const { agent, home, dir, opened } = await setup();
+    await agent.start();
+    await until(() => opened.length === 1);
+    // Core's device feature may be off: nothing outside the plugin's directory changes before it answers.
+    await expect(stat(join(home, ".zshrc"))).rejects.toThrow();
+    await expect(stat(join(home, ".claude", "commands", "sub.md"))).rejects.toThrow();
+    await until(() => opened.length === 1);
+    opened[0]!.sock.open();
+    await until(() => opened[0]!.sock.sent.some((m) => m.type === "current"));
+    opened[0]!.sock.answerSync();
+    await until(() => stat(join(home, ".claude", "commands", "sub.md")).then(() => true, () => false));
+    expect(await readFile(join(home, ".zshrc"), "utf8")).toContain("unset ANTHROPIC_API_KEY");
+    expect(await readFile(join(home, ".claude", "commands", "sub.md"), "utf8")).toContain(join(dir, "sub.sh"));
+    await writeFile(join(dir, "injections.jsonl"), "{}\n");
+    await agent.wipeLocal();
+    await expect(stat(join(dir, "sub-endpoint"))).rejects.toThrow();
+    await expect(stat(join(dir, "injections.jsonl"))).rejects.toThrow();
+    expect(await readFile(join(home, ".zshrc"), "utf8")).not.toContain("unset ANTHROPIC_API_KEY");
+    await expect(stat(join(home, ".claude", "commands", "sub.md"))).rejects.toThrow();
+    await agent.stop();
+  });
+
+  it("stop waits for the files that the first answer of Core started to write", async () => {
+    const { agent, home, opened } = await setup();
+    await agent.start();
+    await until(() => opened.length === 1);
+    opened[0]!.sock.open();
+    await until(() => opened[0]!.sock.sent.some((m) => m.type === "current"));
+    opened[0]!.sock.answerSync();
+    // Stopped at once: when it returns, the install that the answer started has finished, so nothing changes later.
+    await until(() => agent.sync.state() === "synced");
+    await agent.stop();
+    expect((await readFile(join(home, ".claude", "commands", "sub.md"), "utf8")).length).toBeGreaterThan(0);
+    expect((await stat(join(home, ".codex", "skills", "sub", "SKILL.md"))).size).toBeGreaterThan(0);
+  });
+
+  it("closes the channel on a logout and opens it again on the next login", async () => {
+    const { agent, opened } = await setup();
+    await agent.start();
+    await until(() => opened.length === 1);
+    opened[0]!.sock.open();
+    await until(() => opened[0]!.sock.sent.some((m) => m.type === "current"));
+    await agent.wipeLocal();
+    expect(opened[0]!.sock.closed).toBe(true);
+    await agent.onConnected();
+    await until(() => opened.length === 2);
+    await agent.stop();
+  });
+
+  it("starts the recorder after Core answers, puts the proxied tools in the profile, and wipes the recorder with the logins", async () => {
+    const events: string[] = [];
+    let proxied = true;
+    const listeners: (() => void)[] = [];
+    const recorder = {
+      start: async () => void events.push("start"),
+      stop: () => void events.push("stop"),
+      wipe: async () => void events.push("wipe"),
+      subscribe: (cb: () => void) => void listeners.push(cb),
+      profile: () => ({ port: 18463, tools: proxied ? [{ tool: "claude" as const, env: { HTTPS_PROXY: "http://127.0.0.1:18463" } }] : [] }),
+    };
+    const { agent, home, opened } = await setup({}, recorder as never);
+    await agent.start();
+    await until(() => opened.length === 1);
+    expect(events).toEqual([]); // nothing before Core answers
+    opened[0]!.sock.open();
+    await until(() => opened[0]!.sock.sent.some((m) => m.type === "current"));
+    opened[0]!.sock.answerSync();
+    await until(async () => (await readFile(join(home, ".zshrc"), "utf8").catch(() => "")).includes("command claude"));
+    expect(events).toEqual(["start"]);
+    // A change in what the recorder can carry rewrites the block.
+    proxied = false;
+    for (const cb of listeners) cb();
+    await until(async () => !(await readFile(join(home, ".zshrc"), "utf8")).includes("command claude"));
+    await agent.wipeLocal();
+    expect(events).toContain("wipe");
+    expect(await readFile(join(home, ".zshrc"), "utf8")).not.toContain("unset ANTHROPIC_API_KEY");
+    await agent.stop();
+    expect(events.at(-1)).toBe("stop");
+  });
+
+  it("wipes the capture upload state with the logins, after the recorder's queue is gone", async () => {
+    const events: string[] = [];
+    const recorder = { start: async () => undefined, stop: () => undefined, wipe: async () => void events.push("recorder"), subscribe: () => undefined, profile: () => ({ port: 1, tools: [] }) };
+    const { agent } = await setup({}, recorder as never, async () => void events.push("capture"));
+    await agent.wipeLocal();
+    expect(events).toEqual(["recorder", "capture"]);
+  });
+
+  it("does not write the profile again when the person logs out while the recorder is still starting", async () => {
+    let finishStart: () => void = () => undefined;
+    const recorder = {
+      start: () => new Promise<void>((resolve) => (finishStart = resolve)),
+      stop: () => undefined,
+      wipe: async () => undefined,
+      subscribe: () => undefined,
+      profile: () => ({ port: 18463, tools: [{ tool: "claude" as const, env: { HTTPS_PROXY: "http://127.0.0.1:18463" } }] }),
+    };
+    const { agent, home, opened } = await setup({}, recorder as never);
+    await agent.start();
+    await until(() => opened.length === 1);
+    opened[0]!.sock.open();
+    await until(() => opened[0]!.sock.sent.some((m) => m.type === "current"));
+    opened[0]!.sock.answerSync();
+    await until(async () => (await readFile(join(home, ".zshrc"), "utf8").catch(() => "")).includes("unset ANTHROPIC_API_KEY"));
+    await agent.wipeLocal();
+    finishStart();
+    await settle();
+    await settle();
+    expect(await readFile(join(home, ".zshrc"), "utf8").catch(() => "")).not.toContain("command claude");
+    expect(await readFile(join(home, ".zshrc"), "utf8").catch(() => "")).not.toContain("unset ANTHROPIC_API_KEY");
+    await agent.stop();
+  });
+
+  it("answers the recorder's request on the local endpoint", async () => {
+    const { agent, dir, opened } = await setup();
+    await agent.start();
+    await until(() => opened.length === 1);
+    opened[0]!.sock.open();
+    await until(() => opened[0]!.sock.sent.some((m) => m.type === "current"));
+    opened[0]!.sock.answerSync();
+    await until(() => stat(join(dir, "sub-endpoint")).then(() => true, () => false));
+    const file = await readFile(join(dir, "sub-endpoint"), "utf8");
+    const port = /port=(\d+)/.exec(file)![1];
+    const token = /token=(\S+)/.exec(file)![1]!;
+    const res = await fetch(`http://127.0.0.1:${port}/recorder/quota`, { method: "POST", headers: { "x-pam-token": token, "content-type": "application/json" }, body: JSON.stringify({ tool: "claude", state: "ok", observed_at: Date.now() }) });
+    expect(await res.json()).toEqual({ ok: false, reason: "no_account" });
+    await agent.stop();
+  });
+});

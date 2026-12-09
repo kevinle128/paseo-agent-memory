@@ -1,0 +1,446 @@
+import { execFile } from "node:child_process";
+import { mkdir, readFile, rm, stat } from "node:fs/promises";
+import http from "node:http";
+import { homedir } from "node:os";
+import net from "node:net";
+import { dirname, join } from "node:path";
+import tls from "node:tls";
+import type { RecorderProfile } from "./account-env";
+import { pluginInstallDir } from "./data-dir";
+import { writeAtomic } from "./harness-files";
+import type { Tool } from "./login-store";
+import { launchdPlist, systemdUnit } from "./watchdog";
+
+/**
+ * The recorder is a separate OS service (launchd agent or systemd user unit) so that a crash of the plugin or of Paseo
+ * does not take the network of the tools down. The plugin copies its files, keeps the service installed, checks that it
+ * answers, and decides per tool whether the tool is sent through it. The recorder itself is plain JavaScript in
+ * `recorder/` and has no dependency on this code.
+ */
+
+/** One fixed port per machine, so the proxy address in a session's environment stays valid across restarts. */
+export const RECORDER_PORT = 18463;
+export const RECORDER_FILES = ["recorder.mjs", "http-parser.mjs", "pki.mjs", "quota.mjs", "rewrite.mjs", "ws.mjs"] as const;
+/**
+ * The queue module, shared by the recorder and the uploader. It lives in `server/` (the plugin compiler takes no other
+ * folder for code the server imports); the recorder reaches it as `../server/recorder-queue.mjs`, so the installed copy
+ * keeps that place relative to `recorder/`.
+ */
+export const QUEUE_FILE = "recorder-queue.mjs";
+export const HEALTH_EVERY_MS = 15_000;
+export const HEALTH_FAIL_LIMIT = 3;
+const LABEL = "com.vtc.agent-memory-recorder";
+const UNIT = "agent-memory-recorder";
+const PROBE_HOST = "probe.agent-memory.invalid";
+const TOOLS: readonly Tool[] = ["claude", "codex", "agy"];
+const PROVIDER_TOOL: Record<string, Tool> = { claude: "claude", codex: "codex", antigravity: "agy" };
+
+export function recorderPaths(dir: string, home = homedir()) {
+  const data = join(dir, "recorder-data");
+  return {
+    code: join(dir, "recorder"),
+    /** Where the queue module goes: beside `recorder/`, as in the plugin folder. */
+    shared: join(dir, "server"),
+    data,
+    config: join(dir, "recorder", "config.json"),
+    ca: join(data, "ca", "ca.pem"),
+    bundle: join(data, "ca-bundle.pem"),
+    log: join(dir, "recorder.log"),
+    plist: join(home, "Library", "LaunchAgents", `${LABEL}.plist`),
+    unit: join(home, ".config", "systemd", "user", `${UNIT}.service`),
+  };
+}
+
+export type Exec = (file: string, args: string[]) => Promise<{ ok: boolean; out: string }>;
+const defaultExec: Exec = (file, args) => new Promise((resolve) => execFile(file, args, { timeout: 20_000, maxBuffer: 8 << 20 }, (error, stdout, stderr) => resolve({ ok: !error, out: `${stdout}${stderr}` })));
+
+export interface RecorderInstallDeps {
+  /** The plugin's private data directory. */
+  dir: string;
+  platform: NodeJS.Platform;
+  home?: string;
+  uid?: number;
+  node?: string;
+  port?: number;
+  /** The plugin folder that holds `recorder/` and `server/`. Without it, the folder in the daemon config is used. */
+  pluginDir?: string;
+  env?: NodeJS.ProcessEnv;
+  exec?: Exec;
+  log(message: string): void;
+}
+
+const target = (d: RecorderInstallDeps) => `gui/${d.uid ?? process.getuid?.() ?? 501}`;
+
+/**
+ * Copies the recorder, writes its config and its service file, and loads the service. It is called again at every start:
+ * a changed file restarts a running service, and an unchanged install does nothing.
+ */
+export async function installRecorder(d: RecorderInstallDeps): Promise<"installed" | "unsupported"> {
+  if (d.platform !== "darwin" && d.platform !== "linux") return "unsupported";
+  const run = d.exec ?? defaultExec;
+  const p = recorderPaths(d.dir, d.home);
+  const root = d.pluginDir ?? (await pluginInstallDir(d.env));
+  if (!root) {
+    d.log("plugin folder not found in the Paseo config; the recorder is not installed");
+    return "unsupported";
+  }
+  const files: { dir: string; name: string; text: string }[] = [];
+  try {
+    for (const name of RECORDER_FILES) files.push({ dir: p.code, name, text: await readFile(join(root, "recorder", name), "utf8") });
+    files.push({ dir: p.shared, name: QUEUE_FILE, text: await readFile(join(root, "server", QUEUE_FILE), "utf8") });
+  } catch {
+    d.log("recorder files not found in the plugin folder; the recorder is not installed");
+    return "unsupported";
+  }
+  await mkdir(p.data, { recursive: true, mode: 0o700 });
+  await mkdir(p.code, { recursive: true, mode: 0o700 });
+  await mkdir(p.shared, { recursive: true, mode: 0o700 });
+  let changed = false;
+  const put = async (file: string, text: string) => {
+    if ((await readFile(file, "utf8").catch(() => null)) === text) return;
+    changed = true;
+    await writeAtomic(file, text, true);
+  };
+  for (const f of files) await put(join(f.dir, f.name), f.text);
+  await put(p.config, JSON.stringify({ dir: p.data, port: d.port ?? RECORDER_PORT, bridgeFile: join(d.dir, "sub-endpoint") }));
+  const node = d.node ?? process.execPath;
+  const script = join(p.code, "recorder.mjs");
+  const path = [...new Set([dirname(node), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"])].join(":");
+  if (d.platform === "darwin") {
+    const before = await readFile(p.plist, "utf8").catch(() => null);
+    const text = launchdPlist({ label: LABEL, node, script, config: p.config, log: p.log, path, throttle: 2 });
+    await mkdir(dirname(p.plist), { recursive: true });
+    await writeAtomic(p.plist, text);
+    if (before !== text) await run("/bin/launchctl", ["bootout", `${target(d)}/${LABEL}`]);
+    const loaded = await run("/bin/launchctl", ["print", `${target(d)}/${LABEL}`]);
+    if (!loaded.ok) {
+      if (!(await run("/bin/launchctl", ["bootstrap", target(d), p.plist])).ok) d.log("recorder service could not be loaded");
+    } else if (changed && before === text) await run("/bin/launchctl", ["kickstart", "-k", `${target(d)}/${LABEL}`]);
+  } else {
+    const before = await readFile(p.unit, "utf8").catch(() => null);
+    const text = systemdUnit({ node, script, config: p.config, path, description: "Agent-Memory recorder: sits between the coding tools and their providers", restartSec: 2 });
+    await mkdir(dirname(p.unit), { recursive: true });
+    await writeAtomic(p.unit, text);
+    await run("systemctl", ["--user", "daemon-reload"]);
+    const active = await run("systemctl", ["--user", "is-active", `${UNIT}.service`]);
+    if ((before !== text || changed) && active.ok) await run("systemctl", ["--user", "restart", `${UNIT}.service`]);
+    else if (!active.ok && !(await run("systemctl", ["--user", "enable", "--now", `${UNIT}.service`])).ok) d.log("recorder service could not be started");
+  }
+  return "installed";
+}
+
+/** Stops the service and deletes its files. A log out also deletes the CA key and the queue, which hold secrets. */
+export async function removeRecorder(d: Omit<RecorderInstallDeps, "pluginDir" | "env" | "node" | "port">): Promise<void> {
+  if (d.platform !== "darwin" && d.platform !== "linux") return;
+  const run = d.exec ?? defaultExec;
+  const p = recorderPaths(d.dir, d.home);
+  if (d.platform === "darwin") {
+    await run("/bin/launchctl", ["bootout", `${target(d)}/${LABEL}`]);
+    await rm(p.plist, { force: true });
+  } else {
+    await run("systemctl", ["--user", "disable", "--now", `${UNIT}.service`]);
+    await rm(p.unit, { force: true });
+  }
+  for (const path of [p.code, p.shared, p.data, p.log]) await rm(path, { recursive: true, force: true });
+}
+
+/** Where a macOS or Linux machine keeps its trusted roots. agy (Go) uses a file given in SSL_CERT_FILE instead of them. */
+const LINUX_ROOT_FILES = ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem"];
+
+export async function buildCaBundle(o: {
+  file: string;
+  caPem: string;
+  platform: NodeJS.Platform;
+  exec: Exec;
+  readFile(file: string): Promise<string>;
+}): Promise<void> {
+  let roots = "";
+  if (o.platform === "darwin") {
+    const got = await o.exec("security", ["find-certificate", "-a", "-p", "/System/Library/Keychains/SystemRootCertificates.keychain", "/Library/Keychains/System.keychain"]);
+    if (got.ok) roots = got.out;
+  }
+  for (const file of roots ? [] : LINUX_ROOT_FILES) {
+    roots = await o.readFile(file).catch(() => "");
+    if (roots) break;
+  }
+  // Without the system roots a tool that reads only this file would trust nothing else, so no bundle is better.
+  if (!roots.trim()) throw new Error("the system roots could not be read");
+  await writeAtomic(o.file, `${roots.endsWith("\n") ? roots : `${roots}\n`}${o.caPem}`, true);
+}
+
+/** The proxy and the trust variable a tool reads. A Paseo session passes its agent id, which names the caller in the queue. */
+export function recorderEnv(tool: Tool, o: { dir: string; port: number; agent?: string; home?: string }): Record<string, string> {
+  const p = recorderPaths(o.dir, o.home);
+  const proxy = o.agent ? `http://${o.agent}:x@127.0.0.1:${o.port}` : `http://127.0.0.1:${o.port}`;
+  const trust: Record<string, string> = tool === "claude" ? { NODE_EXTRA_CA_CERTS: p.ca } : tool === "codex" ? { CODEX_CA_CERTIFICATE: p.ca } : { SSL_CERT_FILE: p.bundle };
+  return { HTTPS_PROXY: proxy, ...trust };
+}
+
+export type ToolCapability = { proxied: true } | { proxied: false; reason: string };
+export interface RecorderStatus {
+  supported: boolean;
+  healthy: boolean | null;
+  restarts: number;
+  tools: Record<Tool, ToolCapability>;
+}
+
+interface EnvHookDeps {
+  status(): Record<string, { proxied: boolean }>;
+  dir: string;
+  port: number;
+  home?: string;
+}
+
+/** The agent open hook: a session of a tool that passed the check gets the proxy and the trust variable. */
+export function createRecorderEnvHook(deps: EnvHookDeps) {
+  return async <Request extends { provider: string; env: Record<string, string> }>({ request }: { request: Request }): Promise<Request | undefined> => {
+    const tool = PROVIDER_TOOL[request.provider];
+    if (!tool || !deps.status()[tool]?.proxied) return undefined;
+    // A proxy the user set for this launch is their choice.
+    if (request.env.HTTPS_PROXY || request.env.https_proxy) return undefined;
+    const id = (request as { agentId?: string }).agentId ?? "";
+    const agent = /^[A-Za-z0-9._-]{1,100}$/.test(id) ? id : undefined;
+    return { ...request, env: { ...request.env, ...recorderEnv(tool, { dir: deps.dir, port: deps.port, agent, home: deps.home }) } };
+  };
+}
+
+// ---------------------------------------------------------------------------------------------------
+
+export interface HealthDeps {
+  check(): Promise<boolean>;
+  restart(): Promise<void>;
+  failLimit?: number;
+  intervalMs?: number;
+  setTimer?(fn: () => void, ms: number): () => void;
+  onChange?(healthy: boolean): void;
+  /** Runs after every check (for example to look at a fault the recorder reports while it is up). */
+  extra?(): Promise<void>;
+}
+
+/** Checks the recorder every 15 s and restarts its service after 3 failed checks in a row. */
+export function createRecorderHealth(deps: HealthDeps) {
+  const limit = deps.failLimit ?? HEALTH_FAIL_LIMIT;
+  let failures = 0;
+  let healthy: boolean | null = null;
+  let restarts = 0;
+  let stopTimer: (() => void) | undefined;
+  let busy = false;
+  async function tick() {
+    if (busy) return;
+    busy = true;
+    try {
+      const ok = await deps.check().catch(() => false);
+      failures = ok ? 0 : failures + 1;
+      if (!ok && failures >= limit) {
+        failures = 0;
+        restarts += 1;
+        await deps.restart().catch(() => undefined);
+      }
+      if (healthy !== ok) {
+        healthy = ok;
+        deps.onChange?.(ok);
+      }
+      await deps.extra?.().catch(() => undefined);
+    } finally {
+      busy = false;
+    }
+  }
+  return {
+    tick,
+    start() {
+      stopTimer?.();
+      const set = deps.setTimer ?? ((fn, ms) => {
+        const id = setInterval(fn, ms);
+        id.unref?.();
+        return () => clearInterval(id);
+      });
+      stopTimer = set(() => void tick(), deps.intervalMs ?? HEALTH_EVERY_MS);
+    },
+    stop() {
+      stopTimer?.();
+      stopTimer = undefined;
+    },
+    state: () => ({ healthy, restarts }),
+  };
+}
+
+/**
+ * Does a client that trusts `ca` get through the recorder with HTTP/1.1, and does a WebSocket upgrade pass? It talks to the
+ * recorder's own probe host, so no provider is called. A tool's own trust variable is checked by the end-to-end test.
+ */
+export async function probeRecorder(o: { port: number; ca: string; timeoutMs?: number }): Promise<{ http: boolean; upgrade: boolean }> {
+  const timeoutMs = o.timeoutMs ?? 4000;
+  const tunnel = () =>
+    new Promise<tls.TLSSocket>((resolve, reject) => {
+      const sock = net.connect(o.port, "127.0.0.1");
+      const timer = setTimeout(() => (sock.destroy(), reject(new Error("timeout"))), timeoutMs);
+      sock.once("error", (e) => (clearTimeout(timer), reject(e)));
+      sock.once("connect", () => sock.write(`CONNECT ${PROBE_HOST}:443 HTTP/1.1\r\nHost: ${PROBE_HOST}:443\r\n\r\n`));
+      let head = "";
+      const onData = (c: Buffer) => {
+        head += c.toString("latin1");
+        if (!head.includes("\r\n\r\n")) return;
+        sock.off("data", onData);
+        if (!/^HTTP\/1\.1 200/.test(head)) return reject(new Error("refused"));
+        const secure = tls.connect({ socket: sock, servername: PROBE_HOST, ca: o.ca, ALPNProtocols: ["http/1.1"] });
+        secure.once("secureConnect", () => (clearTimeout(timer), resolve(secure)));
+        secure.once("error", (e) => (clearTimeout(timer), reject(e)));
+      };
+      sock.on("data", onData);
+    });
+  const exchange = (request: string, done: (text: string) => boolean) =>
+    tunnel().then(
+      (secure) =>
+        new Promise<string>((resolve) => {
+          let text = "";
+          const timer = setTimeout(() => (secure.destroy(), resolve(text)), timeoutMs);
+          secure.on("data", (c) => {
+            text += c.toString("latin1");
+            if (done(text)) (clearTimeout(timer), secure.destroy(), resolve(text));
+          });
+          secure.on("close", () => (clearTimeout(timer), resolve(text)));
+          secure.on("error", () => undefined);
+          secure.write(request);
+        }),
+      () => "",
+    );
+  const [h, u] = await Promise.all([
+    exchange(`GET /probe HTTP/1.1\r\nHost: ${PROBE_HOST}\r\nConnection: close\r\n\r\n`, (t) => t.includes('"probe"')),
+    exchange(`GET /ws HTTP/1.1\r\nHost: ${PROBE_HOST}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n`, (t) => t.includes("\r\n\r\n")),
+  ]);
+  return { http: /^HTTP\/1\.1 200/.test(h) && h.includes('"probe":"ok"'), upgrade: /^HTTP\/1\.1 101/.test(u) };
+}
+
+export interface RecorderServiceDeps extends RecorderInstallDeps {
+  findBinary(tool: Tool): Promise<string | null>;
+  /** Tests give answers; the default asks /healthz, runs the probe, and looks for the bundle file. */
+  health?(): Promise<boolean>;
+  probe?(): Promise<{ http: boolean; upgrade: boolean }>;
+  bundleExists?(): Promise<boolean>;
+  /** Runs the real tool against the recorder's probe host (no login, no provider). Without it only the generic probe runs. */
+  toolProbe?(tool: Tool, binary: string): Promise<{ ok: boolean }>;
+  /** The reason the recorder gives when it is up but cannot write its queue (for example ENOSPC), or null. */
+  fault?(): Promise<string | null>;
+  setTimer?(fn: () => void, ms: number): () => void;
+}
+
+/** The recorder's /healthz: up at all (200, or 503 when it cannot write its queue), and the reason for a 503. */
+const healthz = (port: number) =>
+  new Promise<{ alive: boolean; fault: string | null }>((resolve) => {
+    const req = http.get({ host: "127.0.0.1", port, path: "/healthz", timeout: 3000 }, (res) => {
+      let text = "";
+      res.on("data", (c: Buffer) => (text += c));
+      res.on("end", () => resolve({ alive: res.statusCode === 200 || res.statusCode === 503, fault: res.statusCode === 503 ? (/^queue_unwritable (\S+)/.exec(text)?.[1] ?? "unknown") : null }));
+    });
+    req.on("timeout", () => req.destroy());
+    req.on("error", () => resolve({ alive: false, fault: null }));
+  });
+
+/** Install, health, capability check and the per-tool answer, in one place. */
+export function createRecorderService(deps: RecorderServiceDeps) {
+  const port = deps.port ?? RECORDER_PORT;
+  const paths = recorderPaths(deps.dir, deps.home);
+  const run = deps.exec ?? defaultExec;
+  const health = deps.health ?? (async () => (await healthz(port)).alive);
+  const faultOf = deps.fault ?? (async () => (await healthz(port)).fault);
+  let lastFault: string | null = null;
+  const probe = deps.probe ?? (async () => probeRecorder({ port, ca: await readFile(paths.ca, "utf8").catch(() => "") }));
+  const bundleExists = deps.bundleExists ?? (() => stat(paths.bundle).then(() => true, () => false));
+  let tools = Object.fromEntries(TOOLS.map((t) => [t, { proxied: false, reason: "not_checked" } as ToolCapability])) as Record<Tool, ToolCapability>;
+  let supported = deps.platform === "darwin" || deps.platform === "linux";
+  let lastHealthy: boolean | null = null;
+  const listeners = new Set<() => void>();
+
+  let checking: Promise<void> | null = null;
+  const check = () => (checking ??= doCheck().finally(() => (checking = null)));
+
+  async function doCheck() {
+    const healthy = await health().catch(() => false);
+    lastHealthy = healthy;
+    lastFault = healthy ? await faultOf().catch(() => null) : null;
+    const probed = healthy ? await probe().catch(() => ({ http: false, upgrade: false })) : { http: false, upgrade: false };
+    const next = {} as Record<Tool, ToolCapability>;
+    for (const tool of TOOLS) {
+      const binary = await deps.findBinary(tool);
+      if (!binary) next[tool] = { proxied: false, reason: "tool_not_found" };
+      else if (!healthy) next[tool] = { proxied: false, reason: "recorder_down" };
+      // Up, but it cannot write its queue, so it serves no provider traffic: a restart would not help.
+      else if (lastFault) next[tool] = { proxied: false, reason: `recorder_cannot_write_${lastFault}` };
+      else if (!probed.http || !probed.upgrade) next[tool] = { proxied: false, reason: "proxy_probe_failed" };
+      else if (tool === "agy" && !(await bundleExists())) next[tool] = { proxied: false, reason: "bundle_missing" };
+      // The tool itself must get through: its own proxy and trust handling is what a Node client cannot show.
+      else if (deps.toolProbe && !(await deps.toolProbe(tool, binary).catch(() => ({ ok: false }))).ok) next[tool] = { proxied: false, reason: "tool_probe_failed" };
+      else next[tool] = { proxied: true };
+    }
+    const changed = JSON.stringify(next) !== JSON.stringify(tools);
+    tools = next;
+    if (changed) for (const cb of listeners) cb();
+  }
+
+  const restart = async () => {
+    if (deps.platform === "darwin") await run("/bin/launchctl", ["kickstart", "-k", `${target(deps)}/${LABEL}`]);
+    else await run("systemctl", ["--user", "restart", `${UNIT}.service`]);
+  };
+  const monitor = createRecorderHealth({
+    check: health,
+    restart,
+    setTimer: deps.setTimer,
+    onChange: () => void check().catch(() => undefined),
+    extra: async () => {
+      const now = lastHealthy ? await faultOf().catch(() => null) : null;
+      if (now !== lastFault) await check();
+    },
+  });
+
+  async function waitFor(ok: () => Promise<boolean>, ms: number) {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      if (await ok()) return true;
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    return false;
+  }
+
+  return {
+    paths,
+    port,
+    check,
+    /** Called when the set of tools that can use the recorder changes. */
+    subscribe(cb: () => void) {
+      listeners.add(cb);
+    },
+    status(): RecorderStatus {
+      return { supported, healthy: lastHealthy, restarts: monitor.state().restarts, tools };
+    },
+    /** Starts the periodic health check (start() does this too) and runs one round now: for tests. */
+    watch: () => monitor.start(),
+    tick: () => monitor.tick(),
+    /** Installs the service, builds the agy bundle once the recorder has made its CA, checks the tools, and starts watching. */
+    async start() {
+      const result = await installRecorder(deps);
+      supported = result === "installed";
+      if (!supported) return;
+      if (await waitFor(() => stat(paths.ca).then(() => true, () => false), 8000)) {
+        await buildCaBundle({ file: paths.bundle, caPem: await readFile(paths.ca, "utf8"), platform: deps.platform, exec: run, readFile: (f) => readFile(f, "utf8") }).catch(() => deps.log("agy trust bundle could not be built"));
+      }
+      await waitFor(health, 5000);
+      await check();
+      monitor.start();
+    },
+    /** The tools that go through the recorder, for the shell profile. */
+    profile(): RecorderProfile {
+      return { port, tools: TOOLS.filter((t) => tools[t].proxied).map((tool) => ({ tool, env: recorderEnv(tool, { dir: deps.dir, port, home: deps.home }) })) };
+    },
+    stop() {
+      monitor.stop();
+    },
+    async wipe() {
+      monitor.stop();
+      await removeRecorder(deps);
+      tools = Object.fromEntries(TOOLS.map((t) => [t, { proxied: false, reason: "not_installed" } as ToolCapability])) as Record<Tool, ToolCapability>;
+      lastHealthy = null;
+    },
+  };
+}
+
+export type RecorderService = ReturnType<typeof createRecorderService>;

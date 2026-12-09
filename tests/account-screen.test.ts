@@ -123,6 +123,17 @@ describe("AccountScreen", () => {
     expect(loggedIn).not.toContain("LocalSkillsSection");
   });
 
+  it("offers to add an account of each tool, and starts the login of the tool that is pressed", async () => {
+    statusMode = "connected";
+    ops.length = 0;
+    const rendered = renderSurface(createElement(AccountScreen, props));
+    expect(rendered.texts.join("\n")).toContain("addTitle");
+    expect(rendered.press.filter((item) => item.label?.startsWith("addTool.")).map((item) => item.label)).toEqual(["addTool.claude", "addTool.codex", "addTool.agy"]);
+    rendered.press.find((item) => item.label === "addTool.codex")?.onPress?.();
+    await Promise.resolve();
+    expect(ops).toContain("rpc:account.add-start");
+  });
+
   it("clears inventory and skill hub caches on logout and after the connection save", async () => {
     statusMode = "connected";
     ops.length = 0;

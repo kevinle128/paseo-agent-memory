@@ -182,7 +182,10 @@ describe("collectPublishFiles", () => {
 
   it("refuses a folder with too many files", async () => {
     await put("SKILL.md", "# s");
-    for (let i = 0; i < 999; i++) await put(`f/${i}.txt`, "x");
+    // Written in batches: a thousand files one after the other can take longer than the test budget on a busy machine.
+    for (let start = 0; start < 999; start += 50) {
+      await Promise.all(Array.from({ length: Math.min(50, 999 - start) }, (_, k) => put(`f/${start + k}.txt`, "x")));
+    }
     expect(await collectPublishFiles(root, "skill")).toHaveLength(1000);
     await put("f/last.txt", "x");
     expect(await codeOf(() => collectPublishFiles(root, "skill"))).toBe("too_many_files");

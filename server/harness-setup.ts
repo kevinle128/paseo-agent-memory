@@ -56,6 +56,8 @@ export interface HarnessSetupDeps {
   /** Ends in-flight requests and installer processes when the plugin stops. */
   signal: AbortSignal;
   fetch?: typeof fetch;
+  /** Runs after the Codex installer wrote its hooks into config.toml: they belong in hooks.json. A failure is logged only. */
+  afterCodexHooks?: () => Promise<unknown>;
 }
 
 export interface HarnessView {
@@ -212,6 +214,7 @@ export function createHarnessSetup(deps: HarnessSetupDeps) {
     });
     const base = { id, route, ...mcp };
     if (hook.ok) {
+      if (id === "codex") await deps.afterCodexHooks?.().catch(() => console.error("codex hooks move failed"));
       return failures.length > 0
         ? { ...base, state: "partial", error: failures[0].error, failures }
         : { ...base, state: "configured" };

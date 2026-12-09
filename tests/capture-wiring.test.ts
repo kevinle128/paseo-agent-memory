@@ -1,0 +1,160 @@
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createCaptureTurnHook } from "../server/capture-hook";
+import { createCapturePost } from "../server/capture-transport";
+import { createSubEndpoint } from "../server/sub-endpoint";
+
+const closers: (() => Promise<void>)[] = [];
+afterEach(async () => {
+  for (const close of closers.splice(0)) await close();
+});
+
+const batch = { batch_id: "s:1-3", stream_id: "s", from_seq: 1, to_seq: 3, rows: [], turns: [] };
+
+async function fakeCore(handler: (req: http.IncomingMessage, body: string, res: http.ServerResponse) => void) {
+  const seen: { url: string; headers: http.IncomingHttpHeaders; body: string }[] = [];
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => (seen.push({ url: req.url ?? "", headers: req.headers, body }), handler(req, body, res)));
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  closers.push(() => new Promise<void>((r) => (server.close(() => r()), server.closeAllConnections())));
+  return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, seen };
+}
+
+const envelope = (res: http.ServerResponse, status: number, body: unknown) => (res.writeHead(status, { "content-type": "application/json" }), res.end(JSON.stringify(body)));
+
+describe("capture transport", () => {
+  const credential = (origin: string) => async () => ({ origin, key: "device-key-value", instanceId: "default" });
+
+  it("posts the batch with the device key and reads Core's ack", async () => {
+    const core = await fakeCore((_r, _b, res) => envelope(res, 200, { code: 0, message: "ok", data: { ack: true, duplicate: true, through: 3 } }));
+    const post = createCapturePost({ readCredential: credential(core.url), env: {} });
+    expect(await post(batch)).toEqual({ status: 200, duplicate: true, through: 3 });
+    expect(core.seen[0]!.url).toBe("/v1/devices/capture");
+    expect(core.seen[0]!.headers["x-tdai-user-key"]).toBe("device-key-value");
+    expect(core.seen[0]!.headers["x-tdai-service-id"]).toBe("default");
+    expect(JSON.parse(core.seen[0]!.body)).toEqual(batch);
+  });
+
+  it("reads a gap answer with the number Core holds, and any other error as its status", async () => {
+    const core = await fakeCore((_r, _b, res) => envelope(res, 409, { code: 409, message: "gap: rows are missing before this batch", data: { through: 7 } }));
+    const post = createCapturePost({ readCredential: credential(core.url), env: {} });
+    expect(await post(batch)).toEqual({ status: 409, code: "gap", through: 7 });
+    const other = await fakeCore((_r, _b, res) => envelope(res, 503, { code: 503, message: "core_unavailable: x", data: null }));
+    expect(await createCapturePost({ readCredential: credential(other.url), env: {} })(batch)).toEqual({ status: 503, code: "core_unavailable" });
+  });
+
+  it("throws on a 200 that is not Core's ack, and reads a JSON null error as its status", async () => {
+    for (const body of [{}, [], null, { code: 500, data: null }, { data: {} }, { code: 0, data: {} }, { data: { ack: true } }]) {
+      const core = await fakeCore((_r, _b, res) => envelope(res, 200, body));
+      await expect(createCapturePost({ readCredential: credential(core.url), env: {} })(batch)).rejects.toThrow(/invalid capture ack/);
+    }
+    const bad = await fakeCore((_r, _b, res) => envelope(res, 400, null));
+    expect(await createCapturePost({ readCredential: credential(bad.url), env: {} })(batch)).toEqual({ status: 400 });
+  });
+
+  it("uses AGENT_MEMORY_CORE_URL instead of the address of the login, and throws when there is no login or no answer", async () => {
+    const core = await fakeCore((_r, _b, res) => envelope(res, 200, { code: 0, message: "ok", data: { ack: true } }));
+    const post = createCapturePost({ readCredential: credential("http://127.0.0.1:1"), env: { AGENT_MEMORY_CORE_URL: core.url } });
+    expect((await post(batch)).status).toBe(200);
+    await expect(createCapturePost({ readCredential: async () => null, env: {} })(batch)).rejects.toThrow(/login/);
+    await expect(createCapturePost({ readCredential: credential("http://127.0.0.1:1"), env: {} })(batch)).rejects.toThrow();
+    const hang = await fakeCore(() => undefined);
+    await expect(createCapturePost({ readCredential: credential(hang.url), env: {}, timeoutMs: 100 })(batch)).rejects.toThrow();
+  });
+});
+
+describe("turn end from Paseo", () => {
+  it("the Paseo hook notes the end for the agent's tool, and skips a provider the plugin does not record", async () => {
+    const noted = vi.fn(async () => undefined);
+    const hook = createCaptureTurnHook({ noteTurnEnd: noted });
+    await hook({ agent: { id: "agent-1", provider: "claude", cwd: "/work/one" }, turnId: "t1" } as never, {} as never);
+    await hook({ agent: { id: "agent-2", provider: "antigravity", cwd: "/work/two" }, turnId: "t2" } as never, {} as never);
+    await hook({ agent: { id: "agent-3", provider: "opencode" }, turnId: "t3" } as never, {} as never);
+    expect(noted.mock.calls).toEqual([
+      [{ tool: "claude", session: "agent-1", agent: "agent-1", cwd: "/work/one" }],
+      [{ tool: "agy", session: "agent-2", agent: "agent-2", cwd: "/work/two" }],
+    ]);
+  });
+});
+
+describe("turn end from a native tool", () => {
+  async function start(captureTurnEnd?: (b: Record<string, unknown>) => Promise<Record<string, unknown>>) {
+    const dir = await mkdtemp(join(tmpdir(), "pam-cap-"));
+    const endpoint = await createSubEndpoint({
+      dir, applied: async () => ({}), needsLogin: async () => [], foreign: async () => ({}), stuckObserved: async () => [],
+      move: async () => ({ kind: "none", earliestResetAt: null }), captureTurnEnd,
+    });
+    closers.push(async () => (await endpoint.close(), await rm(dir, { recursive: true, force: true })));
+    const info = Object.fromEntries((await readFile(join(dir, "sub-endpoint"), "utf8")).trim().split("\n").map((l) => l.split("=") as [string, string]));
+    const call = (body: unknown, headers: Record<string, string> = { "x-pam-token": info.token! }) =>
+      new Promise<{ status: number; json: Record<string, unknown> }>((resolve, reject) => {
+        const req = http.request({ host: "127.0.0.1", port: Number(info.port), path: "/capture/turn-end", method: "POST", headers: { "content-type": "application/json", ...headers } }, (res) => {
+          let raw = "";
+          res.on("data", (c) => (raw += c));
+          res.on("end", () => resolve({ status: res.statusCode ?? 0, json: JSON.parse(raw || "{}") }));
+        });
+        req.on("error", reject);
+        req.end(JSON.stringify(body));
+      });
+    return { call };
+  }
+
+  it("hands a well formed end to the uploader, behind the token", async () => {
+    const got: Record<string, unknown>[] = [];
+    const { call } = await start(async (b) => (got.push(b), { ok: true }));
+    expect((await call({ tool: "claude", session: "sess-9", pid: 4242 }, {})).status).toBe(401);
+    const ok = await call({ tool: "codex", session: "sess-9", pid: 4242 });
+    expect(ok).toMatchObject({ status: 200, json: { ok: true } });
+    expect(got).toEqual([{ tool: "codex", session: "sess-9", pid: 4242 }]);
+    // The folder of the session goes on to the uploader; a value that is not a path string is dropped.
+    await call({ tool: "claude", session: "sess-9", pid: 4242, cwd: "/work/demo" });
+    await call({ tool: "claude", session: "sess-9", pid: 4242, cwd: 12 });
+    await call({ tool: "claude", session: "sess-9", pid: 4242, cwd: "x".repeat(5000) });
+    expect(got.slice(1)).toEqual([
+      { tool: "claude", session: "sess-9", pid: 4242, cwd: "/work/demo" },
+      { tool: "claude", session: "sess-9", pid: 4242 },
+      { tool: "claude", session: "sess-9", pid: 4242 },
+    ]);
+  });
+
+  it("the hook script of a native tool posts the session of its payload and the process id of the tool", async () => {
+    const got: Record<string, unknown>[] = [];
+    const dir = await mkdtemp(join(tmpdir(), "pam-cap-"));
+    const endpoint = await createSubEndpoint({
+      dir, applied: async () => ({}), needsLogin: async () => [], foreign: async () => ({}), stuckObserved: async () => [],
+      move: async () => ({ kind: "none", earliestResetAt: null }), captureTurnEnd: async (b) => (got.push(b), { ok: true }),
+    });
+    closers.push(async () => (await endpoint.close(), await rm(dir, { recursive: true, force: true })));
+    const run = (tool: string, payload: string) =>
+      new Promise<number | null>((resolve) => {
+        const child = spawn("sh", [join(dir, "turn-end.sh"), tool], { stdio: ["pipe", "ignore", "ignore"] });
+        child.stdin.end(payload);
+        child.on("close", resolve);
+      });
+    expect(await run("claude", '{"hook_event_name":"Stop","session_id":"abc-123","cwd":"/x"}')).toBe(0);
+    expect(got).toEqual([{ tool: "claude", session: "abc-123", pid: process.pid, cwd: "/x" }]);
+    // A folder with a quote or a backslash cannot go into the request safely: the end is sent without it.
+    expect(await run("claude", '{"session_id":"abc-124","cwd":"/a\\"b"}')).toBe(0);
+    expect(got.at(-1)).toEqual({ tool: "claude", session: "abc-124", pid: process.pid });
+    got.pop();
+    // A payload without a session, or one with odd characters, does nothing and still exits 0 (a hook must not break the tool).
+    expect(await run("codex", '{"nothing":true}')).toBe(0);
+    expect(await run("codex", '{"session_id":"a b;rm -rf"}')).toBe(0);
+    expect(got).toHaveLength(1);
+  });
+
+  it("refuses a bad tool, a session that is empty or too long, and a pid that is not a number", async () => {
+    const { call } = await start(async () => ({ ok: true }));
+    for (const body of [{ tool: "gpt", session: "s", pid: 1 }, { tool: "claude", session: "", pid: 1 }, { tool: "claude", session: "x".repeat(300), pid: 1 }, { tool: "claude", session: "s", pid: "1" }, { tool: "claude", session: "s" }]) {
+      expect((await call(body)).json).toEqual({ ok: false, reason: "bad_request" });
+    }
+  });
+});

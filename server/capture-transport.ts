@@ -31,10 +31,10 @@ export function createCapturePost(deps: CaptureTransportDeps) {
       // On a 200 a body that cannot be read or parsed is not a delivery: throwing makes the uploader send the batch again.
       const raw: unknown = res.status === 200 ? await res.json() : await res.json().catch(() => ({}));
       const json = typeof raw === "object" && raw !== null && !Array.isArray(raw) ? (raw as { code?: unknown; message?: unknown; data?: unknown }) : null;
-      const data = json && typeof json.data === "object" && json.data !== null && !Array.isArray(json.data) ? (json.data as { duplicate?: unknown; through?: unknown }) : null;
+      const data = json && typeof json.data === "object" && json.data !== null && !Array.isArray(json.data) ? (json.data as { ack?: unknown; duplicate?: unknown; through?: unknown }) : null;
       if (res.status === 200) {
         // Only Core's ack lets the uploader drop the rows: any other 200 body is sent again.
-        if (!json || (json.code !== undefined && json.code !== 0) || !data) throw new Error("invalid capture ack");
+        if (!json || json.code !== 0 || data?.ack !== true) throw new Error("invalid capture ack");
         return { status: 200, duplicate: data.duplicate === true, through: typeof data.through === "number" ? data.through : undefined };
       }
       const code = typeof json?.message === "string" ? /^([a-z_]+):/.exec(json.message)?.[1] : undefined;

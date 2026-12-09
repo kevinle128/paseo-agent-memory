@@ -9,6 +9,7 @@ import { classifyHttp, classifyWsFrame, resetFrom, usageSignal } from "../record
 import { openQueue, readQueue } from "../server/recorder-queue.mjs";
 // @ts-expect-error plain ESM without types
 import { WsDecoder } from "../recorder/ws.mjs";
+// @ts-expect-error plain ESM without types
 import { HttpParser, dechunk } from "../recorder/http-parser.mjs";
 
 const NOW = Date.parse("2026-12-09T04:00:00Z");

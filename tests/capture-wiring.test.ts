@@ -52,7 +52,7 @@ describe("capture transport", () => {
   });
 
   it("throws on a 200 that is not Core's ack, and reads a JSON null error as its status", async () => {
-    for (const body of [{}, [], null, { code: 500, data: null }]) {
+    for (const body of [{}, [], null, { code: 500, data: null }, { data: {} }, { code: 0, data: {} }, { data: { ack: true } }]) {
       const core = await fakeCore((_r, _b, res) => envelope(res, 200, body));
       await expect(createCapturePost({ readCredential: credential(core.url), env: {} })(batch)).rejects.toThrow(/invalid capture ack/);
     }

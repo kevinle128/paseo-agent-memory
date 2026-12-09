@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -119,7 +119,10 @@ describe("device agent", () => {
     await until(() => stat(join(home, ".claude", "commands", "sub.md")).then(() => true, () => false));
     expect(await readFile(join(home, ".zshrc"), "utf8")).toContain("unset ANTHROPIC_API_KEY");
     expect(await readFile(join(home, ".claude", "commands", "sub.md"), "utf8")).toContain(join(dir, "sub.sh"));
+    await writeFile(join(dir, "injections.jsonl"), "{}\n");
     await agent.wipeLocal();
+    await expect(stat(join(dir, "sub-endpoint"))).rejects.toThrow();
+    await expect(stat(join(dir, "injections.jsonl"))).rejects.toThrow();
     expect(await readFile(join(home, ".zshrc"), "utf8")).not.toContain("unset ANTHROPIC_API_KEY");
     await expect(stat(join(home, ".claude", "commands", "sub.md"))).rejects.toThrow();
     await agent.stop();

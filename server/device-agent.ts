@@ -174,6 +174,11 @@ export function createDeviceAgent(deps: DeviceAgentDeps) {
     async wipeLocal() {
       await addAccount.cancel().catch(() => undefined);
       await sync.wipe();
+      // The endpoint file and the recall log go with the login; the next login starts a new endpoint.
+      await installing.catch(() => undefined);
+      await endpoint?.close();
+      endpoint = undefined;
+      await rm(join(deps.dir, "injections.jsonl"), { force: true });
       await removeProfileBlocks({ home: paths.home, platform });
       await removeSubCommands({ home: paths.home });
     },

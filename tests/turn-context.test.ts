@@ -152,3 +152,29 @@ describe("system prompt at open", () => {
     expect(MEMORY_SYSTEM_PROMPT).toContain("tdai_recalled_l1_memories");
   });
 });
+
+describe("one recall per Paseo turn, none for a slash prompt", () => {
+  it("silences the native hook in every Paseo-opened session of the three tools, and keeps the other env", async () => {
+    const hook = createMemoryPromptHook();
+    for (const provider of ["claude", "codex", "antigravity"]) {
+      const result = await hook({ request: { provider, env: { KEEP: "1" } } });
+      expect(result?.env).toEqual({ KEEP: "1", AGENT_MEMORY_RECALL: "0" });
+    }
+    expect(await hook({ request: { provider: "opencode", env: {} } })).toBeUndefined();
+  });
+
+  it.each(["/review", "  /sub claude", "\n\t/compact now"])("gives no recall to the slash prompt %j, native or Paseo", async (prompt) => {
+    const source = vi.fn<RecallSource>(async () => "R");
+    const { log, turn } = await setup(source);
+    const deps = { source, log, budgetMs: 500, warn: () => {} };
+    expect(await recallForNativeHook(deps, { client: "claude-code", session_id: "s", cwd: "/p", prompt })).toBeNull();
+    expect(await turn("claude", prompt)).toBeUndefined();
+    expect(source).not.toHaveBeenCalled();
+  });
+
+  it("still recalls a prompt that only contains a slash", async () => {
+    const source = vi.fn<RecallSource>(async () => "R");
+    const { turn } = await setup(source);
+    expect(await turn("claude", "what is a/b")).toEqual({ appendUserContext: "R" });
+  });
+});

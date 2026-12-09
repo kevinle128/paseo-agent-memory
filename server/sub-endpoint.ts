@@ -1,5 +1,5 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { mkdir } from "node:fs/promises";
+import { mkdir, rm } from "node:fs/promises";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -131,7 +131,11 @@ export async function createSubEndpoint(deps: SubEndpointDeps): Promise<{ port: 
 
   return {
     port,
-    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    // The file goes with the endpoint, so the hook script never aims at a port that nobody listens on.
+    close: async () => {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await rm(join(deps.dir, "sub-endpoint"), { force: true });
+    },
   };
 }
 

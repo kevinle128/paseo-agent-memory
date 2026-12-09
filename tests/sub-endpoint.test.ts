@@ -51,7 +51,7 @@ async function start(
       req.on("error", reject);
       req.end(JSON.stringify(payload));
     });
-  return { dir, info, call, move, raw };
+  return { dir, info, call, move, raw, endpoint };
 }
 
 describe("recall route", () => {
@@ -95,6 +95,15 @@ describe("recall route", () => {
     expect((await call("/recall", { client: "claude-code" })).status).toBe(400);
     expect((await call("/recall", body, {})).status).toBe(401);
     expect(recall).not.toHaveBeenCalled();
+  });
+});
+
+describe("endpoint file lifetime", () => {
+  it("removes the endpoint file when the endpoint closes", async () => {
+    const { dir, endpoint } = await start();
+    await stat(join(dir, "sub-endpoint"));
+    await endpoint.close();
+    await expect(stat(join(dir, "sub-endpoint"))).rejects.toThrow();
   });
 });
 

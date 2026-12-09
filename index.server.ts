@@ -1,8 +1,17 @@
-import { hostname } from "node:os";
+import { homedir, hostname } from "node:os";
+import { join } from "node:path";
 import type { PluginHandlerContext, PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
 import { parseBaseUrl } from "./shared/base-url";
 import { PLACEHOLDER_ORIGIN } from "./shared/constants";
+import { switchAccount } from "./server/switch-account";
 import {
+  accountsRpc,
+  switchAccountRpc,
+  watchdogRpc,
+  addAccountCancelRpc,
+  addAccountCodeRpc,
+  addAccountStartRpc,
+  addAccountStatusRpc,
   installHookRpc,
   inventoryListRpc,
   inventoryRescanRpc,
@@ -31,11 +40,13 @@ import { createTeamCatalogSync } from "./server/team-catalog";
 import { createTeamRequests } from "./server/team-requests";
 import { createLoginMachine, type MachineSettings } from "./server/login-machine";
 import { createHarnessSetup } from "./server/harness-setup";
-import { detectHarnesses, detectManagedTargets, resolvePaths } from "./server/harness-paths";
+import { codexDir, detectHarnesses, detectManagedTargets, findCliBinary, findCodexBinary, resolvePaths } from "./server/harness-paths";
 import { createManagedHome, type ManagedReport } from "./server/managed-home";
 import { createInstallerRunner } from "./server/hooks-installer";
+import { codexHookCommand, createHooksList, migrateCodexHooks } from "./server/codex-hooks";
 import { chainOpenSteps } from "./server/agy-gateway-env";
 import { createDeviceAgent } from "./server/device-agent";
+import { installWatchdog, readWatchdogState, watchdogStateFile } from "./server/watchdog";
 import { createMcpAttachHook } from "./server/mcp-attach";
 import { createPluginDescriber, listClaudePlugins } from "./server/claude-plugins";
 import { buildSyncReport, createSkillHub } from "./server/skill-hub";
@@ -153,6 +164,16 @@ export default function contribute(server: PluginServerContext) {
     beforeScan: () => publishLocal().then(() => undefined),
     whenSignedOut: () => managedHome.reconcile().then(() => undefined),
   });
+  // The Codex hooks live in hooks.json only; the proxy installer writes them into config.toml, so this runs after it.
+  const codexCommand = codexHookCommand(paths.home);
+  const moveCodexHooks = () =>
+    migrateCodexHooks({
+      home: paths.home,
+      codexDir: codexDir(paths),
+      command: codexCommand,
+      list: createHooksList({ codexBinary: () => findCodexBinary(process.env, paths), env: process.env, cwd: paths.home, command: codexCommand }),
+      now: Date.now(),
+    });
   const harness = createHarnessSetup({
     store,
     paths,
@@ -160,6 +181,7 @@ export default function contribute(server: PluginServerContext) {
     runInstaller: createInstallerRunner(),
     now: Date.now,
     signal: lifetime.signal,
+    afterCodexHooks: moveCodexHooks,
   });
   const deviceAgent = createDeviceAgent({
     store,
@@ -207,6 +229,20 @@ export default function contribute(server: PluginServerContext) {
       // inventoryListRpc calls context.paseo.workspaces.list().
       void inventory.startup();
       void deviceAgent.start();
+      // The daemon does not restart a crashed plugin, so an OS service does (it needs the paseo command to do so).
+      void (async () => {
+        const paseoBin = process.env.PASEO_CLI || (await findCliBinary("paseo", process.env, paths));
+        if (!paseoBin) return console.error("watchdog not installed: the paseo command was not found");
+        await installWatchdog({
+          dir,
+          platform: process.platform,
+          paseoBin,
+          paseoHome: process.env.PASEO_HOME || join(homedir(), ".paseo"),
+          pluginId: "paseo-agent-memory",
+          log: (message) => console.error(message),
+        });
+      })().catch(() => console.error("watchdog install failed"));
+      void moveCodexHooks().catch(() => console.error("codex hooks move failed"));
     })
     .then(
       () => null,
@@ -260,6 +296,34 @@ export default function contribute(server: PluginServerContext) {
   server.handle(logoutRpc, async ({ force }) => {
     await ready();
     return machine.logout(force ?? false);
+  });
+  server.handle(addAccountStartRpc, async ({ tool }) => {
+    await ready();
+    return deviceAgent.addAccount.start(tool);
+  });
+  server.handle(addAccountCodeRpc, async ({ code }) => {
+    await ready();
+    return deviceAgent.addAccount.submitCode(code);
+  });
+  server.handle(addAccountStatusRpc, async () => {
+    await ready();
+    return deviceAgent.addAccount.view();
+  });
+  server.handle(addAccountCancelRpc, async () => {
+    await ready();
+    return deviceAgent.addAccount.cancel();
+  });
+  server.handle(accountsRpc, async () => {
+    const applied = await deviceAgent.sync.applied();
+    return { accounts: Object.fromEntries(Object.entries(applied).filter(([, a]) => a).map(([tool, a]) => [tool, { email: a!.email }])) };
+  });
+  server.handle(switchAccountRpc, async (input) => {
+    await ready();
+    return switchAccount(deviceAgent.sync, input);
+  });
+  server.handle(watchdogRpc, async () => {
+    const state = await readWatchdogState(watchdogStateFile({ dir }));
+    return state.gaveUpAt ? { gaveUpAt: state.gaveUpAt } : {};
   });
   server.handle(installHookRpc, async ({ id }) => {
     await ready();

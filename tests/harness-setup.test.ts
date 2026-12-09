@@ -301,6 +301,21 @@ describe("configure", () => {
     expect(await snapshot()).not.toHaveProperty([join(".agent-memory", "antigravity.url")]);
   });
 
+  it("moves the Codex hooks out of config.toml after the Codex installer ran, and not after another installer", async () => {
+    const moved = vi.fn(async () => "migrated");
+    const { setup } = build(["claude", "codex"], { afterCodexHooks: moved });
+    setup.configure(credential());
+    await settled(setup);
+    expect(moved).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not fail the Codex setup when moving the hooks throws", async () => {
+    const { setup, store } = build(["codex"], { afterCodexHooks: async () => Promise.reject(new Error("boom")) });
+    setup.configure(credential());
+    await settled(setup);
+    expect(await store.readHarness()).toMatchObject({ harnesses: [{ id: "codex", state: "configured" }] });
+  });
+
   it("records agy before the installer runs, also when the MCP step fails", async () => {
     await mkdir(join(home, ".gemini", "config"), { recursive: true });
     await writeFile(agyMcpFile(), "{broken");

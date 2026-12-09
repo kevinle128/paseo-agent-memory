@@ -31,7 +31,19 @@ description: Show or switch the Codex subscription account of this machine. Use 
 ---
 ${body("codex", script, "The text after $sub is the e-mail the user gave, or nothing.")}`;
 
+// Antigravity reads Gemini-style command files. Paseo starts agy with --disable-slash-commands, so there the switch
+// is the Account screen; this file is for agy run in a terminal.
+const agyCommand = (script: string) => `# ${MARKER}
+description = "Show or switch the Antigravity subscription account of this machine"
+prompt = """
+!{sh "${script}" agy {{args}}}
+
+Show the user the e-mail of each account in the JSON above. If "ok" is false, tell the user the "reason". Never switch the account on your own: switch only to the e-mail the user typed after /sub.
+"""
+`;
+
 const files = (home: string) => ({
+  agy: join(home, ".gemini", "commands", "sub.toml"),
   claude: join(home, ".claude", "commands", "sub.md"),
   codex: join(home, ".codex", "skills", "sub", "SKILL.md"),
 });
@@ -60,6 +72,7 @@ export async function installSubCommands(options: { home: string; dir: string; n
   const script = join(options.dir, "sub.sh");
   await put(target.claude, claudeCommand(script), options.now);
   await put(target.codex, codexSkill(script), options.now);
+  await put(target.agy, agyCommand(script), options.now);
 }
 
 /** Removes only the files that carry the plugin's marker. */

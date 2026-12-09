@@ -1,11 +1,12 @@
 import { rm } from "node:fs/promises";
 import { userInfo } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { credentialMatchesOrigin } from "../shared/view";
 import { OBSERVED_TRIES, createAccountSync, type AccountSync, type Sock } from "./account-sync";
 import { createEnvStripHook, removeProfileBlocks, writeProfileBlocks } from "./account-env";
-import { createLoginStores, type Keychain, type Tool } from "./login-store";
-import type { Paths } from "./harness-paths";
+import { createAddAccount } from "./add-account";
+import { createLoginStores, type Keychain, type LoginBlob, type LoginStore, type Tool } from "./login-store";
+import { findCliBinary, searchDirs, type Paths } from "./harness-paths";
 import { securityKeychain } from "./keychain-cli";
 import { readIdentity } from "./login-identity";
 import { createSessionOpenHook } from "./session-open";
@@ -49,14 +50,20 @@ export function createDeviceAgent(deps: DeviceAgentDeps) {
   const backupDir = join(deps.dir, "login-backups");
   const log = (message: string) => deps.log(message);
 
-  const stores = createLoginStores({
-    home: paths.home,
-    platform,
-    keychain: deps.keychain ?? securityKeychain(),
-    backupDir,
-    user: userInfo().username,
-    env,
-  });
+  const keychain = deps.keychain ?? securityKeychain();
+  const user = userInfo().username;
+  const rawStores = createLoginStores({ home: paths.home, platform, keychain, backupDir, user, env });
+  // While an agy login runs, the keychain item is not the owner's login. The plugin's own writers and its store watch
+  // see the login the owner had, and a write waits (it is retried by the watch) until the item is put back.
+  let agyHold: { blob: LoginBlob | null } | null = null;
+  const gatedAgy: LoginStore = {
+    read: async () => (agyHold ? agyHold.blob : rawStores.agy.read()),
+    write: async (blob) => {
+      if (agyHold) throw new Error("agy_store_busy");
+      await rawStores.agy.write(blob);
+    },
+  };
+  const stores = { ...rawStores, agy: gatedAgy };
 
   let endpoints: Partial<Record<Tool, string>> | undefined;
   try {
@@ -94,6 +101,31 @@ export function createDeviceAgent(deps: DeviceAgentDeps) {
     onSynced: () => void installLocal().catch(() => log("device agent local setup failed")),
   });
 
+  const toolEnv = { ...env, PATH: searchDirs(env, paths).join(delimiter) };
+  const addAccount = createAddAccount({
+    dir: deps.dir,
+    home: paths.home,
+    env: toolEnv,
+    platform,
+    keychain,
+    user,
+    shell: paths.shell,
+    findBinary: (tool) => findCliBinary(tool, env, paths),
+    isSynced: () => sync.state() === "synced",
+    upload: (input) => sync.addAccount(input),
+    identify: (tool, blob, tempEnv) => readIdentity(tool, blob, { home: paths.home, env: { ...env, ...tempEnv } }),
+    hold: {
+      begin: async () => {
+        agyHold = { blob: await rawStores.agy.read().catch(() => null) };
+      },
+      end: () => {
+        agyHold = null;
+      },
+    },
+    log,
+    now: deps.now,
+  });
+
   let endpoint: Awaited<ReturnType<typeof createSubEndpoint>> | undefined;
 
   /** The install that is running; `stop` waits for it, so nothing is written after it returns. */
@@ -127,6 +159,8 @@ export function createDeviceAgent(deps: DeviceAgentDeps) {
     sync,
     /** Starts the channel. It stays quiet while logged out and connects once a key exists. */
     async start() {
+      // A login that was cut short by a stop leaves a temporary directory and, for agy, the keychain item to put back.
+      await addAccount.recover().catch(() => log("add account recovery failed"));
       sync.start();
     },
     /** A new login: the channel starts again (a log out or a revoke stopped it). */
@@ -135,15 +169,18 @@ export function createDeviceAgent(deps: DeviceAgentDeps) {
     },
     /** Logs out and revokes alike: the logins this machine holds copies of go, and so do the files made for them. */
     async wipeLocal() {
+      await addAccount.cancel().catch(() => undefined);
       await sync.wipe();
       await removeProfileBlocks({ home: paths.home, platform });
       await removeSubCommands({ home: paths.home });
     },
     async stop() {
+      await addAccount.cancel().catch(() => undefined);
       sync.stop();
       await installing.catch(() => undefined);
       await endpoint?.close();
     },
+    addAccount,
     stripHook: createEnvStripHook({ daemonEnv: () => env }),
     sessionOpenHook: createSessionOpenHook({ sync, budgetMs: SESSION_SYNC_BUDGET_MS, log }),
   };

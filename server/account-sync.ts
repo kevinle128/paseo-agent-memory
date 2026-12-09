@@ -31,6 +31,8 @@ export interface JournalEntry {
   baseVersion: number;
   leaseId?: string;
   blob: LoginBlob;
+  /** Set for the first login of an account Core may not have: Core needs the tool and e-mail on every send of it. */
+  newAccount?: { provider: Tool; email: string; retried?: boolean };
 }
 
 /** One login found for an account, with how many times it was sent. A login is its (access token, refresh token) pair. */
@@ -93,6 +95,8 @@ export interface Sock {
 export interface RefreshFailure extends Error {
   reason?: "invalid_grant" | "error";
 }
+
+export type AddResult = { ok: true; account: string; version: number } | { ok: false; reason: string };
 
 export interface AccountSyncDeps {
   state: StateStore;
@@ -186,6 +190,8 @@ export function createAccountSync(deps: AccountSyncDeps) {
   const needVersion = new Map<string, number>();
   /** Accounts whose observed login ran out of tries; reported once each (ids and counts only). */
   const reportedStuck = new Set<string>();
+  /** A person who added an account waits here for Core's answer on it. */
+  const addWaiters = new Map<string, (result: AddResult) => void>();
 
   // Every state change runs one at a time, so two messages never write over each other.
   const locked = <T>(fn: () => Promise<T>): Promise<T> => {
@@ -193,6 +199,14 @@ export function createAccountSync(deps: AccountSyncDeps) {
     queue = run.catch(() => undefined);
     return run;
   };
+  /** The upload frame of a journal entry; the first login of an account also names its tool and e-mail. */
+  const uploadFrame = (entry: JournalEntry): Frame => ({
+    type: "upload",
+    account: entry.account,
+    base_version: entry.baseVersion,
+    blob: entry.blob,
+    ...(entry.newAccount ? { provider: entry.newAccount.provider, email: entry.newAccount.email } : {}),
+  });
   const send = (message: Frame) => {
     try {
       sock?.send(JSON.stringify(message));
@@ -277,6 +291,55 @@ export function createAccountSync(deps: AccountSyncDeps) {
       waitingRefresh.delete(lease.lease_id);
       void runRefresh(lease);
     }
+  }
+
+  const settleAdd = (account: string, result: AddResult) => {
+    const resolve = addWaiters.get(account);
+    if (resolve) {
+      addWaiters.delete(account);
+      resolve(result);
+    }
+  };
+
+  /**
+   * The first login of an account the person just added with the tool's own login. It is checked like any login
+   * that leaves this machine, written to the journal first, and sent as a new account (or, when Core has the account,
+   * as a new version of it). Applying it to a tool is not part of this: the tool keeps the account it has.
+   */
+  function addAccount(input: { tool: Tool; email: string; blob: LoginBlob }): Promise<AddResult> {
+    const check = checkLogin(input.tool, input.blob);
+    if (!check.ok) return Promise.resolve({ ok: false, reason: check.reason });
+    const email = input.email.trim().toLowerCase();
+    if (!email) return Promise.resolve({ ok: false, reason: "email_unknown" });
+    const account = `${input.tool}:${email}`;
+    // The answer is awaited outside the queue: the ack that settles it is handled through the same queue.
+    return locked(async (): Promise<AddResult | { answer: Promise<AddResult> }> => {
+      if (!synced || !sock) return { ok: false, reason: "not_synced" };
+      if (addWaiters.has(account)) return { ok: false, reason: "already_adding" };
+      const state = await deps.state.read();
+      const login = loginOnly(input.tool, input.blob);
+      state.journal.push({
+        id: `add-${randomUUID()}`,
+        kind: "upload",
+        account,
+        baseVersion: state.accounts[account]?.version ?? 0,
+        blob: login,
+        newAccount: { provider: input.tool, email },
+      });
+      await deps.state.write(state);
+      const answer = new Promise<AddResult>((resolve) => {
+        const timer = setTimeout(() => {
+          addWaiters.delete(account);
+          resolve({ ok: false, reason: "timeout" });
+        }, REQUEST_BUDGET_MS);
+        addWaiters.set(account, (result) => {
+          clearTimeout(timer);
+          resolve(result);
+        });
+      });
+      send(uploadFrame(state.journal.at(-1)!));
+      return { answer };
+    }).then((started) => ("answer" in started ? started.answer : started));
   }
 
   /** The pending refresh commands of an account, oldest first. They are kept per lease, never one per account. */
@@ -830,6 +893,10 @@ export function createAccountSync(deps: AccountSyncDeps) {
     if (done.length === 0) return;
     const latest = done.at(-1)!;
     const held = state.accounts[msg.account];
+    // A login of an account this machine did not hold: Core now holds it, and so does this machine.
+    if (!held && latest.newAccount) {
+      state.accounts[msg.account] = { tool: latest.newAccount.provider, email: latest.newAccount.email, version: msg.version, blob: latest.blob };
+    }
     if (held) {
       // The cached login is replaced by the acked one: the old pair is dead.
       if (!sameLogin(held.tool, held.blob, latest.blob)) markSuperseded(state, msg.account, held.tool, held.blob);
@@ -862,6 +929,7 @@ export function createAccountSync(deps: AccountSyncDeps) {
     }
     await flushObserved(state, msg.account);
     await deps.state.write(state);
+    if (latest.newAccount) settleAdd(msg.account, { ok: true, account: msg.account, version: msg.version });
     releaseDeferred(state, msg.account);
   }
 
@@ -881,12 +949,27 @@ export function createAccountSync(deps: AccountSyncDeps) {
     const state = await deps.state.read();
     const entries = state.journal.filter((e) => e.account === msg.account);
     if (entries.length === 0) return;
-    const retry = entries.filter((e) => e.kind === "refresh" && REFRESH_RETRY_REASONS.has(msg.reason));
+    // The first login of an account: Core already holds the account when the version is off, so it is sent once
+    // more on the version Core names (a new login of the same account); any other answer ends it.
+    const adds = entries.filter((e) => e.newAccount);
+    for (const entry of adds) {
+      if (msg.reason === "version_conflict" && typeof msg.current_version === "number" && !entry.newAccount!.retried) {
+        entry.newAccount!.retried = true;
+        entry.baseVersion = msg.current_version;
+        send(uploadFrame(entry));
+      } else {
+        state.journal = state.journal.filter((e) => e !== entry);
+        settleAdd(msg.account, { ok: false, reason: msg.reason });
+      }
+    }
+    const rest = entries.filter((e) => !e.newAccount);
+    if (rest.length === 0) return void (await deps.state.write(state));
+    const retry = rest.filter((e) => e.kind === "refresh" && REFRESH_RETRY_REASONS.has(msg.reason));
     for (const entry of retry) {
       entry.kind = "upload";
-      send({ type: "upload", account: entry.account, base_version: entry.baseVersion, blob: entry.blob });
+      send(uploadFrame(entry));
     }
-    const dropped = entries.filter((e) => !retry.includes(e));
+    const dropped = rest.filter((e) => !retry.includes(e));
     if (dropped.length > 0) {
       state.journal = state.journal.filter((e) => !dropped.includes(e));
       // Core holds a newer login: adopt it.
@@ -909,7 +992,7 @@ export function createAccountSync(deps: AccountSyncDeps) {
       if (entry.kind === "refresh" && entry.leaseId) {
         send({ type: "refresh-done", lease_id: entry.leaseId, base_version: entry.baseVersion, blob: entry.blob });
       } else {
-        send({ type: "upload", account: entry.account, base_version: entry.baseVersion, blob: entry.blob });
+        send(uploadFrame(entry));
       }
     }
   }
@@ -920,7 +1003,7 @@ export function createAccountSync(deps: AccountSyncDeps) {
     const state = await deps.state.read();
     for (const entry of state.journal.filter((e) => e.kind === "refresh")) {
       entry.kind = "upload";
-      send({ type: "upload", account: entry.account, base_version: entry.baseVersion, blob: entry.blob });
+      send(uploadFrame(entry));
     }
     await deps.state.write(state);
   }
@@ -1109,6 +1192,7 @@ export function createAccountSync(deps: AccountSyncDeps) {
         syncWaiters.add(done);
       });
     },
+    addAccount,
     assign: (tool: Tool) => request({ type: "assign", tool }),
     move: (tool: Tool, email: string) => request({ type: "move", tool, email }),
     /** What this machine uses now, per tool. */

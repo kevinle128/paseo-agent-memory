@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, stat, writeFile, mkdir } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, stat, writeFile, mkdir } from "node:fs/promises";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -108,6 +108,24 @@ describe("sub commands", () => {
     await removeSubCommands({ home });
     await expect(stat(join(home, ".claude", "commands", "sub.md"))).rejects.toThrow();
     await expect(stat(join(home, ".codex", "skills", "sub", "SKILL.md"))).rejects.toThrow();
+  });
+
+  it("writes the agy command (a Gemini-style command file), keeps a user's own sub command, and removes only its own", async () => {
+    const home = await mkdtemp(join(tmpdir(), "pam-subagy-"));
+    const file = join(home, ".gemini", "commands", "sub.toml");
+    await installSubCommands({ home, dir: "/data/dir", now: 1 });
+    const text = await readFile(file, "utf8");
+    expect(text).toContain('sh "/data/dir/sub.sh" agy {{args}}');
+    expect(text).toContain("agent-memory: account switch");
+    await removeSubCommands({ home });
+    await expect(stat(file)).rejects.toThrow();
+
+    await mkdir(join(home, ".gemini", "commands"), { recursive: true });
+    await writeFile(file, 'prompt = "mine"\n');
+    await installSubCommands({ home, dir: "/data/dir", now: 3 });
+    expect((await readdir(join(home, ".gemini", "commands"))).some((n) => n.includes("backup"))).toBe(true);
+    await removeSubCommands({ home });
+    await expect(stat(file)).rejects.toThrow();
   });
 
   it("replaces a command file whole (a new file moved into place), so a reader never sees it empty or half written", async () => {

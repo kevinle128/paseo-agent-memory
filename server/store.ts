@@ -200,6 +200,7 @@ const AgentStateFile = z.object({
       baseVersion: z.number().int(),
       leaseId: z.string().optional(),
       blob: LoginBlobSchema,
+      newAccount: z.object({ provider: ToolId, email: z.string(), retried: z.boolean().optional() }).optional(),
     }),
   ),
   needsLogin: z.array(z.string()),

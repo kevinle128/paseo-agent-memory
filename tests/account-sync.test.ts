@@ -1920,3 +1920,87 @@ describe("a login whose access token has ended is never sent and never kept as n
     expect(h.state.value.observed).toEqual({});
   });
 });
+
+describe("addAccount", () => {
+  const NEW = "claude:new@x.com";
+  const synced = async (h: ReturnType<typeof setup>) => {
+    const sock = await h.connect();
+    sock.push({ type: "current-result", accounts: {}, request_id: (sock.last("current") as { request_id: string }).request_id });
+    await flush();
+    sock.sent.length = 0;
+    return sock;
+  };
+
+  it("uploads a new account as version 1 with its tool and e-mail, and holds it once Core acks", async () => {
+    const h = setup();
+    const sock = await synced(h);
+    const result = h.sync.addAccount({ tool: "claude", email: "New@X.com", blob: claudeBlob("n") });
+    await flush();
+    expect(sock.of("upload")).toEqual([{ type: "upload", account: NEW, base_version: 0, blob: claudeBlob("n"), provider: "claude", email: "new@x.com" }]);
+    sock.push({ type: "ack", account: NEW, version: 1 });
+    await flush();
+    expect(await result).toEqual({ ok: true, account: NEW, version: 1 });
+    expect(h.state.value.journal).toEqual([]);
+    expect(h.state.value.accounts[NEW]).toMatchObject({ tool: "claude", email: "new@x.com", version: 1 });
+    // Adding an account does not apply it: the tool keeps the account it has.
+    expect(h.state.value.applied.claude).toBeUndefined();
+    expect(h.stores.claude.writes).toEqual([]);
+  });
+
+  it("does not start while the channel has not answered, so the person never logs in for nothing", async () => {
+    const h = setup();
+    const sock = await h.connect();
+    sock.sent.length = 0;
+    expect(await h.sync.addAccount({ tool: "claude", email: "n@x.com", blob: claudeBlob("n") })).toEqual({ ok: false, reason: "not_synced" });
+    expect(sock.of("upload")).toEqual([]);
+    expect(h.state.value.journal).toEqual([]);
+  });
+
+  it("uploads a new login of an account that Core already has on the version Core names", async () => {
+    const h = setup();
+    const sock = await synced(h);
+    const result = h.sync.addAccount({ tool: "claude", email: "new@x.com", blob: claudeBlob("again") });
+    await flush();
+    sock.push({ type: "rejected", account: NEW, reason: "version_conflict", current_version: 4 });
+    await flush();
+    expect(sock.of("upload").at(-1)).toMatchObject({ account: NEW, base_version: 4, provider: "claude", email: "new@x.com" });
+    sock.push({ type: "ack", account: NEW, version: 5 });
+    await flush();
+    expect(await result).toEqual({ ok: true, account: NEW, version: 5 });
+  });
+
+  it("reports the reason Core gives and keeps nothing for a login it refuses", async () => {
+    const h = setup();
+    const sock = await synced(h);
+    const result = h.sync.addAccount({ tool: "claude", email: "new@x.com", blob: claudeBlob("n") });
+    await flush();
+    sock.push({ type: "rejected", account: NEW, reason: "stale_login" });
+    await flush();
+    expect(await result).toEqual({ ok: false, reason: "stale_login" });
+    expect(h.state.value.journal).toEqual([]);
+    expect(h.state.value.accounts[NEW]).toBeUndefined();
+  });
+
+  it("sends the tool and e-mail again when the ack was lost and the channel reconnects", async () => {
+    const h = setup();
+    const sock = await synced(h);
+    void h.sync.addAccount({ tool: "claude", email: "new@x.com", blob: claudeBlob("n") });
+    await flush();
+    expect(h.state.value.journal).toHaveLength(1);
+    sock.emit("close", 1006);
+    await vi.advanceTimersByTimeAsync(60_000);
+    const second = h.sockets.at(-1)!;
+    expect(second).not.toBe(sock);
+    second.open();
+    await flush();
+    expect(second.of("upload")).toEqual([{ type: "upload", account: NEW, base_version: 0, blob: claudeBlob("n"), provider: "claude", email: "new@x.com" }]);
+  });
+
+  it("refuses a login that is not a subscription login before anything is sent", async () => {
+    const h = setup();
+    const sock = await synced(h);
+    const result = await h.sync.addAccount({ tool: "codex", email: "k@x.com", blob: { OPENAI_API_KEY: "sk-live", tokens: {} } });
+    expect(result).toEqual({ ok: false, reason: "codex_api_key_rejected" });
+    expect(sock.of("upload")).toEqual([]);
+  });
+});

@@ -261,6 +261,13 @@ describe("agent state file", () => {
     expect((await store.readAgentState()).journal).toEqual([]);
   });
 
+  it("keeps the tool and e-mail of the first login of a new account in the journal", async () => {
+    const store = createStore(dir);
+    const withAdd = { ...state, journal: [{ id: "add-1", kind: "upload" as const, account: "claude:n@x.com", baseVersion: 0, blob: { claudeAiOauth: { accessToken: "t" } }, newAccount: { provider: "claude" as const, email: "n@x.com", retried: true } }] };
+    await store.writeAgentState(withAdd);
+    expect((await store.readAgentState()).journal).toEqual(withAdd.journal);
+  });
+
   it("moves an unreadable file aside and starts empty", async () => {
     await writeFile(join(dir, "device-agent.json"), "{ not json");
     vi.spyOn(console, "error").mockImplementation(() => undefined);

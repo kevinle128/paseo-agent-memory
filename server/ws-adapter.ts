@@ -17,20 +17,50 @@ interface WebSocketLike {
   addEventListener(event: string, cb: (event: { data?: unknown; code?: number }) => void): void;
 }
 
+/** No `open` or `close` within this time: the connect is given up and reported as a close. */
+export const OPEN_TIMEOUT_MS = 8_000;
+/** After an `error`, how long a real `close` may take before the adapter reports it. */
+export const ERROR_CLOSE_GRACE_MS = 250;
+
 /**
- * The platform WebSocket (Node 22+ and Bun both take `headers` in the second argument). A refused
- * upgrade gives an `error` and then a `close`, which the channel treats as unavailable.
+ * The platform WebSocket (Node 22+ and Bun both take `headers` in the second argument). The channel
+ * gets exactly one `close`: Node 22 gives only an `error` for a refused upgrade and never a `close`,
+ * and a stalled connect gives neither, so the adapter reports close code 1006 itself in both cases.
  */
 export function openWebSocket(url: string, headers: Record<string, string>): Sock {
   const Ctor = (globalThis as unknown as { WebSocket: new (url: string, init: { headers: Record<string, string> }) => WebSocketLike }).WebSocket;
   const ws = new Ctor(url, { headers });
+  const closeListeners: ((code: number) => void)[] = [];
+  let done = false;
+  let errorTimer: ReturnType<typeof setTimeout> | undefined;
+  const finish = (code: number) => {
+    if (done) return;
+    done = true;
+    clearTimeout(openTimer);
+    clearTimeout(errorTimer);
+    for (const cb of closeListeners) cb(code);
+  };
+  const giveUp = () => {
+    try {
+      ws.close();
+    } catch {
+      // The socket is already gone or never existed.
+    }
+    finish(1006);
+  };
+  const openTimer = setTimeout(giveUp, OPEN_TIMEOUT_MS);
+  ws.addEventListener("open", () => clearTimeout(openTimer));
+  ws.addEventListener("close", (e) => finish(e.code ?? 1006));
+  ws.addEventListener("error", () => {
+    errorTimer ??= setTimeout(giveUp, ERROR_CLOSE_GRACE_MS);
+  });
   return {
     send: (data) => ws.send(data),
     close: (code) => ws.close(code),
     on(event: string, cb: (arg?: never) => void) {
       const call = cb as (arg: unknown) => void;
       if (event === "message") ws.addEventListener("message", (e) => call(typeof e.data === "string" ? e.data : String(e.data)));
-      else if (event === "close") ws.addEventListener("close", (e) => call(e.code ?? 1006));
+      else if (event === "close") closeListeners.push(call);
       else ws.addEventListener(event, () => call(undefined));
     },
   } as Sock;

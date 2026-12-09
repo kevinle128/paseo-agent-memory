@@ -1,8 +1,17 @@
-import { hostname } from "node:os";
+import { homedir, hostname } from "node:os";
+import { delimiter, join } from "node:path";
 import type { PluginHandlerContext, PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
 import { parseBaseUrl } from "./shared/base-url";
 import { PLACEHOLDER_ORIGIN } from "./shared/constants";
+import { switchAccount } from "./server/switch-account";
 import {
+  accountsRpc,
+  switchAccountRpc,
+  watchdogRpc,
+  addAccountCancelRpc,
+  addAccountCodeRpc,
+  addAccountStartRpc,
+  addAccountStatusRpc,
   installHookRpc,
   inventoryListRpc,
   inventoryRescanRpc,
@@ -31,11 +40,27 @@ import { createTeamCatalogSync } from "./server/team-catalog";
 import { createTeamRequests } from "./server/team-requests";
 import { createLoginMachine, type MachineSettings } from "./server/login-machine";
 import { createHarnessSetup } from "./server/harness-setup";
-import { detectHarnesses, detectManagedTargets, resolvePaths } from "./server/harness-paths";
+import { codexDir, detectHarnesses, detectManagedTargets, findCliBinary, findCodexBinary, resolvePaths, searchDirs } from "./server/harness-paths";
 import { createManagedHome, type ManagedReport } from "./server/managed-home";
 import { createInstallerRunner } from "./server/hooks-installer";
-import { chainOpenSteps, createAgyGatewayEnvHook } from "./server/agy-gateway-env";
+import { codexHookCommand, createHooksList, migrateCodexHooks } from "./server/codex-hooks";
+import { chainOpenSteps } from "./server/agy-gateway-env";
+import { createDeviceAgent } from "./server/device-agent";
+import { createCaptureTurnHook } from "./server/capture-hook";
+import { createCapturePost } from "./server/capture-transport";
+import { createCaptureUploader } from "./server/capture-uploader";
+import { RECORDER_PORT, createRecorderEnvHook, createRecorderService, recorderPaths } from "./server/recorder-service";
+import { fetchProbeHits, probeTool, removeScratch, runTool, writePrivate } from "./server/tool-probe";
+import { installWatchdog, readWatchdogState, watchdogStateFile } from "./server/watchdog";
 import { createMcpAttachHook } from "./server/mcp-attach";
+import { createProxyRecallSource } from "./server/recall-source";
+import {
+  createInjectionLog,
+  createMemoryPromptHook,
+  createTurnContextHook,
+  recallForNativeHook,
+  type InjectionDeps,
+} from "./server/injection";
 import { createPluginDescriber, listClaudePlugins } from "./server/claude-plugins";
 import { buildSyncReport, createSkillHub } from "./server/skill-hub";
 import type { HubSyncReport } from "./shared/skill-hub";
@@ -44,6 +69,9 @@ import { scanLocatedSkills } from "./server/skill-scanner";
 import { createPluginChange } from "./server/plugin-change";
 import { createStore } from "./server/store";
 import { createWorkQueue } from "./server/work-queue";
+
+// Under the 2 s the Paseo fork gives one plugin for the hook.
+const RECALL_BUDGET_MS = 1_500;
 
 type SettingsRead = PluginSettingsState<typeof connection.schema>;
 
@@ -152,6 +180,16 @@ export default function contribute(server: PluginServerContext) {
     beforeScan: () => publishLocal().then(() => undefined),
     whenSignedOut: () => managedHome.reconcile().then(() => undefined),
   });
+  // The Codex hooks live in hooks.json only; the proxy installer writes them into config.toml, so this runs after it.
+  const codexCommand = codexHookCommand(paths.home);
+  const moveCodexHooks = () =>
+    migrateCodexHooks({
+      home: paths.home,
+      codexDir: codexDir(paths),
+      command: codexCommand,
+      list: createHooksList({ codexBinary: () => findCodexBinary(process.env, paths), env: process.env, cwd: paths.home, command: codexCommand }),
+      now: Date.now(),
+    });
   const harness = createHarnessSetup({
     store,
     paths,
@@ -159,6 +197,81 @@ export default function contribute(server: PluginServerContext) {
     runInstaller: createInstallerRunner(),
     now: Date.now,
     signal: lifetime.signal,
+    afterCodexHooks: moveCodexHooks,
+  });
+  // The recorder is an OS service of its own (macOS and Linux). The agent starts it once Core has answered.
+  const recorder = createRecorderService({
+    dir,
+    platform: process.platform,
+    home: paths.home,
+    findBinary: (tool) => findCliBinary(tool, process.env, paths),
+    // The real tool runs once against the recorder's probe host, in a folder of its own that goes away after.
+    toolProbe: async (tool, binary) => {
+      const scratch = join(dir, `probe-${tool}-${process.pid}`);
+      try {
+        return await probeTool(tool, binary, {
+          dir,
+          port: RECORDER_PORT,
+          home: paths.home,
+          scratch,
+          run: runTool(25_000, searchDirs(process.env, paths).join(delimiter)),
+          hits: () => fetchProbeHits(RECORDER_PORT),
+          writeFile: writePrivate,
+          log: (message) => console.error(message),
+        });
+      } finally {
+        await removeScratch(scratch);
+      }
+    },
+    log: (message) => console.error(message),
+  });
+  // What the recorder kept goes to Core: a cursor over its queue, the turn ends of Paseo and of native tools, the recall that was injected.
+  const capture = createCaptureUploader({
+    dir,
+    queueDir: recorderPaths(dir, paths.home).data,
+    post: createCapturePost({ readCredential: () => store.readCredential(), env: process.env }),
+    injections: createInjectionLog({ dir }),
+    now: Date.now,
+    log: (message) => console.error(message),
+    setTimer: (fn, ms) => {
+      const timer = setTimeout(fn, ms);
+      timer.unref?.();
+      return () => clearTimeout(timer);
+    },
+  });
+  const sendSoon = () => {
+    const timer = setTimeout(() => void capture.tick().catch(() => console.error("capture upload failed")), 1_700);
+    timer.unref?.();
+  };
+  const noteTurnEnd: typeof capture.noteTurnEnd = async (end) => {
+    await capture.noteTurnEnd(end);
+    sendSoon();
+  };
+  const injection: InjectionDeps = {
+    source: createProxyRecallSource({
+      readCredential: () => store.readCredential(),
+      readProxyOrigin: async () => (await store.readHarness())?.proxyOrigin || null,
+      fetch,
+      now: Date.now,
+    }),
+    log: createInjectionLog({ dir }),
+    budgetMs: RECALL_BUDGET_MS,
+    warn: (message) => console.error(message),
+  };
+  const deviceAgent = createDeviceAgent({
+    store,
+    dir,
+    recall: (body) => recallForNativeHook(injection, body),
+    paths,
+    recorder,
+    captureTurnEnd: async (body) => {
+      await noteTurnEnd({ tool: body.tool as "claude" | "codex" | "agy", session: String(body.session), ...(typeof body.agent === "string" ? { agent: body.agent } : {}), ...(typeof body.pid === "number" ? { pid: body.pid } : {}) });
+      return { ok: true };
+    },
+    env: process.env,
+    readSettingsOrigin: async () => toMachineSettings(await settings.read()).origin,
+    now: Date.now,
+    log: (message) => console.error(message),
   });
   const machine = createLoginMachine({
     store,
@@ -170,7 +283,10 @@ export default function contribute(server: PluginServerContext) {
     onConnected: () => {
       // New login and in-place renewal both publish once. A later list rescans real workspaces.
       void inventory.noteConnected();
+      void deviceAgent.onConnected();
     },
+    // The logins this machine holds copies of go with the key that fetched them.
+    onLoggedOut: () => deviceAgent.wipeLocal(),
     now: Date.now,
     setTimer: (fn, ms) => {
       const timer = setTimeout(fn, ms);
@@ -193,6 +309,21 @@ export default function contribute(server: PluginServerContext) {
       // workspaces: []. Project skills already on Core stay absent until
       // inventoryListRpc calls context.paseo.workspaces.list().
       void inventory.startup();
+      void deviceAgent.start();
+      // The daemon does not restart a crashed plugin, so an OS service does (it needs the paseo command to do so).
+      void (async () => {
+        const paseoBin = process.env.PASEO_CLI || (await findCliBinary("paseo", process.env, paths));
+        if (!paseoBin) return console.error("watchdog not installed: the paseo command was not found");
+        await installWatchdog({
+          dir,
+          platform: process.platform,
+          paseoBin,
+          paseoHome: process.env.PASEO_HOME || join(homedir(), ".paseo"),
+          pluginId: "paseo-agent-memory",
+          log: (message) => console.error(message),
+        });
+      })().catch(() => console.error("watchdog install failed"));
+      void moveCodexHooks().catch(() => console.error("codex hooks move failed"));
     })
     .then(
       () => null,
@@ -213,16 +344,28 @@ export default function contribute(server: PluginServerContext) {
     now: Date.now,
     log: (message) => console.error(message),
   });
-  // Not behind the MCP switch: it is part of the Antigravity setup, which is not.
-  const injectAgyGateway = createAgyGatewayEnvHook({
-    readCredential: () => store.readCredential(),
-    readSettingsOrigin: async () => toMachineSettings(await settings.read()).origin,
-    readHarness: () => store.readHarness(),
-    now: Date.now,
-    log: (message) => console.error(message),
-  });
-  // One handler, so the second step sees the result of the first.
-  server.addHook("agent.open.before", chainOpenSteps(attachMcp, injectAgyGateway));
+  // One handler, so each step sees the result of the one before. The account step first: it may stop an open.
+  // The last step removes API keys and custom base URLs, including the Antigravity gateway URL, from every session.
+  server.addHook(
+    "agent.open.before",
+    chainOpenSteps(
+      chainOpenSteps(
+        chainOpenSteps(chainOpenSteps(deviceAgent.sessionOpenHook, attachMcp), createRecorderEnvHook({ status: () => recorder.status().tools, dir, port: RECORDER_PORT, home: paths.home })),
+        createMemoryPromptHook(),
+      ),
+      deviceAgent.stripHook,
+    ),
+  );
+  server.addHook("agent.turn.after", createCaptureTurnHook({ noteTurnEnd }));
+  // Only a Paseo build with this hook knows it; an older daemon refuses the name and the plugin runs without per-turn recall.
+  try {
+    (server as unknown as { addHook(name: string, handler: unknown): unknown }).addHook(
+      "agent.turn.request",
+      createTurnContextHook(injection),
+    );
+  } catch {
+    console.error("this Paseo has no agent.turn.request hook; sessions get no per-turn recall");
+  }
   server.addHook(
     "agent.turn.after",
     createSkillUsageHook({
@@ -250,6 +393,38 @@ export default function contribute(server: PluginServerContext) {
   server.handle(logoutRpc, async ({ force }) => {
     await ready();
     return machine.logout(force ?? false);
+  });
+  server.handle(addAccountStartRpc, async ({ tool }) => {
+    await ready();
+    return deviceAgent.addAccount.start(tool);
+  });
+  server.handle(addAccountCodeRpc, async ({ code }) => {
+    await ready();
+    return deviceAgent.addAccount.submitCode(code);
+  });
+  server.handle(addAccountStatusRpc, async () => {
+    await ready();
+    return deviceAgent.addAccount.view();
+  });
+  server.handle(addAccountCancelRpc, async () => {
+    await ready();
+    return deviceAgent.addAccount.cancel();
+  });
+  server.handle(accountsRpc, async () => {
+    const applied = await deviceAgent.sync.applied();
+    const status = recorder.status();
+    return {
+      accounts: Object.fromEntries(Object.entries(applied).filter(([, a]) => a).map(([tool, a]) => [tool, { email: a!.email }])),
+      recorder: status.supported ? { healthy: status.healthy, tools: status.tools } : undefined,
+    };
+  });
+  server.handle(switchAccountRpc, async (input) => {
+    await ready();
+    return switchAccount(deviceAgent.sync, input);
+  });
+  server.handle(watchdogRpc, async () => {
+    const state = await readWatchdogState(watchdogStateFile({ dir }));
+    return state.gaveUpAt ? { gaveUpAt: state.gaveUpAt } : {};
   });
   server.handle(installHookRpc, async ({ id }) => {
     await ready();
@@ -349,7 +524,15 @@ export default function contribute(server: PluginServerContext) {
     return publisher(context).publish(input);
   });
 
+  // Catch-up on start and on a schedule: a failed batch is sent again, and a cursor behind the queue moves on.
+  void capture.start().then(() => capture.tick()).catch(() => console.error("capture start failed"));
+  const captureTimer = setInterval(() => void capture.tick().catch(() => undefined), 5_000);
+  captureTimer.unref?.();
+
   return () => {
+    clearInterval(captureTimer);
+    capture.stop();
     machine.stop();
+    void deviceAgent.stop();
   };
 }

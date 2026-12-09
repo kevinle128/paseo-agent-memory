@@ -213,7 +213,7 @@ export async function detectManagedTargets(
 
 /** First executable of `name` on the managed search path, or null when only data directories exist. */
 export async function findCliBinary(
-  name: "agy" | "claude" | "codex",
+  name: "agy" | "claude" | "codex" | "paseo",
   env: NodeJS.ProcessEnv,
   p: Paths,
   options: PathSearchOptions = {},

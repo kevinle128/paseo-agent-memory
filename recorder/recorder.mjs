@@ -1,0 +1,552 @@
+// The recorder: one local forward proxy per machine, run by the OS service manager (not by the plugin).
+// Claude Code, Codex and agy reach it through HTTPS_PROXY. It decrypts only the provider hosts below with a local CA,
+// forwards every byte unchanged, records each exchange to the disk queue, and tunnels every other host untouched.
+// When a provider says "out of quota" it hides that error, asks the plugin for the next account, and sends the request
+// again with only the account-bound fields changed. Usage: node recorder.mjs <config.json>
+import { execFile } from "node:child_process";
+import { randomBytes, createHash } from "node:crypto";
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import http from "node:http";
+import net from "node:net";
+import { join } from "node:path";
+import tls from "node:tls";
+import { HttpParser, parseHeaders } from "./http-parser.mjs";
+import { createPki } from "./pki.mjs";
+import { classifyHttp, classifyWsFrame, usageSignal } from "./quota.mjs";
+import { openQueue } from "../server/recorder-queue.mjs";
+import { carriesOldLogin, newOlds, replyText, rewriteRequest } from "./rewrite.mjs";
+import { WsDecoder } from "./ws.mjs";
+
+const cfg = JSON.parse(readFileSync(process.argv[2], "utf8"));
+const DIR = cfg.dir;
+const BOOT = randomBytes(3).toString("hex");
+const TOOL_OF_HOST = { "api.anthropic.com": "claude", "chatgpt.com": "codex", "daily-cloudcode-pa.googleapis.com": "agy", "cloudcode-pa.googleapis.com": "agy" };
+/** The plugin's capability check talks to this name: the recorder answers it itself, no provider is called. */
+const PROBE_HOST = "probe.agent-memory.invalid";
+const OK_TO_REPORT_EVERY_MS = 60_000;
+/** Only an answer to a model call says the account still has quota; a profile or usage call does not. */
+const INFERENCE_PATH = { claude: /^\/v1\/messages(\?|$)/, codex: /^\/backend-api\/codex\/responses(\?|$)/, agy: /:(stream)?[gG]enerateContent(\?|$)/ };
+const NO_ACCOUNT_BACKOFF_MS = 15_000;
+const HOLD_LIMIT = 1024 * 1024;
+const KEEP_LIMIT = 64 * 1024 * 1024;
+const MOVE_BUDGET_MS = 25_000;
+const EMPTY = Buffer.alloc(0);
+
+/** Lines of JSON about what happened. A request, a reply or a login never goes into a log line. */
+const log = (ev, o = {}) => process.stdout.write(`${JSON.stringify({ t: Date.now(), ev, ...o })}\n`);
+
+let pki;
+let queue;
+try {
+  mkdirSync(DIR, { recursive: true, mode: 0o700 });
+  pki = createPki(join(DIR, "ca"));
+  queue = openQueue(DIR, { faultFile: cfg.queueFaultFile });
+  for (const host of [...Object.keys(TOOL_OF_HOST), PROBE_HOST]) pki.leaf(host);
+} catch (error) {
+  // Fail closed: a recorder that cannot keep its CA key or its queue does not run.
+  console.error(`recorder cannot start: ${error.code ?? String(error.message).split("\n")[0]}`);
+  process.exit(1);
+}
+
+// Nothing leaves unrecorded. When a row cannot be written (a full disk, a lost permission) the recorder stops serving provider
+// traffic: the exchange in hand is not forwarded, new provider connections get 503, and /healthz says why. It serves again
+// at the first write that works; a plain tunnel to any other host is not affected.
+let fault = null;
+let lastRecovery = 0;
+function appendRow(row) {
+  try {
+    const seq = queue.append(row);
+    fault = null;
+    return seq;
+  } catch (error) {
+    if (!fault) log("queue-fault", { code: error.code ?? "EIO" });
+    fault = error.code ?? "EIO";
+    return 0;
+  }
+}
+// Looks at the disk without writing a row, and clears a fault with the first row that can be written.
+function recover() {
+  if (Date.now() - lastRecovery < 1000) return;
+  lastRecovery = Date.now();
+  try {
+    queue.probe();
+  } catch (error) {
+    fault = error.code ?? "EIO";
+    return;
+  }
+  if (fault) appendRow({ kind: "recovered" });
+}
+
+const contexts = new Map();
+const contextFor = (host) => {
+  if (!contexts.has(host)) contexts.set(host, tls.createSecureContext(pki.leaf(host)));
+  return contexts.get(host);
+};
+
+const fingerprint = (value) => (value ? createHash("sha256").update(value).digest("hex").slice(0, 12) : null);
+const headersOfHead = (raw) => parseHeaders(raw.toString("latin1").split("\r\n").slice(1, -2));
+
+// ---------------------------------------------------------------------------------------------------
+// The plugin. It sends `quota` and `assign` to Core, applies `use`, and answers with the new login.
+
+function bridgeCall(body, timeoutMs) {
+  return new Promise((resolve) => {
+    let file;
+    try {
+      file = readFileSync(cfg.bridgeFile, "utf8");
+    } catch {
+      return resolve({ ok: false, reason: "no_bridge" });
+    }
+    const port = /^port=(\d+)/m.exec(file)?.[1];
+    const token = /^token=(\S+)/m.exec(file)?.[1];
+    if (!port || !token) return resolve({ ok: false, reason: "no_bridge" });
+    const payload = JSON.stringify(body);
+    const req = http.request(
+      { host: "127.0.0.1", port: Number(port), path: "/recorder/quota", method: "POST", timeout: timeoutMs, headers: { "content-type": "application/json", "content-length": Buffer.byteLength(payload), "x-pam-token": token } },
+      (res) => {
+        const parts = [];
+        res.on("data", (c) => parts.push(c));
+        res.on("end", () => {
+          try {
+            resolve(JSON.parse(Buffer.concat(parts).toString("utf8")));
+          } catch {
+            resolve({ ok: false, reason: "bad_reply" });
+          }
+        });
+      },
+    );
+    req.on("timeout", () => req.destroy());
+    req.on("error", () => resolve({ ok: false, reason: "bridge_error" }));
+    req.end(payload);
+  });
+}
+
+/** Per tool: the logins the tool must no longer use, and the account its requests move to. Memory only. */
+const moves = {};
+const lastAccount = {};
+const inflight = {};
+const noAccountUntil = {};
+const lastOk = {};
+
+async function ensureMove(tool, ctx) {
+  const st = moves[tool];
+  // A reply about a login we already moved off (it left before the move): no new question.
+  if (st && ctx.auth && st.olds.auth.has(ctx.auth)) return { ok: true };
+  if (inflight[tool]) return inflight[tool];
+  if ((noAccountUntil[tool] ?? 0) > Date.now()) return { ok: false };
+  // Only a login this recorder put on the wire is known to be that account's; any other is what the tool holds, and the
+  // plugin knows that one (it is the account applied to the tool's store).
+  const assignedOnWire = !!ctx.auth && st?.to?.authorization === ctx.auth;
+  inflight[tool] = (async () => {
+    const reply = await bridgeCall({ tool, state: "exhausted", reset_at: ctx.resetAt, observed_at: Date.now(), ...(assignedOnWire && lastAccount[tool] ? { account: lastAccount[tool] } : {}) }, MOVE_BUDGET_MS);
+    // The plugin may name the account that just ran out (nothing else has quota): that is no move.
+    if (!reply?.ok || !reply.to?.authorization || reply.to.authorization === ctx.auth) {
+      noAccountUntil[tool] = Date.now() + NO_ACCOUNT_BACKOFF_MS;
+      log("move-none", { tool, reason: String(reply?.reason ?? "none").slice(0, 40) });
+      return { ok: false };
+    }
+    const next = (moves[tool] ??= { olds: newOlds(), to: null });
+    const add = (set, v) => v && set.add(v);
+    add(next.olds.auth, ctx.auth);
+    add(next.olds.accountIds, ctx.accountId);
+    if (next.to) {
+      add(next.olds.auth, next.to.authorization);
+      add(next.olds.accountIds, next.to.accountId);
+      add(next.olds.projects, next.to.project);
+    }
+    add(next.olds.projects, reply.from?.project);
+    next.olds.auth.delete(reply.to.authorization);
+    next.to = { authorization: reply.to.authorization, accountId: reply.to.accountId, project: reply.to.project };
+    const before = lastAccount[tool] ?? null;
+    lastAccount[tool] = reply.account ?? null;
+    appendRow({ kind: "move", tool, from: before, to: lastAccount[tool], reset_at: ctx.resetAt });
+    log("move", { tool });
+    return { ok: true };
+  })().finally(() => {
+    delete inflight[tool];
+  });
+  return inflight[tool];
+}
+
+/** A reply that was served says the account still has quota; Core clears an `exhausted` mark with it. At most once a minute. */
+function reportOk(tool) {
+  if (!cfg.bridgeFile || Date.now() - (lastOk[tool] ?? 0) < OK_TO_REPORT_EVERY_MS) return;
+  lastOk[tool] = Date.now();
+  void bridgeCall({ tool, state: "ok", observed_at: Date.now() }, 5000).then((r) => {
+    if (r?.account) lastAccount[tool] = r.account;
+  });
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Who is calling. A Paseo session puts its agent token in the proxy user name; a native session has none, and the
+// client process is found from its local port.
+
+const agentOf = (header) => {
+  const m = /^Basic\s+(\S+)/i.exec(header ?? "");
+  if (!m) return null;
+  const user = Buffer.from(m[1], "base64").toString("utf8").split(":")[0];
+  return /^[A-Za-z0-9._:-]{1,128}$/.test(user) ? user : null;
+};
+
+// lsof lives in /usr/sbin on macOS, which a service's short PATH does not have.
+const LSOF = ["/usr/sbin/lsof", "/usr/bin/lsof", "lsof"];
+
+function pidOfPort(port, which = 0) {
+  return new Promise((resolve) => {
+    if (which >= LSOF.length) return resolve(null);
+    execFile(LSOF[which], ["-nP", `-iTCP:${port}`, "-sTCP:ESTABLISHED", "-Fp"], { timeout: 1500 }, (error, stdout) => {
+      if (error?.code === "ENOENT") return resolve(pidOfPort(port, which + 1));
+      if (error && !stdout) return resolve(null);
+      const pids = [...String(stdout).matchAll(/^p(\d+)$/gm)].map((m) => Number(m[1])).filter((p) => p !== process.pid);
+      resolve(pids[0] ?? null);
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------------------------------
+// One decrypted connection between a tool and a provider host.
+
+let counter = 0;
+let captured = 0;
+
+function handle(cli, host, agent, pid) {
+  const tool = TOOL_OF_HOST[host];
+  const upstream = cfg.upstreams?.[host];
+  const up = tls.connect(
+    upstream
+      ? { host: upstream.host, port: upstream.port, servername: host, ca: upstream.ca, ALPNProtocols: ["http/1.1"] }
+      : { host, port: 443, servername: host, ALPNProtocols: ["http/1.1"] },
+  );
+  const conn = { mode: "http", pending: [], reqP: new HttpParser("request"), resP: new HttpParser("response"), interim: false, sdec: null, cdec: null };
+
+  const send = (dst, src, data) => {
+    if (dst.destroyed || !data.length) return;
+    if (!dst.write(data)) {
+      src.pause();
+      dst.once("drain", () => src.resume());
+    }
+  };
+  // Test only (`captureDir` in the config, never set by the plugin): the bytes of each direction as this side saw them,
+  // for a byte comparison against a second capture at the provider. The files hold secrets and are the test's to delete.
+  const capId = cfg.captureDir ? `${BOOT}-${++captured}` : null;
+  const cap = (dir, data) => {
+    if (capId) appendFileSync(join(cfg.captureDir, `${capId}.${dir}`), data, { mode: 0o600 });
+  };
+  if (capId) writeFileSync(join(cfg.captureDir, `${capId}.host`), host, { mode: 0o600 });
+  const toUp = (data) => send(up, cli, data);
+  const toCli = (data) => (cap("s2c", data), send(cli, up, data));
+
+  const abort = () => {
+    cli.destroy();
+    up.destroy();
+  };
+  // Written at once, before anything later can happen to the process: a request killed in flight is a row without a reply.
+  // A row that cannot be written ends the connection; the caller must not forward what the row is about.
+  const rec = (row, withWho = true) => {
+    if (appendRow({ ...row, ...(withWho ? { tool, host, agent, pid } : {}) })) return true;
+    abort();
+    return false;
+  };
+
+  // ----- client to provider
+  let wsFrames = Promise.resolve();
+  cli.on("data", (chunk) => {
+    cap("c2s", chunk);
+    if (conn.mode === "ws") {
+      toUp(chunk);
+      wsFrames = wsFrames.then(async () => {
+        for (const f of await conn.cdec.feed(chunk)) rec({ kind: "ws-frame", ex: conn.wsEx, dir: "c2s", raw: f.raw.toString("base64") });
+      });
+      return;
+    }
+    for (const ev of conn.reqP.feed(chunk)) {
+      if (ev.t === "head") onReqHead(ev);
+      else if (ev.t === "body") onReqBody(ev.data);
+      else if (ev.t === "end") onReqEnd();
+      else if (ev.t === "raw") toUp(ev.data);
+    }
+  });
+
+  function onReqHead(ev) {
+    const watched = tool === "codex" ? /^\/backend-api\/(codex|wham)\//.test(ev.path) : true;
+    const x = { ex: `${BOOT}-${++counter}`, watched, tool, path: ev.path, auth: ev.headers.authorization, upgrade: /websocket/i.test(ev.headers.upgrade ?? ""), raws: [], size: 0, truncated: false, hold: null, retried: false, res: null, wire: ev.headers };
+    conn.pending.push(x);
+    conn.curReq = x;
+    // The disk is proved writable before the first byte of the request goes on.
+    if (watched && !rec({ kind: "open", ex: x.ex })) return;
+    let head = ev.raw;
+    const st = moves[tool];
+    if (watched && st?.to && carriesOldLogin(ev.headers, st.olds)) {
+      const bodyFollows = Number(ev.headers["content-length"]) > 0 || /chunked/i.test(ev.headers["transfer-encoding"] ?? "");
+      if (tool === "agy" && st.to.project && st.olds.projects.size && bodyFollows) x.hold = [ev.raw];
+      else head = rewriteRequest(ev.raw, st.olds, st.to);
+    }
+    if (!x.hold) {
+      x.wire = headersOfHead(head);
+      keep(x, head);
+      toUp(head);
+    }
+  }
+  function keep(x, data) {
+    x.size += data.length;
+    if (x.size > KEEP_LIMIT) {
+      x.truncated = true;
+      x.raws = [];
+    } else if (!x.truncated) x.raws.push(data);
+  }
+  function onReqBody(data) {
+    const x = conn.curReq;
+    if (!x) return toUp(data);
+    if (x.hold) return void x.hold.push(data);
+    keep(x, data);
+    toUp(data);
+  }
+  function onReqEnd() {
+    const x = conn.curReq;
+    if (!x) return;
+    if (x.hold) {
+      const st = moves[tool];
+      const whole = rewriteRequest(Buffer.concat(x.hold), st.olds, st.to);
+      x.hold = null;
+      x.wire = headersOfHead(whole);
+      keep(x, whole);
+      toUp(whole);
+    }
+    conn.curReq = null;
+    if (x.watched) rec({ kind: "req", ex: x.ex, login: fingerprint(x.wire.authorization), account: lastAccount[tool] ?? null, raw: Buffer.concat(x.raws).toString("base64"), ...(x.truncated ? { truncated: true } : {}) }, true);
+  }
+
+  // ----- provider to client. One at a time, so a reply that waits for the plugin keeps its order.
+  let chain = Promise.resolve();
+  up.on("data", (d) => {
+    chain = chain.then(() => onUp(d)).catch((e) => log("error", { err: String(e?.code ?? e?.message ?? e).slice(0, 60) }));
+  });
+
+  async function onUp(d) {
+    if (conn.mode === "ws") return onWsUp(d);
+    for (const ev of conn.resP.feed(d)) await onResEvent(ev);
+  }
+
+  async function onResEvent(ev) {
+    if (ev.t === "raw") return conn.mode === "ws" ? onWsUp(ev.data) : toCli(ev.data);
+    const x = conn.pending[0];
+    if (ev.t === "head") {
+      if (ev.status === 101 && x?.upgrade) return startWs(x, ev);
+      if (ev.interim) {
+        conn.interim = true;
+        return toCli(ev.raw);
+      }
+      if (!x) {
+        conn.orphan = true;
+        return toCli(ev.raw);
+      }
+      x.res = { status: ev.status, headers: ev.headers, chunks: [ev.raw], size: ev.raw.length, held: false, truncated: false };
+      if (x.watched && ev.status === 429 && !x.retried && cfg.bridgeFile) x.res.held = true;
+      else toCli(ev.raw);
+      return;
+    }
+    if (ev.t === "body") {
+      if (conn.orphan || !x?.res) return toCli(ev.data);
+      const r = x.res;
+      r.size += ev.data.length;
+      if (r.size <= KEEP_LIMIT) r.chunks.push(ev.data);
+      else r.truncated = true;
+      if (r.held && r.size > HOLD_LIMIT) {
+        // Too large to be a quota notice: let it through.
+        r.held = false;
+        for (const c of r.chunks) toCli(c);
+      } else if (!r.held) toCli(ev.data);
+      return;
+    }
+    if (ev.t === "end") {
+      if (conn.interim) {
+        conn.interim = false;
+        return;
+      }
+      if (conn.orphan) {
+        conn.orphan = false;
+        return;
+      }
+      if (x?.res) await finishReply(x);
+    }
+  }
+
+  const recordRes = (x, extra = {}) => {
+    const raw = Buffer.concat(x.res.chunks);
+    rec({ kind: "res", ex: x.ex, status: x.res.status, raw: raw.toString("base64"), ...(x.res.truncated ? { truncated: true } : {}), ...extra });
+  };
+
+  async function finishReply(x) {
+    const r = x.res;
+    if (r.held) {
+      const raw = Buffer.concat(r.chunks);
+      const text = replyText(r.headers, raw.subarray(raw.indexOf("\r\n\r\n") + 4));
+      const verdict = classifyHttp(tool, { status: r.status, headers: r.headers, body: text }, Date.now());
+      if (verdict.kind === "quota") {
+        const wire = x.wire;
+        const moved = await ensureMove(tool, { auth: wire.authorization, accountId: wire["chatgpt-account-id"], resetAt: verdict.resetAt });
+        if (moved.ok && !x.truncated) {
+          const st = moves[tool];
+          recordRes(x, { hidden: true });
+          const again = rewriteRequest(Buffer.concat(x.raws), st.olds, st.to);
+          x.retried = true;
+          x.res = null;
+          x.wire = headersOfHead(again);
+          x.raws = [again];
+          rec({ kind: "req", ex: x.ex, retry: true, login: fingerprint(x.wire.authorization), account: lastAccount[tool] ?? null, raw: again.toString("base64") }, true);
+          toUp(again);
+          return;
+        }
+      }
+      toCli(raw);
+    }
+    recordRes(x);
+    if (x.watched && r.status < 300 && INFERENCE_PATH[tool].test(x.path) && (tool !== "claude" || usageSignal(tool, r.headers))) reportOk(tool);
+    conn.pending.shift();
+  }
+
+  // ----- WebSocket
+  function startWs(x, ev) {
+    conn.mode = "ws";
+    conn.wsEx = x.ex;
+    conn.sdec = new WsDecoder(/server_no_context_takeover/i.test(ev.headers["sec-websocket-extensions"] ?? ""));
+    conn.cdec = new WsDecoder(false, { inflate: false });
+    conn.pending.shift();
+    toCli(ev.raw);
+    rec({ kind: "ws-open", ex: x.ex, login: fingerprint(x.wire.authorization), account: lastAccount[tool] ?? null, req: Buffer.concat(x.raws).toString("base64"), res: ev.raw.toString("base64") }, true);
+    conn.wireOf = x.wire;
+  }
+
+  async function onWsUp(d) {
+    for (const f of await conn.sdec.feed(d)) {
+      if (f.text !== null && !f.late) {
+        const v = classifyWsFrame(f.text, Date.now());
+        if (v.kind === "ok") reportOk(tool);
+        if (v.kind === "quota") {
+          const moved = await ensureMove(tool, { auth: conn.wireOf.authorization, accountId: conn.wireOf["chatgpt-account-id"], resetAt: v.resetAt });
+          if (moved.ok) {
+            // Not passed on. The tool sees its socket close, sends the whole history on a new socket, and that
+            // socket opens with the new account.
+            rec({ kind: "ws-frame", ex: conn.wsEx, dir: "s2c", hidden: true, raw: f.raw.toString("base64") });
+            cli.destroy();
+            up.destroy();
+            return;
+          }
+        }
+      }
+      rec({ kind: "ws-frame", ex: conn.wsEx, dir: "s2c", raw: f.raw.toString("base64") });
+      toCli(f.raw);
+    }
+  }
+
+  // ----- ends
+  cli.on("close", () => up.destroy());
+  up.on("close", () => {
+    chain = chain
+      .then(async () => {
+        if (conn.mode === "http") for (const ev of conn.resP.finish()) await onResEvent(ev);
+      })
+      .catch(() => undefined)
+      .then(() => {
+        if (!cli.destroyed) cli.end();
+        setTimeout(() => cli.destroy(), 2000).unref();
+      });
+  });
+  cli.on("error", () => up.destroy());
+  up.on("error", (e) => {
+    log("upstream-error", { host, err: e.code ?? "error" });
+    cli.destroy();
+  });
+}
+
+// ---------------------------------------------------------------------------------------------------
+// The listener
+
+// The plugin's capability check runs each real tool against this host. The hits tell which request reached it, and whether
+// a WebSocket upgrade did, so the check shows that the tool uses the proxy and trusts the CA. No provider is called.
+const probeHits = [];
+const noteProbe = (req, upgrade) => {
+  probeHits.push({ t: Date.now(), path: String(req.url).split("?")[0].slice(0, 80), ua: String(req.headers["user-agent"] ?? "").slice(0, 80), upgrade });
+  if (probeHits.length > 100) probeHits.shift();
+};
+// Codex asks `wham/accounts/check` before it opens its socket, and goes on only when the answer lists the account it holds.
+const PROBE_ACCOUNT = "probe-account";
+const probeAccounts = { accounts: [{ id: PROBE_ACCOUNT, account_user_role: "account-owner", structure: "personal", plan_type: "plus", is_zdr: false, can_access_with_session: true, enable_account_switching: false, is_deactivated: false, workspace_backend_origin: "NO_CONSTRAINT", account_routing_override: "NO_CONSTRAINT" }], default_account_id: PROBE_ACCOUNT, account_ordering: [PROBE_ACCOUNT] };
+const probe = http.createServer((req, res) => {
+  noteProbe(req, false);
+  res.writeHead(200, { "content-type": "application/json" });
+  res.end(JSON.stringify(String(req.url).includes("/accounts/check") ? probeAccounts : { probe: "ok", httpVersion: req.httpVersion }));
+});
+probe.on("upgrade", (req, socket) => {
+  noteProbe(req, true);
+  socket.end("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+});
+
+const server = http.createServer((req, res) => {
+  if (req.method === "GET" && req.url === "/healthz") {
+    recover();
+    res.writeHead(fault ? 503 : 200, { "content-type": "text/plain" });
+    return res.end(fault ? `queue_unwritable ${fault}` : "ok");
+  }
+  if (req.method === "GET" && req.url === "/probe-hits") {
+    res.writeHead(200, { "content-type": "application/json" });
+    return res.end(JSON.stringify({ hits: probeHits }));
+  }
+  res.writeHead(404).end();
+});
+
+server.on("connect", async (req, sock, head) => {
+  sock.on("error", () => {});
+  const [host, portText] = String(req.url).split(":");
+  const port = Number(portText) || 443;
+  const intercept = port === 443 && (host in TOOL_OF_HOST || host === PROBE_HOST);
+  if (intercept && host !== PROBE_HOST) {
+    recover();
+    if (fault) {
+      sock.end("HTTP/1.1 503 Service Unavailable\r\n\r\n");
+      return;
+    }
+  }
+  if (intercept) {
+    const agent = agentOf(req.headers["proxy-authorization"]);
+    // A native session is named by its process id. The answer comes before the tunnel opens, so even the first
+    // exchange of a connection has it (a slow lookup gives null after 400 ms).
+    const pid = agent || host === PROBE_HOST ? null : await Promise.race([pidOfPort(sock.remotePort), new Promise((r) => setTimeout(() => r(null), 400))]);
+    sock.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+    if (head.length) sock.unshift(head);
+    const cli = new tls.TLSSocket(sock, { isServer: true, secureContext: contextFor(host), ALPNProtocols: ["http/1.1"] });
+    cli.on("error", () => cli.destroy());
+    if (host === PROBE_HOST) return void probe.emit("connection", cli);
+    return handle(cli, host, agent, pid);
+  }
+  // Every other host, OAuth endpoints included, is a plain byte tunnel.
+  const out = net.connect(port, host, () => {
+    sock.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+    if (head.length) out.write(head);
+    out.pipe(sock);
+    sock.pipe(out);
+  });
+  out.on("error", () => {
+    if (!sock.writableEnded) sock.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+    sock.destroy();
+  });
+  sock.on("close", () => out.destroy());
+});
+
+server.listen(cfg.port ?? 0, "127.0.0.1", () => {
+  const port = server.address().port;
+  writeFileSync(join(DIR, "recorder.json"), JSON.stringify({ pid: process.pid, port, boot: BOOT, startedAt: Date.now() }), { mode: 0o600 });
+  log("listening", { port });
+});
+server.on("error", (e) => {
+  console.error(`recorder cannot listen: ${e.code ?? "error"}`);
+  process.exit(1);
+});
+
+const stop = () => {
+  server.close();
+  queue.close();
+  process.exit(0);
+};
+process.on("SIGTERM", stop);
+process.on("SIGINT", stop);

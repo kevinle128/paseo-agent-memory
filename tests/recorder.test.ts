@@ -1,0 +1,597 @@
+import { createHash } from "node:crypto";
+import { readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { gunzipSync, gzipSync } from "node:zlib";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { WebSocket } from "ws";
+import {
+  connectDirect,
+  connectVia,
+  makePki,
+  rawExchange,
+  readQueueFiles,
+  sleep,
+  startBridge,
+  startRecorder,
+  startStub,
+  tmp,
+  type Bridge,
+  type Pki,
+  type RecorderProc,
+  type Stub,
+} from "./support/recorder-harness";
+
+let pki: Pki;
+let stub: Stub;
+const running: RecorderProc[] = [];
+const bridges: Bridge[] = [];
+
+beforeAll(async () => {
+  pki = makePki(tmp("stub-pki-"));
+  stub = await startStub(pki);
+});
+afterAll(async () => {
+  await stub.close();
+});
+afterEach(async () => {
+  for (const r of running.splice(0)) await r.kill();
+  for (const b of bridges.splice(0)) await b.close();
+  stub.onHttp = () => undefined;
+  stub.onWs = () => undefined;
+});
+
+async function boot(extra: Record<string, unknown> = {}, withBridge = true) {
+  const dir = tmp("rec-");
+  const bridge = withBridge ? await startBridge(dir) : undefined;
+  if (bridge) bridges.push(bridge);
+  const rec = await startRecorder({ dir, stubPort: stub.port, stubCa: pki.caPem, bridgeFile: bridge?.file, extra: JSON.parse(JSON.stringify(extra).replaceAll("__DIR__", dir)) });
+  running.push(rec);
+  const ca = readFileSync(join(dir, "ca", "ca.pem"), "utf8");
+  return { dir, rec, ca, bridge: bridge as Bridge };
+}
+
+const claudeRequest = (token: string, body = '{"model":"m","messages":[{"role":"user","content":"hi"}]}') =>
+  Buffer.from(
+    `POST /v1/messages?beta=true HTTP/1.1\r\nhost: api.anthropic.com\r\nX-Odd-Case: Keep-This\r\nauthorization: Bearer ${token}\r\nanthropic-version: 2023-06-01\r\ncontent-type: application/json\r\ncontent-length: ${Buffer.byteLength(body)}\r\n\r\n${body}`,
+  );
+const bodyOf = (raw: Buffer) => raw.subarray(raw.indexOf("\r\n\r\n") + 4).toString();
+const statusOf = (raw: Buffer) => Number(/^HTTP\/1\.1 (\d{3})/.exec(raw.toString("latin1"))?.[1]);
+
+describe("recorder service", () => {
+  it("answers /healthz and refuses to start when its directory cannot be used", async () => {
+    const { rec } = await boot({}, false);
+    const res = await fetch(`http://127.0.0.1:${rec.port}/healthz`);
+    expect(res.status).toBe(200);
+    // Fail closed: a recorder that cannot record must not run.
+    const blocked = tmp("rec-blocked-");
+    writeFileSync(join(blocked, "ca"), "a file where the CA directory should be");
+    await expect(startRecorder({ dir: blocked, stubPort: stub.port, stubCa: pki.caPem })).rejects.toThrow(/exited/);
+  });
+
+  it("keeps the CA key and the queue private to the user", async () => {
+    const { dir, ca, rec } = await boot({}, false);
+    const sock = await connectVia(rec.port, "api.anthropic.com", ca);
+    await rawExchange(sock, claudeRequest("tokA"));
+    sock.destroy();
+    expect(statSync(join(dir, "ca", "ca.key")).mode & 0o777).toBe(0o600);
+    expect(statSync(join(dir, "queue")).mode & 0o777).toBe(0o700);
+    for (const name of ["recorder.json"]) expect(statSync(join(dir, name)).mode & 0o777).toBe(0o600);
+    const seg = join(dir, "queue", readQueueSegmentName(dir));
+    expect(statSync(seg).mode & 0o777).toBe(0o600);
+    expect(rec.output()).not.toContain("tokA");
+  });
+
+  it("tunnels a host that is not a provider host without touching it", async () => {
+    const { rec } = await boot({}, false);
+    const target = await startStubTcpEcho();
+    const sock = await new Promise<import("node:net").Socket>((resolve, reject) => {
+      const net = require("node:net") as typeof import("node:net");
+      const s = net.connect(rec.port, "127.0.0.1", () => s.write(`CONNECT 127.0.0.1:${target.port} HTTP/1.1\r\n\r\n`));
+      s.once("data", (d) => (/200/.test(d.toString()) ? resolve(s) : reject(new Error("refused"))));
+      s.once("error", reject);
+    });
+    const echoed = await new Promise<string>((r) => {
+      sock.once("data", (d) => r(d.toString()));
+      sock.write("plain-bytes");
+    });
+    expect(echoed).toBe("plain-bytes");
+    sock.destroy();
+    target.server.close();
+    expect(readQueueFiles(rec.dir)).toHaveLength(0);
+  });
+});
+
+function readQueueSegmentName(dir: string) {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  return (require("node:fs") as typeof import("node:fs")).readdirSync(join(dir, "queue")).filter((n) => n.endsWith(".jsonl"))[0]!;
+}
+async function startStubTcpEcho() {
+  const net = require("node:net") as typeof import("node:net"); // eslint-disable-line @typescript-eslint/no-require-imports
+  const server = net.createServer((s) => s.on("data", (d) => s.write(d)));
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  return { server, port: (server.address() as import("node:net").AddressInfo).port };
+}
+
+describe("byte-exact forwarding", () => {
+  it("Claude HTTP: the stub receives the same bytes with and without the recorder, and the client gets the same reply bytes", async () => {
+    stub.onHttp = () => ({ status: 200, headers: { "content-type": "application/json", "x-reply-case": "As-Sent" }, body: '{"id":"msg_1"}' });
+    const direct = await connectDirect(stub.port, "api.anthropic.com", pki.caPem);
+    const baseline = await rawExchange(direct, claudeRequest("tokA"));
+    direct.destroy();
+    const { rec, ca } = await boot({}, false);
+    const via = await connectVia(rec.port, "api.anthropic.com", ca);
+    const got = await rawExchange(via, claudeRequest("tokA"));
+    via.destroy();
+    const [a, b] = stub.requests.slice(-2);
+    expect(a!.raw.length).toBeGreaterThan(100);
+    expect(b!.raw.equals(a!.raw)).toBe(true);
+    // The Date header differs between two replies; everything else is the same bytes.
+    const strip = (r: Buffer) => r.toString("latin1").replace(/^date:.*\r\n/im, "");
+    expect(strip(got)).toBe(strip(baseline));
+  });
+
+  it("agy: a request and its binary body reach the stub unchanged", async () => {
+    const body = gzipSync(Buffer.from('{"project":"projaaaaaaaaaaaa1","request":{"contents":[]}}'));
+    const head = Buffer.from(
+      `POST /v1internal:streamGenerateContent?alt=sse HTTP/1.1\r\nHost: daily-cloudcode-pa.googleapis.com\r\nAuthorization: Bearer ya29.A\r\nContent-Encoding: gzip\r\nContent-Length: ${body.length}\r\n\r\n`,
+    );
+    const req = Buffer.concat([head, body]);
+    const direct = await connectDirect(stub.port, "daily-cloudcode-pa.googleapis.com", pki.caPem);
+    await rawExchange(direct, req);
+    direct.destroy();
+    const { rec, ca } = await boot({}, false);
+    const via = await connectVia(rec.port, "daily-cloudcode-pa.googleapis.com", ca);
+    await rawExchange(via, req);
+    via.destroy();
+    const [a, b] = stub.requests.slice(-2);
+    expect(a!.raw.length).toBeGreaterThan(body.length);
+    expect(b!.raw.equals(a!.raw)).toBe(true);
+  });
+
+  it("Codex WebSocket: the upgrade request and the frames reach the stub unchanged", async () => {
+    const frames: Buffer[] = [];
+    stub.onWs = (ws) => {
+      ws.on("message", (m) => {
+        frames.push(Buffer.from(m as Buffer));
+        ws.send(JSON.stringify({ type: "response.completed" }));
+      });
+    };
+    const { rec, ca, dir } = await boot({}, false);
+    const sock = await connectVia(rec.port, "chatgpt.com", ca);
+    const key = "dGhlIHNhbXBsZSBub25jZQ==";
+    const upgrade = `GET /backend-api/codex/responses HTTP/1.1\r\nHost: chatgpt.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ${key}\r\nAuthorization: Bearer cdxA\r\nchatgpt-account-id: acct-a\r\n\r\n`;
+    sock.write(upgrade);
+    await new Promise<void>((r) => sock.once("data", () => r()));
+    const mask = Buffer.from([1, 2, 3, 4]);
+    const payload = Buffer.from('{"type":"response.create"}');
+    const frame = Buffer.concat([Buffer.from([0x81, 0x80 | payload.length]), mask, Buffer.from(payload.map((b, i) => b ^ mask[i % 4]!))]);
+    sock.write(frame);
+    await sleep(300);
+    sock.destroy();
+    const seen = Buffer.concat(stub.conns.at(-1)!.raw);
+    expect(seen.subarray(0, upgrade.length).toString("latin1")).toBe(upgrade);
+    expect(seen.subarray(upgrade.length).equals(frame)).toBe(true);
+    expect(frames.at(-1)!.toString()).toBe('{"type":"response.create"}');
+    expect(readQueueFiles(dir).some((r) => r.kind === "ws-frame")).toBe(true);
+  });
+});
+
+describe("in-flight account move", () => {
+  const exhaustedClaude = () => ({
+    status: 429,
+    headers: {
+      "content-type": "application/json",
+      "anthropic-ratelimit-unified-status": "rejected",
+      "anthropic-ratelimit-unified-reset": String(Math.floor(Date.now() / 1000) + 3600),
+      "retry-after": "3600",
+    },
+    body: '{"type":"error","error":{"type":"rate_limit_error","message":"limit"}}',
+  });
+
+  it("Claude: hides the 429, resends the same bytes with the next account's token, and keeps rewriting the old token", async () => {
+    stub.onHttp = (r) => (r.headers.authorization === "Bearer tokA" ? exhaustedClaude() : { status: 200, body: '{"served":"B"}' });
+    const { rec, ca, bridge, dir } = await boot();
+    bridge.reply = (b) => (b.state === "exhausted" ? { ok: true, account: "acct-b", from: {}, to: { authorization: "Bearer tokB" } } : { ok: true });
+    const mark = stub.requests.length;
+    const sock = await connectVia(rec.port, "api.anthropic.com", ca);
+    const first = await rawExchange(sock, claudeRequest("tokA"));
+    expect(statusOf(first)).toBe(200);
+    expect(bodyOf(first)).toBe('{"served":"B"}');
+    const seen = stub.requests.slice(mark);
+    expect(seen).toHaveLength(2);
+    // `raw` is everything the stub received on that connection so far: the resend is the tail after the first request.
+    const sent = seen[0]!.raw.toString();
+    expect(seen[1]!.raw.toString().slice(sent.length)).toBe(sent.replace("Bearer tokA", "Bearer tokB"));
+    const quota = bridge.calls.filter((c) => c.state === "exhausted");
+    expect(quota).toHaveLength(1);
+    expect(quota[0]).toMatchObject({ tool: "claude", state: "exhausted" });
+    expect(typeof quota[0]!.observed_at).toBe("number");
+    expect(typeof quota[0]!.reset_at).toBe("number");
+    // The running tool still sends the old token: the recorder rewrites it with no new question to the plugin.
+    const second = await rawExchange(sock, claudeRequest("tokA"));
+    expect(statusOf(second)).toBe(200);
+    expect(stub.requests.at(-1)!.headers).toContain("Bearer tokB");
+    expect(bridge.calls.filter((c) => c.state === "exhausted")).toHaveLength(1);
+    // A request that already carries the new token is left alone.
+    const before = stub.requests.at(-1)!.raw.length;
+    await rawExchange(sock, claudeRequest("tokB"));
+    expect(stub.requests.at(-1)!.raw.subarray(before).equals(claudeRequest("tokB"))).toBe(true);
+    sock.destroy();
+    // The queue holds the exchange as the provider answered it, and the move.
+    await sleep(100);
+    const rows = readQueueFiles(dir);
+    expect(rows.some((r) => r.kind === "move" && r.tool === "claude" && r.to === "acct-b")).toBe(true);
+    expect(rows.find((r) => r.kind === "res" && r.status === 429)).toBeTruthy();
+    expect(rec.output()).not.toMatch(/tokA|tokB/);
+  });
+
+  it("passes the quota error through when no account has quota", async () => {
+    stub.onHttp = () => exhaustedClaude();
+    const { rec, ca, bridge } = await boot();
+    bridge.reply = (b) => (b.state === "exhausted" ? { ok: false, reason: "none" } : { ok: true });
+    const sock = await connectVia(rec.port, "api.anthropic.com", ca);
+    const reply = await rawExchange(sock, claudeRequest("tokA"));
+    sock.destroy();
+    expect(statusOf(reply)).toBe(429);
+    expect(bodyOf(reply)).toContain("rate_limit_error");
+  });
+
+  it("does not move on errors that are not quota errors", async () => {
+    const { rec, ca, bridge } = await boot();
+    const cases: [string, () => { status: number; headers?: Record<string, string>; body: string }][] = [
+      ["claude 404 thread_not_found", () => ({ status: 404, body: '{"type":"error","error":{"type":"not_found_error","message":"thread_not_found"}}' })],
+      ["claude 429 without rejected", () => ({ status: 429, headers: { "anthropic-ratelimit-unified-status": "allowed_warning" }, body: '{"error":{"type":"overloaded_error"}}' })],
+    ];
+    for (const [, make] of cases) {
+      stub.onHttp = make;
+      const sock = await connectVia(rec.port, "api.anthropic.com", ca);
+      const reply = await rawExchange(sock, claudeRequest("tokA"));
+      sock.destroy();
+      expect(statusOf(reply)).toBe(make().status);
+    }
+    const agyBody = '{"error":{"code":503,"status":"UNAVAILABLE","details":[{"reason":"MODEL_CAPACITY_EXHAUSTED"}]}}';
+    stub.onHttp = () => ({ status: 503, body: agyBody });
+    const sock = await connectVia(rec.port, "daily-cloudcode-pa.googleapis.com", ca);
+    const reply = await rawExchange(
+      sock,
+      Buffer.from(`POST /v1internal:streamGenerateContent HTTP/1.1\r\nHost: daily-cloudcode-pa.googleapis.com\r\nAuthorization: Bearer ya29.A\r\nContent-Length: 2\r\n\r\n{}`),
+    );
+    sock.destroy();
+    expect(statusOf(reply)).toBe(503);
+    expect(bodyOf(reply)).toBe(agyBody);
+    expect(bridge.calls.filter((c) => c.state === "exhausted")).toHaveLength(0);
+  });
+
+  it("agy: resends with the next account's token and project id, in the path and in the gzip body", async () => {
+    const projA = "projaaaaaaaaaaaa1";
+    const projB = "projbbbbbbbbbbbb2";
+    const quotaBody = JSON.stringify({
+      error: { code: 429, message: "Individual quota reached. Resets in 165h28m11s.", status: "RESOURCE_EXHAUSTED", details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "QUOTA_EXHAUSTED", metadata: { quotaResetDelay: "165h28m11.445096818s" } }, { "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "595691.445096818s" }] },
+    });
+    stub.onHttp = (r) => (r.headers.authorization === "Bearer ya29.A" ? { status: 429, body: quotaBody } : { status: 200, body: '{"served":"B"}' });
+    const { rec, ca, bridge } = await boot();
+    bridge.reply = (b) => (b.state === "exhausted" ? { ok: true, account: "acct-b", from: { project: projA }, to: { authorization: "Bearer ya29.B", project: projB } } : { ok: true });
+    const body = gzipSync(Buffer.from(JSON.stringify({ project: projA, request: { contents: [] } })));
+    const raw = Buffer.concat([
+      Buffer.from(`POST /v1internal/projects/${projA}:streamGenerateContent HTTP/1.1\r\nHost: daily-cloudcode-pa.googleapis.com\r\nAuthorization: Bearer ya29.A\r\nContent-Encoding: gzip\r\nContent-Length: ${body.length}\r\n\r\n`),
+      body,
+    ]);
+    const mark = stub.requests.length;
+    const sock = await connectVia(rec.port, "daily-cloudcode-pa.googleapis.com", ca);
+    const reply = await rawExchange(sock, raw);
+    sock.destroy();
+    expect(statusOf(reply)).toBe(200);
+    const resent = stub.requests[mark + 1]!;
+    expect(resent.url).toBe(`/v1internal/projects/${projB}:streamGenerateContent`);
+    expect(resent.headers).toContain("Bearer ya29.B");
+    expect(JSON.parse(gunzipSync(resent.body).toString())).toMatchObject({ project: projB });
+    const exhausted = bridge.calls.find((c) => c.state === "exhausted")!;
+    expect(exhausted.tool).toBe("agy");
+    // 165h28m11s after the observation, within a few seconds.
+    expect((exhausted.reset_at as number) - (exhausted.observed_at as number)).toBeGreaterThan(165 * 3600e3);
+    expect((exhausted.reset_at as number) - (exhausted.observed_at as number)).toBeLessThan(166 * 3600e3);
+  });
+
+  it("Codex WebSocket: drops the quota frame, closes the client socket, and opens the next socket with the next account", async () => {
+    const accounts: string[] = [];
+    stub.onWs = (ws, req) => {
+      accounts.push(`${req.headers.authorization}|${req.headers["chatgpt-account-id"]}`);
+      ws.on("message", () => {
+        if (req.headers.authorization === "Bearer cdxA") {
+          ws.send(JSON.stringify({ type: "error", status_code: 429, error: { type: "usage_limit_reached", message: "limit", resets_at: Math.floor(Date.now() / 1000) + 7200 } }));
+        } else ws.send(JSON.stringify({ type: "response.completed", served: "B" }));
+      });
+    };
+    const { rec, ca, bridge, dir } = await boot();
+    bridge.reply = (b) => (b.state === "exhausted" ? { ok: true, account: "acct-b", from: {}, to: { authorization: "Bearer cdxB", accountId: "acct-b-chatgpt" } } : { ok: true });
+    const open = async (token: string, account: string) => {
+      const tunnel = await connectVia(rec.port, "chatgpt.com", ca);
+      return new WebSocket("wss://chatgpt.com/backend-api/codex/responses", {
+        createConnection: () => tunnel,
+        headers: { Authorization: `Bearer ${token}`, "chatgpt-account-id": account },
+        perMessageDeflate: true,
+      });
+    };
+    const first = await open("cdxA", "acct-a-chatgpt");
+    const events: string[] = [];
+    first.on("message", (m) => events.push(`msg:${String(m).slice(0, 40)}`));
+    await new Promise<void>((r) => first.once("open", () => r()));
+    const closed = new Promise<void>((r) => first.once("close", () => r()));
+    first.send('{"type":"response.create"}');
+    await closed;
+    // The tool never saw the error: it only saw its socket close.
+    expect(events).toEqual([]);
+    const retry = await open("cdxA", "acct-a-chatgpt");
+    const reply = await new Promise<string>((resolve) => {
+      retry.once("open", () => retry.send('{"type":"response.create"}'));
+      retry.once("message", (m) => resolve(String(m)));
+    });
+    retry.close();
+    expect(JSON.parse(reply)).toMatchObject({ served: "B" });
+    expect(accounts).toEqual(["Bearer cdxA|acct-a-chatgpt", "Bearer cdxB|acct-b-chatgpt"]);
+    expect(bridge.calls.filter((c) => c.state === "exhausted")).toHaveLength(1);
+    expect(bridge.calls.find((c) => c.state === "exhausted")).toMatchObject({ tool: "codex" });
+    const rows = readQueueFiles(dir);
+    expect(rows.some((r) => r.kind === "move" && r.tool === "codex")).toBe(true);
+  });
+
+  it("Codex WebSocket: an overload frame is passed to the tool", async () => {
+    stub.onWs = (ws) => ws.on("message", () => ws.send(JSON.stringify({ type: "error", status_code: 503, error: { type: "server_is_overloaded" } })));
+    const { rec, ca, bridge } = await boot();
+    const tunnel = await connectVia(rec.port, "chatgpt.com", ca);
+    const ws = new WebSocket("wss://chatgpt.com/backend-api/codex/responses", { createConnection: () => tunnel, headers: { Authorization: "Bearer cdxA", "chatgpt-account-id": "a" }, perMessageDeflate: true });
+    const got = await new Promise<string>((resolve) => {
+      ws.once("open", () => ws.send("{}"));
+      ws.once("message", (m) => resolve(String(m)));
+    });
+    ws.close();
+    expect(JSON.parse(got).error.type).toBe("server_is_overloaded");
+    expect(bridge.calls.filter((c) => c.state === "exhausted")).toHaveLength(0);
+  });
+
+  it("reports the quota signal a normal Claude reply carries, at most once a minute", async () => {
+    stub.onHttp = () => ({ status: 200, headers: { "anthropic-ratelimit-unified-status": "allowed", "anthropic-ratelimit-unified-reset": String(Math.floor(Date.now() / 1000) + 3600) }, body: "{}" });
+    const { rec, ca, bridge } = await boot();
+    const sock = await connectVia(rec.port, "api.anthropic.com", ca);
+    await rawExchange(sock, claudeRequest("tokA"));
+    await rawExchange(sock, claudeRequest("tokA"));
+    sock.destroy();
+    await sleep(200);
+    const ok = bridge.calls.filter((c) => c.state === "ok");
+    expect(ok).toHaveLength(1);
+    expect(ok[0]).toMatchObject({ tool: "claude" });
+  });
+});
+
+describe("account move limits", () => {
+  it("does not move to the login that just ran out", async () => {
+    stub.onHttp = () => ({ status: 429, headers: { "anthropic-ratelimit-unified-status": "rejected" }, body: '{"error":{"type":"rate_limit_error"}}' });
+    const { rec, ca, bridge, dir } = await boot();
+    bridge.reply = () => ({ ok: true, account: "acct-a", from: {}, to: { authorization: "Bearer tokA" } });
+    const mark = stub.requests.length;
+    const sock = await connectVia(rec.port, "api.anthropic.com", ca);
+    const reply = await rawExchange(sock, claudeRequest("tokA"));
+    sock.destroy();
+    await sleep(100);
+    expect(statusOf(reply)).toBe(429);
+    // Nothing was sent again and no move was recorded.
+    expect(stub.requests.length - mark).toBe(1);
+    expect(readQueueFiles(dir).some((r) => r.kind === "move")).toBe(false);
+  });
+
+  it("a served reply to a call that is not a model call does not report quota as ok", async () => {
+    stub.onHttp = () => ({ status: 200, body: "{}" });
+    const { rec, ca, bridge } = await boot();
+    const sock = await connectVia(rec.port, "chatgpt.com", ca);
+    await rawExchange(sock, Buffer.from("GET /backend-api/wham/accounts/check HTTP/1.1\r\nhost: chatgpt.com\r\nauthorization: Bearer cdxA\r\n\r\n"));
+    sock.destroy();
+    await sleep(200);
+    expect(bridge.calls).toHaveLength(0);
+  });
+});
+
+describe("which account ran out", () => {
+  it("names the account it assigned only when that account is the one that answered with the quota error", async () => {
+    // tokA and tokB are out of quota; tokC is not.
+    stub.onHttp = (r) =>
+      r.headers.authorization === "Bearer tokC"
+        ? { status: 200, body: '{"served":"C"}' }
+        : { status: 429, headers: { "anthropic-ratelimit-unified-status": "rejected", "anthropic-ratelimit-unified-reset": String(Math.floor(Date.now() / 1000) + 3600) }, body: '{"error":{"type":"rate_limit_error"}}' };
+    const { rec, ca, bridge } = await boot();
+    let n = 0;
+    bridge.reply = (b) => (b.state === "exhausted" ? (++n === 1 ? { ok: true, account: "acct-b", from: {}, to: { authorization: "Bearer tokB" } } : { ok: true, account: "acct-c", from: {}, to: { authorization: "Bearer tokC" } }) : { ok: true });
+    const sock = await connectVia(rec.port, "api.anthropic.com", ca);
+    // The first request moves to B, whose answer is a quota error too, and one resend is all a request gets.
+    expect(statusOf(await rawExchange(sock, claudeRequest("tokA")))).toBe(429);
+    // The tool still sends A, which the recorder rewrites to B; B runs out, and now the recorder knows B is the one.
+    expect(statusOf(await rawExchange(sock, claudeRequest("tokA")))).toBe(200);
+    sock.destroy();
+    const asked = bridge.calls.filter((c) => c.state === "exhausted");
+    expect(asked).toHaveLength(2);
+    expect(asked[0]!.account).toBeUndefined();
+    expect(asked[1]!.account).toBe("acct-b");
+  });
+
+  it("does not name the account it assigned when a login it did not assign ran out", async () => {
+    // After a move to B the owner switches by hand: the tool now sends its own new login, tokX, which is out of quota.
+    stub.onHttp = (r) =>
+      r.headers.authorization === "Bearer tokC"
+        ? { status: 200, body: '{"served":"C"}' }
+        : { status: 429, headers: { "anthropic-ratelimit-unified-status": "rejected", "anthropic-ratelimit-unified-reset": String(Math.floor(Date.now() / 1000) + 3600) }, body: '{"error":{"type":"rate_limit_error"}}' };
+    const { rec, ca, bridge } = await boot();
+    let n = 0;
+    bridge.reply = (b) => (b.state === "exhausted" ? (++n === 1 ? { ok: true, account: "acct-b", from: {}, to: { authorization: "Bearer tokB" } } : { ok: true, account: "acct-c", from: {}, to: { authorization: "Bearer tokC" } }) : { ok: true });
+    const sock = await connectVia(rec.port, "api.anthropic.com", ca);
+    await rawExchange(sock, claudeRequest("tokA"));
+    expect(statusOf(await rawExchange(sock, claudeRequest("tokX")))).toBe(200);
+    sock.destroy();
+    const asked = bridge.calls.filter((c) => c.state === "exhausted");
+    expect(asked).toHaveLength(2);
+    expect(asked[1]!.account).toBeUndefined();
+  });
+});
+
+describe("a queue that cannot be written", () => {
+  // `queueFaultFile` is a test switch of the queue: while that file exists, every append fails with the code inside it.
+  const fault = (dir: string, code?: string) => {
+    const file = join(dir, "queue-fault");
+    if (code) writeFileSync(file, code);
+    else rmSync(file, { force: true });
+  };
+  const health = async (port: number) => {
+    const res = await fetch(`http://127.0.0.1:${port}/healthz`);
+    return { status: res.status, text: await res.text() };
+  };
+
+  it("refuses new provider connections and reports the reason, while other hosts are still tunnelled", async () => {
+    stub.onHttp = () => ({ status: 200, body: "{}" });
+    const { rec, ca, dir } = await boot({ queueFaultFile: "__DIR__/queue-fault" }, false);
+    fault(dir, "ENOSPC");
+    const mark = stub.requests.length;
+    await expect(connectVia(rec.port, "api.anthropic.com", ca)).rejects.toThrow(/503/);
+    expect(stub.requests.length).toBe(mark);
+    expect(await health(rec.port)).toEqual({ status: 503, text: expect.stringContaining("ENOSPC") });
+    // A host that is not a provider is a plain tunnel: nothing to record.
+    const target = await startStubTcpEcho();
+    const net = require("node:net") as typeof import("node:net"); // eslint-disable-line @typescript-eslint/no-require-imports
+    const echoed = await new Promise<string>((resolve, reject) => {
+      const s = net.connect(rec.port, "127.0.0.1", () => s.write(`CONNECT 127.0.0.1:${target.port} HTTP/1.1\r\n\r\n`));
+      s.once("data", (d) => {
+        if (!/200/.test(d.toString())) return reject(new Error("refused"));
+        s.once("data", (e) => (s.destroy(), resolve(e.toString())));
+        s.write("plain");
+      });
+    });
+    target.server.close();
+    expect(echoed).toBe("plain");
+  });
+
+  it("a request on an open connection is not forwarded when the write fails, and the socket closes", async () => {
+    stub.onHttp = () => ({ status: 200, body: "{}" });
+    const { rec, ca, dir } = await boot({ queueFaultFile: "__DIR__/queue-fault" }, false);
+    const sock = await connectVia(rec.port, "api.anthropic.com", ca);
+    await rawExchange(sock, claudeRequest("tokA")); // works while the disk does
+    const mark = stub.requests.length;
+    fault(dir, "EACCES");
+    const closed = new Promise<void>((r) => (sock.once("close", () => r()), sock.once("error", () => r())));
+    sock.write(claudeRequest("tokA"));
+    await closed;
+    await sleep(150);
+    expect(stub.requests.length).toBe(mark);
+    expect((await health(rec.port)).text).toContain("EACCES");
+  });
+
+  it("serves again once the write works, and no sequence number is lost to the failures", async () => {
+    stub.onHttp = () => ({ status: 200, body: "{}" });
+    const { rec, ca, dir } = await boot({ queueFaultFile: "__DIR__/queue-fault" }, false);
+    fault(dir, "ENOSPC");
+    await expect(connectVia(rec.port, "api.anthropic.com", ca)).rejects.toThrow(/503/);
+    fault(dir);
+    let status = 503;
+    for (let i = 0; i < 30 && status !== 200; i++) {
+      status = (await health(rec.port)).status;
+      if (status !== 200) await sleep(100);
+    }
+    expect(status).toBe(200);
+    const sock = await connectVia(rec.port, "api.anthropic.com", ca);
+    expect(statusOf(await rawExchange(sock, claudeRequest("tokA")))).toBe(200);
+    sock.destroy();
+    await sleep(100);
+    const rows = readQueueFiles(dir) as { seq: number }[];
+    expect(rows.length).toBeGreaterThan(0);
+    expect(rows.map((r) => r.seq)).toEqual(rows.map((_, i) => i + 1));
+  });
+});
+
+describe("recording", () => {
+  it("writes the raw request, the raw reply, timestamps, the tool, the login fingerprint and the agent token", async () => {
+    stub.onHttp = () => ({ status: 200, body: '{"id":"msg_9"}' });
+    const { rec, ca, dir } = await boot({}, false);
+    const sock = await connectVia(rec.port, "api.anthropic.com", ca, "agent-77:");
+    const request = claudeRequest("tokA");
+    const reply = await rawExchange(sock, request);
+    sock.destroy();
+    await sleep(100);
+    const rows = readQueueFiles(dir);
+    const req = rows.find((r) => r.kind === "req")!;
+    const res = rows.find((r) => r.kind === "res")!;
+    expect(req).toMatchObject({ tool: "claude", agent: "agent-77", ex: res.ex, host: "api.anthropic.com" });
+    expect(Buffer.from(req.raw as string, "base64").equals(request)).toBe(true);
+    expect(Buffer.from(res.raw as string, "base64").toString("latin1")).toBe(reply.toString("latin1"));
+    expect(res.status).toBe(200);
+    expect(typeof req.t).toBe("number");
+    expect(typeof res.t).toBe("number");
+    expect(req.login).toBe(createHash("sha256").update("Bearer tokA").digest("hex").slice(0, 12));
+    expect((rows as { seq: number }[]).map((r) => r.seq)).toEqual(rows.map((_, i) => i + 1));
+  });
+
+  it("names the client process of a native session by its local socket", async () => {
+    const { rec, ca, dir } = await boot({}, false);
+    const sock = await connectVia(rec.port, "api.anthropic.com", ca);
+    await rawExchange(sock, claudeRequest("tokA"));
+    sock.destroy();
+    await sleep(100);
+    const req = readQueueFiles(dir).find((r) => r.kind === "req")!;
+    expect(req.agent).toBeNull();
+    // Needs lsof (macOS, most Linux); where it is missing the pid stays null and the test has nothing to compare.
+    if (req.pid !== null) expect(req.pid).toBe(process.pid);
+  });
+});
+
+describe("kill and restart", () => {
+  it("a killed recorder fails the tool, nothing goes around it, and the queue is whole after the restart", async () => {
+    stub.onHttp = () => undefined;
+    const { rec, ca, dir } = await boot({}, false);
+    const port = rec.port;
+    const sock = await connectVia(rec.port, "api.anthropic.com", ca);
+    const failed = new Promise<string>((r) => {
+      sock.once("close", () => r("closed"));
+      sock.once("error", () => r("error"));
+    });
+    const first = new Promise<void>((r) => sock.once("data", () => r()));
+    sock.write(Buffer.from(`GET /slow HTTP/1.1\r\nhost: api.anthropic.com\r\nauthorization: Bearer tokA\r\n\r\n`));
+    await first; // the first chunk of the stream reached the tool
+    const conns = stub.conns.length;
+    await rec.kill("SIGKILL");
+    expect(["closed", "error"]).toContain(await failed);
+    // New calls fail with a connection error; the stub sees no direct connection.
+    await expect(connectVia(port, "api.anthropic.com", ca)).rejects.toThrow(/ECONNREFUSED/);
+    expect(stub.conns.length).toBe(conns);
+    // The service manager starts it again on the same port and directory.
+    const t0 = Date.now();
+    const again = await startRecorder({ dir, port, stubPort: stub.port, stubCa: pki.caPem });
+    running.push(again);
+    expect(Date.now() - t0).toBeLessThan(3000);
+    expect((await fetch(`http://127.0.0.1:${port}/healthz`)).status).toBe(200);
+    const sock2 = await connectVia(port, "api.anthropic.com", ca);
+    stub.onHttp = () => ({ status: 200, body: "{}" });
+    await rawExchange(sock2, claudeRequest("tokA"));
+    sock2.destroy();
+    await sleep(100);
+    stub.slow?.end();
+    const rows = readQueueFiles(dir) as { seq: number; kind: string; ex: string }[];
+    expect(rows.map((r) => r.seq)).toEqual(rows.map((_, i) => i + 1)); // no gap, no duplicate
+    const killed = rows.filter((r) => r.kind === "req")[0]!;
+    expect(rows.some((r) => r.kind === "res" && r.ex === killed.ex)).toBe(false); // recorded as a request with no reply
+    expect(new Set(rows.map((r) => r.ex + r.kind)).size).toBe(rows.length);
+  });
+
+  it("repairs a half-written last line of the queue at start", async () => {
+    const { rec, dir } = await boot({}, false);
+    await rec.kill();
+    const seg = join(dir, "queue", readQueueSegmentName(dir));
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const fs = require("node:fs") as typeof import("node:fs");
+    fs.appendFileSync(seg, '{"seq":1,"kind":"req","raw":"AAAA'); // a write cut by a kill
+    const again = await startRecorder({ dir, stubPort: stub.port, stubCa: pki.caPem });
+    running.push(again);
+    const ca = readFileSync(join(dir, "ca", "ca.pem"), "utf8");
+    stub.onHttp = () => ({ status: 200, body: "{}" });
+    const sock = await connectVia(again.port, "api.anthropic.com", ca);
+    await rawExchange(sock, claudeRequest("tokA"));
+    sock.destroy();
+    await sleep(100);
+    const rows = readQueueFiles(dir) as { seq: number }[]; // every line parses
+    expect(rows.map((r) => r.seq)).toEqual(rows.map((_, i) => i + 1));
+  });
+});

@@ -1,5 +1,6 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
+import { AddAccountTool, AddAccountView } from "./add-account";
 import { HarnessId } from "./harness";
 import { LocalInventoryView } from "./inventory";
 import { InstalledPlugins } from "./plugins";
@@ -95,4 +96,37 @@ export const pluginsInstalledRpc = defineRpc({
   name: "plugins.installed",
   input: empty,
   output: InstalledPlugins,
+});
+
+/**
+ * Add a subscription account with the tool's own login. `start` runs the login on this machine (also a headless one)
+ * and returns the state; the screen then polls `status` for the login URL and the result. `code` sends the code the
+ * person copied from the browser; `cancel` ends the login and removes everything it made.
+ */
+export const addAccountStartRpc = defineRpc({ name: "account.add-start", input: z.object({ tool: AddAccountTool }), output: AddAccountView });
+export const addAccountCodeRpc = defineRpc({ name: "account.add-code", input: z.object({ code: z.string().min(1).max(4096) }), output: AddAccountView });
+export const addAccountStatusRpc = defineRpc({ name: "account.add-status", input: empty, output: AddAccountView });
+export const addAccountCancelRpc = defineRpc({ name: "account.add-cancel", input: empty, output: AddAccountView });
+
+/** Whether the OS watchdog gave up restarting this plugin (3 reloads in 5 minutes); the Account screen shows it. */
+export const watchdogRpc = defineRpc({ name: "account.watchdog", input: empty, output: z.object({ gaveUpAt: z.number().optional() }) });
+
+const SwitchTool = z.enum(["claude", "codex", "agy"]);
+/** The account each tool uses on this machine. */
+export const accountsRpc = defineRpc({
+  name: "account.accounts",
+  input: empty,
+  output: z.object({
+    accounts: z.partialRecord(SwitchTool, z.object({ email: z.string() })),
+    /** Whether each tool goes through the local recorder, and why not when it does not (a tool that is not installed is not a failure). */
+    recorder: z
+      .object({ healthy: z.boolean().nullable(), tools: z.partialRecord(SwitchTool, z.object({ proxied: z.boolean(), reason: z.string().optional() })) })
+      .optional(),
+  }),
+});
+/** `/sub <email>` from the Account screen (agy has no slash command in Paseo). */
+export const switchAccountRpc = defineRpc({
+  name: "account.switch",
+  input: z.object({ tool: SwitchTool, email: z.string().min(3).max(320) }),
+  output: z.object({ ok: z.boolean(), reason: z.string().optional(), email: z.string().optional() }),
 });

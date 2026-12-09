@@ -3,6 +3,8 @@ export const PLACEHOLDER_ORIGIN = "https://agent-memory.invalid";
 // The VTC Agent-Memory Panel on the tailnet; a host that saved the placeholder still counts as not configured.
 export const DEFAULT_ORIGIN = "https://vtc.taildae6a9.ts.net:8126";
 export const DATA_DIR_NAME = "paseo-agent-memory";
+/** The key of this plugin in the daemon config, and the `id` of its manifest. */
+export const PLUGIN_ID = "paseo-agent-memory";
 export const RENEW_WINDOW_MS = 24 * 60 * 60 * 1000;
 export const HTTP_TIMEOUT_MS = 15_000;
 export const DEVICE_SLOW_DOWN_STEP_S = 5; // RFC 8628 section 3.5
@@ -15,3 +17,6 @@ export const MCP_SERVER_NAME = "agent-memory";
 export const MCP_PATH = "/api/v1/mcp";
 // The clients Agent-Memory supports. Other Paseo providers get no MCP entry.
 export const MCP_PROVIDERS = ["claude", "codex", "omp"] as const;
+
+// The Core path of the device channel, which Core defines.
+export const DEVICE_CHANNEL_PATH = "/v1/devices/connect";

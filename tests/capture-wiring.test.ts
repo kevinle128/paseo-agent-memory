@@ -51,6 +51,15 @@ describe("capture transport", () => {
     expect(await createCapturePost({ readCredential: credential(other.url), env: {} })(batch)).toEqual({ status: 503, code: "core_unavailable" });
   });
 
+  it("throws on a 200 that is not Core's ack, and reads a JSON null error as its status", async () => {
+    for (const body of [{}, [], null, { code: 500, data: null }]) {
+      const core = await fakeCore((_r, _b, res) => envelope(res, 200, body));
+      await expect(createCapturePost({ readCredential: credential(core.url), env: {} })(batch)).rejects.toThrow(/invalid capture ack/);
+    }
+    const bad = await fakeCore((_r, _b, res) => envelope(res, 400, null));
+    expect(await createCapturePost({ readCredential: credential(bad.url), env: {} })(batch)).toEqual({ status: 400 });
+  });
+
   it("uses AGENT_MEMORY_CORE_URL instead of the address of the login, and throws when there is no login or no answer", async () => {
     const core = await fakeCore((_r, _b, res) => envelope(res, 200, { code: 0, message: "ok", data: { ack: true } }));
     const post = createCapturePost({ readCredential: credential("http://127.0.0.1:1"), env: { AGENT_MEMORY_CORE_URL: core.url } });

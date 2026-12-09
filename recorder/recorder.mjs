@@ -505,9 +505,19 @@ const server = http.createServer((req, res) => {
 server.on("connect", async (req, sock, head) => {
   sock.on("error", () => {});
   const target = String(req.url ?? "");
+  // `host:port`, `host` (443), `[v6]:port` or `[v6]`. Anything else, or a port outside 1..65535, is refused here:
+  // `net.connect` would throw on a bad port inside this async listener.
+  const bracket = target.startsWith("[") ? target.indexOf("]") : -1;
   const colon = target.lastIndexOf(":");
-  const host = (colon > 0 ? target.slice(0, colon) : target).replace(/^\[|\]$/g, "");
-  const port = Number(colon > 0 ? target.slice(colon + 1) : "") || 443;
+  const hasPort = colon > bracket && (bracket < 0 || colon === bracket + 1);
+  const rawHost = hasPort ? target.slice(0, colon) : target;
+  const host = bracket >= 0 ? rawHost.slice(1, bracket) : rawHost;
+  const portText = hasPort ? target.slice(colon + 1) : "443";
+  const port = /^\d{1,5}$/.test(portText) ? Number(portText) : 0;
+  if (!host || (bracket >= 0 ? rawHost.length !== bracket + 1 : target.startsWith("[") || host.includes(":")) || port < 1 || port > 65535) {
+    sock.end("HTTP/1.1 400 Bad Request\r\n\r\n");
+    return;
+  }
   const intercept = port === 443 && (host in TOOL_OF_HOST || host === PROBE_HOST);
   if (intercept && host !== PROBE_HOST) {
     recover();

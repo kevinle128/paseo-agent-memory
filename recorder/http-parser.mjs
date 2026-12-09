@@ -152,6 +152,7 @@ export class HttpParser {
       const token = line.split(";")[0].trim();
       if (!/^[0-9a-fA-F]+$/.test(token)) return { used: i, done: false, bad: true };
       const size = parseInt(token, 16);
+      if (!Number.isSafeInteger(size + 2)) return { used: i, done: false, bad: true };
       if (size === 0) c.phase = "trailer";
       else {
         c.phase = "data";
@@ -172,7 +173,7 @@ export function dechunk(raw) {
     const token = raw.subarray(i, nl).toString("latin1").split(";")[0].trim();
     if (!/^[0-9a-fA-F]+$/.test(token)) break;
     const size = parseInt(token, 16);
-    if (size === 0) break;
+    if (!Number.isSafeInteger(size + 2) || size === 0) break;
     parts.push(raw.subarray(nl + 2, nl + 2 + size));
     i = nl + 2 + size + 2;
   }

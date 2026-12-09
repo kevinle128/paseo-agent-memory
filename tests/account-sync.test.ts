@@ -1387,6 +1387,15 @@ describe("logout and revoke", () => {
     expect(h.sockets).toHaveLength(2);
   });
 
+  it("drops an open that was waiting on connect across a stop and a start", async () => {
+    const h = setup();
+    h.sync.start();
+    h.sync.stop();
+    h.sync.start();
+    await flush();
+    expect(h.sockets).toHaveLength(1);
+  });
+
   it("connects again after a logout once a new login starts it", async () => {
     const h = setup();
     await h.connect();

@@ -177,6 +177,8 @@ export function createAccountSync(deps: AccountSyncDeps) {
   let syncRequestId = "";
   /** Bumped by a wipe: a provider call that started before it must not write anything afterwards. */
   let generation = 0;
+  // Bumped by every stop: an open() that was waiting on `connect` across a stop and a start is stale.
+  let channel = 0;
   let queue: Promise<unknown> = Promise.resolve();
   const syncWaiters = new Set<(ok: boolean) => void>();
   const waiters = new Map<string, (outcome: AssignOutcome) => void>();
@@ -1114,13 +1116,14 @@ export function createAccountSync(deps: AccountSyncDeps) {
 
   async function open() {
     if (stopped) return;
+    const opened = channel;
     let target: Awaited<ReturnType<AccountSyncDeps["connect"]>>;
     try {
       target = await deps.connect();
     } catch {
       target = null;
     }
-    if (stopped) return;
+    if (stopped || opened !== channel) return;
     loggedIn = target !== null;
     if (!target) {
       // Logged out or the address is not set: look again later, quietly.
@@ -1151,6 +1154,7 @@ export function createAccountSync(deps: AccountSyncDeps) {
   /** Stops the channel first, so nothing arrives while the state is cleared. A new login starts it again. */
   function halt() {
     stopped = true;
+    channel++;
     synced = false;
     clearInterval(heartbeatTimer);
     clearInterval(watchTimer);

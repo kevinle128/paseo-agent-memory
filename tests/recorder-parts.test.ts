@@ -9,6 +9,7 @@ import { classifyHttp, classifyWsFrame, resetFrom, usageSignal } from "../record
 import { openQueue, readQueue } from "../server/recorder-queue.mjs";
 // @ts-expect-error plain ESM without types
 import { WsDecoder } from "../recorder/ws.mjs";
+import { HttpParser, dechunk } from "../recorder/http-parser.mjs";
 
 const NOW = Date.parse("2026-12-09T04:00:00Z");
 
@@ -126,5 +127,18 @@ describe("WebSocket frame decoder", () => {
     for (let i = 0; i < wire.length; i += 5) got.push(...(await dec.feed(wire.subarray(i, i + 5))));
     expect(got.map((g) => g.text)).toEqual([msg, "plain"]);
     expect(Buffer.concat(got.map((g) => g.raw)).equals(wire)).toBe(true);
+  });
+});
+
+describe("chunked body", () => {
+  it("stops at a chunk size too large to count", () => {
+    expect(dechunk(Buffer.from("3\r\nabc\r\n" + "f".repeat(300) + "\r\nrest of the body\r\n0\r\n\r\n")).toString()).toBe("abc");
+    expect(dechunk(Buffer.from("3\r\nabc\r\n20000000000000\r\nxyz\r\n0\r\n\r\n")).toString()).toBe("abc");
+  });
+
+  it("marks a stream broken when a chunk size is too large to count", () => {
+    const parser = new HttpParser("response");
+    parser.feed(Buffer.from("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n" + "f".repeat(300) + "\r\nxyz"));
+    expect(parser.broken).toBe(true);
   });
 });

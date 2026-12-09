@@ -6,7 +6,10 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { codexHookCommand, createHooksList, migrateCodexHooks } from "../../server/codex-hooks";
+import { removeProfileBlocks } from "../../server/account-env";
 import { createDeviceAgent, type DeviceAgent } from "../../server/device-agent";
+import { removeRecorder } from "../../server/recorder-service";
+import { removeSubCommands } from "../../server/sub-commands";
 import { ensureDataDir } from "../../server/data-dir";
 import { AGY_KEYCHAIN_ACCOUNT, AGY_KEYCHAIN_PREFIX, AGY_KEYCHAIN_SERVICE } from "../../server/login-store";
 import { createStore } from "../../server/store";
@@ -308,6 +311,13 @@ echo '{"oauthAccount":{"emailAddress":"e2e-claude@x.com","accountUuid":"u1"}}' >
         await rm(join(USER_HOME, ".config", "systemd", "user", `${serviceName(paseoHome)}.service`), { force: true });
       }
       await Promise.race([stopped, new Promise((r) => setTimeout(r, 15_000))]);
+      // What the daemon's plugin installed outside the temporary folder: the recorder service (it restarts on its own and
+      // would point at a deleted directory) and, on Linux where the daemon uses the real home, the profile lines and /sub files.
+      await removeRecorder({ dir: dataDir, platform: process.platform, home: daemonHome, log: () => undefined }).catch(() => undefined);
+      if (!mac) {
+        await removeProfileBlocks({ home: daemonHome, platform: process.platform }).catch(() => undefined);
+        await removeSubCommands({ home: daemonHome }).catch(() => undefined);
+      }
       await rm(fake, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 });
     }
   }, 240_000);

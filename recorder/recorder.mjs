@@ -180,8 +180,25 @@ function reportOk(tool) {
   if (!cfg.bridgeFile || Date.now() - (lastOk[tool] ?? 0) < OK_TO_REPORT_EVERY_MS) return;
   lastOk[tool] = Date.now();
   void bridgeCall({ tool, state: "ok", observed_at: Date.now() }, 5000).then((r) => {
-    if (r?.account) lastAccount[tool] = r.account;
+    if (!r?.account) return;
+    syncMove(tool, r);
+    lastAccount[tool] = r.account;
   });
+}
+
+/** The plugin's applied account is the truth: a move to another account is dropped, a refreshed token replaces the old one. */
+function syncMove(tool, reply) {
+  const st = moves[tool];
+  if (!st) return;
+  if (lastAccount[tool] && reply.account !== lastAccount[tool]) {
+    delete moves[tool];
+    return;
+  }
+  const now = reply.to;
+  if (!now?.authorization || !st.to || now.authorization === st.to.authorization) return;
+  if (st.to.authorization) st.olds.auth.add(st.to.authorization);
+  st.olds.auth.delete(now.authorization);
+  st.to = { authorization: now.authorization, accountId: now.accountId ?? st.to.accountId, project: now.project ?? st.to.project };
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -219,11 +236,14 @@ let captured = 0;
 function handle(cli, host, agent, pid) {
   const tool = TOOL_OF_HOST[host];
   const upstream = cfg.upstreams?.[host];
-  const up = tls.connect(
-    upstream
-      ? { host: upstream.host, port: upstream.port, servername: host, ca: upstream.ca, ALPNProtocols: ["http/1.1"] }
-      : { host, port: 443, servername: host, ALPNProtocols: ["http/1.1"] },
-  );
+  const dial = () =>
+    tls.connect(
+      upstream
+        ? { host: upstream.host, port: upstream.port, servername: host, ca: upstream.ca, ALPNProtocols: ["http/1.1"] }
+        : { host, port: 443, servername: host, ALPNProtocols: ["http/1.1"] },
+    );
+  // Replaced by a new connection when the provider closed this one while a quota move waited for the plugin.
+  let up = dial();
   const conn = { mode: "http", pending: [], reqP: new HttpParser("request"), resP: new HttpParser("response"), interim: false, sdec: null, cdec: null };
 
   const send = (dst, src, data) => {
@@ -260,9 +280,12 @@ function handle(cli, host, agent, pid) {
   cli.on("data", (chunk) => {
     cap("c2s", chunk);
     if (conn.mode === "ws") {
-      toUp(chunk);
+      // Each frame is recorded first and then forwarded as it came; a row that cannot be written ends the connection.
       wsFrames = wsFrames.then(async () => {
-        for (const f of await conn.cdec.feed(chunk)) rec({ kind: "ws-frame", ex: conn.wsEx, dir: "c2s", raw: f.raw.toString("base64") });
+        for (const f of await conn.cdec.feed(chunk)) {
+          if (!rec({ kind: "ws-frame", ex: conn.wsEx, dir: "c2s", raw: f.raw.toString("base64") })) return;
+          toUp(f.raw);
+        }
       });
       return;
     }
@@ -325,9 +348,34 @@ function handle(cli, host, agent, pid) {
 
   // ----- provider to client. One at a time, so a reply that waits for the plugin keeps its order.
   let chain = Promise.resolve();
-  up.on("data", (d) => {
-    chain = chain.then(() => onUp(d)).catch((e) => log("error", { err: String(e?.code ?? e?.message ?? e).slice(0, 60) }));
-  });
+  // A connection that was replaced no longer speaks for the exchange: its late events are ignored.
+  const wireUp = (u) => {
+    u.on("data", (d) => {
+      if (u !== up) return;
+      chain = chain.then(() => onUp(d)).catch((e) => log("error", { err: String(e?.code ?? e?.message ?? e).slice(0, 60) }));
+    });
+    u.on("close", () => {
+      chain = chain
+        .then(async () => {
+          if (u !== up) return;
+          if (conn.mode === "http") for (const ev of conn.resP.finish()) await onResEvent(ev);
+        })
+        .catch(() => undefined)
+        .then(() => {
+          if (u !== up) return;
+          if (!cli.destroyed) cli.end();
+          setTimeout(() => cli.destroy(), 2000).unref();
+        });
+    });
+    u.on("error", (e) => {
+      if (u !== up) return;
+      log("upstream-error", { host, err: e.code ?? "error" });
+      // While a quota move waits, the reply it holds can still be sent, or the request resent on a new connection.
+      if (conn.moving) return;
+      cli.destroy();
+    });
+  };
+  wireUp(up);
 
   async function onUp(d) {
     if (conn.mode === "ws") return onWsUp(d);
@@ -391,7 +439,10 @@ function handle(cli, host, agent, pid) {
       const verdict = classifyHttp(tool, { status: r.status, headers: r.headers, body: text }, Date.now());
       if (verdict.kind === "quota") {
         const wire = x.wire;
-        const moved = await ensureMove(tool, { auth: wire.authorization, accountId: wire["chatgpt-account-id"], resetAt: verdict.resetAt });
+        conn.moving = true;
+        const moved = await ensureMove(tool, { auth: wire.authorization, accountId: wire["chatgpt-account-id"], resetAt: verdict.resetAt }).finally(() => {
+          conn.moving = false;
+        });
         if (moved.ok && !x.truncated) {
           const st = moves[tool];
           recordRes(x, { hidden: true });
@@ -401,6 +452,14 @@ function handle(cli, host, agent, pid) {
           x.wire = headersOfHead(again);
           x.raws = [again];
           rec({ kind: "req", ex: x.ex, retry: true, login: fingerprint(x.wire.authorization), account: lastAccount[tool] ?? null, raw: again.toString("base64") }, true);
+          // The provider may have closed the connection while the plugin was asked (its answer said `Connection: close`).
+          if (up.destroyed || !up.writable || /close/i.test(r.headers.connection ?? "")) {
+            const old = up;
+            up = dial();
+            wireUp(up);
+            conn.resP = new HttpParser("response");
+            old.destroy();
+          }
           toUp(again);
           return;
         }
@@ -419,9 +478,8 @@ function handle(cli, host, agent, pid) {
     conn.sdec = new WsDecoder(/server_no_context_takeover/i.test(ev.headers["sec-websocket-extensions"] ?? ""));
     conn.cdec = new WsDecoder(false, { inflate: false });
     conn.pending.shift();
-    toCli(ev.raw);
-    rec({ kind: "ws-open", ex: x.ex, login: fingerprint(x.wire.authorization), account: lastAccount[tool] ?? null, req: Buffer.concat(x.raws).toString("base64"), res: ev.raw.toString("base64") }, true);
     conn.wireOf = x.wire;
+    if (rec({ kind: "ws-open", ex: x.ex, login: fingerprint(x.wire.authorization), account: lastAccount[tool] ?? null, req: Buffer.concat(x.raws).toString("base64"), res: ev.raw.toString("base64") }, true)) toCli(ev.raw);
   }
 
   async function onWsUp(d) {
@@ -448,22 +506,7 @@ function handle(cli, host, agent, pid) {
 
   // ----- ends
   cli.on("close", () => up.destroy());
-  up.on("close", () => {
-    chain = chain
-      .then(async () => {
-        if (conn.mode === "http") for (const ev of conn.resP.finish()) await onResEvent(ev);
-      })
-      .catch(() => undefined)
-      .then(() => {
-        if (!cli.destroyed) cli.end();
-        setTimeout(() => cli.destroy(), 2000).unref();
-      });
-  });
   cli.on("error", () => up.destroy());
-  up.on("error", (e) => {
-    log("upstream-error", { host, err: e.code ?? "error" });
-    cli.destroy();
-  });
 }
 
 // ---------------------------------------------------------------------------------------------------

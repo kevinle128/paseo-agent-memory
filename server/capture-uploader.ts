@@ -1,5 +1,5 @@
 import { randomUUID, createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { lastSeq, pruneBelow, readQueue, type QueueRow } from "./recorder-queue.mjs";
 import { redactRow } from "./capture-redact";
@@ -25,6 +25,9 @@ export interface CaptureMark {
   end_seq: number;
   ended_at: number;
   injected?: string | null;
+  /** Git remote and toplevel of the folder of the session. Core turns them into the project of the turn. */
+  git_remote?: string;
+  git_toplevel?: string;
 }
 
 export interface CaptureBatchBody {
@@ -51,6 +54,8 @@ export interface TurnEnd {
   session: string;
   agent?: string | null;
   pid?: number | null;
+  /** The folder the session ran in; the git identity of the turn comes from it. */
+  cwd?: string | null;
 }
 
 interface PendingEnd extends TurnEnd {
@@ -79,6 +84,8 @@ export interface CaptureUploaderDeps {
   /** How long after a turn end the end number is taken: the last rows of the turn reach the queue in that time. */
   settleMs?: number;
   setTimer?(fn: () => void, ms: number): () => void;
+  /** The git remote and toplevel of a folder. Without it no turn gets a project. */
+  git?(cwd: string): Promise<{ toplevel: string | null; remote: string | null }>;
 }
 
 const BATCH_BYTES = 4 * 1024 * 1024;
@@ -118,6 +125,17 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
     }
   }
 
+  /** The git identity of the folder of a turn, or nothing: a turn without it gets no project and still uploads. */
+  async function gitMarkOf(cwd: string | null | undefined): Promise<Pick<CaptureMark, "git_remote" | "git_toplevel">> {
+    if (!cwd || !deps.git) return {};
+    try {
+      const id = await deps.git(cwd);
+      return { ...(id.remote ? { git_remote: id.remote } : {}), ...(id.toplevel ? { git_toplevel: id.toplevel } : {}) };
+    } catch {
+      return {};
+    }
+  }
+
   /** The injected recall of the turn that ends now: the newest one noted for the session since the previous end. */
   async function injectedFor(session: string, since: number, until: number): Promise<string | null> {
     try {
@@ -139,7 +157,7 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
       const since = state.lastEndAt[p.session] ?? 0;
       state.marks.push({
         turn_id: `${p.session}:${n}`, session_id: p.session, tool: p.tool, key: p.agent ? { agent: p.agent, pid: null } : { agent: null, pid: p.pid ?? null },
-        end_seq: end, ended_at: p.at, injected: await injectedFor(p.session, since, p.at),
+        end_seq: end, ended_at: p.at, injected: await injectedFor(p.session, since, p.at), ...(await gitMarkOf(p.cwd)),
       });
       state.lastEndAt[p.session] = p.at;
     }
@@ -274,6 +292,23 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
     stop() {
       for (const cancel of settleTimers) cancel();
       settleTimers.clear();
+    },
+    /**
+     * A log out or a revoke: what was buffered for the owner (marks hold recalled memory text) goes, the state file is
+     * deleted and a new stream starts. It runs in the same line as every other step, so no step sees half of it.
+     */
+    wipe() {
+      for (const cancel of settleTimers) cancel();
+      settleTimers.clear();
+      return serial(async () => {
+        state = { streamId: randomUUID(), cursor: 0, pending: [], marks: [], lastEndAt: {}, turnCount: {} };
+        loaded = true;
+        failures = 0;
+        nextTryAt = 0;
+        badTries = 0;
+        limit = batchRows;
+        await rm(file, { force: true });
+      });
     },
   };
 }

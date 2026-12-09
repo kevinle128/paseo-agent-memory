@@ -4,7 +4,7 @@
  * `--gemini_dir` and an empty AGY_LLM_GATEWAY_URL (as the env strip returns it), has to use that login (`agy models`
  * lists models). The item is removed at the end.
  *
- *   node --experimental-strip-types agy-keychain-check.ts <login.json> <gemini-dir> [agy-binary]
+ *   npx tsx tests/e2e/support/agy-keychain-check.ts <login.json> <gemini-dir> [agy-binary]
  *
  * <login.json> holds the login in the shape Core stores (`token`, `auth_method`, `id_token_email`). It is read, never
  * printed. The script refuses to run when a `gemini` / `antigravity` keychain item exists already, so it cannot
@@ -14,10 +14,8 @@ import { spawn } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { homedir, tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
-// @ts-expect-error Node runs this file as it is and needs the .ts extension; tsc does not allow it here.
-import { securityKeychain } from "../../../server/keychain-cli.ts";
-// @ts-expect-error same as above
-import { AGY_KEYCHAIN_ACCOUNT, AGY_KEYCHAIN_SERVICE, createLoginStores } from "../../../server/login-store.ts";
+import { securityKeychain } from "../../../server/keychain-cli";
+import { AGY_KEYCHAIN_ACCOUNT, AGY_KEYCHAIN_SERVICE, createLoginStores } from "../../../server/login-store";
 
 const [loginFile, geminiDir, agyBinary = join(homedir(), ".local", "bin", "agy")] = process.argv.slice(2);
 if (!loginFile || !geminiDir) {

@@ -94,7 +94,7 @@ describe("recorder bridge", () => {
 
   it("passes a served reply to Core as an ok report", async () => {
     const h = setup();
-    expect(await h.bridge.handle({ tool: "codex", state: "ok", observed_at: NOW })).toEqual({ ok: true, account: "codex:a" });
+    expect(await h.bridge.handle({ tool: "codex", state: "ok", observed_at: NOW })).toEqual({ ok: true, account: "codex:a", to: { authorization: "Bearer old-codex", accountId: "acct-old" } });
     expect(h.reports[0]).toEqual({ account: "codex:a", tool: "codex", state: "ok", observedAt: NOW });
     expect(h.calls).toEqual(["quota"]);
   });

@@ -472,6 +472,7 @@
     "agy_store_unsupported": "Antigravity login is supported on macOS only for now.",
     "platform_unsupported": "Adding an account is not supported on this system yet.",
     "already_running": "A login is already running.",
+    "cleanup_pending": "A login from before is still being cleaned up. Try again in a moment.",
     "login_not_completed": "The login ended without a login. Try again.",
     "timeout": "The login took too long. Try again.",
     "email_unknown": "The tool did not say which account logged in. Try again.",

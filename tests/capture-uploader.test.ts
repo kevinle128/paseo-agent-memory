@@ -53,7 +53,7 @@ class FakeCore {
   allRowSeqs = () => [...this.batches.values()].flatMap((b) => b.rows.map((r) => r.seq));
 }
 
-function setup(over: { batchRows?: number; settleMs?: number; segmentBytes?: number; injections?: { session: string; text: string; at: string }[] } = {}) {
+function setup(over: { git?: (cwd: string) => Promise<{ toplevel: string | null; remote: string | null }>; batchRows?: number; settleMs?: number; segmentBytes?: number; injections?: { session: string; text: string; at: string }[] } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "cap-"));
   dirs.push(dir);
   const recorderData = join(dir, "recorder-data");
@@ -69,6 +69,7 @@ function setup(over: { batchRows?: number; settleMs?: number; segmentBytes?: num
       injections: { list: async (session) => (over.injections ?? []).filter((i) => i.session === session).map((i, n) => ({ session, tool: "claude" as const, turn: n, text: i.text, position: "trailing-text-part" as const, at: i.at })) },
       now: () => clock.now,
       batchRows: over.batchRows ?? 200,
+      ...(over.git ? { git: over.git } : {}),
       settleMs: over.settleMs ?? 0,
       log: () => {},
       setTimer: (fn, ms) => (timers.push({ fn, at: clock.now + ms }), () => {}),
@@ -88,6 +89,36 @@ function setup(over: { batchRows?: number; settleMs?: number; segmentBytes?: num
 const TURN = { tool: "claude" as const, session: "ag1", agent: "ag1" };
 
 describe("capture uploader", () => {
+  it("a turn end with a folder sends the git remote and toplevel of that folder; one without sends neither", async () => {
+    const asked: string[] = [];
+    const h = setup({ git: async (cwd) => (asked.push(cwd), { toplevel: "/work/demo", remote: "git@gitlab.example.com:team/demo.git" }) });
+    const up = h.make();
+    h.exchange("ag1");
+    await up.noteTurnEnd({ ...TURN, cwd: "/work/demo/sub" });
+    h.exchange("ag2");
+    await up.noteTurnEnd({ tool: "claude", session: "ag2", agent: "ag2" });
+    await up.tick();
+    expect(asked).toEqual(["/work/demo/sub"]);
+    expect(h.core.marks[0]).toMatchObject({ session_id: "ag1", git_remote: "git@gitlab.example.com:team/demo.git", git_toplevel: "/work/demo" });
+    expect(h.core.marks[1]).not.toHaveProperty("git_remote");
+    expect(h.core.marks[1]).not.toHaveProperty("git_toplevel");
+  });
+
+  it("a folder that is not a git folder, or a git lookup that fails, gives a turn end with no project and still uploads", async () => {
+    const h = setup({ git: async (cwd) => { if (cwd === "/boom") throw new Error("git missing"); return { toplevel: null, remote: null }; } });
+    const up = h.make();
+    h.exchange("ag1");
+    await up.noteTurnEnd({ ...TURN, cwd: "/tmp/plain" });
+    h.exchange("ag2");
+    await up.noteTurnEnd({ tool: "claude", session: "ag2", agent: "ag2", cwd: "/boom" });
+    await up.tick();
+    expect(h.core.marks).toHaveLength(2);
+    for (const m of h.core.marks) {
+      expect(m).not.toHaveProperty("git_remote");
+      expect(m).not.toHaveProperty("git_toplevel");
+    }
+  });
+
   it("uploads the rows and the turn end in one batch, and the cursor moves only after the ack", async () => {
     const h = setup();
     const up = h.make();
@@ -320,6 +351,40 @@ describe("a batch that Core refuses", () => {
     expect(up.status().cursor).toBe(12);
     expect([...h.core.batches.values()].flatMap((b) => b.rows).every((r) => r.kind !== "skipped")).toBe(true);
     expect(h.core.allRowSeqs().sort((a, b) => a - b)).toEqual(Array.from({ length: 12 }, (_, i) => i + 1));
+  });
+});
+
+describe("wipe", () => {
+  it("drops the buffered marks, the cursor and the state file, and starts a new stream", async () => {
+    const h = setup({ settleMs: 1500 });
+    h.exchange("ag1");
+    const up = h.make();
+    await up.start();
+    await up.noteTurnEnd(TURN);
+    const before = up.status();
+    expect(before.pendingMarks).toBe(1);
+    expect(statSync(join(h.dir, "capture-state.json")).isFile()).toBe(true);
+    await up.wipe();
+    const after = up.status();
+    expect(after).toMatchObject({ cursor: 0, pendingMarks: 0, failures: 0 });
+    expect(after.streamId).not.toBe(before.streamId);
+    expect(readdirSync(h.dir)).not.toContain("capture-state.json");
+    // A later turn of the next login is the only mark that goes out.
+    h.clock.now += 5_000;
+    await up.tick();
+    expect(h.core.marks).toEqual([]);
+  });
+
+  it("does not bring the old state back when the next login loads", async () => {
+    const h = setup();
+    h.exchange("ag1");
+    const first = h.make();
+    await first.start();
+    await first.noteTurnEnd(TURN);
+    await first.wipe();
+    const second = h.make();
+    await second.start();
+    expect(second.status()).toMatchObject({ cursor: 0, pendingMarks: 0 });
   });
 });
 

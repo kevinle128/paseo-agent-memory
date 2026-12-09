@@ -1,4 +1,4 @@
-import { readFile, rm } from "node:fs/promises";
+import { readFile, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { backupFile, writeAtomic } from "./harness-files";
 
@@ -42,11 +42,35 @@ Show the user the e-mail of each account in the JSON above. If "ok" is false, te
 """
 `;
 
-const files = (home: string) => ({
-  agy: join(home, ".gemini", "commands", "sub.toml"),
-  claude: join(home, ".claude", "commands", "sub.md"),
-  codex: join(home, ".codex", "skills", "sub", "SKILL.md"),
+/** Where each tool's config directory is; the directories default to the ones under `home`. */
+export interface SubCommandDirs {
+  home: string;
+  claudeDir?: string;
+  codexDir?: string;
+}
+
+const roots = (o: SubCommandDirs) => ({
+  agy: join(o.home, ".gemini"),
+  claude: o.claudeDir ?? join(o.home, ".claude"),
+  codex: o.codexDir ?? join(o.home, ".codex"),
 });
+
+const files = (o: SubCommandDirs) => {
+  const r = roots(o);
+  return {
+    agy: join(r.agy, "commands", "sub.toml"),
+    claude: join(r.claude, "commands", "sub.md"),
+    codex: join(r.codex, "skills", "sub", "SKILL.md"),
+  };
+};
+
+async function isDir(path: string): Promise<boolean> {
+  try {
+    return (await stat(path)).isDirectory();
+  } catch {
+    return false;
+  }
+}
 
 async function readIfExists(file: string): Promise<string | null> {
   try {
@@ -66,18 +90,23 @@ async function put(file: string, text: string, now: number) {
   await writeAtomic(file, text);
 }
 
-/** `dir` is the plugin's private directory, where `sub.sh` lives. The files hold no secret. */
-export async function installSubCommands(options: { home: string; dir: string; now: number }): Promise<void> {
-  const target = files(options.home);
+/**
+ * `dir` is the plugin's private directory, where `sub.sh` lives. The files hold no secret. A tool's command is written
+ * only when its config directory exists: the directory is what tells the plugin that the tool is installed, so making it
+ * here would turn a missing tool into an installed one.
+ */
+export async function installSubCommands(options: SubCommandDirs & { dir: string; now: number }): Promise<void> {
+  const target = files(options);
+  const present = roots(options);
   const script = join(options.dir, "sub.sh");
-  await put(target.claude, claudeCommand(script), options.now);
-  await put(target.codex, codexSkill(script), options.now);
-  await put(target.agy, agyCommand(script), options.now);
+  if (await isDir(present.claude)) await put(target.claude, claudeCommand(script), options.now);
+  if (await isDir(present.codex)) await put(target.codex, codexSkill(script), options.now);
+  if (await isDir(present.agy)) await put(target.agy, agyCommand(script), options.now);
 }
 
 /** Removes only the files that carry the plugin's marker. */
-export async function removeSubCommands(options: { home: string }): Promise<void> {
-  for (const file of Object.values(files(options.home))) {
+export async function removeSubCommands(options: SubCommandDirs): Promise<void> {
+  for (const file of Object.values(files(options))) {
     const current = await readIfExists(file);
     if (current?.includes(MARKER)) await rm(file, { force: true });
   }

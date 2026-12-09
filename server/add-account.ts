@@ -240,15 +240,28 @@ export function createAddAccount(deps: AddAccountDeps) {
       if (deps.platform === "win32") return (current = fail(tool, "platform_unsupported"));
       if (tool === "agy" && !mac) return (current = fail(tool, "agy_store_unsupported"));
       if (!deps.isSynced()) return (current = fail(tool, "not_synced"));
-      const binary = await deps.findBinary(tool);
-      if (!binary) return (current = fail(tool, "tool_not_found"));
-      if (run) return fail(tool, "already_running");
-
-      await mkdir(root, { recursive: true, mode: 0o700 });
-      const dir = join(await realpath(root), `${tool}-${randomBytes(6).toString("hex")}`);
+      // The run is claimed before the first await: a second start in the meantime finds it taken.
       let markExited = () => undefined as void;
-      const target: Run = { tool, dir, tempEnv: {}, output: "", exited: new Promise<void>((r) => (markExited = r)), markExited: () => markExited(), hasExited: false, checks: Promise.resolve() };
+      const target: Run = { tool, dir: "", tempEnv: {}, output: "", exited: new Promise<void>((r) => (markExited = r)), markExited: () => markExited(), hasExited: false, checks: Promise.resolve() };
       run = target;
+      const refuse = (view: AddAccountView) => {
+        if (run === target) run = null;
+        return (current = view);
+      };
+      let binary: string | null;
+      try {
+        binary = await deps.findBinary(tool);
+        if (!binary) return refuse(fail(tool, "tool_not_found"));
+        await mkdir(root, { recursive: true, mode: 0o700 });
+        // What an earlier login left (an agy item that was not put back) is cleaned first: this login would save the
+        // changed item as the original.
+        const left = await readPending();
+        if (left && !(await removeLeftovers(left))) return refuse(fail(tool, "cleanup_pending"));
+        target.dir = join(await realpath(root), `${tool}-${randomBytes(6).toString("hex")}`);
+      } catch {
+        return refuse(fail(tool, "start_failed"));
+      }
+      const dir = target.dir;
       current = { state: "waiting", tool, needsCode: tool !== "codex" };
       try {
         await mkdir(dir, { recursive: true, mode: 0o700 });

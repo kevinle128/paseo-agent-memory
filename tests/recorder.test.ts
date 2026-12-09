@@ -225,6 +225,36 @@ describe("in-flight account move", () => {
     expect(rec.output()).not.toMatch(/tokA|tokB/);
   });
 
+  it("stops rewriting when the plugin reports that the owner switched back to the account the tool holds", async () => {
+    let served = 0;
+    stub.onHttp = (r) => {
+      if (r.headers.authorization === "Bearer tokA" && served++ === 0) return exhaustedClaude();
+      return { status: 200, headers: { "anthropic-ratelimit-unified-status": "allowed", "anthropic-ratelimit-unified-reset": String(Math.floor(Date.now() / 1000) + 3600) }, body: "{}" };
+    };
+    const { rec, ca, bridge } = await boot();
+    // After the move to B, the plugin says the account it applied is A again, with A's token.
+    bridge.reply = (b) => (b.state === "exhausted" ? { ok: true, account: "acct-b", from: {}, to: { authorization: "Bearer tokB" } } : { ok: true, account: "acct-a", to: { authorization: "Bearer tokA" } });
+    const sock = await connectVia(rec.port, "api.anthropic.com", ca);
+    expect(statusOf(await rawExchange(sock, claudeRequest("tokA")))).toBe(200);
+    await sleep(200);
+    expect(bridge.calls.some((c) => c.state === "ok")).toBe(true);
+    await rawExchange(sock, claudeRequest("tokA"));
+    sock.destroy();
+    expect(stub.requests.at(-1)!.headers).toContain("Bearer tokA");
+    expect(stub.requests.at(-1)!.headers).not.toContain("Bearer tokB");
+  });
+
+  it("resends on a new upstream connection when the provider closed the first one with its quota answer", async () => {
+    stub.onHttp = (r) => (r.headers.authorization === "Bearer tokA" ? { ...exhaustedClaude(), headers: { ...exhaustedClaude().headers, connection: "close" } } : { status: 200, body: '{"served":"B"}' });
+    const { rec, ca, bridge } = await boot();
+    bridge.reply = (b) => (b.state === "exhausted" ? { ok: true, account: "acct-b", from: {}, to: { authorization: "Bearer tokB" } } : { ok: true });
+    const sock = await connectVia(rec.port, "api.anthropic.com", ca);
+    const first = await rawExchange(sock, claudeRequest("tokA"));
+    sock.destroy();
+    expect(statusOf(first)).toBe(200);
+    expect(bodyOf(first)).toBe('{"served":"B"}');
+  });
+
   it("passes the quota error through when no account has quota", async () => {
     stub.onHttp = () => exhaustedClaude();
     const { rec, ca, bridge } = await boot();
@@ -479,6 +509,25 @@ describe("a queue that cannot be written", () => {
     await sleep(150);
     expect(stub.requests.length).toBe(mark);
     expect((await health(rec.port)).text).toContain("EACCES");
+  });
+
+  it("a Codex WebSocket frame is not forwarded when its row cannot be written, and the socket closes", async () => {
+    const frames: Buffer[] = [];
+    stub.onWs = (ws) => ws.on("message", (m) => frames.push(Buffer.from(m as Buffer)));
+    const { rec, ca, dir } = await boot({ queueFaultFile: "__DIR__/queue-fault" }, false);
+    const sock = await connectVia(rec.port, "chatgpt.com", ca);
+    const upgrade = "GET /backend-api/codex/responses HTTP/1.1\r\nHost: chatgpt.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nAuthorization: Bearer cdxA\r\n\r\n";
+    sock.write(upgrade);
+    await new Promise<void>((r) => sock.once("data", () => r()));
+    const mask = Buffer.from([1, 2, 3, 4]);
+    const payload = Buffer.from('{"type":"response.create"}');
+    const frame = Buffer.concat([Buffer.from([0x81, 0x80 | payload.length]), mask, Buffer.from(payload.map((b, i) => b ^ mask[i % 4]!))]);
+    fault(dir, "ENOSPC");
+    const closed = new Promise<void>((r) => (sock.once("close", () => r()), sock.once("error", () => r())));
+    sock.write(frame);
+    await closed;
+    await sleep(150);
+    expect(frames).toHaveLength(0);
   });
 
   it("serves again once the write works, and no sequence number is lost to the failures", async () => {

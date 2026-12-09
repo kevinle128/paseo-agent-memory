@@ -270,6 +270,20 @@ describe("login push", () => {
     expect(state.value.applied.claude).toMatchObject({ version: 2 });
   });
 
+  it("sends the observed login of the store with the version of the login Core just pushed", async () => {
+    const h = setup();
+    h.state.value.accounts[ACC] = { tool: "claude", email: "a@x.com", version: 1, blob: claudeBlob("old") };
+    h.state.value.applied.claude = { account: ACC, email: "a@x.com", version: 1 };
+    const sock = await h.connect();
+    sock.push({ type: "current-result", accounts: {}, request_id: (sock.last("current") as { request_id: string }).request_id });
+    await flush();
+    // An old process of the tool refreshed the login in the store; then Core pushes its own newer one.
+    h.stores.claude.live = claudeBlob("tool-refreshed", 1_950_000_000_000);
+    sock.push({ type: "login", account: ACC, version: 2, blob: claudeBlob("core-new") });
+    await flush();
+    expect(sock.of("upload").map((m) => m.base_version)).toEqual([2]);
+  });
+
   it("caches the login of an account that is not in use without touching the store", async () => {
     const { connect, state, stores } = setup();
     const sock = await connect();
@@ -419,6 +433,68 @@ describe("assign and move", () => {
     const promise = h.sync.assign("claude");
     await vi.advanceTimersByTimeAsync(21_000);
     expect(await promise).toEqual({ kind: "timeout" });
+  });
+
+  it("a use that waits for its login does not apply after a newer use of the same tool, and its request is ended", async () => {
+    const h = setup();
+    h.state.value.accounts[ACC2] = { tool: "claude", email: "b@x.com", version: 1, blob: claudeBlob("b") };
+    const sock = await h.connect();
+    const first = h.sync.assign("claude");
+    await flush();
+    const r1 = (sock.last("assign") as { request_id: string }).request_id;
+    // The first use names an account whose login this machine does not hold yet; the second one is applied at once.
+    sock.push({ type: "use", tool: "claude", account: ACC, email: "a@x.com", version: 1, delivery_id: "d-1", request_id: r1 });
+    await flush();
+    sock.push({ type: "use", tool: "claude", account: ACC2, email: "b@x.com", version: 1, delivery_id: "d-2" });
+    await flush();
+    sock.push({ type: "login", account: ACC, version: 1, blob: claudeBlob("a") });
+    await flush();
+    expect(h.stores.claude.writes).toEqual([claudeBlob("b")]);
+    expect(h.state.value.applied.claude).toMatchObject({ account: ACC2 });
+    expect(await first).toEqual({ kind: "failed" });
+  });
+
+  it("two assigns that wait for the same login are both answered when it arrives", async () => {
+    const h = setup();
+    const sock = await h.connect();
+    const first = h.sync.assign("claude");
+    await flush();
+    const r1 = (sock.last("assign") as { request_id: string }).request_id;
+    const second = h.sync.assign("claude");
+    await flush();
+    const r2 = (sock.last("assign") as { request_id: string }).request_id;
+    sock.push({ type: "use", tool: "claude", account: ACC, email: "a@x.com", version: 1, delivery_id: "d-1", request_id: r1 });
+    await flush();
+    sock.push({ type: "use", tool: "claude", account: ACC, email: "a@x.com", version: 1, delivery_id: "d-1", request_id: r2 });
+    await flush();
+    sock.push({ type: "login", account: ACC, version: 1, blob: claudeBlob("a") });
+    await flush();
+    expect(await first).toEqual({ kind: "use", account: ACC, email: "a@x.com" });
+    expect(await second).toEqual({ kind: "use", account: ACC, email: "a@x.com" });
+  });
+
+  it("a quota move that waits for Core gets offline at once when the socket drops, not after the budget", async () => {
+    const h = setup();
+    const sock = await h.connect();
+    const promise = h.sync.assign("claude");
+    await flush();
+    sock.emit("close", 1006);
+    await flush();
+    expect(await promise).toEqual({ kind: "offline" });
+  });
+
+  it("a stop ends the waiting moves, the sync waiters and the add waiters", async () => {
+    const h = setup();
+    const sock = await h.connect();
+    sock.push({ type: "current-result", accounts: {}, request_id: (sock.last("current") as { request_id: string }).request_id });
+    await flush();
+    const move = h.sync.assign("claude");
+    const add = h.sync.addAccount({ tool: "claude", email: "n@x.com", blob: claudeBlob("n") });
+    await flush();
+    h.sync.stop();
+    await flush();
+    expect(await move).toEqual({ kind: "offline" });
+    expect(await add).toEqual({ ok: false, reason: "offline" });
   });
 
   it("asks assign again when Core says the account in use is exhausted", async () => {

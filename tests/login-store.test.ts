@@ -105,6 +105,24 @@ describe("claude store", () => {
     expect(saved.claudeAiOauth.accessToken).toBe("file");
   });
 
+  it("does not return success when the keychain has a login it cannot replace: Claude Code would keep reading the old item", async () => {
+    const { home, keychain, stores } = await setup("darwin");
+    keychain.items.set("Claude Code-credentials", JSON.stringify({ claudeAiOauth: { accessToken: "old-in-keychain" } }));
+    keychain.failWrite = true;
+    await expect(stores.claude.write(claudeBlob("new"))).rejects.toThrow("User interaction is not allowed");
+    await expect(stat(join(home, ".claude", ".credentials.json"))).rejects.toThrow();
+    expect((await stores.claude.read())?.claudeAiOauth).toMatchObject({ accessToken: "old-in-keychain" });
+  });
+
+  it("backs up the credentials file before the keychain fallback replaces it", async () => {
+    const { home, backupDir, keychain, stores } = await setup("darwin");
+    await mkdir(join(home, ".claude"), { recursive: true });
+    await writeFile(join(home, ".claude", ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "old-file" } }));
+    keychain.failWrite = true;
+    await stores.claude.write(claudeBlob("new-file"));
+    expect(JSON.parse(await readFile(join(backupDir, "claude.json"), "utf8")).claudeAiOauth.accessToken).toBe("old-file");
+  });
+
   it("writes to the account the existing item has, not the OS user name (Claude Code may have made it as `unknown`)", async () => {
     const { keychain, stores } = await setup("darwin");
     keychain.accounts.set("Claude Code-credentials", "unknown");

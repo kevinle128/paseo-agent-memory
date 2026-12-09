@@ -8,6 +8,8 @@ import { createSubEndpoint } from "../server/sub-endpoint";
 import { installSubCommands, removeSubCommands } from "../server/sub-commands";
 
 const closers: (() => Promise<void>)[] = [];
+/** The tools' config directories exist when the tools are installed: the commands go only into those. */
+const installTools = (home: string) => Promise.all([".claude", ".codex", ".gemini"].map((d) => mkdir(join(home, d), { recursive: true })));
 afterEach(async () => {
   for (const close of closers.splice(0)) await close();
 });
@@ -164,6 +166,7 @@ describe("sub endpoint", () => {
 describe("sub commands", () => {
   it("writes the Claude Code command and the Codex skill, keeps a backup of an old command, and removes both", async () => {
     const home = await mkdtemp(join(tmpdir(), "pam-cmd-"));
+    await installTools(home);
     await mkdir(join(home, ".claude", "commands"), { recursive: true });
     await writeFile(join(home, ".claude", "commands", "sub.md"), "old proxy command\n");
     await installSubCommands({ home, dir: "/data/dir", now: 1 });
@@ -181,6 +184,7 @@ describe("sub commands", () => {
 
   it("writes the agy command (a Gemini-style command file), keeps a user's own sub command, and removes only its own", async () => {
     const home = await mkdtemp(join(tmpdir(), "pam-subagy-"));
+    await installTools(home);
     const file = join(home, ".gemini", "commands", "sub.toml");
     await installSubCommands({ home, dir: "/data/dir", now: 1 });
     const text = await readFile(file, "utf8");
@@ -197,8 +201,18 @@ describe("sub commands", () => {
     await expect(stat(file)).rejects.toThrow();
   });
 
+  it("writes the command only for a tool whose config directory exists, so no directory makes a tool look installed", async () => {
+    const home = await mkdtemp(join(tmpdir(), "pam-codexonly-"));
+    await mkdir(join(home, ".codex"), { recursive: true });
+    await installSubCommands({ home, dir: "/data/dir", now: 1 });
+    expect((await stat(join(home, ".codex", "skills", "sub", "SKILL.md"))).isFile()).toBe(true);
+    await expect(stat(join(home, ".claude"))).rejects.toThrow();
+    await expect(stat(join(home, ".gemini"))).rejects.toThrow();
+  });
+
   it("replaces a command file whole (a new file moved into place), so a reader never sees it empty or half written", async () => {
     const home = await mkdtemp(join(tmpdir(), "pam-cmd-"));
+    await installTools(home);
     await installSubCommands({ home, dir: "/data/one", now: 1 });
     const before = (await stat(join(home, ".claude", "commands", "sub.md"))).ino;
     await installSubCommands({ home, dir: "/data/two", now: 2 });
@@ -222,6 +236,7 @@ describe("sub commands", () => {
 
   it("never holds a token in the files it writes", async () => {
     const home = await mkdtemp(join(tmpdir(), "pam-cmd-"));
+    await installTools(home);
     await installSubCommands({ home, dir: "/data/dir", now: 1 });
     expect(await readFile(join(home, ".claude", "commands", "sub.md"), "utf8")).not.toMatch(/token=|x-pam-token: [A-Za-z0-9_-]{10,}/);
   });

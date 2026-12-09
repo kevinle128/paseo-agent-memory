@@ -237,6 +237,15 @@ describe("add account", () => {
     expect(h.add.view()).toMatchObject({ state: "waiting", tool: "claude" });
   });
 
+  it("starts one login when two starts arrive together", async () => {
+    const h = await harness();
+    await script(h.bin, "claude", "sleep 30");
+    await script(h.bin, "codex", "sleep 30");
+    const [a, b] = await Promise.all([h.add.start("claude"), h.add.start("codex")]);
+    expect([a.state, b.state].sort()).toEqual(["failed", "waiting"]);
+    expect(h.spawned).toHaveBeenCalledTimes(1);
+  });
+
   describe("agy on macOS", () => {
     const original = agyRaw("live-token", "owner@x.com");
     const agyScript = (keychainFile: string) => `
@@ -318,6 +327,26 @@ k["gemini/antigravity"]=process.argv[2];fs.writeFileSync(f,JSON.stringify(k));' 
       await h.add.recover();
       expect(await h.keychain.read(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT)).toBe(original);
       expect(await leftovers(h)).toEqual([]);
+    });
+
+    it("refuses a new login while the saved agy login of the last one is still not put back", async () => {
+      const h = await harness({ platform: "darwin" });
+      await h.keychain.write(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT, original);
+      await script(h.bin, "agy", `echo "Open https://accounts.google.com/o/oauth2/auth?x=1"\nsleep 30`);
+      await h.add.start("agy");
+      await h.until((v) => v.state === "waiting" && !!v.url);
+      const write = vi.spyOn(h.keychain, "write").mockRejectedValue(new Error("User interaction is not allowed"));
+      await h.add.cancel();
+      const saved = await readFile(join(h.data, "add-account", ".pending.json"), "utf8");
+      // The keychain still cannot be written: a second login must not replace the saved original.
+      expect(await h.add.start("agy")).toEqual({ state: "failed", tool: "agy", reason: "cleanup_pending" });
+      write.mockRestore();
+      expect(await readFile(join(h.data, "add-account", ".pending.json"), "utf8")).toBe(saved);
+      expect(h.spawned).toHaveBeenCalledTimes(1);
+      // Once the item can be written, the saved login is put back and a login can start.
+      await script(h.bin, "agy", `echo "Open https://accounts.google.com/o/oauth2/auth?x=2"\nsleep 30`);
+      expect(await h.add.start("agy")).toMatchObject({ state: "waiting", tool: "agy" });
+      expect(h.spawned).toHaveBeenCalledTimes(2);
     });
   });
 

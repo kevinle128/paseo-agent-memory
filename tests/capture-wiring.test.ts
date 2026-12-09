@@ -75,12 +75,12 @@ describe("turn end from Paseo", () => {
   it("the Paseo hook notes the end for the agent's tool, and skips a provider the plugin does not record", async () => {
     const noted = vi.fn(async () => undefined);
     const hook = createCaptureTurnHook({ noteTurnEnd: noted });
-    await hook({ agent: { id: "agent-1", provider: "claude" }, turnId: "t1" } as never, {} as never);
-    await hook({ agent: { id: "agent-2", provider: "antigravity" }, turnId: "t2" } as never, {} as never);
+    await hook({ agent: { id: "agent-1", provider: "claude", cwd: "/work/one" }, turnId: "t1" } as never, {} as never);
+    await hook({ agent: { id: "agent-2", provider: "antigravity", cwd: "/work/two" }, turnId: "t2" } as never, {} as never);
     await hook({ agent: { id: "agent-3", provider: "opencode" }, turnId: "t3" } as never, {} as never);
     expect(noted.mock.calls).toEqual([
-      [{ tool: "claude", session: "agent-1", agent: "agent-1" }],
-      [{ tool: "agy", session: "agent-2", agent: "agent-2" }],
+      [{ tool: "claude", session: "agent-1", agent: "agent-1", cwd: "/work/one" }],
+      [{ tool: "agy", session: "agent-2", agent: "agent-2", cwd: "/work/two" }],
     ]);
   });
 });
@@ -114,6 +114,15 @@ describe("turn end from a native tool", () => {
     const ok = await call({ tool: "codex", session: "sess-9", pid: 4242 });
     expect(ok).toMatchObject({ status: 200, json: { ok: true } });
     expect(got).toEqual([{ tool: "codex", session: "sess-9", pid: 4242 }]);
+    // The folder of the session goes on to the uploader; a value that is not a path string is dropped.
+    await call({ tool: "claude", session: "sess-9", pid: 4242, cwd: "/work/demo" });
+    await call({ tool: "claude", session: "sess-9", pid: 4242, cwd: 12 });
+    await call({ tool: "claude", session: "sess-9", pid: 4242, cwd: "x".repeat(5000) });
+    expect(got.slice(1)).toEqual([
+      { tool: "claude", session: "sess-9", pid: 4242, cwd: "/work/demo" },
+      { tool: "claude", session: "sess-9", pid: 4242 },
+      { tool: "claude", session: "sess-9", pid: 4242 },
+    ]);
   });
 
   it("the hook script of a native tool posts the session of its payload and the process id of the tool", async () => {
@@ -131,7 +140,11 @@ describe("turn end from a native tool", () => {
         child.on("close", resolve);
       });
     expect(await run("claude", '{"hook_event_name":"Stop","session_id":"abc-123","cwd":"/x"}')).toBe(0);
-    expect(got).toEqual([{ tool: "claude", session: "abc-123", pid: process.pid }]);
+    expect(got).toEqual([{ tool: "claude", session: "abc-123", pid: process.pid, cwd: "/x" }]);
+    // A folder with a quote or a backslash cannot go into the request safely: the end is sent without it.
+    expect(await run("claude", '{"session_id":"abc-124","cwd":"/a\\"b"}')).toBe(0);
+    expect(got.at(-1)).toEqual({ tool: "claude", session: "abc-124", pid: process.pid });
+    got.pop();
     // A payload without a session, or one with odd characters, does nothing and still exits 0 (a hook must not break the tool).
     expect(await run("codex", '{"nothing":true}')).toBe(0);
     expect(await run("codex", '{"session_id":"a b;rm -rf"}')).toBe(0);

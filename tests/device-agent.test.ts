@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -38,10 +38,13 @@ function fakeSock(): FakeSock {
   return sock as unknown as FakeSock;
 }
 
-async function setup(env: NodeJS.ProcessEnv = {}, recorder?: import("../server/device-agent").DeviceAgentDeps["recorder"]) {
+async function setup(env: NodeJS.ProcessEnv = {}, recorder?: import("../server/device-agent").DeviceAgentDeps["recorder"], captureWipe?: () => Promise<void>) {
   const home = await mkdtemp(join(tmpdir(), "pam-agent-"));
   dirs.push(home);
   const dir = join(home, "data");
+  // A machine with the tools installed: the /sub commands go only into the config directories that exist.
+  await mkdir(join(home, ".claude"), { recursive: true });
+  await mkdir(join(home, ".codex"), { recursive: true });
   await ensureDataDir(dir);
   const store = createStore(dir);
   const credential: CredentialFile = {
@@ -66,6 +69,7 @@ async function setup(env: NodeJS.ProcessEnv = {}, recorder?: import("../server/d
     env,
     platform: "linux",
     recorder,
+    captureWipe,
     readSettingsOrigin: async () => credential.origin,
     now: Date.now,
     log: () => {},
@@ -185,6 +189,39 @@ describe("device agent", () => {
     expect(await readFile(join(home, ".zshrc"), "utf8")).not.toContain("unset ANTHROPIC_API_KEY");
     await agent.stop();
     expect(events.at(-1)).toBe("stop");
+  });
+
+  it("wipes the capture upload state with the logins, after the recorder's queue is gone", async () => {
+    const events: string[] = [];
+    const recorder = { start: async () => undefined, stop: () => undefined, wipe: async () => void events.push("recorder"), subscribe: () => undefined, profile: () => ({ port: 1, tools: [] }) };
+    const { agent } = await setup({}, recorder as never, async () => void events.push("capture"));
+    await agent.wipeLocal();
+    expect(events).toEqual(["recorder", "capture"]);
+  });
+
+  it("does not write the profile again when the person logs out while the recorder is still starting", async () => {
+    let finishStart: () => void = () => undefined;
+    const recorder = {
+      start: () => new Promise<void>((resolve) => (finishStart = resolve)),
+      stop: () => undefined,
+      wipe: async () => undefined,
+      subscribe: () => undefined,
+      profile: () => ({ port: 18463, tools: [{ tool: "claude" as const, env: { HTTPS_PROXY: "http://127.0.0.1:18463" } }] }),
+    };
+    const { agent, home, opened } = await setup({}, recorder as never);
+    await agent.start();
+    await until(() => opened.length === 1);
+    opened[0]!.sock.open();
+    await until(() => opened[0]!.sock.sent.some((m) => m.type === "current"));
+    opened[0]!.sock.answerSync();
+    await until(async () => (await readFile(join(home, ".zshrc"), "utf8").catch(() => "")).includes("unset ANTHROPIC_API_KEY"));
+    await agent.wipeLocal();
+    finishStart();
+    await settle();
+    await settle();
+    expect(await readFile(join(home, ".zshrc"), "utf8").catch(() => "")).not.toContain("command claude");
+    expect(await readFile(join(home, ".zshrc"), "utf8").catch(() => "")).not.toContain("unset ANTHROPIC_API_KEY");
+    await agent.stop();
   });
 
   it("answers the recorder's request on the local endpoint", async () => {

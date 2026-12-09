@@ -180,9 +180,12 @@ export function createAccountSync(deps: AccountSyncDeps) {
   // Bumped by every stop: an open() that was waiting on `connect` across a stop and a start is stale.
   let channel = 0;
   let queue: Promise<unknown> = Promise.resolve();
+  /** Accounts whose pushed login is being applied: no upload of theirs goes out until the cache holds the new version. */
+  const holding = new Set<string>();
   const syncWaiters = new Set<(ok: boolean) => void>();
   const waiters = new Map<string, (outcome: AssignOutcome) => void>();
-  const waitingUse = new Map<string, UseMessage>();
+  /** Per tool, the one use that waits for its login, with every request that asked for it. A newer use ends the older one. */
+  const waitingUse = new Map<Tool, { msg: UseMessage; requestIds: string[] }>();
   const waitingRefresh = new Map<string, RefreshMessage>();
   /** A refresh command that came while a result of the same account still waits for its ack. */
   const deferredRefresh = new Map<string, RefreshMessage>();
@@ -260,8 +263,16 @@ export function createAccountSync(deps: AccountSyncDeps) {
       }
       return;
     }
-    // Before the cache moves on: what the store holds is judged against the login the plugin gave it.
-    if (state.applied[tool]?.account === msg.account) await protectStore(state, tool);
+    // Before the cache moves on: what the store holds is judged against the login the plugin gave it. Nothing is sent
+    // in the meantime: an upload would carry the version the cache holds now, and Core has moved on to the pushed one.
+    if (state.applied[tool]?.account === msg.account) {
+      holding.add(msg.account);
+      try {
+        await protectStore(state, tool);
+      } finally {
+        holding.delete(msg.account);
+      }
+    }
     // The login that Core's newer one replaces is dead.
     if (held && !sameLogin(tool, held.blob, msg.blob)) markSuperseded(state, msg.account, tool, held.blob);
     state.accounts[msg.account] = { tool, email: held?.email ?? "", version: msg.version, blob: msg.blob };
@@ -283,10 +294,10 @@ export function createAccountSync(deps: AccountSyncDeps) {
     await flushObserved(state, msg.account);
     await deps.state.write(state);
     if (acked) send({ type: "ack", account: msg.account, version: msg.version });
-    const pendingUse = waitingUse.get(msg.account);
-    if (pendingUse && msg.version >= pendingUse.version) {
-      waitingUse.delete(msg.account);
-      await applyUse(pendingUse);
+    const pendingUse = waitingUse.get(tool);
+    if (pendingUse && pendingUse.msg.account === msg.account && msg.version >= pendingUse.msg.version) {
+      waitingUse.delete(tool);
+      await applyUse(pendingUse.msg, pendingUse.requestIds);
     }
     for (const lease of leasesOf(waitingRefresh, msg.account)) {
       if (msg.version < lease.version) continue;
@@ -369,37 +380,49 @@ export function createAccountSync(deps: AccountSyncDeps) {
   async function onUse(msg: UseMessage) {
     const state = await deps.state.read();
     const held = state.accounts[msg.account];
+    const waiting = waitingUse.get(msg.tool);
+    // The newest use of a tool decides. An older use of another account that still waits for its login must not apply
+    // when the login arrives, so its requests end now; a use of the same account shares the one wait.
+    if (waiting && waiting.msg.account !== msg.account) {
+      waitingUse.delete(msg.tool);
+      for (const id of waiting.requestIds) settle(id, { kind: "failed" });
+    }
+    const sameAccount = waiting && waiting.msg.account === msg.account ? waiting.requestIds : [];
     if (!held || held.version < msg.version) {
       // `use` carries no login: ask for it, and apply when it arrives.
-      waitingUse.set(msg.account, msg);
+      const newest = waiting && waiting.msg.account === msg.account && waiting.msg.version > msg.version ? waiting.msg : msg;
+      waitingUse.set(msg.tool, { msg: newest, requestIds: [...sameAccount, ...(msg.request_id ? [msg.request_id] : [])] });
       send({ type: "sync", versions: { [msg.account]: held?.version ?? 0 } });
       return;
     }
-    await applyUse(msg);
+    waitingUse.delete(msg.tool);
+    await applyUse(msg, sameAccount);
   }
 
-  async function applyUse(msg: UseMessage) {
+  async function applyUse(msg: UseMessage, waitingIds: string[] = []) {
     const state = await deps.state.read();
     const held = state.accounts[msg.account];
-    if (!held) return;
+    // Every request that asked for this use gets the same answer.
+    const settleAll = (outcome: AssignOutcome) => [...(msg.request_id ? [msg.request_id] : []), ...waitingIds].forEach((id) => settle(id, outcome));
+    if (!held) return settleAll({ kind: "failed" });
     const applied = state.applied[msg.tool];
     const ack = () => send({ type: "ack", account: msg.account, version: held.version, tool: msg.tool, delivery_id: msg.delivery_id });
     if (applied?.account === msg.account && msg.delivery_id && applied.deliveryId === msg.delivery_id && applied.version >= msg.version) {
       ack();
-      return settle(msg.request_id, { kind: "use", account: msg.account, email: msg.email });
+      return settleAll({ kind: "use", account: msg.account, email: msg.email });
     }
     // The newest login the plugin has: a result that waits for its ack is newer than the cached copy.
     const toWrite = latestBlob(state, msg.account) ?? held.blob;
     const check = checkLogin(msg.tool, toWrite);
     if (!check.ok) {
       deps.log(`use refused (${check.reason})`);
-      return settle(msg.request_id, { kind: "failed" });
+      return settleAll({ kind: "failed" });
     }
     try {
       await protectedWrite(state, msg.tool, toWrite);
     } catch {
       deps.log(`${msg.tool} store write failed`);
-      return settle(msg.request_id, { kind: "failed" });
+      return settleAll({ kind: "failed" });
     }
     held.email = held.email || msg.email;
     state.applied[msg.tool] = {
@@ -412,7 +435,7 @@ export function createAccountSync(deps: AccountSyncDeps) {
     if (msg.delivery_id) state.appliedDeliveries[msg.tool] = msg.delivery_id;
     await deps.state.write(state);
     ack();
-    settle(msg.request_id, { kind: "use", account: msg.account, email: msg.email });
+    settleAll({ kind: "use", account: msg.account, email: msg.email });
   }
 
   async function onRefreshNow(msg: RefreshMessage) {
@@ -692,7 +715,7 @@ export function createAccountSync(deps: AccountSyncDeps) {
   }
 
   /** An observed login can go to Core when the channel has synced, Core's current version of the account is known, and nothing of the account waits. */
-  const eligible = (state: AgentState, account: string) => synced && !needVersion.has(account) && !hasPending(state, account);
+  const eligible = (state: AgentState, account: string) => synced && !needVersion.has(account) && !holding.has(account) && !hasPending(state, account);
 
   /** Sends the observed logins that can go now. A variant stays until Core accepts it or holds exactly that pair. */
   async function flushObserved(state: AgentState, only?: string) {
@@ -1033,14 +1056,19 @@ export function createAccountSync(deps: AccountSyncDeps) {
         const state = await deps.state.read();
         if (!state.needsLogin.includes(account)) state.needsLogin.push(account);
         await deps.state.write(state);
-        const use = waitingUse.get(account);
-        waitingUse.delete(account);
+        const waitingIds: string[] = [];
+        for (const [tool, waiting] of waitingUse) {
+          if (waiting.msg.account !== account) continue;
+          waitingUse.delete(tool);
+          waitingIds.push(...waiting.requestIds);
+        }
         // The login cannot be had: the commands that waited for it are failed, not left hanging.
         for (const lease of leasesOf(waitingRefresh, account)) {
           waitingRefresh.delete(lease.lease_id);
           endLease(lease.lease_id);
         }
-        return settle(use?.request_id, { kind: "needs_login" });
+        for (const id of waitingIds) settle(id, { kind: "needs_login" });
+        return;
       }
       case "assign-none":
         return settle(frame.request_id as string | undefined, { kind: "none", earliestResetAt: (frame.earliest_reset_at as number | null) ?? null });
@@ -1093,12 +1121,20 @@ export function createAccountSync(deps: AccountSyncDeps) {
     watchTimer = setInterval(() => void locked(watchStores).catch(() => deps.log("store watch failed")), deps.watchMs ?? STORE_WATCH_MS);
   }
 
+  /** A moved socket answers nothing: the commands that wait for Core end now as offline, not after their budget. */
+  function settleWaiters() {
+    for (const resolve of [...waiters.values()]) resolve({ kind: "offline" });
+    waiters.clear();
+    for (const { requestIds } of waitingUse.values()) for (const id of requestIds) settle(id, { kind: "offline" });
+  }
+
   function onClose(code: number) {
     sock = null;
     failed = !synced;
     synced = false;
     clearInterval(heartbeatTimer);
     clearInterval(watchTimer);
+    settleWaiters();
     waitingUse.clear();
     waitingRefresh.clear();
     needVersion.clear();
@@ -1159,6 +1195,10 @@ export function createAccountSync(deps: AccountSyncDeps) {
     clearInterval(heartbeatTimer);
     clearInterval(watchTimer);
     clearTimeout(retryTimer);
+    settleWaiters();
+    for (const done of [...syncWaiters]) done(false);
+    for (const resolve of [...addWaiters.values()]) resolve({ ok: false, reason: "offline" });
+    addWaiters.clear();
     waitingUse.clear();
     waitingRefresh.clear();
     deferredRefresh.clear();

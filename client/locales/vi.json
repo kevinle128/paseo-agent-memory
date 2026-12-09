@@ -472,6 +472,7 @@
     "agy_store_unsupported": "Hiện chỉ hỗ trợ đăng nhập Antigravity trên macOS.",
     "platform_unsupported": "Hệ điều hành này chưa hỗ trợ thêm tài khoản.",
     "already_running": "Đang có một phiên đăng nhập chạy.",
+    "cleanup_pending": "Phiên đăng nhập trước vẫn đang được dọn dẹp. Thử lại sau ít phút.",
     "login_not_completed": "Phiên đăng nhập kết thúc mà chưa có đăng nhập. Hãy thử lại.",
     "timeout": "Đăng nhập mất quá nhiều thời gian. Hãy thử lại.",
     "email_unknown": "Công cụ không cho biết tài khoản nào đã đăng nhập. Hãy thử lại.",

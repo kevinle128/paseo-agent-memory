@@ -35,7 +35,7 @@ function accountFields(tool: Tool, blob: LoginBlob | null): { authorization?: st
 }
 
 /**
- * What the recorder asks of the plugin. `ok`: a reply was served, so Core may clear an exhausted mark. `exhausted`: the
+ * What the recorder asks of the plugin. `ok`: a reply was served, so Core may clear an exhausted mark; the answer names the account the plugin applied. `exhausted`: the
  * provider refused for quota; the plugin tells Core, asks for the next account (Core's move order), applies it to the
  * tool's store, and answers with the new account's request fields. The old project id is read before the move,
  * because applying the new login replaces it.
@@ -54,7 +54,9 @@ export function createRecorderBridge(deps: RecorderBridgeDeps) {
       if (!account) return { ok: false, reason: "no_account" };
       if (state === "ok") {
         deps.sync.reportQuota({ account, tool: t, state: "ok", observedAt });
-        return { ok: true, account };
+        // The recorder compares this with the account it moved to: a switch back, or a refreshed token, ends its rewrite.
+        const to = accountFields(t, await deps.stores[t].read().catch(() => null));
+        return { ok: true, account, ...(to.authorization ? { to } : {}) };
       }
       const from = accountFields(t, await deps.stores[t].read().catch(() => null));
       if (!deps.sync.reportQuota({ account, tool: t, state: "exhausted", resetAt: body.reset_at as number, observedAt })) return { ok: false, reason: "offline" };

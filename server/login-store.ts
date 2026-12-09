@@ -147,9 +147,11 @@ export function createLoginStores(options: LoginStoreOptions): Record<Tool, Logi
       try {
         await keychain.write(claudeService, account, text);
       } catch (error) {
-        // Not writable (an SSH session): Claude Code reads the file in that case.
-        if (error instanceof Error && error.message === "keychain_value_too_large") throw error;
+        // Not writable (an SSH session) and no login in the keychain: Claude Code reads the file in that case. With a
+        // login in the keychain it reads that one, so a file would only look like success: the failure goes on.
+        if (first.raw !== null || (error instanceof Error && error.message === "keychain_value_too_large")) throw error;
         const file = (await readJson(claudeFile)) ?? {};
+        await backup("claude", file.claudeAiOauth ? file : null);
         await writePrivate(claudeFile, { ...file, claudeAiOauth: blob.claudeAiOauth });
         return;
       }

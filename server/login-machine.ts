@@ -456,10 +456,12 @@ export function createLoginMachine(deps: MachineDeps) {
             // The server may be unreachable. The key then expires on its own.
           }
           await deps.store.deleteCredential();
-          await loggedOut();
           credential = null;
           lastReason = "logged_out";
         }
+        // The credential is deleted before the wipe runs, so a wipe that failed or was cut short by a crash has no other
+        // trigger: with no credential at start, it runs again (it is safe to repeat).
+        if (!credential) await loggedOut();
         pending = await deps.store.readPending();
         if (pending) nextClaimAt = deps.now();
       });

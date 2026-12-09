@@ -453,6 +453,7 @@ const ADD_ERRORS = [
   "terminal_helper_missing",
   "platform_unsupported",
   "already_running",
+  "cleanup_pending",
   "login_not_completed",
   "timeout",
   "email_unknown",

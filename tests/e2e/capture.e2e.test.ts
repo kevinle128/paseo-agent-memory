@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -75,7 +76,11 @@ describe.skipIf(!E2E)("capture: recorder queue to Core, L0 and retention", () =>
   beforeAll(async () => {
     root = await mkdtemp(join(HOME, "am-capture-e2e-"));
     const coreWork = join(root, "core");
-    core = spawn("npx", ["tsx", "src/device-capture/e2e-server.ts", coreWork], { cwd: join(process.env.PAM_E2E_CORE_DIR!, "MemoryCore"), env: { ...process.env, PATH }, stdio: "ignore" });
+    // The other e2e files take the MemoryCore folder itself; a checkout that holds it is accepted too.
+    const coreDir = existsSync(join(process.env.PAM_E2E_CORE_DIR!, "MemoryCore")) ? join(process.env.PAM_E2E_CORE_DIR!, "MemoryCore") : process.env.PAM_E2E_CORE_DIR!;
+    core = spawn("npx", ["tsx", "src/device-capture/e2e-server.ts", coreWork], { cwd: coreDir, env: { ...process.env, PATH }, stdio: "ignore" });
+    let spawnError = "";
+    core.on("error", (e) => (spawnError = e.message));
     for (let i = 0; i < 300; i++) {
       try {
         info = JSON.parse(await readFile(join(coreWork, "core.json"), "utf8"));
@@ -84,7 +89,7 @@ describe.skipIf(!E2E)("capture: recorder queue to Core, L0 and retention", () =>
         await sleep(100);
       }
     }
-    if (!info) throw new Error("Core harness did not start");
+    if (!info) throw new Error(`Core harness did not start${spawnError ? `: ${spawnError}` : ""}`);
     pki = makePki(join(root, "stub-pki"));
     stub = await startStub(pki);
     await mkdir(join(root, "recorder-data"), { recursive: true });

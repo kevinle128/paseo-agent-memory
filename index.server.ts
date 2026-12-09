@@ -53,7 +53,7 @@ import { RECORDER_PORT, createRecorderEnvHook, createRecorderService, recorderPa
 import { fetchProbeHits, probeTool, removeScratch, runTool, writePrivate } from "./server/tool-probe";
 import { installWatchdog, readWatchdogState, watchdogStateFile } from "./server/watchdog";
 import { createMcpAttachHook } from "./server/mcp-attach";
-import { createProxyRecallSource } from "./server/recall-source";
+import { createProxyRecallSource, gitIdentity } from "./server/recall-source";
 import {
   createInjectionLog,
   createMemoryPromptHook,
@@ -231,6 +231,7 @@ export default function contribute(server: PluginServerContext) {
     queueDir: recorderPaths(dir, paths.home).data,
     post: createCapturePost({ readCredential: () => store.readCredential(), env: process.env }),
     injections: createInjectionLog({ dir }),
+    git: gitIdentity,
     now: Date.now,
     log: (message) => console.error(message),
     setTimer: (fn, ms) => {
@@ -264,8 +265,9 @@ export default function contribute(server: PluginServerContext) {
     recall: (body) => recallForNativeHook(injection, body),
     paths,
     recorder,
+    captureWipe: () => capture.wipe(),
     captureTurnEnd: async (body) => {
-      await noteTurnEnd({ tool: body.tool as "claude" | "codex" | "agy", session: String(body.session), ...(typeof body.agent === "string" ? { agent: body.agent } : {}), ...(typeof body.pid === "number" ? { pid: body.pid } : {}) });
+      await noteTurnEnd({ tool: body.tool as "claude" | "codex" | "agy", session: String(body.session), ...(typeof body.agent === "string" ? { agent: body.agent } : {}), ...(typeof body.pid === "number" ? { pid: body.pid } : {}), ...(typeof body.cwd === "string" ? { cwd: body.cwd } : {}) });
       return { ok: true };
     },
     env: process.env,

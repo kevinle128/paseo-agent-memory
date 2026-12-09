@@ -77,7 +77,8 @@ export async function createSubEndpoint(deps: SubEndpointDeps): Promise<{ port: 
           const agent = body.agent;
           const named = (typeof pid === "number" && Number.isInteger(pid) && pid > 0) || (typeof agent === "string" && agent.length > 0 && agent.length <= 200);
           if (!TOOLS.includes(tool) || session.length === 0 || session.length > 200 || !named) return reply(200, { ok: false, reason: "bad_request" });
-          return reply(200, await deps.captureTurnEnd({ tool, session, ...(typeof pid === "number" ? { pid } : {}), ...(typeof agent === "string" ? { agent } : {}) }));
+          const cwd = typeof body.cwd === "string" && body.cwd.length > 0 && body.cwd.length <= 4096 ? body.cwd : null;
+          return reply(200, await deps.captureTurnEnd({ tool, session, ...(typeof pid === "number" ? { pid } : {}), ...(typeof agent === "string" ? { agent } : {}), ...(cwd ? { cwd } : {}) }));
         }
         if (req.url === "/recall") return recall(body, reply);
         if (req.url === "/recall/hook") return recallHook(body, res);
@@ -182,6 +183,12 @@ payload=$(cat)
 session=$(printf '%s' "$payload" | sed -n 's/.*"session_id"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p' | head -n 1)
 [ -n "$session" ] || exit 0
 case "$session" in *[!A-Za-z0-9._:-]*) exit 0 ;; esac
-curl -sS -m 5 -X POST "http://127.0.0.1:$port/capture/turn-end" -H "x-pam-token: $token" -H 'content-type: application/json' -d "{\\"tool\\":\\"$tool\\",\\"session\\":\\"$session\\",\\"pid\\":$PPID}" >/dev/null 2>&1
+# The folder of the session. A value with a quote, a backslash or a control character cannot go into the JSON safely: the end is then sent without it.
+cwd=$(printf '%s' "$payload" | sed -n 's/.*"cwd"[[:space:]]*:[[:space:]]*"\\([^"\\]*\\)".*/\\1/p' | head -n 1)
+case "$cwd" in /*) ;; *) cwd="" ;; esac
+case "$cwd" in *[[:cntrl:]]*) cwd="" ;; esac
+extra=""
+[ -z "$cwd" ] || extra=",\\"cwd\\":\\"$cwd\\""
+curl -sS -m 5 -X POST "http://127.0.0.1:$port/capture/turn-end" -H "x-pam-token: $token" -H 'content-type: application/json' -d "{\\"tool\\":\\"$tool\\",\\"session\\":\\"$session\\",\\"pid\\":$PPID$extra}" >/dev/null 2>&1
 exit 0
 `;

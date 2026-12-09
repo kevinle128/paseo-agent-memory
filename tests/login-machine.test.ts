@@ -534,11 +534,27 @@ describe("logout", () => {
     const onLoggedOut = vi.fn();
     const machine = build(undefined, onLoggedOut);
     await machine.init();
+    onLoggedOut.mockClear();
     await connect(machine);
     panel.queue("logout", { body: { ok: true } });
     await machine.logout();
     expect(onLoggedOut).toHaveBeenCalledTimes(1);
     await expect(stat(join(dir, "credential.json"))).rejects.toThrow();
+  });
+
+  it("finishes a wipe that an earlier run did not: with no credential at start, the device agent wipes again", async () => {
+    const onLoggedOut = vi.fn();
+    await build(undefined, onLoggedOut).init();
+    expect(onLoggedOut).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not wipe at start while a credential exists", async () => {
+    const first = build();
+    await first.init();
+    await connect(first);
+    const onLoggedOut = vi.fn();
+    await build(undefined, onLoggedOut).init();
+    expect(onLoggedOut).not.toHaveBeenCalled();
   });
 
   it("deletes the credential when the server accepts, forgets the key or the device", async () => {

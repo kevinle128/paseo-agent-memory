@@ -5,8 +5,9 @@ import { credentialMatchesOrigin } from "../shared/view";
 import { OBSERVED_TRIES, createAccountSync, type AccountSync, type Sock } from "./account-sync";
 import { createEnvStripHook, removeProfileBlocks, writeProfileBlocks } from "./account-env";
 import { createAddAccount } from "./add-account";
+import { claudeConfig } from "./claude-config";
 import { createLoginStores, type Keychain, type LoginBlob, type LoginStore, type Tool } from "./login-store";
-import { findCliBinary, searchDirs, type Paths } from "./harness-paths";
+import { codexDir, findCliBinary, searchDirs, type Paths } from "./harness-paths";
 import { securityKeychain } from "./keychain-cli";
 import { readIdentity } from "./login-identity";
 import { createRecorderBridge } from "./recorder-bridge";
@@ -38,6 +39,8 @@ export interface DeviceAgentDeps {
   openSocket?: (url: string, headers: Record<string, string>) => Sock;
   /** The local recorder service. Without it the machine keeps its direct connections (and a test installs no OS service). */
   recorder?: Pick<RecorderService, "start" | "stop" | "wipe" | "profile" | "subscribe">;
+  /** Drops what the capture upload buffered for the owner; runs after the recorder's queue is gone. */
+  captureWipe?(): Promise<void>;
   /** A native tool's end-of-turn hook, through the local endpoint. */
   captureTurnEnd?(body: Record<string, unknown>): Promise<Record<string, unknown>>;
   /** The recall for a native tool's hook, served on the local endpoint. */
@@ -109,6 +112,7 @@ export function createDeviceAgent(deps: DeviceAgentDeps) {
     onSynced: () => void installLocal().catch(() => log("device agent local setup failed")),
   });
 
+  const subDirs = { home: paths.home, claudeDir: claudeConfig({ home: paths.home, env }).dir, codexDir: codexDir(paths) };
   const toolEnv = { ...env, PATH: searchDirs(env, paths).join(delimiter) };
   const addAccount = createAddAccount({
     dir: deps.dir,
@@ -164,15 +168,21 @@ export function createDeviceAgent(deps: DeviceAgentDeps) {
       });
     }
     await writeProfileBlocks({ home: paths.home, platform, now: deps.now(), shell: paths.shell, recorder: recorderStarted ? deps.recorder?.profile() : undefined });
-    await installSubCommands({ home: paths.home, dir: deps.dir, now: deps.now() });
+    await installSubCommands({ ...subDirs, dir: deps.dir, now: deps.now() });
     // The recorder needs the endpoint above (its link to this plugin). It starts without holding the install: a service
     // that is slow to come up must not delay the commands. The profile is written again once it knows what it can carry.
     if (deps.recorder && !recorderStarting) {
       recorderStarting = true;
-      deps.recorder.subscribe(() => void rewriteProfile().catch(() => log("device agent profile update failed")));
+      if (!subscribed) {
+        subscribed = true;
+        deps.recorder.subscribe(() => void rewriteProfile().catch(() => log("device agent profile update failed")));
+      }
+      const started = generation;
       void deps.recorder
         .start()
         .then(() => {
+          // A log out or a stop in the meantime: the profile is not written back after it was removed.
+          if (started !== generation) return;
           recorderStarted = true;
           return rewriteProfile();
         })
@@ -182,11 +192,16 @@ export function createDeviceAgent(deps: DeviceAgentDeps) {
 
   let recorderStarting = false;
   let recorderStarted = false;
+  let subscribed = false;
+  /** Bumped by a wipe and by a stop: work that began before it must not write files afterwards. */
+  let generation = 0;
   const rewriteProfile = () => {
-    installing = installing.then(
-      () => writeProfileBlocks({ home: paths.home, platform, now: deps.now(), shell: paths.shell, recorder: deps.recorder?.profile() }),
-      () => writeProfileBlocks({ home: paths.home, platform, now: deps.now(), shell: paths.shell, recorder: deps.recorder?.profile() }),
-    );
+    const asked = generation;
+    const write = async () => {
+      if (asked !== generation || !endpoint) return;
+      await writeProfileBlocks({ home: paths.home, platform, now: deps.now(), shell: paths.shell, recorder: deps.recorder?.profile() });
+    };
+    installing = installing.then(write, write);
     return installing;
   };
 
@@ -204,20 +219,23 @@ export function createDeviceAgent(deps: DeviceAgentDeps) {
     },
     /** Logs out and revokes alike: the logins this machine holds copies of go, and so do the files made for them. */
     async wipeLocal() {
+      generation++;
       await addAccount.cancel().catch(() => undefined);
       await sync.wipe();
       recorderStarted = false;
       recorderStarting = false;
       await deps.recorder?.wipe().catch(() => log("recorder wipe failed"));
+      await deps.captureWipe?.().catch(() => log("capture wipe failed"));
       // The endpoint file and the recall log go with the login; the next login starts a new endpoint.
       await installing.catch(() => undefined);
       await endpoint?.close();
       endpoint = undefined;
       await rm(join(deps.dir, "injections.jsonl"), { force: true });
       await removeProfileBlocks({ home: paths.home, platform });
-      await removeSubCommands({ home: paths.home });
+      await removeSubCommands(subDirs);
     },
     async stop() {
+      generation++;
       await addAccount.cancel().catch(() => undefined);
       sync.stop();
       deps.recorder?.stop();

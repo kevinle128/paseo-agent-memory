@@ -132,6 +132,12 @@ child.on("close", (code) => { clearTimeout(kill); console.log("agy exit " + code
 unset AGY_LLM_GATEWAY_URL
 export PATH='${PATH}'
 ${exports}
+# The write below uses -U and the delete below removes the item: a login that already sits there would be lost.
+if /usr/bin/security find-generic-password -s gemini -a antigravity > /dev/null 2>&1; then
+  echo "a gemini/antigravity keychain item exists already; not touching it" > '${log}'
+  echo finished >> '${log}'
+  exit 3
+fi
 /usr/bin/security -i < '${join(work, "agy-keychain.cmd")}' > /dev/null 2>&1; echo "keychain write exit $?" > '${log}'
 /opt/homebrew/bin/node '${join(work, "agy-turn.mjs")}' >> '${log}' 2>&1
 /usr/bin/security delete-generic-password -s gemini -a antigravity > /dev/null 2>&1; echo "keychain delete exit $?" >> '${log}'

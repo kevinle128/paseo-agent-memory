@@ -8,7 +8,7 @@ export function createCaptureTurnHook(deps: { noteTurnEnd(end: TurnEnd): Promise
     try {
       const tool = toolOfProvider(payload.agent.provider);
       if (!tool) return;
-      await deps.noteTurnEnd({ tool, session: payload.agent.id, agent: payload.agent.id });
+      await deps.noteTurnEnd({ tool, session: payload.agent.id, agent: payload.agent.id, cwd: payload.agent.cwd });
     } catch {
       // the capture misses one turn end; the rows are still in the queue and a later end covers them
     }

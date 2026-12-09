@@ -9,6 +9,9 @@ import {
 } from "../server/account-sync";
 import type { LoginBlob, LoginStore, Tool } from "../server/login-store";
 
+// The one clock of these tests: every expiry and age below is computed from it, never from the day the suite runs on.
+const T0 = Date.parse("2026-12-08T01:00:00Z");
+
 const ACC = "claude:a@x.com";
 const ACC2 = "claude:b@x.com";
 const CODEX = "codex:c@x.com";
@@ -134,7 +137,7 @@ function setup(over: { refresh?: (tool: Tool, blob: LoginBlob, client?: { client
 beforeEach(() => {
   for (const key of Object.keys(identities)) delete identities[key];
   vi.useFakeTimers({ toFake: ["setTimeout", "setInterval", "clearTimeout", "clearInterval", "Date"] });
-  vi.setSystemTime(new Date("2026-12-08T01:00:00Z"));
+  vi.setSystemTime(new Date(T0));
 });
 afterEach(() => vi.useRealTimers());
 
@@ -1744,8 +1747,8 @@ describe("a login whose access token has ended is never sent and never kept as n
   const A = "codex:a@x.com";
   const B = "codex:b@x.com";
   const DAY = 24 * 3600_000;
-  const past = Math.floor((Date.now() - DAY) / 1000);
-  const live = Math.floor((Date.now() + 8 * 3600_000) / 1000);
+  const past = Math.floor((T0 - DAY) / 1000);
+  const live = Math.floor((T0 + 8 * 3600_000) / 1000);
 
   async function base() {
     const h = setup();

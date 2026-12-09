@@ -48,6 +48,7 @@ import { chainOpenSteps } from "./server/agy-gateway-env";
 import { createDeviceAgent } from "./server/device-agent";
 import { installWatchdog, readWatchdogState, watchdogStateFile } from "./server/watchdog";
 import { createMcpAttachHook } from "./server/mcp-attach";
+import { createProxyRecallSource } from "./server/recall-source";
 import {
   createInjectionLog,
   createMemoryPromptHook,
@@ -194,8 +195,12 @@ export default function contribute(server: PluginServerContext) {
     afterCodexHooks: moveCodexHooks,
   });
   const injection: InjectionDeps = {
-    // shortcut: no Core recall API is reachable from the plugin yet, so every turn adds nothing; put the source here.
-    source: async () => null,
+    source: createProxyRecallSource({
+      readCredential: () => store.readCredential(),
+      readProxyOrigin: async () => (await store.readHarness())?.proxyOrigin || null,
+      fetch,
+      now: Date.now,
+    }),
     log: createInjectionLog({ dir }),
     budgetMs: RECALL_BUDGET_MS,
     warn: (message) => console.error(message),

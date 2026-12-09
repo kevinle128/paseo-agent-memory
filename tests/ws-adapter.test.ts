@@ -1,8 +1,8 @@
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WebSocketServer } from "ws";
-import { channelUrl, openWebSocket } from "../server/ws-adapter";
+import { ERROR_CLOSE_GRACE_MS, OPEN_TIMEOUT_MS, channelUrl, openWebSocket } from "../server/ws-adapter";
 
 const closers: (() => void)[] = [];
 afterEach(() => {
@@ -61,5 +61,76 @@ describe("openWebSocket", () => {
     const closed = new Promise<number>((resolve) => sock.on("close", resolve));
     await errored;
     expect(await closed).toBeGreaterThan(0);
+  });
+});
+
+describe("openWebSocket without a platform close", () => {
+  type Listener = (event: { code?: number }) => void;
+  class FakeSocket {
+    static last: FakeSocket;
+    listeners = new Map<string, Listener[]>();
+    closed = 0;
+    constructor() {
+      FakeSocket.last = this;
+    }
+    addEventListener(event: string, cb: Listener) {
+      this.listeners.set(event, [...(this.listeners.get(event) ?? []), cb]);
+    }
+    emit(event: string, payload: { code?: number } = {}) {
+      for (const cb of this.listeners.get(event) ?? []) cb(payload);
+    }
+    send() {}
+    close() {
+      this.closed++;
+    }
+  }
+  const original = (globalThis as { WebSocket?: unknown }).WebSocket;
+  beforeEach(() => {
+    vi.useFakeTimers();
+    (globalThis as { WebSocket?: unknown }).WebSocket = FakeSocket;
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    (globalThis as { WebSocket?: unknown }).WebSocket = original;
+  });
+
+  it("closes with 1006 when neither open nor close arrives", () => {
+    const sock = openWebSocket("ws://x/", {});
+    const codes: number[] = [];
+    sock.on("close", (code) => codes.push(code));
+    vi.advanceTimersByTime(OPEN_TIMEOUT_MS - 1);
+    expect(codes).toEqual([]);
+    vi.advanceTimersByTime(1);
+    expect(codes).toEqual([1006]);
+    expect(FakeSocket.last.closed).toBe(1);
+  });
+
+  it("closes once with 1006 when an error comes and the platform never closes", () => {
+    const sock = openWebSocket("ws://x/", {});
+    const codes: number[] = [];
+    sock.on("close", (code) => codes.push(code));
+    FakeSocket.last.emit("error");
+    vi.advanceTimersByTime(ERROR_CLOSE_GRACE_MS);
+    vi.advanceTimersByTime(OPEN_TIMEOUT_MS);
+    expect(codes).toEqual([1006]);
+  });
+
+  it("keeps the platform close code and reports one close when error and close both come", () => {
+    const sock = openWebSocket("ws://x/", {});
+    const codes: number[] = [];
+    sock.on("close", (code) => codes.push(code));
+    FakeSocket.last.emit("error");
+    FakeSocket.last.emit("close", { code: 4403 });
+    vi.advanceTimersByTime(OPEN_TIMEOUT_MS);
+    expect(codes).toEqual([4403]);
+  });
+
+  it("does not time out an open connection", () => {
+    const sock = openWebSocket("ws://x/", {});
+    const codes: number[] = [];
+    sock.on("close", (code) => codes.push(code));
+    FakeSocket.last.emit("open");
+    vi.advanceTimersByTime(OPEN_TIMEOUT_MS * 2);
+    expect(codes).toEqual([]);
   });
 });

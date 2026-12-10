@@ -106,7 +106,7 @@ describe.skipIf(!E2E)("recorder as an OS service with the real tools", () => {
       applied: async () => ({}),
       needsLogin: async () => [],
       foreign: async () => ({}),
-      stuckObserved: async () => [],
+     
       move: async () => ({ kind: "none", earliestResetAt: null }),
       recorderQuota: async (body) => {
         moves.push(body);

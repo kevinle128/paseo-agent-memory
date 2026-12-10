@@ -5,6 +5,7 @@ import { renderSurface } from "./render-surface";
 
 const ops: string[] = [];
 let statusMode: "connected" | "signed_out" = "connected";
+let rpcReply: unknown;
 
 vi.mock("react-native", () => ({
   ActivityIndicator: "ActivityIndicator",
@@ -23,7 +24,7 @@ vi.mock("@getpaseo/plugin/client/ui", () => ({
   SettingsSection: "SettingsSection",
   SettingsSwitch: "SettingsSwitch",
   copyText: async () => undefined,
-  useToast: () => ({ show() {}, error() {} }),
+  useToast: () => ({ show() {}, error: (message: string) => void ops.push(`toast:${message}`) }),
 }));
 
 vi.mock("@getpaseo/plugin/client", () => ({
@@ -32,7 +33,7 @@ vi.mock("@getpaseo/plugin/client", () => ({
   useTranslation: () => ({ locale: "en", t: (key: string) => key }),
   useRpc: (contract: { name: string }) => async () => {
     ops.push(`rpc:${contract.name}`);
-    return signedOut;
+    return rpcReply ?? signedOut;
   },
   useSettings: (definition: { id: string }) => ({
     status: "ready",
@@ -123,15 +124,30 @@ describe("AccountScreen", () => {
     expect(loggedIn).not.toContain("LocalSkillsSection");
   });
 
-  it("offers to add an account of each tool, and starts the login of the tool that is pressed", async () => {
+  it("has no add-account card: accounts come from the team pool, and the switch card stays", async () => {
     statusMode = "connected";
     ops.length = 0;
     const rendered = renderSurface(createElement(AccountScreen, props));
-    expect(rendered.texts.join("\n")).toContain("addTitle");
-    expect(rendered.press.filter((item) => item.label?.startsWith("addTool.")).map((item) => item.label)).toEqual(["addTool.claude", "addTool.codex", "addTool.agy"]);
-    rendered.press.find((item) => item.label === "addTool.codex")?.onPress?.();
-    await Promise.resolve();
-    expect(ops).toContain("rpc:account.add-start");
+    const text = rendered.texts.join("\n");
+    expect(text).not.toContain("addTitle");
+    expect(text).toContain("swTitle");
+    expect(rendered.press.filter((item) => item.label?.startsWith("swBtn")).map((item) => item.label)).toEqual(["swBtn toolName.claude", "swBtn toolName.codex", "swBtn toolName.agy"]);
+    expect(ops.filter((op) => op.startsWith("rpc:account.add"))).toEqual([]);
+  });
+
+  it("tells the person that only an admin can switch the account when Core refuses with no_permission", async () => {
+    statusMode = "connected";
+    ops.length = 0;
+    rpcReply = { ok: false, reason: "no_permission" };
+    try {
+      const rendered = renderSurface(createElement(AccountScreen, props));
+      await rendered.press.find((item) => item.label === "swBtn toolName.claude")?.onPress?.();
+      expect(ops).toContain("rpc:account.switch");
+      expect(ops).toContain("toast:swNoPermission");
+      expect(ops.some((op) => op.startsWith("toast:swFail"))).toBe(false);
+    } finally {
+      rpcReply = undefined;
+    }
   });
 
   it("clears inventory and skill hub caches on logout and after the connection save", async () => {

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AssignOutcome } from "../server/account-sync";
-import { createSubEndpoint } from "../server/sub-endpoint";
+import { createSubEndpoint, removeCodexEndpoint } from "../server/sub-endpoint";
 import { installSubCommands, removeSubCommands } from "../server/sub-commands";
 
 const closers: (() => Promise<void>)[] = [];
@@ -18,18 +18,20 @@ async function start(
   over: {
     move?: (tool: string, email: string) => Promise<AssignOutcome>;
     recall?: (body: { client: string; session_id: string; cwd: string; prompt: string }) => Promise<object | null>;
+    codexLogin?: () => Promise<{ access_token: string; id_token: string } | null>;
+    dir?: string;
   } = {},
 ) {
-  const dir = await mkdtemp(join(tmpdir(), "pam-sub-"));
+  const dir = over.dir ?? (await mkdtemp(join(tmpdir(), "pam-sub-")));
   const move = vi.fn(over.move ?? (async () => ({ kind: "use", account: "claude:b@x.com", email: "b@x.com" }) as AssignOutcome));
   const endpoint = await createSubEndpoint({
     dir,
     applied: async () => ({ claude: { account: "claude:a@x.com", email: "a@x.com", version: 3 }, codex: { account: "codex:c@x.com", email: "c@x.com", version: 1, runningSessionsKeepOldAccount: true } }),
     needsLogin: async () => ["claude:z@x.com"],
     foreign: async () => ({ codex: { account: "codex:c@x.com", reason: "mismatch" as const } }),
-    stuckObserved: async () => [{ account: "codex:a@x.com", tries: 5 }],
     move,
     ...(over.recall ? { recall: over.recall } : {}),
+    ...(over.codexLogin ? { codexLogin: over.codexLogin } : {}),
   });
   closers.push(endpoint.close);
   const info = Object.fromEntries((await readFile(join(dir, "sub-endpoint"), "utf8")).trim().split("\n").map((l) => l.split("=") as [string, string]));
@@ -55,6 +57,86 @@ async function start(
     });
   return { dir, info, call, move, raw, endpoint };
 }
+
+describe("account switch refusal", () => {
+  it("passes no_permission on, so the person sees why the switch did not happen", async () => {
+    const { call } = await start({ move: async () => ({ kind: "rejected", reason: "no_permission" }) });
+    expect((await call("/sub/switch", { tool: "claude", email: "x@x.com" })).json).toEqual({ ok: false, reason: "no_permission" });
+  });
+});
+
+describe("codex token route", () => {
+  const post = (url: string, headers: Record<string, string> = {}) =>
+    new Promise<{ status: number; json: Record<string, unknown> }>((resolve, reject) => {
+      const target = new URL(url);
+      const req = http.request({ host: target.hostname, port: Number(target.port), path: target.pathname, method: "POST", headers: { "content-type": "application/json", ...headers } }, (res) => {
+        let raw = "";
+        res.on("data", (c) => (raw += c));
+        res.on("end", () => resolve({ status: res.statusCode ?? 0, json: JSON.parse(raw || "{}") }));
+      });
+      req.on("error", reject);
+      req.end(JSON.stringify({ client_id: "app_x", grant_type: "refresh_token", refresh_token: "" }));
+    });
+
+  it("answers Codex's refresh with the pushed login and an empty refresh token, with no token header", async () => {
+    const codexLogin = vi.fn(async () => ({ access_token: "acc-1", id_token: "id-1" }));
+    const { endpoint } = await start({ codexLogin });
+    expect(await post(endpoint.codexUrl)).toEqual({ status: 200, json: { access_token: "acc-1", id_token: "id-1", refresh_token: "" } });
+    expect(codexLogin).toHaveBeenCalledTimes(1);
+  });
+
+  it("answers 503 (a temporary failure for Codex, not a refused login) when no login can be had", async () => {
+    const { endpoint } = await start({ codexLogin: async () => null });
+    expect((await post(endpoint.codexUrl)).status).toBe(503);
+    const failing = await start({
+      codexLogin: async () => {
+        throw new Error("boom");
+      },
+    });
+    expect((await post(failing.endpoint.codexUrl)).status).toBe(503);
+  });
+
+  it("answers 404 for a wrong secret, and never calls for a login", async () => {
+    const codexLogin = vi.fn(async () => ({ access_token: "acc-1", id_token: "id-1" }));
+    const { endpoint } = await start({ codexLogin });
+    expect((await post(endpoint.codexUrl.replace(/[^/]+$/, "wrong-secret-wrong-secret"))).status).toBe(404);
+    expect(codexLogin).not.toHaveBeenCalled();
+  });
+
+  it("refuses a call that names another host, as the other routes do", async () => {
+    const { endpoint } = await start({ codexLogin: async () => ({ access_token: "a", id_token: "i" }) });
+    expect((await post(endpoint.codexUrl, { host: "evil.example" })).status).toBe(403);
+  });
+
+  it("answers 503 when no login source is wired", async () => {
+    const { endpoint } = await start();
+    expect((await post(endpoint.codexUrl)).status).toBe(503);
+  });
+
+  it("keeps its port and secret across a restart, so a Codex that started earlier still reaches it", async () => {
+    const first = await start();
+    const url = first.endpoint.codexUrl;
+    await first.endpoint.close();
+    const second = await start({ dir: first.dir, codexLogin: async () => ({ access_token: "acc-2", id_token: "id-2" }) });
+    expect(second.endpoint.codexUrl).toBe(url);
+    expect((await post(url)).json).toMatchObject({ access_token: "acc-2" });
+  });
+
+  it("uses another port, and the same secret, when the old port is taken", async () => {
+    const first = await start();
+    const second = await start({ dir: first.dir });
+    expect(second.endpoint.port).not.toBe(first.endpoint.port);
+    expect(second.endpoint.codexUrl.split("/").at(-1)).toBe(first.endpoint.codexUrl.split("/").at(-1));
+  });
+
+  it("forgets the port and secret after a log out", async () => {
+    const first = await start();
+    await first.endpoint.close();
+    await removeCodexEndpoint(first.dir);
+    const second = await start({ dir: first.dir });
+    expect(second.endpoint.codexUrl.split("/").at(-1)).not.toBe(first.endpoint.codexUrl.split("/").at(-1));
+  });
+});
 
 describe("recall route", () => {
   const body = { client: "claude-code", session_id: "s1", cwd: "/p", prompt: "hi" };
@@ -126,7 +208,6 @@ describe("sub endpoint", () => {
       accounts: { claude: { email: "a@x.com" }, codex: { email: "c@x.com", note: expect.stringContaining("restart") } },
       needsLogin: ["claude:z@x.com"],
       foreign: { codex: { account: "codex:c@x.com", reason: "mismatch" } },
-      stuckObserved: [{ account: "codex:a@x.com", tries: 5 }],
     });
   });
 
@@ -223,12 +304,12 @@ describe("sub commands", () => {
 
   it("writes the endpoint file and the helper script whole too", async () => {
     const first = await start();
-    const second = await createSubEndpoint({ dir: first.dir, applied: async () => ({}), needsLogin: async () => [], foreign: async () => ({}), stuckObserved: async () => [], move: async () => ({ kind: "timeout" }) });
+    const second = await createSubEndpoint({ dir: first.dir, applied: async () => ({}), needsLogin: async () => [], foreign: async () => ({}), move: async () => ({ kind: "timeout" }) });
     closers.push(second.close);
     const inoOf = async (name: string) => (await stat(join(first.dir, name))).ino;
     const sub = await inoOf("sub.sh");
     const ep = await inoOf("sub-endpoint");
-    const third = await createSubEndpoint({ dir: first.dir, applied: async () => ({}), needsLogin: async () => [], foreign: async () => ({}), stuckObserved: async () => [], move: async () => ({ kind: "timeout" }) });
+    const third = await createSubEndpoint({ dir: first.dir, applied: async () => ({}), needsLogin: async () => [], foreign: async () => ({}), move: async () => ({ kind: "timeout" }) });
     closers.push(third.close);
     expect(await inoOf("sub.sh")).not.toBe(sub);
     expect(await inoOf("sub-endpoint")).not.toBe(ep);

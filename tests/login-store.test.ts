@@ -52,10 +52,9 @@ const agyBlob = (token = "a1") => ({
 
 async function setup(platform: NodeJS.Platform) {
   const home = await mkdtemp(join(tmpdir(), "pam-stores-"));
-  const backupDir = join(home, "backup");
   const keychain = new FakeKeychain();
-  const stores = createLoginStores({ home, platform, keychain, backupDir, user: "dale", env: {} });
-  return { home, backupDir, keychain, stores };
+  const stores = createLoginStores({ home, platform, keychain, user: "dale", env: {} });
+  return { home, keychain, stores };
 }
 
 const mode = async (file: string) => (await stat(file)).mode & 0o777;
@@ -77,16 +76,6 @@ describe("claude store", () => {
     expect(saved.claudeAiOauth.accessToken).toBe("new");
     expect(await mode(file)).toBe(0o600);
     expect(await stores.claude.read()).toMatchObject(claudeBlob("new"));
-  });
-
-  it("keeps the previous login as a backup with mode 600", async () => {
-    const { home, backupDir, stores } = await setup("linux");
-    await stores.claude.write(claudeBlob("one"));
-    await stores.claude.write(claudeBlob("two"));
-    const backup = join(backupDir, "claude.json");
-    expect(JSON.parse(await readFile(backup, "utf8")).claudeAiOauth.accessToken).toBe("one");
-    expect(await mode(backup)).toBe(0o600);
-    expect(home).toBeTruthy();
   });
 
   it("uses the keychain item on macOS and does not write the file", async () => {
@@ -112,15 +101,6 @@ describe("claude store", () => {
     await expect(stores.claude.write(claudeBlob("new"))).rejects.toThrow("User interaction is not allowed");
     await expect(stat(join(home, ".claude", ".credentials.json"))).rejects.toThrow();
     expect((await stores.claude.read())?.claudeAiOauth).toMatchObject({ accessToken: "old-in-keychain" });
-  });
-
-  it("backs up the credentials file before the keychain fallback replaces it", async () => {
-    const { home, backupDir, keychain, stores } = await setup("darwin");
-    await mkdir(join(home, ".claude"), { recursive: true });
-    await writeFile(join(home, ".claude", ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "old-file" } }));
-    keychain.failWrite = true;
-    await stores.claude.write(claudeBlob("new-file"));
-    expect(JSON.parse(await readFile(join(backupDir, "claude.json"), "utf8")).claudeAiOauth.accessToken).toBe("old-file");
   });
 
   it("writes to the account the existing item has, not the OS user name (Claude Code may have made it as `unknown`)", async () => {
@@ -153,13 +133,12 @@ describe("claude store", () => {
   });
 
   it("reads the item back after the write, and puts the previous value back when it does not match", async () => {
-    const { keychain, stores, backupDir } = await setup("darwin");
+    const { keychain, stores } = await setup("darwin");
     const before = JSON.stringify({ mcpOAuth: { s: 1 }, claudeAiOauth: { accessToken: "old" } });
     keychain.items.set("Claude Code-credentials", before);
     keychain.corruptNext = true;
     await expect(stores.claude.write(claudeBlob("kc"))).rejects.toThrow("keychain_verify_failed");
     expect(keychain.items.get("Claude Code-credentials")).toBe(before);
-    expect(JSON.parse(await readFile(join(backupDir, "claude.json"), "utf8")).claudeAiOauth.accessToken).toBe("old");
   });
 
   describe("the merge uses the latest value of the item", () => {
@@ -227,6 +206,55 @@ describe("claude store", () => {
   });
 });
 
+describe("removing the login", () => {
+  it("takes only the login out of the Claude keychain item and keeps the other keys", async () => {
+    const { keychain, stores } = await setup("darwin");
+    keychain.items.set("Claude Code-credentials", JSON.stringify({ mcpOAuth: { s: 1 }, claudeAiOauth: { accessToken: "x" } }));
+    await stores.claude.remove();
+    expect(JSON.parse(keychain.items.get("Claude Code-credentials")!)).toEqual({ mcpOAuth: { s: 1 } });
+  });
+
+  it("deletes the Claude keychain item when the login was all it held", async () => {
+    const { keychain, stores } = await setup("darwin");
+    keychain.items.set("Claude Code-credentials", JSON.stringify(claudeBlob("x")));
+    await stores.claude.remove();
+    expect(keychain.items.has("Claude Code-credentials")).toBe(false);
+  });
+
+  it("removes the login from the Claude file and leaves its other keys", async () => {
+    const { home, stores } = await setup("linux");
+    const file = join(home, ".claude", ".credentials.json");
+    await mkdir(join(home, ".claude"), { recursive: true });
+    await writeFile(file, JSON.stringify({ other: 1, ...claudeBlob("x") }));
+    await stores.claude.remove();
+    expect(JSON.parse(await readFile(file, "utf8"))).toEqual({ other: 1 });
+    await writeFile(file, JSON.stringify(claudeBlob("x")));
+    await stores.claude.remove();
+    await expect(stat(file)).rejects.toThrow();
+  });
+
+  it("removes the Codex login fields and the file when nothing else is in it", async () => {
+    const { home, stores } = await setup("linux");
+    const file = join(home, ".codex", "auth.json");
+    await mkdir(join(home, ".codex"), { recursive: true });
+    await writeFile(file, JSON.stringify({ ...codexBlob("x"), last_refresh: "t", extra: true }));
+    await stores.codex.remove();
+    expect(JSON.parse(await readFile(file, "utf8"))).toEqual({ extra: true });
+    await writeFile(file, JSON.stringify(codexBlob("x")));
+    await stores.codex.remove();
+    await expect(stat(file)).rejects.toThrow();
+  });
+
+  it("deletes the agy keychain item, and does nothing when there is none", async () => {
+    const { keychain, stores } = await setup("darwin");
+    await stores.agy.remove();
+    await stores.agy.write(agyBlob("x"));
+    await stores.agy.remove();
+    expect(await stores.agy.read()).toBeNull();
+    expect(keychain.items.size).toBe(0);
+  });
+});
+
 describe("codex store", () => {
   it("writes auth.json in the codex home with mode 600, keeping unknown fields", async () => {
     const { home, stores } = await setup("linux");
@@ -243,7 +271,7 @@ describe("codex store", () => {
   it("honours CODEX_HOME", async () => {
     const home = await mkdtemp(join(tmpdir(), "pam-stores-"));
     const codexHome = join(home, "elsewhere");
-    const stores = createLoginStores({ home, platform: "linux", keychain: new FakeKeychain(), backupDir: join(home, "b"), user: "u", env: { CODEX_HOME: codexHome } });
+    const stores = createLoginStores({ home, platform: "linux", keychain: new FakeKeychain(), user: "u", env: { CODEX_HOME: codexHome } });
     await stores.codex.write(codexBlob());
     expect((await stat(join(codexHome, "auth.json"))).isFile()).toBe(true);
   });

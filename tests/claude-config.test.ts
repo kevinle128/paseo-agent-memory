@@ -46,7 +46,7 @@ describe("one config location for the login and the identity", () => {
     await writeFile(join(home, ".claude.json"), JSON.stringify({ oauthAccount: { emailAddress: "default@x.com" } }));
     const env = { CLAUDE_CONFIG_DIR: dir };
     const keychain = { read: async () => null, write: async () => { throw new Error("no keychain"); }, remove: async () => {} } as Keychain;
-    const stores = createLoginStores({ home, platform: "linux", keychain, backupDir: join(home, "b"), user: "u", env });
+    const stores = createLoginStores({ home, platform: "linux", keychain, user: "u", env });
     await stores.claude.write(blob);
     expect(JSON.parse(await readFile(join(dir, ".credentials.json"), "utf8")).claudeAiOauth.accessToken).toBe("a");
     expect(await readIdentity("claude", blob, { home, env })).toEqual({ email: "w@x.com" });
@@ -62,7 +62,7 @@ describe("one config location for the login and the identity", () => {
       write: async (service, _account, value) => void items.set(service, value),
       remove: async () => {},
     };
-    const stores = createLoginStores({ home, platform: "darwin", keychain, backupDir: join(home, "b"), user: "u", env: { CLAUDE_CONFIG_DIR: dir } });
+    const stores = createLoginStores({ home, platform: "darwin", keychain, user: "u", env: { CLAUDE_CONFIG_DIR: dir } });
     await stores.claude.write(blob);
     expect([...items.keys()]).toEqual([`Claude Code-credentials-${hash8(dir)}`]);
     expect(await stores.claude.read()).toMatchObject(blob);

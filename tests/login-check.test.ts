@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { accessEnded, checkLogin, loginOnly, pairFingerprint, sameLogin, toolOfBlob } from "../server/login-check";
+import { accessEnded, checkLogin, sameLogin, toolOfBlob, withRefreshToken, withoutRefreshToken } from "../server/login-check";
 
 const jwt = (exp: number) => `h.${Buffer.from(JSON.stringify({ exp })).toString("base64url")}.s`;
 const claude = { claudeAiOauth: { accessToken: "a", refreshToken: "r", expiresAt: 1_800_000_000_000, scopes: [] } };
@@ -35,38 +35,45 @@ describe("checkLogin", () => {
   });
 });
 
-describe("loginOnly", () => {
-  it("keeps the subscription login and nothing else, so MCP logins and other fields never leave the machine", () => {
-    expect(loginOnly("claude", { ...claude, mcpOAuth: { s: { token: "t" } }, other: 1 })).toEqual(claude);
-    const withExtra = { ...codex, agent_identity: { x: 1 } };
-    expect(loginOnly("codex", withExtra)).toEqual(codex);
-    expect(loginOnly("agy", { ...agy, writer_id: "w", more: 1 })).toEqual(agy);
+describe("a login without a refresh token", () => {
+  const bare = { claude: withoutRefreshToken("claude", claude), codex: withoutRefreshToken("codex", codex), agy: withoutRefreshToken("agy", agy) };
+
+  it("is still a login: the check does not ask for a refresh token", () => {
+    expect(checkLogin("claude", bare.claude)).toEqual({ ok: true });
+    expect(checkLogin("codex", bare.codex)).toEqual({ ok: true });
+    expect(checkLogin("agy", bare.agy)).toEqual({ ok: true });
+    expect(checkLogin("claude", { claudeAiOauth: { accessToken: "a", expiresAt: 1 } })).toEqual({ ok: true });
+  });
+
+  it("holds an empty field, and keeps everything else", () => {
+    expect(bare.claude).toEqual({ claudeAiOauth: { ...claude.claudeAiOauth, refreshToken: "" } });
+    expect(bare.codex).toEqual({ ...codex, tokens: { ...codex.tokens, refresh_token: "" } });
+    expect(bare.agy).toEqual({ ...agy, token: { ...agy.token, refresh_token: "" } });
+  });
+
+  it("does not change the login it was given", () => {
+    withoutRefreshToken("claude", claude);
+    expect(claude.claudeAiOauth.refreshToken).toBe("r");
+  });
+
+  it("gets a refresh token back in a copy, for one call", () => {
+    const copy = withRefreshToken("claude", bare.claude, "r-1") as { claudeAiOauth: { refreshToken: string } };
+    expect(copy.claudeAiOauth.refreshToken).toBe("r-1");
+    expect((bare.claude as { claudeAiOauth: { refreshToken: string } }).claudeAiOauth.refreshToken).toBe("");
+    expect((withRefreshToken("codex", bare.codex, "r-2") as { tokens: { refresh_token: string } }).tokens.refresh_token).toBe("r-2");
+    expect((withRefreshToken("agy", bare.agy, "r-3") as { token: { refresh_token: string } }).token.refresh_token).toBe("r-3");
   });
 });
 
 describe("sameLogin", () => {
-  it("compares the tokens, not the other fields", () => {
+  it("compares the access tokens, not the other fields and not the refresh token", () => {
     expect(sameLogin("claude", { ...claude, mcpOAuth: { a: 1 } }, claude)).toBe(true);
     expect(sameLogin("claude", { claudeAiOauth: { ...claude.claudeAiOauth, accessToken: "b" } }, claude)).toBe(false);
     expect(sameLogin("codex", codex, { ...codex, last_refresh: "later" })).toBe(true);
     expect(sameLogin("agy", { ...agy, writer_id: "w2" }, { ...agy, writer_id: "w1" })).toBe(true);
-    expect(sameLogin("agy", { ...agy, token: { ...agy.token, refresh_token: "other" } }, agy)).toBe(false);
-  });
-});
-
-describe("pairFingerprint", () => {
-  it("is a SHA-256 of the (access, refresh) pair, whatever else the login holds", () => {
-    const f = pairFingerprint("claude", claude);
-    expect(f).toMatch(/^[0-9a-f]{64}$/);
-    expect(pairFingerprint("claude", { claudeAiOauth: { ...claude.claudeAiOauth, scopes: ["x"], expiresAt: 5 } })).toBe(f);
-    expect(pairFingerprint("claude", { claudeAiOauth: { ...claude.claudeAiOauth, accessToken: "b" } })).not.toBe(f);
-    expect(pairFingerprint("claude", { claudeAiOauth: { ...claude.claudeAiOauth, refreshToken: "z" } })).not.toBe(f);
-  });
-
-  it("keeps the two fields apart: moving a character from one to the other is another pair", () => {
-    const one = pairFingerprint("agy", { token: { access_token: "ab", refresh_token: "c" } });
-    const two = pairFingerprint("agy", { token: { access_token: "a", refresh_token: "bc" } });
-    expect(one).not.toBe(two);
+    // A login that holds an empty refresh token and one that has none at all are the same login.
+    expect(sameLogin("agy", withoutRefreshToken("agy", agy), { ...agy, token: { access_token: agy.token.access_token, expiry: agy.token.expiry } })).toBe(true);
+    expect(sameLogin("agy", { ...agy, token: { ...agy.token, access_token: "other" } }, agy)).toBe(false);
   });
 });
 

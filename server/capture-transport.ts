@@ -1,7 +1,7 @@
 import type { CaptureBatchBody, CaptureReply } from "./capture-uploader";
 
 export interface CaptureTransportDeps {
-  readCredential(): Promise<{ origin: string; key: string; instanceId: string } | null>;
+  readCredential(): Promise<{ origin: string; key: string; instanceId: string; installId: string } | null>;
   env: NodeJS.ProcessEnv;
   fetch?: typeof fetch;
   timeoutMs?: number;
@@ -23,7 +23,7 @@ export function createCapturePost(deps: CaptureTransportDeps) {
     try {
       const res = await doFetch(`${base}/v1/devices/capture`, {
         method: "POST",
-        headers: { "content-type": "application/json", "x-tdai-user-key": credential.key, "x-tdai-service-id": credential.instanceId },
+        headers: { "content-type": "application/json", "x-tdai-user-key": credential.key, "x-tdai-service-id": credential.instanceId, "x-tdai-install-id": credential.installId },
         body: JSON.stringify(batch),
         signal: abort.signal,
         redirect: "error",

@@ -198,51 +198,6 @@ describe.skipIf(!CORE_DIR)("device agent against a real Core", () => {
     expect((await store.readAgentState()).applied.codex?.runningSessionsKeepOldAccount).toBe(true);
   }, 60_000);
 
-  it("refresh-now: refreshes from this machine, journals, sends refresh-done and clears the journal on ack", async () => {
-    // A login that expires inside Core's refresh window makes Core ask the device that uses the account.
-    const version = (await store.readAgentState()).accounts[applied]!.version;
-    const name = applied === "claude:a@x.com" ? "seed-a" : "seed-b";
-    await upload(applied, "claude", applied.split(":")[1]!, claudeLogin(`${name}-near`, Date.now() + 5 * 60_000), version);
-    await waitFor("one provider call", () => refreshCalls.length >= 1);
-    expect(refreshCalls[0]).toBe("/claude");
-    await waitFor("journal cleared after ack", async () => {
-      const state = await store.readAgentState();
-      return state.journal.length === 0 && state.accounts[applied]!.version >= version + 2 ? state : false;
-    });
-    const saved = JSON.parse(await readFile(join(home, ".claude", ".credentials.json"), "utf8"));
-    expect(saved.claudeAiOauth.accessToken).toBe("refreshed-1");
-    expect(saved.claudeAiOauth.refreshToken).toBe("rotated-1");
-    const overview = await corePost("/v1/devices/overview", {});
-    const account = (overview.data.accounts as { account: string; version: number }[]).find((a) => a.account === applied)!;
-    expect(account.version).toBe((await store.readAgentState()).accounts[applied]!.version);
-  }, 60_000);
-
-  it("watches the tool's store: uploads a login the tool refreshed itself, and leaves a login of another account alone", async () => {
-    const file = join(home, ".claude", ".credentials.json");
-    const email = applied.split(":")[1]!;
-    const identity = async (who: string) => writeFile(join(home, ".claude.json"), JSON.stringify({ oauthAccount: { emailAddress: who } }));
-    const versionBefore = (await store.readAgentState()).accounts[applied]!.version;
-
-    // Another account's login in the store: nothing is uploaded and the assignment stays.
-    await identity("someone-else@x.com");
-    await writeFile(file, JSON.stringify({ claudeAiOauth: claudeLogin("intruder", Date.now() + 12 * 3600_000).claudeAiOauth }), { mode: 0o600 });
-    await waitFor("foreign mark", async () => (await store.readAgentState()).foreign.claude?.reason === "mismatch");
-    await new Promise((r) => setTimeout(r, 1500));
-    expect((await corePost("/v1/devices/overview", {})).data.accounts.find((a: { account: string }) => a.account === applied).version).toBe(versionBefore);
-    expect((await store.readAgentState()).applied.claude?.account).toBe(applied);
-
-    // The assigned account's own login, refreshed by the tool: it is uploaded with the base version.
-    await identity(email);
-    await writeFile(file, JSON.stringify({ claudeAiOauth: claudeLogin("tool-refreshed", Date.now() + 12 * 3600_000).claudeAiOauth, mcpOAuth: { keep: "me" } }), { mode: 0o600 });
-    await waitFor("upload acked", async () => {
-      const state = await store.readAgentState();
-      return state.journal.length === 0 && state.accounts[applied]!.version === versionBefore + 1 && !state.foreign.claude;
-    });
-    const stored = (await store.readAgentState()).accounts[applied]!.blob;
-    expect(JSON.stringify(stored)).toContain("tool-refreshed-token");
-    expect(JSON.stringify(stored)).not.toContain("mcpOAuth");
-  }, 60_000);
-
   it("/sub shows the account and switches it", async () => {
     const script = join(dir, "sub.sh");
     const shown = JSON.parse((await exec("sh", [script, "claude"])).stdout);
@@ -258,26 +213,6 @@ describe.skipIf(!CORE_DIR)("device agent against a real Core", () => {
     expect(current.data.accounts.claude.account).toBe(other);
     const refused = JSON.parse((await exec("sh", [script, "claude", "nobody@x.com"])).stdout);
     expect(refused).toMatchObject({ ok: false });
-  }, 60_000);
-
-  it("after a move, a login an old Codex process refreshed for the old account is saved to that account and the assigned one is put back", async () => {
-    const authFile = join(home, ".codex", "auth.json");
-    const accountOnDisk = async () => JSON.parse(await readFile(authFile, "utf8")).tokens.account_id as string;
-    const oldAccount = (await store.readAgentState()).applied.codex!.account;
-    const oldName = "seed-c";
-    await upload("codex:d@x.com", "codex", "d@x.com", codexLogin("seed-d"));
-    const switched = JSON.parse((await exec("sh", [join(dir, "sub.sh"), "codex", "d@x.com"])).stdout);
-    expect(switched).toMatchObject({ ok: true });
-    await waitFor("the store holds D", async () => (await accountOnDisk()) === "acc-seed-d");
-    const versionOf = async (account: string) => (await corePost("/v1/devices/overview", {})).data.accounts.find((a: { account: string }) => a.account === account).version as number;
-    const before = await versionOf(oldAccount);
-    // The old process refreshes C and writes it where D now is.
-    await writeFile(authFile, JSON.stringify(codexLogin(oldName, 12, "-by-old-process")), { mode: 0o600 });
-    await waitFor("saved to C and D put back", async () => {
-      const state = await store.readAgentState();
-      return (await accountOnDisk()) === "acc-seed-d" && state.journal.length === 0 && !state.foreign.codex && (await versionOf(oldAccount)) === before + 1;
-    });
-    expect((await store.readAgentState()).applied.codex?.account).toBe("codex:d@x.com");
   }, 60_000);
 
   it("strips API keys and base URLs from the session env and writes the unset lines to the shell profile", async () => {
@@ -302,8 +237,6 @@ describe.skipIf(!CORE_DIR)("device agent against a real Core", () => {
     await waitFor("channel closed", () => agent.sync.state() === "off", 15_000);
     const state = await store.readAgentState();
     expect(state.accounts).toEqual({});
-    expect(state.journal).toEqual([]);
-    await expect(stat(join(dir, "login-backups"))).rejects.toThrow();
   }, 60_000);
 
   it("never printed a token or key to the log", () => {

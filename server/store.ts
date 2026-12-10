@@ -3,6 +3,7 @@ import { chmod, open, readdir, readFile, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import { emptyState, type AgentState } from "./account-sync";
+import { withoutRefreshToken } from "./login-check";
 import { HarnessErrorCode, HarnessFailure, HarnessId, HarnessState, SetupError } from "../shared/harness";
 
 const InstallFile = z.object({
@@ -186,28 +187,15 @@ const AppliedSchema = z.object({
   runningSessionsKeepOldAccount: z.boolean().optional(),
 });
 
-/** What this machine holds of the accounts: login copies, the account in use, the journal. It holds secrets (mode 600). */
+/** What this machine holds of the accounts: login copies without a refresh token, and the account in use. It holds secrets (mode 600). */
 const AgentStateFile = z.object({
   version: z.literal(1),
   accounts: z.record(z.string(), z.object({ tool: ToolId, email: z.string(), version: z.number().int(), blob: LoginBlobSchema })),
   applied: z.partialRecord(ToolId, AppliedSchema),
   appliedDeliveries: z.partialRecord(ToolId, z.string()),
-  journal: z.array(
-    z.object({
-      id: z.string(),
-      kind: z.enum(["refresh", "upload"]),
-      account: z.string(),
-      baseVersion: z.number().int(),
-      leaseId: z.string().optional(),
-      blob: LoginBlobSchema,
-      newAccount: z.object({ provider: ToolId, email: z.string(), retried: z.boolean().optional() }).optional(),
-    }),
-  ),
   needsLogin: z.array(z.string()),
   foreign: z.partialRecord(ToolId, z.object({ account: z.string(), reason: z.enum(["mismatch", "unidentified", "invalid"]) })).default({}),
   needsApply: z.partialRecord(ToolId, z.object({ account: z.string() })).default({}),
-  superseded: z.record(z.string(), z.array(z.object({ fingerprint: z.string().regex(/^[0-9a-f]{64}$/), at: z.number() }))).default({}),
-  observed: z.record(z.string(), z.object({ tool: ToolId, variants: z.array(z.object({ blob: LoginBlobSchema, tries: z.number().int().min(0).optional() })) })).default({}),
 });
 
 export type Store = ReturnType<typeof createStore>;
@@ -297,7 +285,10 @@ export function createStore(dir: string) {
     deleteManaged: () => rm(join(dir, MANAGED_NAME), { force: true }),
     async readAgentState(): Promise<AgentState> {
       const file = await readValidated(AGENT_STATE_NAME, AgentStateFile);
-      return file ? { accounts: file.accounts, applied: file.applied, appliedDeliveries: file.appliedDeliveries, journal: file.journal, needsLogin: file.needsLogin, foreign: file.foreign, needsApply: file.needsApply, observed: file.observed, superseded: file.superseded } : emptyState();
+      if (!file) return emptyState();
+      // A file written before refresh tokens were dropped may hold one: it is cleared when the state is read.
+      const accounts = Object.fromEntries(Object.entries(file.accounts).map(([id, held]) => [id, { ...held, blob: withoutRefreshToken(held.tool, held.blob) }]));
+      return { accounts, applied: file.applied, appliedDeliveries: file.appliedDeliveries, needsLogin: file.needsLogin, foreign: file.foreign, needsApply: file.needsApply };
     },
     writeAgentState: (state: AgentState) => writePrivate(AGENT_STATE_NAME, { version: 1, ...state }),
     async deleteAgentState() {

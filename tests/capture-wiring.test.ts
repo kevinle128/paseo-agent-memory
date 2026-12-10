@@ -31,7 +31,7 @@ async function fakeCore(handler: (req: http.IncomingMessage, body: string, res: 
 const envelope = (res: http.ServerResponse, status: number, body: unknown) => (res.writeHead(status, { "content-type": "application/json" }), res.end(JSON.stringify(body)));
 
 describe("capture transport", () => {
-  const credential = (origin: string) => async () => ({ origin, key: "device-key-value", instanceId: "default" });
+  const credential = (origin: string) => async () => ({ origin, key: "device-key-value", instanceId: "default", installId: "install-1234" });
 
   it("posts the batch with the device key and reads Core's ack", async () => {
     const core = await fakeCore((_r, _b, res) => envelope(res, 200, { code: 0, message: "ok", data: { ack: true, duplicate: true, through: 3 } }));
@@ -40,6 +40,7 @@ describe("capture transport", () => {
     expect(core.seen[0]!.url).toBe("/v1/devices/capture");
     expect(core.seen[0]!.headers["x-tdai-user-key"]).toBe("device-key-value");
     expect(core.seen[0]!.headers["x-tdai-service-id"]).toBe("default");
+    expect(core.seen[0]!.headers["x-tdai-install-id"]).toBe("install-1234");
     expect(JSON.parse(core.seen[0]!.body)).toEqual(batch);
   });
 
@@ -89,7 +90,7 @@ describe("turn end from a native tool", () => {
   async function start(captureTurnEnd?: (b: Record<string, unknown>) => Promise<Record<string, unknown>>) {
     const dir = await mkdtemp(join(tmpdir(), "pam-cap-"));
     const endpoint = await createSubEndpoint({
-      dir, applied: async () => ({}), needsLogin: async () => [], foreign: async () => ({}), stuckObserved: async () => [],
+      dir, applied: async () => ({}), needsLogin: async () => [], foreign: async () => ({}),
       move: async () => ({ kind: "none", earliestResetAt: null }), captureTurnEnd,
     });
     closers.push(async () => (await endpoint.close(), await rm(dir, { recursive: true, force: true })));
@@ -129,7 +130,7 @@ describe("turn end from a native tool", () => {
     const got: Record<string, unknown>[] = [];
     const dir = await mkdtemp(join(tmpdir(), "pam-cap-"));
     const endpoint = await createSubEndpoint({
-      dir, applied: async () => ({}), needsLogin: async () => [], foreign: async () => ({}), stuckObserved: async () => [],
+      dir, applied: async () => ({}), needsLogin: async () => [], foreign: async () => ({}),
       move: async () => ({ kind: "none", earliestResetAt: null }), captureTurnEnd: async (b) => (got.push(b), { ok: true }),
     });
     closers.push(async () => (await endpoint.close(), await rm(dir, { recursive: true, force: true })));

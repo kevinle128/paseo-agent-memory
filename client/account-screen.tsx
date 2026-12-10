@@ -20,12 +20,11 @@ import {
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import type { HarnessId } from "../shared/harness";
-import { AddAccountView } from "../shared/add-account";
-import { accountsRpc, switchAccountRpc, watchdogRpc, addAccountCancelRpc, addAccountCodeRpc, addAccountStartRpc, addAccountStatusRpc, installHookRpc, loginRpc, logoutRpc, pollRpc, statusRpc } from "../shared/rpc";
+import { accountsRpc, switchAccountRpc, watchdogRpc, installHookRpc, loginRpc, logoutRpc, pollRpc, statusRpc } from "../shared/rpc";
 import { connection, mcp } from "../shared/settings";
 import type { AccountStatus } from "../shared/status";
 import { mcpEnabled, refetchIntervalFor } from "../shared/view";
-import { ADD_ACCOUNT_QUERY_KEY, clearHubCaches, STATUS_QUERY_KEY } from "./query-keys";
+import { clearHubCaches, STATUS_QUERY_KEY } from "./query-keys";
 import { messages } from "./messages";
 
 const STATUS_KEY = STATUS_QUERY_KEY;
@@ -445,30 +444,7 @@ function PendingCard({
   );
 }
 
-const ADD_TOOLS = ["claude", "codex", "agy"] as const;
-const ADD_ERRORS = [
-  "not_synced",
-  "tool_not_found",
-  "agy_store_unsupported",
-  "terminal_helper_missing",
-  "platform_unsupported",
-  "already_running",
-  "cleanup_pending",
-  "login_not_completed",
-  "timeout",
-  "email_unknown",
-  "start_failed",
-  "stale_login",
-  "codex_api_key_rejected",
-  "claude_api_key_rejected",
-  "agy_api_key_rejected",
-] as const;
-
-/** The reply of the add-account calls. Anything that is not a known view counts as idle. */
-function readAddView(value: unknown): AddAccountView {
-  const parsed = AddAccountView.safeParse(value);
-  return parsed.success ? parsed.data : { state: "idle" };
-}
+const SWITCH_TOOLS = ["claude", "codex", "agy"] as const;
 
 function WatchdogNotice({ styles }: { styles: Styles }) {
   const { t } = useTranslation(messages);
@@ -497,10 +473,11 @@ function SwitchAccountCard({ styles }: { styles: Styles }) {
     const entry = data?.recorder?.tools[tool];
     return entry && !entry.proxied && entry.reason && !["tool_not_found", "not_checked", "not_installed"].includes(entry.reason) ? entry.reason : null;
   };
-  const press = async (tool: (typeof ADD_TOOLS)[number]) => {
+  const press = async (tool: (typeof SWITCH_TOOLS)[number]) => {
     try {
       const reply = (await doSwitch({ tool, email: emails[tool] ?? "" })) as { ok?: boolean; reason?: string; email?: string };
-      if (reply.ok) toast.show(t("swDone", { tool: t(`addTool.${tool}`), email: reply.email ?? "" }), { variant: "success" });
+      if (reply.ok) toast.show(t("swDone", { tool: t(`toolName.${tool}`), email: reply.email ?? "" }), { variant: "success" });
+      else if (reply.reason === "no_permission") toast.error(t("swNoPermission"));
       else toast.error(t("swFail", { reason: reply.reason ?? "error" }));
       void queryClient.invalidateQueries({ queryKey: ["accounts-in-use"] });
     } catch {
@@ -510,130 +487,16 @@ function SwitchAccountCard({ styles }: { styles: Styles }) {
   return (
     <View style={styles.card}>
       <Text style={styles.title}>{t("swTitle")}</Text>
-      {ADD_TOOLS.map((tool) => (
+      {SWITCH_TOOLS.map((tool) => (
         <View key={tool} style={styles.card}>
-          <SettingsRow label={t(`addTool.${tool}`)}>
+          <SettingsRow label={t(`toolName.${tool}`)}>
             <Text style={styles.text}>{accounts[tool]?.email ?? t("swNone")}</Text>
           </SettingsRow>
           {recorderProblem(tool) ? <Text style={styles.text}>{t("recNotProxied", { reason: recorderProblem(tool) })}</Text> : null}
           <SettingsInput label={t("swEmail")} initialValue="" onChangeText={(value) => setEmails((all) => ({ ...all, [tool]: value }))} />
-          <Button label={`${t("swBtn")} ${t(`addTool.${tool}`)}`} onPress={() => void press(tool)} styles={styles} kind="secondary" />
+          <Button label={`${t("swBtn")} ${t(`toolName.${tool}`)}`} onPress={() => void press(tool)} styles={styles} kind="secondary" />
         </View>
       ))}
-    </View>
-  );
-}
-
-function AddAccountCard({ styles }: { styles: Styles }) {
-  const { t } = useTranslation(messages);
-  const toast = useToast();
-  const queryClient = useQueryClient();
-  const start = useRpc(addAccountStartRpc);
-  const sendCode = useRpc(addAccountCodeRpc);
-  const status = useRpc(addAccountStatusRpc);
-  const cancel = useRpc(addAccountCancelRpc);
-  const [code, setCode] = useState("");
-  // The input keeps its own text; a new key empties it after the code is sent.
-  const [inputKey, setInputKey] = useState(0);
-  const query = useQuery({
-    queryKey: ADD_ACCOUNT_QUERY_KEY,
-    queryFn: () => status({}),
-    refetchInterval: (q) => {
-      const state = readAddView(q.state.data).state;
-      return state === "waiting" || state === "uploading" ? 1500 : false;
-    },
-  });
-  const view = readAddView(query.data);
-  const store = useCallback((next: unknown) => queryClient.setQueryData(ADD_ACCOUNT_QUERY_KEY, next), [queryClient]);
-  const run = useCallback(
-    async (call: () => Promise<unknown>) => {
-      try {
-        store(await call());
-      } catch {
-        toast.error(t("errors.bad_response"));
-      }
-    },
-    [store, t, toast],
-  );
-  const open = useCallback(async (url: string) => {
-    try {
-      await openExternalUrl(url);
-    } catch {
-      // The link stays on screen, so it can be copied.
-    }
-  }, []);
-  const copy = useCallback(
-    async (text: string) => {
-      try {
-        await copyText(text);
-        toast.show(t("copied"), { variant: "success" });
-      } catch {
-        toast.error(t("copyFailed"));
-      }
-    },
-    [t, toast],
-  );
-  const send = useCallback(async () => {
-    const value = code.trim();
-    if (!value) return;
-    setCode("");
-    setInputKey((key) => key + 1);
-    await run(() => sendCode({ code: value }));
-  }, [code, run, sendCode]);
-  const errorText = (reason: string) => {
-    const known = ADD_ERRORS.find((key) => key === reason);
-    return known ? t(`addErrors.${known}`) : t("addErrors.other", { reason });
-  };
-
-  return (
-    <View style={styles.card}>
-      <Text style={styles.title}>{t("addTitle")}</Text>
-      {view.state === "idle" || view.state === "done" || view.state === "failed" ? (
-        <>
-          <Text style={styles.muted}>{t("addLead")}</Text>
-          {view.state === "done" ? <Text style={styles.text}>{t("addDone", { email: view.email })}</Text> : null}
-          {view.state === "failed" ? <Text style={styles.error}>{errorText(view.reason)}</Text> : null}
-          <View style={styles.row}>
-            {ADD_TOOLS.map((tool) => (
-              <Button key={tool} label={t(`addTool.${tool}`)} onPress={() => void run(() => start({ tool }))} styles={styles} kind="secondary" />
-            ))}
-          </View>
-        </>
-      ) : null}
-      {view.state === "waiting" ? (
-        <>
-          <Text style={styles.text}>{t(`addTool.${view.tool}`)}</Text>
-          {view.url ? (
-            <>
-              <Button label={t("addOpen")} onPress={() => void open(view.url!)} styles={styles} />
-              <Text selectable style={styles.selectable}>
-                {view.url}
-              </Text>
-              <Button label={t("addCopy")} onPress={() => void copy(view.url!)} styles={styles} kind="secondary" />
-            </>
-          ) : (
-            <View style={styles.row}>
-              <ActivityIndicator />
-              <Text style={styles.muted}>{t("addWaitingUrl")}</Text>
-            </View>
-          )}
-          {view.userCode ? <Text style={styles.text}>{t("addDeviceCode", { code: view.userCode })}</Text> : null}
-          {view.needsCode ? (
-            <>
-              <Text style={styles.muted}>{t("addPasteLead")}</Text>
-              <SettingsInput key={inputKey} label={t("addCodePlaceholder")} initialValue="" onChangeText={setCode} />
-              <Button label={t("addSendCode")} onPress={() => void send()} styles={styles} disabled={code.trim().length === 0} />
-            </>
-          ) : null}
-          <TextLink label={t("addCancel")} onPress={() => void run(() => cancel({}))} styles={styles} />
-        </>
-      ) : null}
-      {view.state === "uploading" ? (
-        <View style={styles.row}>
-          <ActivityIndicator />
-          <Text style={styles.muted}>{t("addUploading")}</Text>
-        </View>
-      ) : null}
     </View>
   );
 }
@@ -686,7 +549,6 @@ function ConnectedCard({
       <McpSwitch styles={styles} />
       <WatchdogNotice styles={styles} />
       <SwitchAccountCard styles={styles} />
-      <AddAccountCard styles={styles} />
       {status.setup ? <SetupSummary setup={status.setup} actions={actions} styles={styles} /> : null}
       <TextLink label={t("logout")} onPress={logout} styles={styles} />
     </View>

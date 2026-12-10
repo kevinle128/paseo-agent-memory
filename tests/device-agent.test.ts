@@ -19,6 +19,8 @@ type FakeSock = Sock & {
   open(): void;
   /** Core answers the `current` request that ends the sync. */
   answerSync(): void;
+  /** A message from Core. */
+  push(message: Record<string, unknown>): void;
 };
 
 function fakeSock(): FakeSock {
@@ -30,6 +32,9 @@ function fakeSock(): FakeSock {
     close() { sock.closed = true; },
     on(event: string, cb: (arg?: unknown) => void) { (handlers[event] ??= []).push(cb); },
     open() { for (const cb of handlers.open ?? []) cb(); },
+    push(message: Record<string, unknown>) {
+      for (const cb of handlers.message ?? []) cb(JSON.stringify(message));
+    },
     answerSync() {
       const request = sock.sent.find((m) => m.type === "current");
       for (const cb of handlers.message ?? []) cb(JSON.stringify({ type: "current-result", accounts: {}, request_id: request?.request_id }));
@@ -98,7 +103,33 @@ describe("device agent", () => {
     await agent.start();
     await until(() => opened.length === 1);
     expect(opened[0]!.url).toBe("wss://am.example.net/v1/devices/connect");
-    expect(opened[0]!.headers).toEqual({ "x-tdai-user-key": "fake-key-value-for-tests", "x-tdai-service-id": "default" });
+    expect(opened[0]!.headers).toEqual({
+      "x-tdai-user-key": "fake-key-value-for-tests",
+      "x-tdai-service-id": "default",
+      "x-tdai-install-id": "11111111-2222-3333-4444-555555555555",
+    });
+    await agent.stop();
+  });
+
+  it("reports the installed Client Types and the session counts in its heartbeat", async () => {
+    // The test home has the Claude and Codex config directories; omp and agy are not there.
+    const { agent, opened } = await setup();
+    await agent.start();
+    await until(() => opened.length === 1);
+    opened[0]!.sock.open();
+    await until(() => opened[0]!.sock.sent.some((m) => m.type === "heartbeat"));
+    expect(opened[0]!.sock.sent.find((m) => m.type === "heartbeat")).toMatchObject({ tools: ["claude", "codex"], sessions: { claude: 0, codex: 0, agy: 0 } });
+    await agent.stop();
+  });
+
+  it("does not list Antigravity as installed off macOS: its login can only be written there", async () => {
+    const { agent, home, opened } = await setup();
+    await mkdir(join(home, ".gemini", "antigravity-cli"), { recursive: true });
+    await agent.start();
+    await until(() => opened.length === 1);
+    opened[0]!.sock.open();
+    await until(() => opened[0]!.sock.sent.some((m) => m.type === "heartbeat"));
+    expect(opened[0]!.sock.sent.find((m) => m.type === "heartbeat")!.tools).toEqual(["claude", "codex"]);
     await agent.stop();
   });
 
@@ -145,6 +176,41 @@ describe("device agent", () => {
     await agent.stop();
     expect((await readFile(join(home, ".claude", "commands", "sub.md"), "utf8")).length).toBeGreaterThan(0);
     expect((await stat(join(home, ".codex", "skills", "sub", "SKILL.md"))).size).toBeGreaterThan(0);
+  });
+
+  it("points Codex's token refresh at its local endpoint only while the machine uses a Codex account from Core", async () => {
+    const { agent, home, dir, opened } = await setup();
+    await agent.start();
+    await until(() => opened.length === 1);
+    opened[0]!.sock.open();
+    await until(() => opened[0]!.sock.sent.some((m) => m.type === "current"));
+    const open = (provider: string) => agent.codexRefreshHook({ request: { provider, env: { KEEP: "1" } } });
+    // Before Core answered, and with no Codex login from Core: no override for a session, no address on disk.
+    expect(await open("codex")).toBeUndefined();
+    opened[0]!.sock.answerSync();
+    const urlFile = join(dir, "codex-refresh-url");
+    await until(async () => (await readFile(join(home, ".zshrc"), "utf8").catch(() => "")).includes("CODEX_REFRESH_TOKEN_URL_OVERRIDE"));
+    // The profile reads the address from the private file; the address itself (it holds a secret) is not in the profile.
+    const profile = await readFile(join(home, ".zshrc"), "utf8");
+    expect(profile).toContain(`if [ -r '${urlFile}' ]; then export CODEX_REFRESH_TOKEN_URL_OVERRIDE="$(cat '${urlFile}')"; fi`);
+    expect(profile).not.toContain("/codex/token/");
+    await expect(stat(urlFile)).rejects.toThrow();
+    // Core gives this machine a Codex account.
+    const login = { OPENAI_API_KEY: null, tokens: { access_token: "a.b.c", refresh_token: "", id_token: "i-1", account_id: "acc-1" } };
+    opened[0]!.sock.push({ type: "login", account: "codex:c@x.com", version: 1, blob: login });
+    opened[0]!.sock.push({ type: "use", tool: "codex", account: "codex:c@x.com", email: "c@x.com", version: 1, delivery_id: "d-1" });
+    await until(() => stat(urlFile).then(() => true, () => false));
+    const endpointFile = JSON.parse(await readFile(join(dir, "codex-endpoint.json"), "utf8")) as { port: number; secret: string };
+    const url = `http://127.0.0.1:${endpointFile.port}/codex/token/${endpointFile.secret}`;
+    expect(await readFile(urlFile, "utf8")).toBe(url);
+    expect(((await stat(urlFile)).mode & 0o777)).toBe(0o600);
+    expect(await open("codex")).toMatchObject({ env: { KEEP: "1", CODEX_REFRESH_TOKEN_URL_OVERRIDE: url } });
+    expect(await open("claude")).toBeUndefined();
+    await agent.wipeLocal();
+    expect(await readFile(join(home, ".zshrc"), "utf8")).not.toContain("CODEX_REFRESH_TOKEN_URL_OVERRIDE");
+    await expect(stat(urlFile)).rejects.toThrow();
+    await expect(stat(join(dir, "codex-endpoint.json"))).rejects.toThrow();
+    await agent.stop();
   });
 
   it("closes the channel on a logout and opens it again on the next login", async () => {

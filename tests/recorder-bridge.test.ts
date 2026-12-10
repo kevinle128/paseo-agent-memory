@@ -122,7 +122,7 @@ describe("local endpoint route", () => {
       applied: async () => ({}),
       needsLogin: async () => [],
       foreign: async () => ({}),
-      stuckObserved: async () => [],
+     
       move: async () => ({ kind: "none", earliestResetAt: null }),
       recorderQuota: async (body) => {
         seen.push(body);

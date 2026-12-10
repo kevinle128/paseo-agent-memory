@@ -36,7 +36,7 @@ export async function gitIdentity(cwd: string): Promise<GitIdentity> {
 }
 
 export interface ProxyRecallDeps {
-  readCredential(): Promise<Pick<CredentialFile, "instanceId" | "key" | "keyId" | "expiresAt"> | null>;
+  readCredential(): Promise<Pick<CredentialFile, "instanceId" | "installId" | "key" | "expiresAt"> | null>;
   /** The proxy address that the harness setup found, or null. */
   readProxyOrigin(): Promise<string | null>;
   fetch: typeof fetch;
@@ -64,7 +64,7 @@ export function createProxyRecallSource(deps: ProxyRecallDeps): RecallSource {
     const { toplevel, remote } = await identity;
     const response = await deps.fetch(`${origin}/v1/devices/recall`, {
       method: "POST",
-      headers: { "content-type": "application/json", "x-tdai-user-key": credential.key, "x-tdai-service-id": credential.instanceId },
+      headers: { "content-type": "application/json", "x-tdai-user-key": credential.key, "x-tdai-service-id": credential.instanceId, "x-tdai-install-id": credential.installId },
       body: JSON.stringify({
         tool,
         session_id: session,
@@ -72,7 +72,7 @@ export function createProxyRecallSource(deps: ProxyRecallDeps): RecallSource {
         cwd,
         ...(toplevel ? { git_toplevel: toplevel } : {}),
         ...(remote ? { git_remote: remote } : {}),
-        device_id: credential.keyId,
+        device_id: credential.installId,
       }),
       redirect: "error",
       signal,

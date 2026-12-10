@@ -15,7 +15,7 @@ ${ask}
   sh "${script}" ${tool} <the e-mail>
   Use only the e-mail that the user gave.
 - Never switch the account on your own.
-- Show the user the e-mail of each account. If "ok" in the JSON is false, tell the user the "reason".
+- Show the user the e-mail of each account. If "ok" in the JSON is false, tell the user the "reason"; for "no_permission" say that only a system admin or a team admin can switch the account.
 - A switch applies to new sessions at once. A session that already runs keeps its account until it restarts.
 `;
 
@@ -38,7 +38,7 @@ description = "Show or switch the Antigravity subscription account of this machi
 prompt = """
 !{sh "${script}" agy {{args}}}
 
-Show the user the e-mail of each account in the JSON above. If "ok" is false, tell the user the "reason". Never switch the account on your own: switch only to the e-mail the user typed after /sub.
+Show the user the e-mail of each account in the JSON above. If "ok" is false, tell the user the "reason"; for "no_permission" say that only a system admin or a team admin can switch the account. Never switch the account on your own: switch only to the e-mail the user typed after /sub.
 """
 `;
 

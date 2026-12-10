@@ -190,7 +190,7 @@ export function createDeviceApi(opts: DeviceApiOptions) {
       const { status, json } = await send({
         route: "device/logout",
         url: deviceUrl(origin, "logout"),
-        headers: { "x-tdai-user-key": key },
+        headers: { "x-tdai-user-key": key, "x-tdai-install-id": installId },
         body: { install_id: installId },
       });
       if (status !== 200) fail("device/logout", status, json);

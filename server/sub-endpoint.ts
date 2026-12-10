@@ -1,5 +1,5 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { mkdir, rm } from "node:fs/promises";
+import { mkdir, readFile, rm } from "node:fs/promises";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -9,6 +9,24 @@ import type { NativeRecallBody } from "./injection";
 import type { Tool } from "./login-store";
 
 const TOOLS: readonly string[] = ["claude", "codex", "agy"];
+/** The path prefix of Codex's refresh call; the secret follows it. */
+const CODEX_ROUTE = "/codex/token/";
+/** Port and secret of the Codex route. It stays after the endpoint closes; a log out removes it (see `removeCodexEndpoint`). */
+const CODEX_ENDPOINT_FILE = "codex-endpoint.json";
+
+async function readCodexEndpoint(file: string): Promise<{ port: number; secret: string } | null> {
+  try {
+    const parsed = JSON.parse(await readFile(file, "utf8")) as { port?: unknown; secret?: unknown };
+    return typeof parsed.port === "number" && Number.isInteger(parsed.port) && parsed.port > 0 && parsed.port < 65536 && typeof parsed.secret === "string" && /^[A-Za-z0-9_-]{16,}$/.test(parsed.secret)
+      ? { port: parsed.port, secret: parsed.secret }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/** A log out forgets the Codex route's port and secret. */
+export const removeCodexEndpoint = (dir: string) => rm(join(dir, CODEX_ENDPOINT_FILE), { force: true });
 const EMAIL = /^[^\s@]{1,128}@[^\s@]{1,190}$/;
 // A recall body carries the prompt, which the proxy accepts up to 20 000 characters.
 const MAX_BODY = 65_536;
@@ -20,8 +38,11 @@ export interface SubEndpointDeps {
   needsLogin(): Promise<string[]>;
   /** Tools whose store holds a login that is not the assigned account (ids and reasons only). */
   foreign(): Promise<AgentState["foreign"]>;
-  /** Protected logins that Core kept refusing and that stay on disk: account ids and counts only. */
-  stuckObserved(): Promise<{ account: string; tries: number }[]>;
+  /**
+   * The Codex login Core pushed, for Codex's own token refresh: the tokens in the shape of the provider's answer, or null
+   * when none can be had (no login, or the held one ended and Core did not refresh in time).
+   */
+  codexLogin?(): Promise<{ access_token: string; id_token: string } | null>;
   move(tool: Tool, email: string): Promise<AssignOutcome>;
   /** The recorder's report of a quota answer, and its request for the next account. The reply holds login fields. */
   recorderQuota?(body: Record<string, unknown>): Promise<Record<string, unknown>>;
@@ -37,10 +58,15 @@ export interface SubEndpointDeps {
  * must name the loopback address as its Host, so a web page cannot reach it. The port and token are
  * written to `sub-endpoint` (mode 600) and the helper `sub.sh` reads them; a command file holds neither.
  */
-export async function createSubEndpoint(deps: SubEndpointDeps): Promise<{ port: number; close(): Promise<void> }> {
+export async function createSubEndpoint(deps: SubEndpointDeps): Promise<{ port: number; codexUrl: string; close(): Promise<void> }> {
   const token = randomBytes(24).toString("base64url");
   const tokenBuffer = Buffer.from(token);
   let port = 0;
+  // Codex's refresh call cannot carry the token above, so its route has a secret in the path. The port and the secret
+  // are kept in a file, so a Codex process or a shell that started earlier still reaches the endpoint after a restart.
+  const previous = await readCodexEndpoint(join(deps.dir, CODEX_ENDPOINT_FILE));
+  const codexSecret = previous?.secret ?? randomBytes(24).toString("base64url");
+  const codexSecretBuffer = Buffer.from(codexSecret);
 
   const server = http.createServer((req, res) => {
     const reply = (status: number, body: unknown) => {
@@ -49,6 +75,7 @@ export async function createSubEndpoint(deps: SubEndpointDeps): Promise<{ port: 
     };
     const host = req.headers.host ?? "";
     if (host !== `127.0.0.1:${port}` && host !== `localhost:${port}`) return reply(403, { ok: false, reason: "forbidden_host" });
+    if (req.url?.startsWith(CODEX_ROUTE)) return void codexToken(req, res, reply);
     const sent = Buffer.from(String(req.headers["x-pam-token"] ?? ""));
     if (sent.length !== tokenBuffer.length || !timingSafeEqual(sent, tokenBuffer)) return reply(401, { ok: false, reason: "unauthorized" });
     req.setEncoding("utf8");
@@ -87,6 +114,22 @@ export async function createSubEndpoint(deps: SubEndpointDeps): Promise<{ port: 
     });
   });
 
+  /** Codex's refresh call: the answer is the login Core pushed, with an empty refresh token. Codex never reaches the provider. */
+  async function codexToken(req: http.IncomingMessage, res: http.ServerResponse, reply: (status: number, body: unknown) => void) {
+    const sent = Buffer.from(req.url!.slice(CODEX_ROUTE.length).split("?")[0]!);
+    if (req.method !== "POST" || sent.length !== codexSecretBuffer.length || !timingSafeEqual(sent, codexSecretBuffer)) return reply(404, { ok: false, reason: "not_found" });
+    // The request body (the empty refresh token and the client id) says nothing the answer needs.
+    req.resume();
+    try {
+      const login = await deps.codexLogin?.();
+      // 503 is a temporary failure to Codex; a 401 or an invalid_grant would make it give up on the login.
+      if (!login) return reply(503, { error: "login_unavailable" });
+      return reply(200, { access_token: login.access_token, id_token: login.id_token, refresh_token: "" });
+    } catch {
+      return reply(503, { error: "login_unavailable" });
+    }
+  }
+
   async function show() {
     const applied = await deps.applied();
     const accounts: Record<string, { email: string; account: string; version: number; note?: string }> = {};
@@ -99,7 +142,7 @@ export async function createSubEndpoint(deps: SubEndpointDeps): Promise<{ port: 
         ...(a.runningSessionsKeepOldAccount ? { note: "Codex sessions that are already running keep their account until they restart." } : {}),
       };
     }
-    return { ok: true, accounts, needsLogin: await deps.needsLogin(), foreign: await deps.foreign(), stuckObserved: await deps.stuckObserved() };
+    return { ok: true, accounts, needsLogin: await deps.needsLogin(), foreign: await deps.foreign() };
   }
 
   async function recall(body: Record<string, unknown>, reply: (status: number, body: unknown) => void) {
@@ -136,13 +179,21 @@ export async function createSubEndpoint(deps: SubEndpointDeps): Promise<{ port: 
     return reply(200, { ok: false, reason: outcome.kind === "none" ? "no_account_with_quota" : outcome.kind });
   }
 
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", resolve);
-  });
+  const listen = (wanted: number) =>
+    new Promise<void>((resolve, reject) => {
+      const onError = (error: Error) => reject(error);
+      server.once("error", onError);
+      server.listen(wanted, "127.0.0.1", () => {
+        server.off("error", onError);
+        resolve();
+      });
+    });
+  // The earlier port when it is free; otherwise any port (the file is written again below).
+  await listen(previous?.port ?? 0).catch(() => listen(0));
   port = (server.address() as AddressInfo).port;
 
   await mkdir(deps.dir, { recursive: true, mode: 0o700 });
+  await writeAtomic(join(deps.dir, CODEX_ENDPOINT_FILE), JSON.stringify({ port, secret: codexSecret }), true);
   // Whole files moved into place, private to the user (the helper is run with `sh`, so it needs no execute bit).
   await writeAtomic(join(deps.dir, "sub-endpoint"), `port=${port}\ntoken=${token}\n`, true);
   await writeAtomic(join(deps.dir, "sub.sh"), SUB_SCRIPT, true);
@@ -150,6 +201,7 @@ export async function createSubEndpoint(deps: SubEndpointDeps): Promise<{ port: 
 
   return {
     port,
+    codexUrl: `http://127.0.0.1:${port}${CODEX_ROUTE}${codexSecret}`,
     // The file goes with the endpoint, so the hook script never aims at a port that nobody listens on.
     close: async () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));

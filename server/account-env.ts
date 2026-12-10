@@ -20,7 +20,24 @@ export const STRIPPED_ENV_VARS = [
   "GOOGLE_API_KEY",
   "GOOGLE_GEMINI_BASE_URL",
   "AGY_LLM_GATEWAY_URL",
+  // A refresh token never reaches a CLI: with none, Claude Code does not refresh by itself.
+  "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
 ] as const;
+
+/** The variable that points Codex's token refresh at this plugin's local endpoint. */
+export const CODEX_REFRESH_URL_VAR = "CODEX_REFRESH_TOKEN_URL_OVERRIDE";
+
+/**
+ * The agent open hook step for Codex: the session refreshes its token through the plugin's endpoint, which answers
+ * with the login Core pushed. `url` is read at each open, so a restarted endpoint is used by the next session.
+ */
+export function createCodexRefreshHook(deps: { url(): Promise<string | null> }) {
+  return async <Request extends OpenRequest & { provider: string }>({ request }: { request: Request }): Promise<Request | undefined> => {
+    if (request.provider !== "codex") return undefined;
+    const url = await deps.url();
+    return url ? { ...request, env: { ...request.env, [CODEX_REFRESH_URL_VAR]: url } } : undefined;
+  };
+}
 
 /**
  * The launch env without the listed variables, or null when it already is clean. The request env holds the
@@ -72,11 +89,21 @@ export interface RecorderProfile {
 
 const shellQuote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
 
-export function profileBlock(kind: "posix" | "powershell", recorder?: RecorderProfile): string {
+export function profileBlock(kind: "posix" | "powershell", recorder?: RecorderProfile, codexRefreshFile?: string): string {
   const lines =
     kind === "posix"
       ? STRIPPED_ENV_VARS.map((name) => `unset ${name}`)
       : STRIPPED_ENV_VARS.map((name) => `Remove-Item Env:${name} -ErrorAction SilentlyContinue`);
+  // The address is read from a private file that exists only while the machine has a Codex login from Core: a Codex
+  // with the person's own login keeps its own refresh, and the secret in the address is not written into a profile that
+  // other users may be able to read.
+  if (codexRefreshFile) {
+    lines.push(
+      kind === "posix"
+        ? `if [ -r ${shellQuote(codexRefreshFile)} ]; then export ${CODEX_REFRESH_URL_VAR}="$(cat ${shellQuote(codexRefreshFile)})"; fi`
+        : `if (Test-Path -LiteralPath '${codexRefreshFile.replace(/'/g, "''")}') { $env:${CODEX_REFRESH_URL_VAR} = (Get-Content -LiteralPath '${codexRefreshFile.replace(/'/g, "''")}' -Raw).Trim() }`,
+    );
+  }
   // A function per tool, so only that command goes through the recorder; other programs keep a direct connection.
   // `eval` and the alias test keep a user's own alias for the tool: defining a function over an alias is a parse error in
   // zsh and bash, which would stop the rest of the file. With an alias the tool is not recorded in that shell.
@@ -109,6 +136,8 @@ interface ProfileOptions {
   recorder?: RecorderProfile;
   /** The user's login shell (`$SHELL`). It decides whether a missing `.bash_profile` is created. */
   shell?: string;
+  /** The private file that holds the address of the plugin's local endpoint for Codex's token refresh (present only while it applies). */
+  codexRefreshFile?: string;
 }
 
 const BASH_LOGIN_FILES = [".bash_profile", ".bash_login", ".profile"];
@@ -159,7 +188,7 @@ async function readIfExists(file: string): Promise<string | null> {
 export async function writeProfileBlocks(options: ProfileOptions & { now: number }): Promise<void> {
   for (const { file, kind } of await profileFiles(options)) {
     const current = await readIfExists(file);
-    const next = withBlock(current, profileBlock(kind, options.recorder));
+    const next = withBlock(current, profileBlock(kind, options.recorder, options.codexRefreshFile));
     if (next === current) continue;
     if (current !== null && !current.includes(BEGIN)) await backupFile(file, options.now);
     // Same mode as the file had (a new file gets 600), and a link is written through, not replaced.

@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import type { LoginBlob, Tool } from "./login-store";
 
 export type LoginCheck = { ok: true } | { ok: false; reason: string };
@@ -18,8 +17,8 @@ function hasApiKeyField(value: unknown, depth = 0): boolean {
 }
 
 /**
- * Only a subscription OAuth login may be stored or applied. This is the plugin's own check, run before
- * an upload and before a login from Core is written to a tool, so an API key never reaches a store.
+ * Only a subscription OAuth login may be stored or applied. This is the plugin's own check, run before a login
+ * from Core is written to a tool, so an API key never reaches a store. A login has no refresh token here.
  */
 export function checkLogin(tool: Tool, blob: unknown): LoginCheck {
   if (!isObj(blob)) return { ok: false, reason: "blob_not_object" };
@@ -29,7 +28,6 @@ export function checkLogin(tool: Tool, blob: unknown): LoginCheck {
     if (!isObj(oauth)) return { ok: false, reason: "claude_not_oauth_login" };
     const access = str(oauth.accessToken);
     if (!access || access.startsWith("sk-ant-api")) return { ok: false, reason: "claude_api_key_rejected" };
-    if (!str(oauth.refreshToken)) return { ok: false, reason: "claude_refresh_token_missing" };
     return { ok: true };
   }
   if (tool === "codex") {
@@ -38,7 +36,7 @@ export function checkLogin(tool: Tool, blob: unknown): LoginCheck {
     if (blob.auth_mode !== undefined && blob.auth_mode !== "chatgpt") return { ok: false, reason: "codex_not_chatgpt_mode" };
     const tokens = blob.tokens;
     if (!isObj(tokens)) return { ok: false, reason: "codex_not_chatgpt_mode" };
-    if (!str(tokens.access_token) || !str(tokens.refresh_token) || !str(tokens.id_token) || !str(tokens.account_id)) {
+    if (!str(tokens.access_token) || !str(tokens.id_token) || !str(tokens.account_id)) {
       return { ok: false, reason: "codex_tokens_missing" };
     }
     return { ok: true };
@@ -47,7 +45,6 @@ export function checkLogin(tool: Tool, blob: unknown): LoginCheck {
   if (blob.auth_method !== "consumer" || !isObj(blob.token)) return { ok: false, reason: "agy_not_oauth_login" };
   const access = str(blob.token.access_token);
   if (!access || access.startsWith("AIza")) return { ok: false, reason: "agy_api_key_rejected" };
-  if (!str(blob.token.refresh_token)) return { ok: false, reason: "agy_refresh_token_missing" };
   return { ok: true };
 }
 
@@ -59,47 +56,31 @@ export function toolOfBlob(blob: LoginBlob): Tool | null {
   return null;
 }
 
-const pick = (source: Obj, keys: string[]): Obj => Object.fromEntries(keys.filter((key) => source[key] !== undefined).map((key) => [key, source[key]]));
-
 /**
- * Only the subscription login of a store, without the other fields it may hold (Claude Code's MCP logins, Antigravity's
- * writer id). This is what leaves the machine and what the cache keeps.
+ * The same login with an empty refresh token (a field that is there and empty, not a missing one). A refresh token
+ * never stays on this machine: a store holds it empty, so no tool tries to refresh by itself.
  */
-export function loginOnly(tool: Tool, blob: LoginBlob): LoginBlob {
-  if (tool === "claude") {
-    const oauth = isObj(blob.claudeAiOauth) ? blob.claudeAiOauth : {};
-    return { claudeAiOauth: pick(oauth, ["accessToken", "refreshToken", "expiresAt", "scopes", "subscriptionType"]) };
-  }
-  if (tool === "codex") {
-    const tokens = isObj(blob.tokens) ? blob.tokens : {};
-    return { ...pick(blob, ["OPENAI_API_KEY", "auth_mode", "last_refresh"]), tokens: pick(tokens, ["access_token", "refresh_token", "id_token", "account_id"]) };
-  }
-  const token = isObj(blob.token) ? blob.token : {};
-  return { token: pick(token, ["access_token", "token_type", "refresh_token", "expiry", "expires_in"]), ...pick(blob, ["auth_method", "id_token_email", "project"]) };
+export function withoutRefreshToken(tool: Tool, blob: LoginBlob): LoginBlob {
+  return withRefreshToken(tool, blob, "");
 }
 
-/** The two tokens that identify a login: the access token and the refresh token. */
-function pairOf(tool: Tool, blob: LoginBlob): [unknown, unknown] {
-  if (tool === "claude") {
-    const o = isObj(blob.claudeAiOauth) ? blob.claudeAiOauth : {};
-    return [o.accessToken, o.refreshToken];
-  }
-  if (tool === "codex") {
-    const t = isObj(blob.tokens) ? blob.tokens : {};
-    return [t.access_token, t.refresh_token];
-  }
-  const t = isObj(blob.token) ? blob.token : {};
-  return [t.access_token, t.refresh_token];
+/** The login with this refresh token in it, for one refresh call in memory. The result is never written anywhere. */
+export function withRefreshToken(tool: Tool, blob: LoginBlob, refreshToken: string): LoginBlob {
+  if (tool === "claude") return { ...blob, claudeAiOauth: { ...(isObj(blob.claudeAiOauth) ? blob.claudeAiOauth : {}), refreshToken } };
+  if (tool === "codex") return { ...blob, tokens: { ...(isObj(blob.tokens) ? blob.tokens : {}), refresh_token: refreshToken } };
+  return { ...blob, token: { ...(isObj(blob.token) ? blob.token : {}), refresh_token: refreshToken } };
 }
 
-/** The two logins are the same pair (access token, refresh token); nothing else about them counts. */
+/** The access token of a login. Two logins are the same login when this token is the same. */
+function accessOf(tool: Tool, blob: LoginBlob): unknown {
+  if (tool === "claude") return isObj(blob.claudeAiOauth) ? blob.claudeAiOauth.accessToken : undefined;
+  if (tool === "codex") return isObj(blob.tokens) ? blob.tokens.access_token : undefined;
+  return isObj(blob.token) ? blob.token.access_token : undefined;
+}
+
+/** The two logins hold the same access token; the refresh token is never kept here, so it does not count. */
 export function sameLogin(tool: Tool, a: LoginBlob, b: LoginBlob): boolean {
-  return JSON.stringify(pairOf(tool, a)) === JSON.stringify(pairOf(tool, b));
-}
-
-/** A SHA-256 of the pair, so the plugin can remember a login it has replaced without keeping a token. */
-export function pairFingerprint(tool: Tool, blob: LoginBlob): string {
-  return createHash("sha256").update(JSON.stringify(pairOf(tool, blob))).digest("hex");
+  return accessOf(tool, a) === accessOf(tool, b);
 }
 
 /**

@@ -1,6 +1,5 @@
 /** Shared React Query keys. Logout and a connection save clear inventory and the hub together. */
 export const STATUS_QUERY_KEY = ["account-status"] as const;
-export const ADD_ACCOUNT_QUERY_KEY = ["add-account"] as const;
 export const INVENTORY_QUERY_KEY = ["local-inventory"] as const;
 export const INVENTORY_HUB_QUERY_KEY = ["local-inventory", "hub"] as const;
 // Nested under the inventory key so Logout and a connection save clear it together with the inventory.

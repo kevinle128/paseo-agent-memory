@@ -94,7 +94,7 @@ describe.skipIf(!E2E)("capture: recorder queue to Core, L0 and retention", () =>
     stub = await startStub(pki);
     await mkdir(join(root, "recorder-data"), { recursive: true });
     recorder = await startRecorder({ dir: join(root, "recorder-data"), stubPort: stub.port, stubCa: pki.caPem });
-    const post = createCapturePost({ readCredential: async () => ({ origin: base(), key: info.deviceKey, instanceId: "default" }), env: {} });
+    const post = createCapturePost({ readCredential: async () => ({ origin: base(), key: info.deviceKey, instanceId: "default", installId: "install-1234" }), env: {} });
     uploader = createCaptureUploader({
       dir: root,
       queueDir: join(root, "recorder-data"),
@@ -106,7 +106,7 @@ describe.skipIf(!E2E)("capture: recorder queue to Core, L0 and retention", () =>
     });
     await uploader.start();
     endpoint = await createSubEndpoint({
-      dir: root, applied: async () => ({}), needsLogin: async () => [], foreign: async () => ({}), stuckObserved: async () => [],
+      dir: root, applied: async () => ({}), needsLogin: async () => [], foreign: async () => ({}),
       move: async () => ({ kind: "none", earliestResetAt: null }),
       captureTurnEnd: async (b) => (await uploader.noteTurnEnd({ tool: b.tool as "agy", session: String(b.session), ...(typeof b.pid === "number" ? { pid: b.pid } : {}) }), { ok: true }),
     });

@@ -180,6 +180,10 @@ export function createAccountSync(deps: AccountSyncDeps) {
   const freshWaiters = new Set<() => void>();
   /** One request for a fresh login per account at a time. */
   const askedFresh = new Map<string, Promise<LoginBlob | null>>();
+  /** The tools the start pass already asked Core about on this connection: one ask per tool, so an answer of none is not asked again. */
+  const askedAtStart = new Set<Tool>();
+  /** The installed tools of the last heartbeat, to see when the list changes. */
+  let installedKey = "";
 
   // Every state change runs one at a time, so two messages never write over each other.
   const locked = <T>(fn: () => Promise<T>): Promise<T> => {
@@ -222,6 +226,26 @@ export function createAccountSync(deps: AccountSyncDeps) {
       send({ ...message, request_id: requestId });
     });
   }
+
+  /**
+   * Asks Core for an account for every installed tool that has none yet. A tool whose provider refuses to start without a
+   * login never reaches the session open hook, so this is the only way such a tool gets its first login. It does nothing
+   * without the installed-tools list, and it runs only on a synced channel.
+   */
+  async function assignMissing() {
+    if (!synced || !sock || !deps.tools) return;
+    const installed = await deps.tools().catch(() => [] as Tool[]);
+    const state = await deps.state.read();
+    for (const tool of installed) {
+      if (!synced || !sock) return;
+      if (state.applied[tool] || askedAtStart.has(tool)) continue;
+      askedAtStart.add(tool);
+      void request({ type: "assign", tool }).then((outcome) => {
+        if (outcome.kind !== "use") deps.log(`${tool} got no account at start (${outcome.kind})`);
+      });
+    }
+  }
+  const assignMissingSafe = () => void assignMissing().catch(() => deps.log("start assign failed"));
 
   /** The pending results of an account, in the order they were made. */
   const resultsOf = (account: string) => [...results.values()].filter((r) => r.account === account);
@@ -620,6 +644,7 @@ export function createAccountSync(deps: AccountSyncDeps) {
           synced = true;
           deps.onSynced?.();
           failed = false;
+          assignMissingSafe();
           for (const resolve of syncWaiters) resolve(true);
           syncWaiters.clear();
         }
@@ -640,6 +665,9 @@ export function createAccountSync(deps: AccountSyncDeps) {
     const accounts: Partial<Record<Tool, string>> = {};
     for (const [tool, applied] of Object.entries(state.applied) as [Tool, AppliedAccount][]) accounts[tool] = applied.account;
     const tools = deps.tools ? await deps.tools().catch(() => [] as Tool[]) : undefined;
+    const key = tools ? [...tools].sort().join(",") : "";
+    const listChanged = key !== installedKey;
+    installedKey = key;
     send({
       type: "heartbeat",
       os: deps.os,
@@ -649,6 +677,7 @@ export function createAccountSync(deps: AccountSyncDeps) {
       ...(tools ? { tools } : {}),
       ...(deps.sessions ? { sessions: deps.sessions() } : {}),
     });
+    if (listChanged) assignMissingSafe();
   }
 
   async function onOpen() {
@@ -674,6 +703,7 @@ export function createAccountSync(deps: AccountSyncDeps) {
 
   function onClose(code: number) {
     sock = null;
+    askedAtStart.clear();
     failed = !synced;
     synced = false;
     clearInterval(heartbeatTimer);
@@ -735,6 +765,8 @@ export function createAccountSync(deps: AccountSyncDeps) {
     stopped = true;
     channel++;
     synced = false;
+    askedAtStart.clear();
+    installedKey = "";
     clearInterval(heartbeatTimer);
     clearInterval(watchTimer);
     clearTimeout(retryTimer);
@@ -771,12 +803,12 @@ export function createAccountSync(deps: AccountSyncDeps) {
   /**
    * The login a tool can use now. When the access token has ended, Core is asked to refresh through a machine that has
    * a session (`need-refresh`), and the answer is the login that arrives, or null after the budget. One ask per account
-   * runs at a time; every caller of it gets the same answer.
+   * runs at a time; every caller of it gets the same answer. `marginMs` counts a login that ends within that time as ended.
    */
-  async function freshLogin(tool: Tool, budgetMs = FRESH_LOGIN_BUDGET_MS): Promise<LoginBlob | null> {
+  async function freshLogin(tool: Tool, budgetMs = FRESH_LOGIN_BUDGET_MS, marginMs = 0): Promise<LoginBlob | null> {
     const first = await heldFor(tool);
     if (!first) return null;
-    if (!accessEnded(tool, first.blob, deps.now())) return first.blob;
+    if (!accessEnded(tool, first.blob, deps.now() + marginMs)) return first.blob;
     const running = askedFresh.get(first.account);
     if (running) return running;
     if (!sock || !synced) return null;
@@ -785,7 +817,7 @@ export function createAccountSync(deps: AccountSyncDeps) {
       const deadline = Date.now() + budgetMs;
       for (;;) {
         const now = await heldFor(tool);
-        if (now && now.account === first.account && !accessEnded(tool, now.blob, deps.now())) return now.blob;
+        if (now && now.account === first.account && !accessEnded(tool, now.blob, deps.now() + marginMs)) return now.blob;
         const left = deadline - Date.now();
         if (left <= 0 || stopped) return null;
         await new Promise<void>((resolve) => {

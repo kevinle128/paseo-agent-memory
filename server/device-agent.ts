@@ -11,7 +11,7 @@ import { securityKeychain } from "./keychain-cli";
 import { readIdentity } from "./login-identity";
 import { createRecorderBridge } from "./recorder-bridge";
 import type { RecorderService } from "./recorder-service";
-import { createSessionOpenHook } from "./session-open";
+import { createSessionHooks } from "./session-open";
 import { installSubCommands, removeSubCommands } from "./sub-commands";
 import { writeAtomic } from "./harness-files";
 import { createSessionTracker } from "./session-tracker";
@@ -248,6 +248,7 @@ export function createDeviceAgent(deps: DeviceAgentDeps) {
     return installing;
   };
 
+  const sessionHooks = createSessionHooks({ sync, budgetMs: SESSION_SYNC_BUDGET_MS, log });
   const agent = {
     sync,
     /** Starts the channel. It stays quiet while logged out and connects once a key exists. */
@@ -303,7 +304,9 @@ export function createDeviceAgent(deps: DeviceAgentDeps) {
       },
     }),
     stripHook: createEnvStripHook({ daemonEnv: () => env }),
-    sessionOpenHook: createSessionOpenHook({ sync, budgetMs: SESSION_SYNC_BUDGET_MS, log }),
+    sessionOpenHook: sessionHooks.open,
+    /** Runs before Paseo checks that a new agent's provider is available; see `createSessionHooks`. */
+    agentCreateHook: sessionHooks.create,
   };
   return agent;
 }

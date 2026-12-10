@@ -1,7 +1,14 @@
 import type { AssignOutcome, AgentState } from "./account-sync";
+import { accessEnded } from "./login-check";
 import type { LoginBlob, Tool } from "./login-store";
 
 const TOOLS: readonly string[] = ["claude", "codex", "agy"];
+/** Tools whose request the recorder holds until an ended login is renewed. Codex has its own refresh endpoint. */
+const RENEWED_TOOLS: readonly string[] = ["claude", "agy"];
+/** A request whose access token ends within this time is treated as ended. */
+export const RENEW_MARGIN_MS = 60_000;
+/** How long a held request waits for Core to give the renewed login. */
+export const RENEW_BUDGET_MS = 25_000;
 
 type Obj = Record<string, unknown>;
 const isObj = (value: unknown): value is Obj => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -13,9 +20,11 @@ export interface RecorderBridgeDeps {
     applied(): Promise<AgentState["applied"]>;
     reportQuota(report: { account: string; tool: Tool; state: "exhausted" | "ok"; resetAt?: number; observedAt: number }): boolean;
     assign(tool: Tool): Promise<AssignOutcome>;
+    freshLogin(tool: Tool, budgetMs?: number, marginMs?: number): Promise<LoginBlob | null>;
   };
   stores: Record<Tool, { read(): Promise<LoginBlob | null> }>;
   log(message: string): void;
+  now?(): number;
 }
 
 /** The fields of a login that tie a request to an account. An access token and ids, never a refresh token. */
@@ -41,8 +50,33 @@ function accountFields(tool: Tool, blob: LoginBlob | null): { authorization?: st
  * because applying the new login replaces it.
  */
 export function createRecorderBridge(deps: RecorderBridgeDeps) {
+  /**
+   * A request that carries the access token of the login this tool uses, after that token ended: Core is asked for a new
+   * login and the answer is the header value to send instead. Any other request, or no answer in time, gets `{ ok: true }`
+   * and the recorder forwards it unchanged. Tokens are compared in memory and never logged.
+   */
+  async function renew(body: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const tool = str(body.tool);
+    const carried = str(body.authorization);
+    if (!RENEWED_TOOLS.includes(tool) || !carried) return { ok: false, reason: "bad_request" };
+    const t = tool as Tool;
+    const blob = await deps.stores[t].read().catch(() => null);
+    const held = accountFields(t, blob).authorization;
+    if (!blob || !held || held !== carried) return { ok: true };
+    if (!accessEnded(t, blob, (deps.now ?? Date.now)() + RENEW_MARGIN_MS)) return { ok: true };
+    const login = await deps.sync.freshLogin(t, RENEW_BUDGET_MS, RENEW_MARGIN_MS).catch(() => null);
+    const next = accountFields(t, login).authorization;
+    if (!next || next === held) {
+      deps.log(`${t} login ended and could not be renewed for a held request`);
+      return { ok: true };
+    }
+    deps.log(`${t} login renewed for a held request`);
+    return { ok: true, to: { authorization: next } };
+  }
+
   return {
     async handle(body: Record<string, unknown>): Promise<Record<string, unknown>> {
+      if (body.state === "renew") return renew(body);
       const tool = str(body.tool);
       const state = body.state;
       if (!TOOLS.includes(tool) || (state !== "ok" && state !== "exhausted") || !positive(body.observed_at) || (state === "exhausted" && !positive(body.reset_at))) {

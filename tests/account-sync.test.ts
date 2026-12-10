@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createAccountSync,
   emptyState,
+  HEARTBEAT_MS,
   type AgentState,
   type Sock,
   type StateStore,
@@ -407,6 +408,63 @@ describe("use (account move)", () => {
     sock.push({ type: "use", tool: "codex", account: CODEX, email: "c@x.com", version: 1, delivery_id: "d-6" });
     await flush();
     expect(state.value.applied.codex).toMatchObject({ runningSessionsKeepOldAccount: true });
+  });
+});
+
+describe("assign at start", () => {
+  const synced = async (h: ReturnType<typeof setup>) => {
+    const sock = await h.connect();
+    sock.push({ type: "current-result", accounts: {}, request_id: (sock.last("current") as { request_id: string }).request_id });
+    await flush();
+    return sock;
+  };
+
+  it("asks Core for each installed tool that has no account, once the channel is synced", async () => {
+    const h = setup({ tools: async () => ["claude", "agy"] });
+    h.state.value.applied.claude = { account: ACC, email: "a@x.com", version: 1 };
+    const sock = await synced(h);
+    expect(sock.of("assign")).toEqual([expect.objectContaining({ type: "assign", tool: "agy" })]);
+  });
+
+  it("asks for nothing before Core has answered the sync", async () => {
+    const h = setup({ tools: async () => ["agy"] });
+    const sock = await h.connect();
+    expect(sock.of("assign")).toHaveLength(0);
+  });
+
+  it("does not ask again after an answer of none, and asks again on a new connection", async () => {
+    const h = setup({ tools: async () => ["agy"] });
+    const sock = await synced(h);
+    const first = sock.last("assign") as { request_id: string };
+    sock.push({ type: "assign-none", tool: "agy", earliest_reset_at: null, request_id: first.request_id });
+    await flush();
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_MS * 3);
+    expect(sock.of("assign")).toHaveLength(1);
+    sock.emit("close", 1006);
+    await vi.advanceTimersByTimeAsync(1000);
+    const second = h.sockets.at(-1)!;
+    second.open();
+    await flush();
+    second.push({ type: "current-result", accounts: {}, request_id: (second.last("current") as { request_id: string }).request_id });
+    await flush();
+    expect(second.of("assign")).toHaveLength(1);
+  });
+
+  it("asks for a tool that appears in the installed list later", async () => {
+    let installed: Tool[] = ["claude"];
+    const h = setup({ tools: async () => installed });
+    h.state.value.applied.claude = { account: ACC, email: "a@x.com", version: 1 };
+    const sock = await synced(h);
+    expect(sock.of("assign")).toHaveLength(0);
+    installed = ["claude", "agy"];
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_MS);
+    expect(sock.of("assign")).toEqual([expect.objectContaining({ tool: "agy" })]);
+  });
+
+  it("asks for nothing when the installed tools are not known", async () => {
+    const h = setup();
+    const sock = await synced(h);
+    expect(sock.of("assign")).toHaveLength(0);
   });
 });
 
@@ -1236,6 +1294,32 @@ describe("a login that is wanted while its access token has ended", () => {
     await flush();
     expect(await first).toEqual(claudeBlob("fresh"));
     expect(await second).toEqual(claudeBlob("fresh"));
+  });
+
+  it("a second call for the same session after the new login arrived sends no second need-refresh", async () => {
+    const h = await expired();
+    const first = h.sync.freshLogin("claude", 30_000, 5 * 60_000);
+    await flush();
+    h.sock.push({ type: "login", account: ACC, version: 3, blob: claudeBlob("fresh", T0 + 3_600_000) });
+    await flush();
+    expect(await first).toEqual(claudeBlob("fresh", T0 + 3_600_000));
+    expect(await h.sync.freshLogin("claude", 30_000, 5 * 60_000)).toEqual(claudeBlob("fresh", T0 + 3_600_000));
+    expect(h.sock.of("need-refresh")).toHaveLength(1);
+  });
+
+  it("counts a login that ends within the margin as ended", async () => {
+    const h = setup();
+    h.state.value.accounts[ACC] = { tool: "claude", email: "a@x.com", version: 2, blob: claudeBlob("soon", T0 + 60_000) };
+    h.state.value.applied.claude = { account: ACC, email: "a@x.com", version: 2 };
+    const sock = await h.connect();
+    sock.push({ type: "current-result", accounts: {}, request_id: (sock.last("current") as { request_id: string }).request_id });
+    await flush();
+    void h.sync.freshLogin("claude", 1_000, 5 * 60_000);
+    await flush();
+    expect(sock.of("need-refresh")).toHaveLength(1);
+    void h.sync.freshLogin("claude", 1_000, 30_000);
+    await flush();
+    expect(sock.of("need-refresh")).toHaveLength(1);
   });
 
   it("is answered by the refresh this machine did itself, before Core's ack", async () => {

@@ -31,6 +31,12 @@ const HOLD_LIMIT = 1024 * 1024;
 const KEEP_LIMIT = 64 * 1024 * 1024;
 const MOVE_BUDGET_MS = 25_000;
 const EMPTY = Buffer.alloc(0);
+/** Tools whose request waits for the plugin when its access token has ended. Codex has its own refresh endpoint. */
+const RENEWED_TOOLS = new Set(["claude", "agy"]);
+/** The plugin waits up to MOVE_BUDGET_MS for Core; the call may take a little longer than that. */
+const RENEW_CALL_MS = MOVE_BUDGET_MS + 5_000;
+/** A token the plugin has judged is not asked about again for this long. */
+const RENEW_RECHECK_MS = 30_000;
 
 /** Lines of JSON about what happened. A request, a reply or a login never goes into a log line. */
 const log = (ev, o = {}) => process.stdout.write(`${JSON.stringify({ t: Date.now(), ev, ...o })}\n`);
@@ -126,6 +132,40 @@ function bridgeCall(body, timeoutMs) {
     req.on("error", () => resolve({ ok: false, reason: "bridge_error" }));
     req.end(payload);
   });
+}
+
+/**
+ * A request whose access token ended is held until the plugin has a new login from Core; the new token then replaces the
+ * old one in the request, and later requests of the same tool that still carry the old token get the same swap (through
+ * `moves`). Returns a promise to wait for, or null when this token needs no question. A token is never logged or stored
+ * beyond this process's memory.
+ */
+const renewSeen = {};
+const renewing = {};
+function renewalOf(tool, auth) {
+  if (!RENEWED_TOOLS.has(tool) || !cfg.bridgeFile || !/^Bearer \S/i.test(auth ?? "")) return null;
+  const seen = renewSeen[tool];
+  if (seen?.auth === auth && Date.now() - seen.at < RENEW_RECHECK_MS) return null;
+  if (renewing[tool]?.auth === auth) return renewing[tool].promise;
+  const promise = (async () => {
+    const reply = await bridgeCall({ tool, state: "renew", authorization: auth }, RENEW_CALL_MS);
+    renewSeen[tool] = { auth, at: Date.now() };
+    const next = reply?.ok ? reply.to?.authorization : null;
+    if (!next || next === auth) return;
+    const st = (moves[tool] ??= { olds: newOlds(), to: null });
+    st.olds.auth.add(auth);
+    if (st.to?.authorization) st.olds.auth.add(st.to.authorization);
+    st.olds.auth.delete(next);
+    st.to = { ...(st.to ?? {}), authorization: next };
+    renewSeen[tool] = { auth: next, at: Date.now() };
+    log("renewed", { tool });
+  })()
+    .catch(() => undefined)
+    .finally(() => {
+      if (renewing[tool]?.promise === promise) delete renewing[tool];
+    });
+  renewing[tool] = { auth, promise };
+  return promise;
 }
 
 /** Per tool: the logins the tool must no longer use, and the account its requests move to. Memory only. */
@@ -306,11 +346,16 @@ function handle(cli, host, agent, pid) {
     if (watched && !rec({ kind: "open", ex: x.ex })) return;
     let head = ev.raw;
     const st = moves[tool];
-    if (watched && st?.to && carriesOldLogin(ev.headers, st.olds)) {
+    const movedAway = watched && st?.to && carriesOldLogin(ev.headers, st.olds);
+    // The token this request would carry after a move; the plugin is asked about that one.
+    const renewal = watched ? renewalOf(tool, movedAway ? st.to.authorization : ev.headers.authorization) : null;
+    if (renewal) x.hold = [ev.raw];
+    else if (movedAway) {
       const bodyFollows = Number(ev.headers["content-length"]) > 0 || /chunked/i.test(ev.headers["transfer-encoding"] ?? "");
       if (tool === "agy" && st.to.project && st.olds.projects.size && bodyFollows) x.hold = [ev.raw];
       else head = rewriteRequest(ev.raw, st.olds, st.to);
     }
+    if (renewal) x.renew = renewal;
     if (!x.hold) {
       x.wire = headersOfHead(head);
       keep(x, head);
@@ -334,15 +379,21 @@ function handle(cli, host, agent, pid) {
   function onReqEnd() {
     const x = conn.curReq;
     if (!x) return;
-    if (x.hold) {
+    conn.curReq = null;
+    if (!x.hold) return finishRequest(x);
+    // The request waits for the plugin when its token ended. The client sends the next request only after the reply.
+    const held = Buffer.concat(x.hold);
+    x.hold = null;
+    (x.renew ?? Promise.resolve()).then(() => {
       const st = moves[tool];
-      const whole = rewriteRequest(Buffer.concat(x.hold), st.olds, st.to);
-      x.hold = null;
+      const whole = st?.to ? rewriteRequest(held, st.olds, st.to) : held;
       x.wire = headersOfHead(whole);
       keep(x, whole);
       toUp(whole);
-    }
-    conn.curReq = null;
+      finishRequest(x);
+    });
+  }
+  function finishRequest(x) {
     if (x.watched) rec({ kind: "req", ex: x.ex, login: fingerprint(x.wire.authorization), account: lastAccount[tool] ?? null, raw: Buffer.concat(x.raws).toString("base64"), ...(x.truncated ? { truncated: true } : {}) }, true);
   }
 

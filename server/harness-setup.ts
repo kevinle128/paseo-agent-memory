@@ -15,10 +15,12 @@ import {
 import {
   SetupFailure,
   applyAgyMcp,
-  applyClaude,
-  applyCodex,
   applyOmp,
   checkAgyUrl,
+  dropAgyProfileRoute,
+  dropAgyUrlFile,
+  dropClaudeRoute,
+  dropCodexRoute,
   keyDigest,
   removeAgyMcp,
   removeClaude,
@@ -208,7 +210,6 @@ export function createHarnessSetup(deps: HarnessSetupDeps) {
       proxyOrigin: ctx.proxyOrigin,
       args: ["--client", INSTALLER_CLIENT[id], "--base-url", route],
       paths: deps.paths,
-      key: id === "agy" ? ctx.key : undefined,
       redact: [ctx.key],
       signal,
     });
@@ -261,6 +262,30 @@ export function createHarnessSetup(deps: HarnessSetupDeps) {
     return { id: "agy", state: "partial", error: step.error, route, ...step.mcp, failures: [{ step: "mcp", error: step.error }] };
   }
 
+  /**
+   * Removes the route an earlier version wrote for one client, when it still points at the proxy. The clients
+   * now call their providers directly; the proxy address stays in the record for memory recall and the hooks.
+   * It never throws: a file that cannot be edited is logged by client and code, and the setup goes on.
+   */
+  async function dropRoute(id: HarnessId, route: string): Promise<void> {
+    const { home } = deps.paths;
+    const now = deps.now();
+    try {
+      let removed: boolean;
+      if (id === "claude") removed = (await dropClaudeRoute(claudeSettingsFile(deps.paths), route, now)) === "removed";
+      else if (id === "codex") removed = (await dropCodexRoute(codexConfigFile(deps.paths), route, now)) === "removed";
+      else if (id === "agy") {
+        const results = [await dropAgyUrlFile(agyUrlFile(deps.paths), route, now)];
+        for (const name of [".zshrc", ".bashrc"]) results.push(await dropAgyProfileRoute(join(home, name), route, now));
+        removed = results.includes("removed");
+      } else return;
+      if (removed) console.log(`proxy route removed (${id})`);
+    } catch (error) {
+      const code = error instanceof SetupFailure ? error.code : "write_failed";
+      console.error(`proxy route not removed (${id}: ${code})`);
+    }
+  }
+
   async function configureOne(
     id: HarnessId,
     ctx: SetupCtx,
@@ -271,10 +296,8 @@ export function createHarnessSetup(deps: HarnessSetupDeps) {
     const route = `${ctx.proxyOrigin}/${INSTALLER_CLIENT[id]}/${ctx.instanceId}`;
     const failures: HarnessFailure[] = [];
     try {
-      if (id === "claude") {
-        await applyClaude(claudeSettingsFile(deps.paths), route, ctx.key, deps.now());
-      } else if (id === "codex") {
-        await applyCodex(codexConfigFile(deps.paths), route, ctx.key, deps.now());
+      if (id === "claude" || id === "codex" || id === "agy") {
+        await dropRoute(id, route);
       } else if (id === "omp") {
         const providers = await fetchOmpProviders({
           route,
@@ -292,19 +315,17 @@ export function createHarnessSetup(deps: HarnessSetupDeps) {
       failures.push({ step: "config", error: code });
       return { id, state: "failed", error: code, route, failures };
     }
-    // Antigravity has no provider step; its MCP entry is the only file written before the installer.
-    // It is recorded before it is written, so a crash or a log out never leaves it without a record.
-    // A failed MCP step leaves the client usable, so it only downgrades the result to partial.
-    let mcp: { mcpWritten: boolean; mcpCreated: boolean } | undefined;
+    // Antigravity has no provider step and no installer run: the installer would write the gateway URL file and
+    // a shell profile export, which are the proxy route. Its MCP entry is the whole setup. It is recorded before
+    // it is written, so a crash or a log out never leaves it without a record.
     if (id === "agy") {
       const step = await writeAgyMcp(ctx, (pending) => commit({ id, state: "partial", route, ...pending }));
-      mcp = step.mcp;
-      if (step.error) failures.push({ step: "mcp", error: step.error });
-    } else {
-      // The provider is on disk now, so it is recorded before the installer runs.
-      await commit({ id, state: "partial", route });
+      if (!step.error) return { id, state: "configured", route, ...step.mcp };
+      return { id, state: "failed", error: step.error, route, ...step.mcp, failures: [{ step: "mcp", error: step.error }] };
     }
-    return installHook(id, route, ctx, signal, mcp, failures, id === "agy" ? "failed" : "partial");
+    // The provider is on disk now, so it is recorded before the installer runs.
+    await commit({ id, state: "partial", route });
+    return installHook(id, route, ctx, signal, undefined, failures, "partial");
   }
 
   async function doConfigure(credential: CredentialFile, abort: AbortController): Promise<void> {
@@ -523,7 +544,7 @@ export function createHarnessSetup(deps: HarnessSetupDeps) {
       };
       // A client whose provider is already on disk only runs the hook, so a failed retry cannot turn a
       // removable entry into one that log out skips. A missing entry, or a failed write, runs the whole setup.
-      const providerInPlace = !!prev && (prev.id === "agy" ? prev.mcpWritten === true : prev.state !== "failed");
+      const providerInPlace = !!prev && prev.id !== "agy" && prev.state !== "failed";
       // Antigravity `partial` with an error: the installer finished and only the MCP entry failed. Only the MCP
       // step runs again, so the URL file the gateway env relies on stays recorded as written.
       const agyHookInPlace =
@@ -575,6 +596,20 @@ export function createHarnessSetup(deps: HarnessSetupDeps) {
       resumedKeyId = record.keyId;
       removals += 1;
       void runRemoval();
+    },
+
+    /**
+     * Checks for the route that earlier versions wrote and removes what is still there. It reads the proxy address
+     * from the record, so it works at every start without a login, and it never throws. Without an address it does nothing.
+     */
+    async removeOldRoutes(): Promise<void> {
+      await serial(async () => {
+        const rec = record ?? (await deps.store.readHarness().catch(() => null));
+        if (!rec?.proxyOrigin) return console.log("proxy route check skipped (no proxy address)");
+        for (const id of ["claude", "codex", "agy"] as const) {
+          await dropRoute(id, `${rec.proxyOrigin}/${INSTALLER_CLIENT[id]}/${rec.instanceId}`);
+        }
+      }).catch(() => console.error("proxy route check failed"));
     },
 
     /** The key id of the removal resumed by `init`, if any. */

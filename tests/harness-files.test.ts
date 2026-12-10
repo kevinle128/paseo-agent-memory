@@ -8,12 +8,8 @@ import {
   agyMcpRemove,
   applyAgyMcp,
   removeAgyMcp,
-  applyClaude,
-  applyCodex,
   applyOmp,
-  claudeApply,
   claudeRemove,
-  codexApply,
   codexRemove,
   ompApply,
   ompRemove,
@@ -23,6 +19,7 @@ import {
   keyDigest,
   type OmpProvider,
 } from "../server/harness-files";
+import { applyClaude, applyCodex, claudeApply, codexApply } from "./support/legacy-route";
 
 const ROUTE = "https://proxy.example.net:8097/claude-code/default";
 const CODEX_ROUTE = "https://proxy.example.net:8097/codex/default";
@@ -48,14 +45,6 @@ describe("claude settings", () => {
     2,
   )}\n`;
 
-  it("adds the two env entries and keeps every other setting", () => {
-    const next = JSON.parse(claudeApply(original, ROUTE, KEY));
-    expect(next).toEqual({
-      model: "opus",
-      env: { FOO: "1", ANTHROPIC_BASE_URL: ROUTE, ANTHROPIC_AUTH_TOKEN: KEY },
-      permissions: { allow: ["Bash(ls)"] },
-    });
-  });
 
   it("removes exactly its entries and returns the original bytes", () => {
     const applied = claudeApply(original, ROUTE, KEY);
@@ -76,16 +65,6 @@ describe("claude settings", () => {
     expect(left.env).toEqual({ FOO: "1", ANTHROPIC_AUTH_TOKEN: "user-own-token" });
   });
 
-  it("refuses an invalid or non-object file without changing it", async () => {
-    expect(() => claudeApply("{not json", ROUTE, KEY)).toThrow(SetupFailure);
-    expect(() => claudeApply("[]", ROUTE, KEY)).toThrow(SetupFailure);
-    expect(() => claudeApply('{"env": "x"}', ROUTE, KEY)).toThrow(SetupFailure);
-    const file = join(dir, "settings.json");
-    await writeFile(file, "{not json");
-    await expect(applyClaude(file, ROUTE, KEY, NOW)).rejects.toMatchObject({ code: "settings_invalid" });
-    expect(await readFile(file, "utf8")).toBe("{not json");
-    expect(await backups("settings.json")).toHaveLength(0);
-  });
 
   it("backs the file up byte for byte before it writes, and writes a new file with mode 0600", async () => {
     const file = join(dir, "settings.json");
@@ -132,16 +111,6 @@ describe("codex config", () => {
     "",
   ].join("\n");
 
-  it("sets the provider at the top level and adds the provider table at the end", () => {
-    const next = codexApply(original, CODEX_ROUTE, KEY);
-    expect(next.startsWith('model_provider = "team-proxy"\nmodel = "gpt-5"\n')).toBe(true);
-    expect(next).toContain(`[model_providers.team-proxy]`);
-    expect(next).toContain(`base_url = "${CODEX_ROUTE}"`);
-    expect(next).toContain(`experimental_bearer_token = "${KEY}"`);
-    expect(next).toContain('wire_api = "responses"');
-    // Everything of the user is still there, in order.
-    expect(next).toContain('[projects."/work"]\ntrust_level = "trusted"\n\n[tui]\nnotifications = true\n');
-  });
 
   it("returns the original bytes after the removal", () => {
     const applied = codexApply(original, CODEX_ROUTE, KEY);
@@ -152,41 +121,8 @@ describe("codex config", () => {
     expect(codexRemove(codexApply(null, CODEX_ROUTE, KEY), CODEX_ROUTE, DIGEST).text).toBe("");
   });
 
-  it("replaces an earlier team-proxy table and a different model_provider, once", () => {
-    const earlier = [
-      'model_provider = "team-proxy"',
-      "",
-      "[model_providers.team-proxy]",
-      'base_url = "https://proxy.example.net:8097/codex/old"',
-      'experimental_bearer_token = "old-key"',
-      "",
-      "[model_providers.team-proxy.http_headers]",
-      'x-extra = "1"',
-      "",
-      "[tui]",
-      "notifications = true",
-      "",
-    ].join("\n");
-    const next = codexApply(earlier, CODEX_ROUTE, KEY);
-    expect(next.match(/model_provider =/g)).toHaveLength(1);
-    expect(next.match(/\[model_providers\.team-proxy\]/g)).toHaveLength(1);
-    expect(next).not.toContain("old-key");
-    expect(next).not.toContain("http_headers");
-    expect(next).toContain("[tui]\nnotifications = true\n");
-  });
 
-  it("refuses a config with a top-level profile", async () => {
-    const file = join(dir, "config.toml");
-    await writeFile(file, 'profile = "work"\n');
-    await expect(applyCodex(file, CODEX_ROUTE, KEY, NOW)).rejects.toMatchObject({ code: "codex_profile" });
-    expect(await readFile(file, "utf8")).toBe('profile = "work"\n');
-  });
 
-  it("does not touch model_provider keys that sit inside a table", () => {
-    const text = '[profiles.work]\nmodel_provider = "other"\n';
-    const next = codexApply(text, CODEX_ROUTE, KEY);
-    expect(next).toContain('[profiles.work]\nmodel_provider = "other"');
-  });
 
   it("keeps a provider the user changed, together with the line that selects it", () => {
     const applied = codexApply(original, CODEX_ROUTE, KEY).replace(
@@ -284,51 +220,6 @@ describe("omp models", () => {
     expect((await readdir(join(dir, "agent"))).filter((e) => e.includes("agent-memory-backup"))).toHaveLength(1);
     expect(await removeOmp(file, route, DIGEST, NOW)).toBe("removed");
     expect(await readFile(file, "utf8")).toBe(original);
-  });
-});
-
-describe("existing provider of the user", () => {
-  it("leaves a Claude base URL on another host, and replaces one on the proxy", () => {
-    const own = JSON.stringify({ env: { ANTHROPIC_BASE_URL: "https://llm.example.org/v1" } });
-    expect(() => claudeApply(own, ROUTE, KEY)).toThrowError(expect.objectContaining({ code: "own_provider" }));
-    const old = JSON.stringify({ env: { ANTHROPIC_BASE_URL: "https://proxy.example.net:8097/claude-code/old" } });
-    expect(JSON.parse(claudeApply(old, ROUTE, KEY)).env.ANTHROPIC_BASE_URL).toBe(ROUTE);
-  });
-
-  it("leaves a Codex model_provider that is not team-proxy, and a team-proxy table on another host", () => {
-    expect(() => codexApply('model_provider = "openai"\n', CODEX_ROUTE, KEY)).toThrowError(
-      expect.objectContaining({ code: "own_provider" }),
-    );
-    const foreign = '[model_providers.team-proxy]\nbase_url = "https://llm.example.org/v1"\n';
-    expect(() => codexApply(foreign, CODEX_ROUTE, KEY)).toThrowError(
-      expect.objectContaining({ code: "own_provider" }),
-    );
-    const otherService = '[model_providers.team-proxy]\nbase_url = "http://proxy.example.net:5678/webhook"\n';
-    expect(() => codexApply(otherService, CODEX_ROUTE, KEY)).toThrowError(
-      expect.objectContaining({ code: "own_provider" }),
-    );
-  });
-
-  it("treats the proxy's plain-HTTP address with the same client route as Agent-Memory", () => {
-    const manual =
-      'model_provider = "team-proxy"\n[model_providers.team-proxy]\nname = "TDAI team-proxy"\nbase_url = "http://proxy.example.net:8096/codex/default"\n';
-    const out = codexApply(manual, CODEX_ROUTE, KEY);
-    expect(out).toContain(`base_url = "${CODEX_ROUTE}"`);
-    expect(out).not.toContain(":8096");
-    const claude = JSON.stringify({ env: { ANTHROPIC_BASE_URL: "http://proxy.example.net:8096/claude-code/default" } });
-    expect(JSON.parse(claudeApply(claude, ROUTE, KEY)).env.ANTHROPIC_BASE_URL).toBe(ROUTE);
-  });
-
-  it("refuses an inline or dotted model_providers form", () => {
-    for (const text of [
-      'model_providers = { team-proxy = { base_url = "x" } }\n',
-      'model_providers.team-proxy.base_url = "x"\n',
-      '[model_providers]\nteam-proxy = { base_url = "x" }\n',
-    ]) {
-      expect(() => codexApply(text, CODEX_ROUTE, KEY), text).toThrowError(
-        expect.objectContaining({ code: "toml_unsupported" }),
-      );
-    }
   });
 });
 

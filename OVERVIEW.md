@@ -42,14 +42,13 @@ Log in once per machine in the browser with your VTC mail. The login lasts 7 day
 
 The plugin stores your email and device key in `~/.paseo/plugin-data/paseo-agent-memory/`. The key file is private to the daemon host. Log out deletes it. Removing the plugin keeps it.
 
-On a new login the plugin writes harness configuration for the tools installed on the machine:
+The clients call their providers directly. The plugin writes no proxy route (no base URL or token for Claude Code, no `team-proxy` provider for Codex, no gateway URL for Antigravity). On a new login, and at every start of the plugin, it checks the files that earlier versions wrote and removes a route that still points at the team proxy, whatever key it holds:
 
-- Claude Code: `~/.claude/settings.json`
-- Codex: `config.toml` under `$CODEX_HOME` or `~/.codex`
-- omp: `models.yml` in the omp agent directory
-- Antigravity: `~/.agent-memory/antigravity.url`, the shell profile block, and `~/.gemini/config/mcp_config.json`
+- Claude Code: `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` in `env` of `~/.claude/settings.json`
+- Codex: `model_provider = "team-proxy"` (top level or in a profile) and the `[model_providers.team-proxy]` table in `config.toml` under `$CODEX_HOME` or `~/.codex`
+- Antigravity: `~/.agent-memory/antigravity.url` and the `agent-memory: antigravity gateway` block in `~/.zshrc` and `~/.bashrc`
 
-It copies each existing file to a backup before it changes the file (this is the setup of the proxy and hooks, not the team plugins below, which keep no backups). Other settings in those files are kept. Log out removes the entries the plugin added.
+A base URL or provider that does not point at the proxy is the user's own and stays. Each file is copied to a backup before a change, and the rest of the file is kept. One log line per tool reports a removal, without a key. The proxy address stays in the plugin record for memory recall. For new logins the plugin still sets up the hooks with the installer (Claude Code, Codex, omp), adds the `agent-memory` MCP server to `~/.gemini/config/mcp_config.json` for Antigravity (no installer run, because it would write the gateway URL), and writes the omp provider region in `models.yml`. Log out removes what the plugin added.
 
 `~/.agent-memory/skills` and `~/.agent-memory/plugins` are a local catalog. While you are logged in, on startup, on login, whenever the hub opens and before a local inventory scan, the plugin syncs the team catalog: it downloads the team plugins you installed (and only those) into that directory, then sets each one up in Claude Code, Codex, Antigravity, and Cursor when those tools are installed. Skills you keep in `~/.agent-memory/skills` are linked into the tools as before.
 

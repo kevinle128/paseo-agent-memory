@@ -43,11 +43,20 @@ moment. It gives the same result as the Agent-Memory Guide page and `setup/hooks
 
 | Tool | Provider and key | Project hook |
 |---|---|---|
-| Claude Code | `env.ANTHROPIC_BASE_URL` and `env.ANTHROPIC_AUTH_TOKEN` in `~/.claude/settings.json` | installer `--client claude-code` |
-| Codex | `model_provider = "team-proxy"` and `[model_providers.team-proxy]` in `$CODEX_HOME/config.toml` (`experimental_bearer_token`) | installer `--client codex` |
+| Claude Code | none: the plugin writes no `ANTHROPIC_BASE_URL` or `ANTHROPIC_AUTH_TOKEN`, and removes the old ones | installer `--client claude-code` |
+| Codex | none: the plugin writes no `team-proxy` provider, and removes the old one | installer `--client codex` |
 | omp | a marked provider region in `models.yml` (providers built from `<proxy>/omp/<space>/v1/models`) | installer `--client omp` |
-| Antigravity (agy) | written by the installer (`~/.agent-memory/antigravity.url` and the shell profile block); the plugin also adds the `agent-memory` MCP server to `~/.gemini/config/mcp_config.json` (see below) | installer `--client antigravity` |
+| Antigravity (agy) | none: the plugin adds the `agent-memory` MCP server to `~/.gemini/config/mcp_config.json` (see below), runs no installer, and removes the old `~/.agent-memory/antigravity.url` and shell profile block | none |
 
+- **Old proxy route.** Earlier versions wrote the proxy route into the first three tools. The clients now call their
+  providers directly, so at every start of the plugin, and again when a login sets the tools up, the plugin looks for
+  that route and removes it: the Claude Code env pair, the Codex `model_provider = "team-proxy"` line (also inside a
+  profile) and `[model_providers.team-proxy]` table, the Antigravity URL file and the gateway block in `~/.zshrc` and
+  `~/.bashrc`. A route counts as old when it points at the proxy address in the plugin record, whatever key it holds. A
+  base URL or provider of the user that points elsewhere is never touched. The file is backed up first, nothing else in
+  it changes (Claude Code settings are written again as 2-space JSON), and one log line per tool says what was
+  removed. The proxy address stays in the record because memory recall uses it. Hooks that the installer wrote earlier
+  may find no route in the client file and then do nothing.
 - **Proxy address.** Read from the Panel: `GET <panel>/api/v1/meta/instances` (public) and the
   `proxy_endpoint` of the configured instance. If the Panel gives none, nothing is set up.
 - **Installed** means the CLI (`claude`, `codex`, `omp`, `agy`) is an executable on `PATH` or in a
@@ -56,9 +65,8 @@ moment. It gives the same result as the Agent-Memory Guide page and `setup/hooks
 - **Backups.** Every existing file is copied to `<file>.agent-memory-backup-<time>` before the
   plugin changes it. Other settings are kept. A file that cannot be edited safely (invalid JSON, a
   Codex top-level `profile`, CRLF in `models.yml`) is left as it is and shown as not set up.
-- **Key handling.** The key is never put in a process argument. The installer gets it only for
-  Antigravity, in `AGENT_MEMORY_KEY`. Claude Code, Codex and omp keep the key in their own config
-  file, as the manual flow does (those files are the user's, outside the plugin data directory).
+- **Key handling.** The key is never put in a process argument. The installer never gets it.
+  Only omp keeps the key in its own config file (the user's file, outside the plugin data directory).
   When a hook install fails, the account screen can show the last lines of the installer's error
   after the key, tokens and the home directory have been removed. Those lines stay in the plugin
   process only. They are not written to the plugin log.
@@ -99,21 +107,7 @@ wikis and code graphs of your teams. It shows nothing that the Panel hides from 
   into `~/.gemini/config/mcp_config.json`, after a backup, and keeps every other entry and key.
   - This entry applies to every `agy` launch, also outside Paseo, like the Claude Code and Codex entries.
   - The plugin's MCP switch below does not control it.
-  - **Gateway URL at open.** The Paseo daemon reads `AGY_LLM_GATEWAY_URL` from the shell profile once, when
-    it starts, so after a log out and a new login a Paseo `agy` agent would still use the old, expired key
-    and the gateway would list only a few models. So the open hook sets `AGY_LLM_GATEWAY_URL` in the
-    environment of every `antigravity` agent to `<proxy>/antigravity/<instance>/<key>`, the content of
-    `~/.agent-memory/antigravity.url`, with the key of the login now. The MCP switch does not control this
-    either, because it is part of the `agy` setup. The value is set only while you are logged in, the key
-    has not expired, the saved address is the address of the login, and the plugin record says `agy` was
-    set up for this key (state "configured", or "partial" after only the MCP entry failed). Otherwise the
-    environment stays as it is. No other provider is changed, the hook makes no network call, and the value
-    is never logged. A non-empty `AGY_LLM_GATEWAY_URL` that you set in Paseo settings or for one agent
-    (for example a URL without memory) wins: the plugin leaves it as it is. An agent that was opened
-    before the new login keeps the old key until you reopen it. The Paseo model picker is read with the
-    daemon environment, so it can show the model list of the old key until the daemon restarts.
-  - The file now holds the key, as `~/.agent-memory/antigravity.url` does. A file that was open to the
-    group or others is changed to mode 0600.
+  - The file holds the key. A file that was open to the group or others is changed to mode 0600.
   - At log out the plugin removes exactly that entry, when it still holds the key. An entry you changed
     is kept and shown on the screen. A file that the plugin created is deleted only when nothing else is
     left in it; a file that existed before always stays. A failed MCP removal does not stop the removal of

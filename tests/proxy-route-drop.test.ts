@@ -11,16 +11,19 @@ import {
   dropAgyUrlFile,
   dropClaudeRoute,
   dropCodexRoute,
+  dropOmpRoute,
+  ompDropRoute,
   keyDigest,
 } from "../server/harness-files";
 import { createHarnessSetup } from "../server/harness-setup";
 import type { Paths } from "../server/harness-paths";
 import { createStore } from "../server/store";
-import { applyClaude, applyCodex, claudeApply, codexApply } from "./support/legacy-route";
+import { applyClaude, applyCodex, applyOmp, claudeApply, codexApply, ompApply, type OmpProvider } from "./support/legacy-route";
 
 const PROXY = "https://proxy.example.net:8097";
 const CLAUDE_ROUTE = `${PROXY}/claude-code/default`;
 const CODEX_ROUTE = `${PROXY}/codex/default`;
+const OMP_ROUTE = `${PROXY}/omp/default`;
 const AGY_ROUTE = `${PROXY}/antigravity/default`;
 const KEY = "fake-device-key-0001";
 const OLD_KEY = "fake-device-key-0000";
@@ -196,6 +199,83 @@ describe("codex config", () => {
   });
 });
 
+describe("omp models", () => {
+  const providersFor = (origin: string): OmpProvider[] => [
+    { name: "memory-anthropic", api: "anthropic-messages", baseUrl: `${origin}/omp/default`, models: ["claude-x"] },
+    { name: "memory-responses", api: "openai-responses", baseUrl: `${origin}/omp/default/v1`, models: ["gpt-x"] },
+    { name: "memory-chat", api: "openai-completions", baseUrl: `${origin}/omp/default/v1`, models: ["deepseek-y"] },
+  ];
+  const original = ["theme: dark", "providers:", "  mine:", '    baseUrl: "https://api.example.com/v1"', "    apiKey: MINE", "", "editor: vim", ""].join("\n");
+
+  it("removes the region of the current key, backs the file up, and returns the original bytes", async () => {
+    const file = join(dir, "models.yml");
+    await writeFile(file, original);
+    await applyOmp(file, providersFor(PROXY), KEY, NOW - 1000);
+    const withRegion = await readFile(file, "utf8");
+    const backupsBefore = (await backups("models.yml")).length;
+
+    expect(await dropOmpRoute(file, OMP_ROUTE, NOW)).toBe("removed");
+
+    expect(await readFile(file, "utf8")).toBe(original);
+    const names = await backups("models.yml");
+    expect(names.length).toBe(backupsBefore + 1);
+    const copies = await Promise.all(names.map((name) => readFile(join(dir, name), "utf8")));
+    expect(copies).toContain(withRegion);
+  });
+
+  it("removes a region that holds an older key, and one on the plain-HTTP port of the same proxy", () => {
+    expect(ompDropRoute(ompApply(original, providersFor(PROXY), OLD_KEY), OMP_ROUTE)).toEqual({ text: original, result: "removed" });
+    const plain = ompApply(original, providersFor("http://proxy.example.net:8096"), OLD_KEY);
+    expect(ompDropRoute(plain, OMP_ROUTE)).toEqual({ text: original, result: "removed" });
+  });
+
+  it("never touches a region that points at another host, nor a user provider that has a plugin name", () => {
+    const elsewhere = ompApply(original, providersFor("https://llm.example.org"), KEY);
+    expect(ompDropRoute(elsewhere, OMP_ROUTE)).toEqual({ text: elsewhere, result: "absent" });
+    const user = 'providers:\n  memory-chat:\n    baseUrl: "https://proxy.example.net:8097/omp/default/v1"\n    apiKey: MINE\n';
+    expect(ompDropRoute(user, OMP_ROUTE)).toEqual({ text: user, result: "absent" });
+  });
+
+  it("keeps a user provider that sits next to the region, byte for byte", () => {
+    const text = ompApply(original, providersFor(PROXY), KEY);
+    const out = ompDropRoute(text, OMP_ROUTE);
+    expect(out.result).toBe("removed");
+    expect(out.text).toContain('  mine:\n    baseUrl: "https://api.example.com/v1"\n    apiKey: MINE\n');
+    expect(out.text).not.toContain("memory-");
+  });
+
+  it("asks the caller to delete a file that held only the region, and the file goes", async () => {
+    expect(ompDropRoute(ompApply(null, providersFor(PROXY), KEY), OMP_ROUTE)).toEqual({ text: null, result: "removed" });
+    const file = join(dir, "models.yml");
+    await applyOmp(file, providersFor(PROXY), KEY, NOW);
+    expect(await dropOmpRoute(file, OMP_ROUTE, NOW)).toBe("removed");
+    await expect(stat(file)).rejects.toThrow();
+  });
+
+  it("drops a providers key that only held the region, and keeps the other keys valid", () => {
+    const only = "theme: dark\n";
+    expect(ompDropRoute(ompApply(only, providersFor(PROXY), KEY), OMP_ROUTE)).toEqual({ text: only, result: "removed" });
+  });
+
+  it("does nothing, and makes no backup, when no region is there", async () => {
+    const file = join(dir, "models.yml");
+    await writeFile(file, original);
+    expect(await dropOmpRoute(file, OMP_ROUTE, NOW)).toBe("absent");
+    expect(await dropOmpRoute(join(dir, "missing.yml"), OMP_ROUTE, NOW)).toBe("absent");
+    expect(await readFile(file, "utf8")).toBe(original);
+    expect(await backups("models.yml")).toHaveLength(0);
+  });
+
+  it("leaves a file with a damaged region as it is and reports a code", async () => {
+    const file = join(dir, "models.yml");
+    const damaged = "providers:\n  # >>> paseo-agent-memory providers (managed)\n";
+    await writeFile(file, damaged);
+    await expect(dropOmpRoute(file, OMP_ROUTE, NOW)).rejects.toBeInstanceOf(SetupFailure);
+    expect(await readFile(file, "utf8")).toBe(damaged);
+    expect(await backups("models.yml")).toHaveLength(0);
+  });
+});
+
 describe("antigravity gateway", () => {
   it("deletes the URL file for the proxy, whatever key it holds, with a backup", async () => {
     const file = join(dir, "antigravity.url");
@@ -294,6 +374,10 @@ describe("check for the old route in the plugin", () => {
     await writeFile(claudeFile, claudeApply(userClaude, CLAUDE_ROUTE, OLD_KEY));
     await writeFile(codexFile, codexApply(userCodex, CODEX_ROUTE, OLD_KEY));
     await writeFile(urlFile, `${AGY_ROUTE}/${OLD_KEY}\n`);
+    const ompFile = join(home, ".omp", "agent", "models.yml");
+    const userOmp = 'providers:\n  mine:\n    apiKey: MINE\n';
+    await mkdir(join(home, ".omp", "agent"), { recursive: true });
+    await writeFile(ompFile, ompApply(userOmp, [{ name: "memory-chat", api: "openai-completions", baseUrl: `${OMP_ROUTE}/v1`, models: ["m"] }], OLD_KEY));
     await writeFile(join(home, ".zshrc"), "export A=1\n# >>> agent-memory: antigravity gateway >>>\n" + `export AGY_LLM_GATEWAY_URL='${AGY_ROUTE}/${OLD_KEY}'\n` + "# <<< agent-memory: antigravity gateway <<<\n");
     const { store, setup } = build();
     await store.writeHarness(record());
@@ -302,12 +386,14 @@ describe("check for the old route in the plugin", () => {
 
     expect(await readFile(claudeFile, "utf8")).toBe(userClaude);
     expect(await readFile(codexFile, "utf8")).toBe(userCodex);
+    expect(await readFile(ompFile, "utf8")).toBe(userOmp);
     await expect(stat(urlFile)).rejects.toThrow();
     expect(await readFile(join(home, ".zshrc"), "utf8")).toBe("export A=1\n");
     // One line per tool, without a key or a URL.
     expect(logs.filter((line) => line.startsWith("proxy route removed"))).toEqual([
       "proxy route removed (claude)",
       "proxy route removed (codex)",
+      "proxy route removed (omp)",
       "proxy route removed (agy)",
     ]);
     expect(logs.join("\n")).not.toContain(OLD_KEY);
@@ -341,6 +427,41 @@ describe("check for the old route in the plugin", () => {
     await setup.removeOldRoutes();
     expect(await readFile(claudeFile, "utf8")).toBe("{broken");
     expect(errors).toContain("proxy route not removed (claude: settings_invalid)");
+  });
+
+  it("removes the omp region when a login sets omp up again, and writes no region", async () => {
+    const ompFile = join(home, ".omp", "agent", "models.yml");
+    await mkdir(join(home, ".omp", "agent"), { recursive: true });
+    await writeFile(ompFile, ompApply(null, [{ name: "memory-chat", api: "openai-completions", baseUrl: `${OMP_ROUTE}/v1`, models: ["m"] }], OLD_KEY));
+    const store = createStore(dataDir);
+    const setup = createHarnessSetup({
+      store,
+      paths,
+      detect: async () => ["omp"],
+      runInstaller: async () => ({ ok: true }),
+      now: () => NOW,
+      signal: new AbortController().signal,
+      fetch: (async () =>
+        new Response(JSON.stringify({ instances: [{ instance_id: "default", proxy_endpoint: PROXY }] }), { status: 200 })) as unknown as typeof fetch,
+    });
+    setup.configure({
+      version: 1,
+      origin: PANEL,
+      instanceId: "default",
+      installId: "install-0001",
+      keyId: "keyid-0001",
+      key: KEY,
+      expiresAt: new Date(NOW + 86_400_000).toISOString(),
+      account: { userId: "u1", username: "an" },
+      teams: [],
+      deviceName: "d",
+      savedAt: new Date(NOW).toISOString(),
+    });
+    await vi.waitFor(async () => expect((await store.readHarness())?.harnesses[0]?.state).toBe("configured"), { timeout: 5000 });
+
+    await expect(stat(ompFile)).rejects.toThrow();
+    expect(logs).toContain("proxy route removed (omp)");
+    expect(logs.join("\n")).not.toContain(KEY);
   });
 
   it("removes the old route when a login sets the tools up again, and writes no route", async () => {

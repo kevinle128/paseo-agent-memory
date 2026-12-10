@@ -463,36 +463,9 @@ export const dropAgyProfileRoute = (file: string, route: string, now: number) =>
 // ---------------------------------------------------------------------------------------------------
 // omp: a marked provider region in models.yml
 
-export interface OmpProvider {
-  name: string;
-  api: "anthropic-messages" | "openai-responses" | "openai-completions";
-  baseUrl: string;
-  models: string[];
-}
-
 const OMP_BEGIN = "  # >>> paseo-agent-memory providers (managed)";
 const OMP_END = "  # <<< paseo-agent-memory providers";
 const PROVIDERS_KEY = /^providers:\s*(#.*)?$/;
-
-function ompRegion(providers: OmpProvider[], key: string): string[] {
-  const lines = [OMP_BEGIN];
-  for (const provider of providers) {
-    lines.push(
-      `  ${provider.name}:`,
-      `    baseUrl: ${JSON.stringify(provider.baseUrl)}`,
-      `    apiKey: ${JSON.stringify(key)}`,
-      `    api: ${provider.api}`,
-      "    compat:",
-      "      supportsPromptCacheKey: true",
-      "    models:",
-    );
-    for (const id of provider.models) {
-      lines.push(`      - id: ${JSON.stringify(id)}`, `        name: ${JSON.stringify(id)}`);
-    }
-  }
-  lines.push(OMP_END);
-  return lines;
-}
 
 function stripOmpRegion(lines: string[]): { lines: string[]; region: string[] | null } {
   const begin = lines.indexOf(OMP_BEGIN);
@@ -505,43 +478,6 @@ function stripOmpRegion(lines: string[]): { lines: string[]; region: string[] | 
   };
 }
 
-const OMP_PROVIDER_NAMES = ["memory-anthropic", "memory-responses", "memory-chat"];
-
-/** The region is written with two-space children, so the user's own children must use two spaces and other names. */
-function checkOmpChildren(lines: string[], at: number): void {
-  let first = true;
-  for (let i = at + 1; i < lines.length; i++) {
-    const line = lines[i];
-    if (line.trim() === "" || /^\s*#/.test(line)) continue;
-    if (!/^\s/.test(line)) break;
-    const indent = /^[ \t]*/.exec(line)?.[0] ?? "";
-    if (first && indent !== "  ") throw new SetupFailure("models_invalid");
-    first = false;
-    if (indent !== "  ") continue;
-    const name = /^ {2}(["']?)([^"':\s]+)\1\s*:/.exec(line)?.[2];
-    if (name && OMP_PROVIDER_NAMES.includes(name)) throw new SetupFailure("models_invalid");
-  }
-}
-
-export function ompApply(text: string | null, providers: OmpProvider[], key: string): string {
-  // The edit reads LF only, as the installer's does.
-  if (text !== null && text.includes("\r")) throw new SetupFailure("models_invalid");
-  const region = ompRegion(providers, key);
-  const parts = split(text ?? "");
-  const { lines } = stripOmpRegion(parts.lines);
-  const at = lines.findIndex((line) => PROVIDERS_KEY.test(line));
-  if (at === -1) {
-    if (lines.some((line) => /^providers:/.test(line))) throw new SetupFailure("models_invalid");
-    return joinLines([...lines, "providers:", ...region], parts.eol, true);
-  }
-  checkOmpChildren(lines, at);
-  return joinLines(
-    [...lines.slice(0, at + 1), ...region, ...lines.slice(at + 1)],
-    parts.eol,
-    true,
-  );
-}
-
 function jsonString(raw: string): string | undefined {
   try {
     const value: unknown = JSON.parse(raw);
@@ -551,21 +487,18 @@ function jsonString(raw: string): string | undefined {
   }
 }
 
-/** `text: null` means nothing is left in the file, so the caller deletes it. */
-export function ompRemove(
+/**
+ * Takes the marked region out of models.yml when `ours` accepts it. `text: null` means nothing is left in the
+ * file, so the caller deletes it. Every line outside the region stays as it was.
+ */
+function ompTakeRegion(
   text: string,
-  route: string,
-  digest: string,
+  ours: (region: string[]) => boolean,
 ): { text: string | null; result: Removal } {
   const parts = split(text);
   const { lines, region } = stripOmpRegion(parts.lines);
   if (!region) return { text, result: "absent" };
-  const ours = region.every((line) => {
-    const value = /^\s*(apiKey|baseUrl):\s*(.*)$/.exec(line);
-    if (!value) return true;
-    return value[1] === "apiKey" ? isKey(jsonString(value[2]), digest) : value[2].startsWith(`"${route}`);
-  });
-  if (!ours) return { text, result: "changed" };
+  if (!ours(region)) return { text, result: "changed" };
   // A `providers:` key that only held our region is left empty, so it goes with it.
   const at = lines.findIndex((line) => PROVIDERS_KEY.test(line));
   const hollow =
@@ -575,11 +508,19 @@ export function ompRemove(
   return { text: joinLines(kept, parts.eol, parts.finalNewline), result: "removed" };
 }
 
-export async function applyOmp(file: string, providers: OmpProvider[], key: string, now: number) {
-  await guarded(async () => {
-    const before = await readIfExists(file);
-    await writeChanged(file, before, ompApply(before, providers, key), now);
-  });
+/** `text: null` means nothing is left in the file, so the caller deletes it. */
+export function ompRemove(
+  text: string,
+  route: string,
+  digest: string,
+): { text: string | null; result: Removal } {
+  return ompTakeRegion(text, (region) =>
+    region.every((line) => {
+      const value = /^\s*(apiKey|baseUrl):\s*(.*)$/.exec(line);
+      if (!value) return true;
+      return value[1] === "apiKey" ? isKey(jsonString(value[2]), digest) : value[2].startsWith(`"${route}`);
+    }),
+  );
 }
 
 export async function removeOmp(
@@ -596,6 +537,24 @@ export async function removeOmp(
     return out.result;
   });
 }
+
+/**
+ * omp: the marked provider region leaves models.yml when every base URL in it is on the proxy origin, whatever
+ * key it holds. A region with another address, or with none, and any provider outside it, stay.
+ */
+export function ompDropRoute(text: string, route: string): { text: string | null; result: RouteDrop } {
+  const out = ompTakeRegion(text, (region) => {
+    const urls = region
+      .map((line) => /^\s*baseUrl:\s*(.*)$/.exec(line)?.[1])
+      .filter((value): value is string => value !== undefined)
+      .map((value) => jsonString(value.trim()));
+    return urls.length > 0 && urls.every((url) => onProxyOrigin(url, route));
+  });
+  return { text: out.text, result: out.result === "removed" ? "removed" : "absent" };
+}
+
+export const dropOmpRoute = (file: string, route: string, now: number) =>
+  dropFromFile(file, (text) => ompDropRoute(text, route), now);
 
 // ---------------------------------------------------------------------------------------------------
 // Antigravity: the gateway URL file that the installer writes

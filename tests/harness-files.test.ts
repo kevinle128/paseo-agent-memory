@@ -8,18 +8,15 @@ import {
   agyMcpRemove,
   applyAgyMcp,
   removeAgyMcp,
-  applyOmp,
   claudeRemove,
   codexRemove,
-  ompApply,
   ompRemove,
   removeClaude,
   removeCodex,
   removeOmp,
   keyDigest,
-  type OmpProvider,
 } from "../server/harness-files";
-import { applyClaude, applyCodex, claudeApply, codexApply } from "./support/legacy-route";
+import { applyClaude, applyCodex, applyOmp, claudeApply, codexApply, ompApply, type OmpProvider } from "./support/legacy-route";
 
 const ROUTE = "https://proxy.example.net:8097/claude-code/default";
 const CODEX_ROUTE = "https://proxy.example.net:8097/codex/default";

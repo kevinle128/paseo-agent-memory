@@ -12,6 +12,11 @@ export interface LoginStore {
   write(blob: LoginBlob): Promise<void>;
   /** Takes the login out of the tool's store and leaves everything else the store holds. */
   remove(): Promise<void>;
+  /**
+   * A plain file that holds the same login next to the keychain item, on macOS only. A tool that cannot unlock the
+   * keychain (an SSH session) reads it. `read` gives the login in it, or null when the file has none.
+   */
+  mirror?: { read(): Promise<LoginBlob | null>; write(blob: LoginBlob): Promise<void> };
 }
 
 /** The macOS keychain. Tests give a fake; the real one is `securityKeychain`. */
@@ -47,8 +52,8 @@ async function readJson(file: string): Promise<LoginBlob | null> {
 }
 
 /** Temp file with mode 600, then rename: a reader never sees a half-written login. */
-async function writePrivate(file: string, value: unknown): Promise<void> {
-  await mkdir(dirname(file), { recursive: true });
+async function writePrivate(file: string, value: unknown, dirMode?: number): Promise<void> {
+  await mkdir(dirname(file), { recursive: true, ...(dirMode === undefined ? {} : { mode: dirMode }) });
   const temp = `${file}.${randomBytes(6).toString("hex")}.tmp`;
   const handle = await open(temp, "wx", 0o600);
   try {
@@ -93,18 +98,34 @@ export function createLoginStores(options: LoginStoreOptions): Record<Tool, Logi
       return null;
     }
   };
+  const writeClaudeFile = async (blob: LoginBlob): Promise<void> => {
+    const file = (await readJson(claudeFile)) ?? {};
+    await writePrivate(claudeFile, { ...file, claudeAiOauth: blob.claudeAiOauth });
+  };
   const claude: LoginStore = {
     async read() {
       return (await readClaudeKeychain()) ?? (await readJson(claudeFile));
     },
+    mirror: mac
+      ? {
+          async read() {
+            const file = await readJson(claudeFile);
+            return file && file.claudeAiOauth ? file : null;
+          },
+          write: writeClaudeFile,
+        }
+      : undefined,
     async write(blob) {
       if (mac) return writeClaudeKeychain(blob);
-      const file = (await readJson(claudeFile)) ?? {};
-      await writePrivate(claudeFile, { ...file, claudeAiOauth: blob.claudeAiOauth });
+      await writeClaudeFile(blob);
     },
     async remove() {
-      if (mac) await removeClaudeKeychain();
-      await removeClaudeFile();
+      // The file is cleaned even when the keychain item cannot be: a token must not stay behind in the file.
+      try {
+        if (mac) await removeClaudeKeychain();
+      } finally {
+        await removeClaudeFile();
+      }
     },
   };
 
@@ -148,6 +169,20 @@ export function createLoginStores(options: LoginStoreOptions): Record<Tool, Logi
     return { raw, parsed, account: (await keychain.accountOf?.(claudeService)) ?? null };
   }
 
+  /**
+   * After a good keychain write, the same login goes into the credentials file: Claude Code reads the file when it
+   * cannot unlock the keychain (an SSH session), and the keychain write alone leaves it with no login there. The
+   * keychain write stays; a file that cannot be written fails the apply with its own error, so Core is not told the
+   * login is in place and the store check writes it again, instead of the apply looking complete.
+   */
+  async function mirrorClaudeFile(blob: LoginBlob): Promise<void> {
+    try {
+      await writeClaudeFile(blob);
+    } catch {
+      throw new Error("claude_file_write_failed");
+    }
+  }
+
   const sameOauth = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
   /**
@@ -171,12 +206,11 @@ export function createLoginStores(options: LoginStoreOptions): Record<Tool, Logi
         // Not writable (an SSH session) and no login in the keychain: Claude Code reads the file in that case. With a
         // login in the keychain it reads that one, so a file would only look like success: the failure goes on.
         if (first.raw !== null || (error instanceof Error && error.message === "keychain_value_too_large")) throw error;
-        const file = (await readJson(claudeFile)) ?? {};
-        await writePrivate(claudeFile, { ...file, claudeAiOauth: blob.claudeAiOauth });
+        await writeClaudeFile(blob);
         return;
       }
       const back = await keychain.read(claudeService, account);
-      if (back === text) return;
+      if (back === text) return mirrorClaudeFile(blob);
       let backOauth: unknown;
       try {
         backOauth = (JSON.parse(back ?? "") as LoginBlob).claudeAiOauth;
@@ -184,7 +218,7 @@ export function createLoginStores(options: LoginStoreOptions): Record<Tool, Logi
         backOauth = undefined;
       }
       // Only other keys moved since the write (Claude Code added one): the new login is in, nothing to undo.
-      if (sameOauth(backOauth, blob.claudeAiOauth)) return;
+      if (sameOauth(backOauth, blob.claudeAiOauth)) return mirrorClaudeFile(blob);
       if (first.raw !== null) await keychain.write(claudeService, account, first.raw).catch(() => undefined);
       throw new Error("keychain_verify_failed");
     }
@@ -215,22 +249,51 @@ export function createLoginStores(options: LoginStoreOptions): Record<Tool, Logi
       return null;
     }
   };
+  const agyFile = join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token");
+  // Keys of the agy store that belong to the login: all of them go on a log out, any other key stays.
+  const AGY_LOGIN_KEYS = ["token", "auth_method", "id_token_email", "project", "user_tier", "writer_id"];
+  const writeAgyFile = async (blob: LoginBlob, writerId: string): Promise<void> => {
+    const current = (await readJson(agyFile)) ?? {};
+    await writePrivate(agyFile, { ...current, ...blob, writer_id: writerId }, 0o700);
+  };
   const agy: LoginStore = {
     async read() {
       if (!mac) return null;
       return decodeAgy(await keychain.read(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT).catch(() => null));
     },
+    mirror: mac
+      ? {
+          async read() {
+            const file = await readJson(agyFile);
+            return file && file.token ? file : null;
+          },
+          write: (blob) => writeAgyFile(blob, randomBytes(32).toString("base64url")),
+        }
+      : undefined,
     async write(blob) {
       if (!mac) throw new Error("agy_store_unsupported");
       const current = await this.read();
       // agy compares writer_id to know its own writes: every write gets a new one.
-      const merged = { ...(current ?? {}), ...blob, writer_id: randomBytes(32).toString("base64url") };
+      const writerId = randomBytes(32).toString("base64url");
+      const merged = { ...(current ?? {}), ...blob, writer_id: writerId };
       await keychain.write(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT, AGY_KEYCHAIN_PREFIX + Buffer.from(JSON.stringify(merged)).toString("base64"));
+      // agy reads this file when it cannot unlock the keychain (an SSH session). The keychain write stays; a file that
+      // cannot be written fails the apply with its own error, so the store check writes it again and Core is not told
+      // the login is in place before then.
+      try {
+        await writeAgyFile(blob, writerId);
+      } catch {
+        throw new Error("agy_file_write_failed");
+      }
     },
     async remove() {
       if (!mac) return;
-      if (!(await this.read())) return;
-      await keychain.remove(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT);
+      if (await this.read()) await keychain.remove(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT);
+      const file = await readJson(agyFile);
+      if (!file || !AGY_LOGIN_KEYS.some((key) => key in file)) return;
+      const rest = Object.fromEntries(Object.entries(file).filter(([key]) => !AGY_LOGIN_KEYS.includes(key)));
+      if (Object.keys(rest).length === 0) await rm(agyFile, { force: true });
+      else await writePrivate(agyFile, rest);
     },
   };
 

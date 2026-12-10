@@ -1,6 +1,5 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
-import { AddAccountTool, AddAccountView } from "./add-account";
 import { HarnessId } from "./harness";
 import { LocalInventoryView } from "./inventory";
 import { InstalledPlugins } from "./plugins";
@@ -97,16 +96,6 @@ export const pluginsInstalledRpc = defineRpc({
   input: empty,
   output: InstalledPlugins,
 });
-
-/**
- * Add a subscription account with the tool's own login. `start` runs the login on this machine (also a headless one)
- * and returns the state; the screen then polls `status` for the login URL and the result. `code` sends the code the
- * person copied from the browser; `cancel` ends the login and removes everything it made.
- */
-export const addAccountStartRpc = defineRpc({ name: "account.add-start", input: z.object({ tool: AddAccountTool }), output: AddAccountView });
-export const addAccountCodeRpc = defineRpc({ name: "account.add-code", input: z.object({ code: z.string().min(1).max(4096) }), output: AddAccountView });
-export const addAccountStatusRpc = defineRpc({ name: "account.add-status", input: empty, output: AddAccountView });
-export const addAccountCancelRpc = defineRpc({ name: "account.add-cancel", input: empty, output: AddAccountView });
 
 /** Whether the OS watchdog gave up restarting this plugin (3 reloads in 5 minutes); the Account screen shows it. */
 export const watchdogRpc = defineRpc({ name: "account.watchdog", input: empty, output: z.object({ gaveUpAt: z.number().optional() }) });

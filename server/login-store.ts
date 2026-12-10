@@ -10,6 +10,8 @@ export type LoginBlob = Record<string, unknown>;
 export interface LoginStore {
   read(): Promise<LoginBlob | null>;
   write(blob: LoginBlob): Promise<void>;
+  /** Takes the login out of the tool's store and leaves everything else the store holds. */
+  remove(): Promise<void>;
 }
 
 /** The macOS keychain. Tests give a fake; the real one is `securityKeychain`. */
@@ -68,21 +70,14 @@ export interface LoginStoreOptions {
   home: string;
   platform: NodeJS.Platform;
   keychain: Keychain;
-  /** Where the previous login of each tool is kept (one file per tool, mode 600). */
-  backupDir: string;
   /** The account name of the Claude Code keychain item. */
   user: string;
   env: NodeJS.ProcessEnv;
 }
 
 export function createLoginStores(options: LoginStoreOptions): Record<Tool, LoginStore> {
-  const { home, platform, keychain, backupDir, user, env } = options;
+  const { home, platform, keychain, user, env } = options;
   const mac = platform === "darwin";
-
-  /** The previous login stays until the next write replaces it; a logout deletes it. */
-  const backup = async (tool: Tool, current: LoginBlob | null) => {
-    if (current) await writePrivate(join(backupDir, `${tool}.json`), current);
-  };
 
   const claudeCfg = claudeConfig({ home, env });
   const claudeFile = claudeCfg.credentialsFile;
@@ -104,12 +99,39 @@ export function createLoginStores(options: LoginStoreOptions): Record<Tool, Logi
     },
     async write(blob) {
       if (mac) return writeClaudeKeychain(blob);
-      const current = await this.read();
-      await backup("claude", current);
       const file = (await readJson(claudeFile)) ?? {};
       await writePrivate(claudeFile, { ...file, claudeAiOauth: blob.claudeAiOauth });
     },
+    async remove() {
+      if (mac) await removeClaudeKeychain();
+      await removeClaudeFile();
+    },
   };
+
+  /** The login leaves the file; the file goes when nothing else is in it. */
+  async function removeClaudeFile(): Promise<void> {
+    const file = await readJson(claudeFile);
+    if (!file || !("claudeAiOauth" in file)) return;
+    const { claudeAiOauth: _login, ...rest } = file;
+    if (Object.keys(rest).length === 0) await rm(claudeFile, { force: true });
+    else await writePrivate(claudeFile, rest);
+  }
+
+  /** The login leaves the item (Claude Code keeps other keys in it); the item goes when nothing else is in it. */
+  async function removeClaudeKeychain(): Promise<void> {
+    for (let attempt = 0; attempt < MERGE_ATTEMPTS; attempt++) {
+      const first = await snapshotClaude();
+      if (!first.parsed || !("claudeAiOauth" in first.parsed)) return;
+      const second = await snapshotClaude();
+      if (second.raw !== first.raw) continue;
+      const account = first.account ?? user;
+      const { claudeAiOauth: _login, ...rest } = first.parsed;
+      if (Object.keys(rest).length === 0) await keychain.remove(claudeService, account);
+      else await keychain.write(claudeService, account, JSON.stringify(rest));
+      return;
+    }
+    throw new Error("keychain_changed");
+  }
 
   /** One look at the item: its text, what it parses to, and the account it belongs to. Errors are errors. */
   async function snapshotClaude() {
@@ -143,7 +165,6 @@ export function createLoginStores(options: LoginStoreOptions): Record<Tool, Logi
       // The account name the item already has (Claude Code may have made it as `unknown`): another name would add a
       // second item and leave the one Claude Code reads.
       const account = first.account ?? user;
-      await backup("claude", first.parsed);
       try {
         await keychain.write(claudeService, account, text);
       } catch (error) {
@@ -151,7 +172,6 @@ export function createLoginStores(options: LoginStoreOptions): Record<Tool, Logi
         // login in the keychain it reads that one, so a file would only look like success: the failure goes on.
         if (first.raw !== null || (error instanceof Error && error.message === "keychain_value_too_large")) throw error;
         const file = (await readJson(claudeFile)) ?? {};
-        await backup("claude", file.claudeAiOauth ? file : null);
         await writePrivate(claudeFile, { ...file, claudeAiOauth: blob.claudeAiOauth });
         return;
       }
@@ -176,8 +196,14 @@ export function createLoginStores(options: LoginStoreOptions): Record<Tool, Logi
     read: () => readJson(codexFile),
     async write(blob) {
       const current = await readJson(codexFile);
-      await backup("codex", current);
       await writePrivate(codexFile, { ...(current ?? {}), ...blob, OPENAI_API_KEY: null });
+    },
+    async remove() {
+      const current = await readJson(codexFile);
+      if (!current) return;
+      const { tokens: _tokens, last_refresh: _refreshed, auth_mode: _mode, OPENAI_API_KEY: _key, ...rest } = current;
+      if (Object.keys(rest).length === 0) await rm(codexFile, { force: true });
+      else await writePrivate(codexFile, rest);
     },
   };
 
@@ -197,10 +223,14 @@ export function createLoginStores(options: LoginStoreOptions): Record<Tool, Logi
     async write(blob) {
       if (!mac) throw new Error("agy_store_unsupported");
       const current = await this.read();
-      await backup("agy", current);
       // agy compares writer_id to know its own writes: every write gets a new one.
       const merged = { ...(current ?? {}), ...blob, writer_id: randomBytes(32).toString("base64url") };
       await keychain.write(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT, AGY_KEYCHAIN_PREFIX + Buffer.from(JSON.stringify(merged)).toString("base64"));
+    },
+    async remove() {
+      if (!mac) return;
+      if (!(await this.read())) return;
+      await keychain.remove(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT);
     },
   };
 

@@ -2,24 +2,26 @@ import { rm } from "node:fs/promises";
 import { userInfo } from "node:os";
 import { delimiter, join } from "node:path";
 import { credentialMatchesOrigin } from "../shared/view";
-import { OBSERVED_TRIES, createAccountSync, type AccountSync, type Sock } from "./account-sync";
-import { createEnvStripHook, removeProfileBlocks, writeProfileBlocks } from "./account-env";
-import { createAddAccount } from "./add-account";
+import { createAccountSync, type AccountSync, type Sock } from "./account-sync";
+import { createCodexRefreshHook, createEnvStripHook, removeProfileBlocks, writeProfileBlocks } from "./account-env";
 import { claudeConfig } from "./claude-config";
 import { createLoginStores, type Keychain, type LoginBlob, type LoginStore, type Tool } from "./login-store";
-import { codexDir, findCliBinary, searchDirs, type Paths } from "./harness-paths";
+import { codexDir, detectHarnesses, searchDirs, type Paths } from "./harness-paths";
 import { securityKeychain } from "./keychain-cli";
 import { readIdentity } from "./login-identity";
 import { createRecorderBridge } from "./recorder-bridge";
 import type { RecorderService } from "./recorder-service";
 import { createSessionOpenHook } from "./session-open";
 import { installSubCommands, removeSubCommands } from "./sub-commands";
-import { createSubEndpoint } from "./sub-endpoint";
+import { writeAtomic } from "./harness-files";
+import { createSessionTracker } from "./session-tracker";
+import { createSubEndpoint, removeCodexEndpoint } from "./sub-endpoint";
 import type { Store } from "./store";
 import { createRefresher } from "./token-refresh";
 import { channelUrl, openWebSocket } from "./ws-adapter";
 
 export const SESSION_SYNC_BUDGET_MS = 20_000;
+const TOOLS_CACHE_MS = 60_000;
 
 export interface DeviceAgentDeps {
   store: Store;
@@ -37,6 +39,10 @@ export interface DeviceAgentDeps {
   watchMs?: number;
   /** Tests give a fake socket. */
   openSocket?: (url: string, headers: Record<string, string>) => Sock;
+  /** The recorder's data directory. Its queue tells which CLI processes are running. Without it no session is reported. */
+  sessionQueueDir?: string;
+  /** Tests give the process check of the session tracker. */
+  isProcessAlive?(pid: number): boolean;
   /** The local recorder service. Without it the machine keeps its direct connections (and a test installs no OS service). */
   recorder?: Pick<RecorderService, "start" | "stop" | "wipe" | "profile" | "subscribe">;
   /** Drops what the capture upload buffered for the owner; runs after the recorder's queue is gone. */
@@ -58,23 +64,12 @@ export interface DeviceAgentDeps {
 export function createDeviceAgent(deps: DeviceAgentDeps) {
   const { store, env, paths } = deps;
   const platform = deps.platform ?? process.platform;
-  const backupDir = join(deps.dir, "login-backups");
   const log = (message: string) => deps.log(message);
 
   const keychain = deps.keychain ?? securityKeychain();
   const user = userInfo().username;
-  const rawStores = createLoginStores({ home: paths.home, platform, keychain, backupDir, user, env });
-  // While an agy login runs, the keychain item is not the owner's login. The plugin's own writers and its store watch
-  // see the login the owner had, and a write waits (it is retried by the watch) until the item is put back.
-  let agyHold: { blob: LoginBlob | null } | null = null;
-  const gatedAgy: LoginStore = {
-    read: async () => (agyHold ? agyHold.blob : rawStores.agy.read()),
-    write: async (blob) => {
-      if (agyHold) throw new Error("agy_store_busy");
-      await rawStores.agy.write(blob);
-    },
-  };
-  const stores = { ...rawStores, agy: gatedAgy };
+  const rawStores = createLoginStores({ home: paths.home, platform, keychain, user, env });
+  const stores = rawStores;
 
   let endpoints: Partial<Record<Tool, string>> | undefined;
   try {
@@ -83,6 +78,25 @@ export function createDeviceAgent(deps: DeviceAgentDeps) {
     log("PAM_TOKEN_ENDPOINTS is not valid JSON; ignored");
   }
   const refresh = createRefresher({ now: deps.now, env, endpoints });
+
+  // The Client Types installed here, as Core knows them. The check reads the disk, so a result is kept for a minute.
+  let toolsCache: { at: number; tools: Tool[] } | undefined;
+  async function installedTools(): Promise<Tool[]> {
+    if (toolsCache && deps.now() - toolsCache.at < TOOLS_CACHE_MS) return toolsCache.tools;
+    const found = await detectHarnesses(paths, env, { platform });
+    // The other tools Paseo knows (omp) have no pool login. Antigravity keeps its login in the macOS keychain only, so
+    // anywhere else Core would bind an account that can never be applied.
+    const tools = found.filter((id): id is Tool => id === "claude" || id === "codex" || (id === "agy" && platform === "darwin"));
+    toolsCache = { at: deps.now(), tools };
+    return tools;
+  }
+  const tracker = createSessionTracker({
+    queueDir: deps.sessionQueueDir ?? "",
+    now: deps.now,
+    isAlive: deps.isProcessAlive,
+    onChange: (counts) => void sync.reportSessions(counts),
+    log,
+  });
 
   const sync: AccountSync = createAccountSync({
     state: { read: () => store.readAgentState(), write: (state) => store.writeAgentState(state), clear: () => store.deleteAgentState() },
@@ -95,10 +109,12 @@ export function createDeviceAgent(deps: DeviceAgentDeps) {
       if (!credentialMatchesOrigin(await deps.readSettingsOrigin(), credential.origin)) return null;
       return {
         url: channelUrl(env.AGENT_MEMORY_CORE_URL || credential.origin),
-        headers: { "x-tdai-user-key": credential.key, "x-tdai-service-id": credential.instanceId },
+        headers: { "x-tdai-user-key": credential.key, "x-tdai-service-id": credential.instanceId, "x-tdai-install-id": credential.installId },
       };
     },
     openSocket: deps.openSocket ?? openWebSocket,
+    tools: installedTools,
+    sessions: () => tracker.counts(),
     watchMs: deps.watchMs,
     identify: (tool, blob) => readIdentity(tool, blob, { home: paths.home, env }),
     refresh,
@@ -106,37 +122,21 @@ export function createDeviceAgent(deps: DeviceAgentDeps) {
     now: deps.now,
     log,
     onRevoked: () => void agent.wipeLocal().catch(() => log("device agent wipe failed")),
-    wipeBackups: () => rm(backupDir, { recursive: true, force: true }),
+    removeLogins: async () => {
+      for (const tool of ["claude", "codex", "agy"] as const) {
+        await stores[tool].remove().catch(() => log(`device agent could not remove the ${tool} login`));
+      }
+    },
     // Only a Core that answers gets the files outside the plugin's directory; with Core's device feature off
     // the machine keeps what it has (the older `/sub` and the profile).
     onSynced: () => void installLocal().catch(() => log("device agent local setup failed")),
+    // The first Codex account of this machine: Codex's refresh address is made known to the shells and sessions.
+    onApplied: (tool) => {
+      if (tool === "codex") void publishCodexUrl().catch(() => log("codex refresh address failed"));
+    },
   });
 
   const subDirs = { home: paths.home, claudeDir: claudeConfig({ home: paths.home, env }).dir, codexDir: codexDir(paths) };
-  const toolEnv = { ...env, PATH: searchDirs(env, paths).join(delimiter) };
-  const addAccount = createAddAccount({
-    dir: deps.dir,
-    home: paths.home,
-    env: toolEnv,
-    platform,
-    keychain,
-    user,
-    shell: paths.shell,
-    findBinary: (tool) => findCliBinary(tool, env, paths),
-    isSynced: () => sync.state() === "synced",
-    upload: (input) => sync.addAccount(input),
-    identify: (tool, blob, tempEnv) => readIdentity(tool, blob, { home: paths.home, env: { ...env, ...tempEnv } }),
-    hold: {
-      begin: async () => {
-        agyHold = { blob: await rawStores.agy.read().catch(() => null) };
-      },
-      end: () => {
-        agyHold = null;
-      },
-    },
-    log,
-    now: deps.now,
-  });
 
   let endpoint: Awaited<ReturnType<typeof createSubEndpoint>> | undefined;
   const recorderBridge = createRecorderBridge({ sync, stores, log });
@@ -150,24 +150,65 @@ export function createDeviceAgent(deps: DeviceAgentDeps) {
     return installing;
   }
 
+  let endpointStarting: Promise<Awaited<ReturnType<typeof createSubEndpoint>>> | undefined;
+  /** The local endpoint, made once. A Codex session may need its address before the first sync has finished. */
+  function ensureEndpoint() {
+    if (endpoint) return Promise.resolve(endpoint);
+    const asked = wipes;
+    endpointStarting ??= createSubEndpoint({
+      dir: deps.dir,
+      applied: () => sync.applied(),
+      needsLogin: async () => (await store.readAgentState()).needsLogin,
+      foreign: async () => (await store.readAgentState()).foreign,
+      codexLogin: async () => {
+        const blob = await sync.freshLogin("codex");
+        const tokens = blob && typeof blob.tokens === "object" && blob.tokens !== null ? (blob.tokens as Record<string, unknown>) : null;
+        return tokens && typeof tokens.access_token === "string" && typeof tokens.id_token === "string" ? { access_token: tokens.access_token, id_token: tokens.id_token } : null;
+      },
+      move: (tool, email) => sync.move(tool, email),
+      recorderQuota: (body) => recorderBridge.handle(body),
+      captureTurnEnd: deps.captureTurnEnd,
+      recall: deps.recall,
+    }).then(
+      async (made) => {
+        // A log out came while it started: it is not kept. (A stop waits for it, as for the rest of the install.)
+        if (asked !== wipes) {
+          await made.close();
+          endpointStarting = undefined;
+          throw new Error("endpoint_cancelled");
+        }
+        endpoint = made;
+        return made;
+      },
+      (error: unknown) => {
+        endpointStarting = undefined;
+        throw error;
+      },
+    );
+    return endpointStarting;
+  }
+
+  const codexUrlFile = join(deps.dir, "codex-refresh-url");
+  /** The file the profile block reads: present, with the endpoint's address, only while the machine uses a Codex account from Core. */
+  async function writeCodexUrl() {
+    if (!endpoint || !(await sync.applied()).codex) return void (await rm(codexUrlFile, { force: true }));
+    await writeAtomic(codexUrlFile, endpoint.codexUrl, true);
+  }
+  function publishCodexUrl() {
+    const asked = wipes;
+    const write = async () => {
+      if (asked !== wipes) return;
+      await ensureEndpoint();
+      await writeCodexUrl();
+    };
+    installing = installing.then(write, write);
+    return installing;
+  }
+
   async function installNow() {
-    if (!endpoint) {
-      endpoint = await createSubEndpoint({
-        dir: deps.dir,
-        applied: () => sync.applied(),
-        needsLogin: async () => (await store.readAgentState()).needsLogin,
-        foreign: async () => (await store.readAgentState()).foreign,
-        stuckObserved: async () =>
-          Object.entries((await store.readAgentState()).observed)
-            .filter(([, seen]) => seen.variants.length > 0 && seen.variants.every((v) => (v.tries ?? 0) >= OBSERVED_TRIES))
-            .map(([account, seen]) => ({ account, tries: Math.max(...seen.variants.map((v) => v.tries ?? 0)) })),
-        move: (tool, email) => sync.move(tool, email),
-        recorderQuota: (body) => recorderBridge.handle(body),
-        captureTurnEnd: deps.captureTurnEnd,
-        recall: deps.recall,
-      });
-    }
-    await writeProfileBlocks({ home: paths.home, platform, now: deps.now(), shell: paths.shell, recorder: recorderStarted ? deps.recorder?.profile() : undefined });
+    await ensureEndpoint();
+    await writeCodexUrl();
+    await writeProfileBlocks({ home: paths.home, platform, now: deps.now(), shell: paths.shell, recorder: recorderStarted ? deps.recorder?.profile() : undefined, codexRefreshFile: codexUrlFile });
     await installSubCommands({ ...subDirs, dir: deps.dir, now: deps.now() });
     // The recorder needs the endpoint above (its link to this plugin). It starts without holding the install: a service
     // that is slow to come up must not delay the commands. The profile is written again once it knows what it can carry.
@@ -195,11 +236,13 @@ export function createDeviceAgent(deps: DeviceAgentDeps) {
   let subscribed = false;
   /** Bumped by a wipe and by a stop: work that began before it must not write files afterwards. */
   let generation = 0;
+  /** Bumped by a wipe only. */
+  let wipes = 0;
   const rewriteProfile = () => {
     const asked = generation;
     const write = async () => {
       if (asked !== generation || !endpoint) return;
-      await writeProfileBlocks({ home: paths.home, platform, now: deps.now(), shell: paths.shell, recorder: deps.recorder?.profile() });
+      await writeProfileBlocks({ home: paths.home, platform, now: deps.now(), shell: paths.shell, recorder: deps.recorder?.profile(), codexRefreshFile: codexUrlFile });
     };
     installing = installing.then(write, write);
     return installing;
@@ -209,18 +252,22 @@ export function createDeviceAgent(deps: DeviceAgentDeps) {
     sync,
     /** Starts the channel. It stays quiet while logged out and connects once a key exists. */
     async start() {
-      // A login that was cut short by a stop leaves a temporary directory and, for agy, the keychain item to put back.
-      await addAccount.recover().catch(() => log("add account recovery failed"));
+      // The state of an earlier version may hold a refresh token: a rewrite clears it (the store drops it on read).
+      const held = await store.readAgentState();
+      if (Object.keys(held.accounts).length > 0) await store.writeAgentState(held).catch(() => log("device agent state rewrite failed"));
+      if (deps.sessionQueueDir) tracker.start();
       sync.start();
     },
     /** A new login: the channel starts again (a log out or a revoke stopped it). */
     async onConnected() {
+      if (deps.sessionQueueDir) tracker.start();
       sync.start();
     },
     /** Logs out and revokes alike: the logins this machine holds copies of go, and so do the files made for them. */
     async wipeLocal() {
       generation++;
-      await addAccount.cancel().catch(() => undefined);
+      wipes++;
+      tracker.stop();
       await sync.wipe();
       recorderStarted = false;
       recorderStarting = false;
@@ -230,19 +277,31 @@ export function createDeviceAgent(deps: DeviceAgentDeps) {
       await installing.catch(() => undefined);
       await endpoint?.close();
       endpoint = undefined;
+      endpointStarting = undefined;
+      await removeCodexEndpoint(deps.dir);
+      await rm(codexUrlFile, { force: true });
       await rm(join(deps.dir, "injections.jsonl"), { force: true });
       await removeProfileBlocks({ home: paths.home, platform });
       await removeSubCommands(subDirs);
     },
     async stop() {
       generation++;
-      await addAccount.cancel().catch(() => undefined);
+      tracker.stop();
       sync.stop();
       deps.recorder?.stop();
       await installing.catch(() => undefined);
       await endpoint?.close();
+      endpointStarting = undefined;
     },
-    addAccount,
+    /** A Paseo agent was closed or archived: its session no longer counts. */
+    agentEnded: (agent: string) => tracker.agentEnded(agent),
+    codexRefreshHook: createCodexRefreshHook({
+      url: async () => {
+        // Only a machine that has a Codex login from Core points Codex's refresh at the endpoint.
+        if (!(await sync.applied()).codex) return null;
+        return ensureEndpoint().then((made) => made.codexUrl, () => null);
+      },
+    }),
     stripHook: createEnvStripHook({ daemonEnv: () => env }),
     sessionOpenHook: createSessionOpenHook({ sync, budgetMs: SESSION_SYNC_BUDGET_MS, log }),
   };

@@ -83,7 +83,7 @@ describe("securityKeychain", () => {
       return { code: 0, stdout: JSON.stringify({ claudeAiOauth: { accessToken: "a" } }) };
     });
     const home = await mkdtemp(join(tmpdir(), "pam-stores-"));
-    const stores = createLoginStores({ home, platform: "darwin", keychain, backupDir: join(home, "b"), user: "dale", env: {} });
+    const stores = createLoginStores({ home, platform: "darwin", keychain, user: "dale", env: {} });
     await stores.claude.read();
     expect(seen[0]).not.toContain("-a");
   });

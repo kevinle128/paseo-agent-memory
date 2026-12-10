@@ -3,9 +3,11 @@ import { existsSync } from "node:fs";
 import { chmod, lstat, mkdtemp, readFile, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
+  CODEX_REFRESH_URL_VAR,
   STRIPPED_ENV_VARS,
+  createCodexRefreshHook,
   createEnvStripHook,
   profileBlock,
   removeProfileBlocks,
@@ -38,6 +40,32 @@ describe("stripSessionEnv", () => {
   });
 });
 
+describe("the Claude refresh token variable", () => {
+  it("is removed from a session and from the daemon's inheritance, so Claude Code never gets a token to refresh with", () => {
+    expect(STRIPPED_ENV_VARS).toContain("CLAUDE_CODE_OAUTH_REFRESH_TOKEN");
+    expect(stripSessionEnv({ CLAUDE_CODE_OAUTH_REFRESH_TOKEN: "r", KEEP: "1" }, {})).toEqual({ KEEP: "1" });
+    expect(stripSessionEnv({ KEEP: "1" }, { CLAUDE_CODE_OAUTH_REFRESH_TOKEN: "r" })).toEqual({ KEEP: "1", CLAUDE_CODE_OAUTH_REFRESH_TOKEN: "" });
+    expect(profileBlock("posix")).toContain("unset CLAUDE_CODE_OAUTH_REFRESH_TOKEN");
+    expect(profileBlock("powershell")).toContain("Remove-Item Env:CLAUDE_CODE_OAUTH_REFRESH_TOKEN");
+  });
+});
+
+describe("createCodexRefreshHook", () => {
+  const request = (provider: string) => ({ provider, env: { A: "1" } });
+
+  it("points a Codex session's token refresh at the endpoint", async () => {
+    const hook = createCodexRefreshHook({ url: async () => "http://127.0.0.1:5/codex/token/s" });
+    expect((await hook({ request: request("codex") }))?.env).toEqual({ A: "1", [CODEX_REFRESH_URL_VAR]: "http://127.0.0.1:5/codex/token/s" });
+  });
+
+  it("leaves another provider alone, and a Codex session when there is no endpoint to point at", async () => {
+    const url = vi.fn(async () => "http://127.0.0.1:5/codex/token/s");
+    expect(await createCodexRefreshHook({ url })({ request: request("claude") })).toBeUndefined();
+    expect(url).not.toHaveBeenCalled();
+    expect(await createCodexRefreshHook({ url: async () => null })({ request: request("codex") })).toBeUndefined();
+  });
+});
+
 describe("createEnvStripHook", () => {
   const request = (env: Record<string, string>) => ({ provider: "codex", env, mcpServers: {} });
 
@@ -58,6 +86,15 @@ describe("shell profile", () => {
     const block = profileBlock("posix");
     for (const name of STRIPPED_ENV_VARS) expect(block).toContain(`unset ${name}`);
     expect(profileBlock("powershell")).toContain("Remove-Item Env:ANTHROPIC_API_KEY");
+  });
+
+  it("reads Codex's refresh address from a private file, in the quoting of each shell, and only when a file is named", () => {
+    const file = "/data/it's/codex-refresh-url";
+    expect(profileBlock("posix", undefined, file)).toContain(`if [ -r '/data/it'\\''s/codex-refresh-url' ]; then export ${CODEX_REFRESH_URL_VAR}="$(cat '/data/it'\\''s/codex-refresh-url')"; fi`);
+    const power = profileBlock("powershell", undefined, file);
+    expect(power).toContain("Test-Path -LiteralPath '/data/it''s/codex-refresh-url'");
+    expect(power).toContain(`:${CODEX_REFRESH_URL_VAR} = (Get-Content -LiteralPath '/data/it''s/codex-refresh-url' -Raw).Trim()`);
+    expect(profileBlock("posix")).not.toContain(CODEX_REFRESH_URL_VAR);
   });
 
   it("writes the block to zsh and bash profiles once, keeps other lines, and removes it again", async () => {

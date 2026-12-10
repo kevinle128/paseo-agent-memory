@@ -83,6 +83,7 @@ describe("device api requests", () => {
     await api().logout(panel.origin, "install-0001", SECRET_KEY);
     const [request] = panel.requests;
     expect(request.headers["x-tdai-user-key"]).toBe(SECRET_KEY);
+    expect(request.headers["x-tdai-install-id"]).toBe("install-0001");
     expect(JSON.stringify(request.body)).not.toContain(SECRET_KEY);
   });
 

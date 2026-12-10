@@ -29,8 +29,7 @@ if ((await keychain.read(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT)) !== null) 
   process.exit(3);
 }
 
-const backupDir = await mkdtemp(join(tmpdir(), "pam-agy-check-"));
-const stores = createLoginStores({ home: homedir(), platform: "darwin", keychain, backupDir, user: userInfo().username, env: process.env });
+const stores = createLoginStores({ home: homedir(), platform: "darwin", keychain, user: userInfo().username, env: process.env });
 const result: Record<string, unknown> = {};
 try {
   await stores.agy.write(JSON.parse(await readFile(loginFile, "utf8")));
@@ -72,7 +71,6 @@ try {
   }
 } finally {
   await keychain.remove(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT);
-  await rm(backupDir, { recursive: true, force: true });
   result.itemRemoved = (await keychain.read(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT)) === null;
 }
 console.log(JSON.stringify(result));

@@ -8,10 +8,6 @@ import {
   accountsRpc,
   switchAccountRpc,
   watchdogRpc,
-  addAccountCancelRpc,
-  addAccountCodeRpc,
-  addAccountStartRpc,
-  addAccountStatusRpc,
   installHookRpc,
   inventoryListRpc,
   inventoryRescanRpc,
@@ -265,6 +261,7 @@ export default function contribute(server: PluginServerContext) {
     recall: (body) => recallForNativeHook(injection, body),
     paths,
     recorder,
+    sessionQueueDir: recorderPaths(dir, paths.home).data,
     captureWipe: () => capture.wipe(),
     captureTurnEnd: async (body) => {
       await noteTurnEnd({ tool: body.tool as "claude" | "codex" | "agy", session: String(body.session), ...(typeof body.agent === "string" ? { agent: body.agent } : {}), ...(typeof body.pid === "number" ? { pid: body.pid } : {}), ...(typeof body.cwd === "string" ? { cwd: body.cwd } : {}) });
@@ -366,8 +363,14 @@ export default function contribute(server: PluginServerContext) {
   );
   server.addHook(
     "agent.open.before",
-    chainOpenSteps(hasTurnRecall ? chainOpenSteps(openWithRecorder, createMemoryPromptHook()) : openWithRecorder, deviceAgent.stripHook),
+    chainOpenSteps(
+      chainOpenSteps(hasTurnRecall ? chainOpenSteps(openWithRecorder, createMemoryPromptHook()) : openWithRecorder, deviceAgent.codexRefreshHook),
+      deviceAgent.stripHook,
+    ),
   );
+  // A closed or archived Paseo agent no longer counts as a running session of its Client Type.
+  server.addHook("agent.close.after", async (payload) => deviceAgent.agentEnded(payload.agent.id));
+  server.addHook("agent.archive.after", async (payload) => deviceAgent.agentEnded(payload.agent.id));
   server.addHook("agent.turn.after", createCaptureTurnHook({ noteTurnEnd }));
   server.addHook(
     "agent.turn.after",
@@ -396,22 +399,6 @@ export default function contribute(server: PluginServerContext) {
   server.handle(logoutRpc, async ({ force }) => {
     await ready();
     return machine.logout(force ?? false);
-  });
-  server.handle(addAccountStartRpc, async ({ tool }) => {
-    await ready();
-    return deviceAgent.addAccount.start(tool);
-  });
-  server.handle(addAccountCodeRpc, async ({ code }) => {
-    await ready();
-    return deviceAgent.addAccount.submitCode(code);
-  });
-  server.handle(addAccountStatusRpc, async () => {
-    await ready();
-    return deviceAgent.addAccount.view();
-  });
-  server.handle(addAccountCancelRpc, async () => {
-    await ready();
-    return deviceAgent.addAccount.cancel();
   });
   server.handle(accountsRpc, async () => {
     const applied = await deviceAgent.sync.applied();

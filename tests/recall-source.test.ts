@@ -3,7 +3,7 @@ import { createProxyRecallSource, gitIdentity } from "../server/recall-source";
 import type { RecallInput } from "../server/injection";
 
 const NOW = Date.UTC(2026, 11, 9, 5, 0, 0);
-const credential = { origin: "https://panel.test", instanceId: "default", key: "device-key-aaaa", keyId: "key-1", expiresAt: new Date(NOW + 60_000).toISOString() };
+const credential = { origin: "https://panel.test", instanceId: "default", installId: "install-aaaa-1111", key: "device-key-aaaa", keyId: "key-1", expiresAt: new Date(NOW + 60_000).toISOString() };
 const input = (over: Partial<RecallInput> = {}): RecallInput => ({
   tool: "codex",
   session: "agent-1",
@@ -35,7 +35,7 @@ describe("proxy recall source", () => {
     expect(await source(input())).toBe("<tdai_recalled_l1_memories>a</tdai_recalled_l1_memories>");
     const [url, init] = fetch.mock.calls[0] as [string, RequestInit];
     expect(url).toBe("https://proxy.test:8096/v1/devices/recall");
-    expect(init.headers).toMatchObject({ "x-tdai-user-key": "device-key-aaaa", "x-tdai-service-id": "default" });
+    expect(init.headers).toMatchObject({ "x-tdai-user-key": "device-key-aaaa", "x-tdai-service-id": "default", "x-tdai-install-id": "install-aaaa-1111" });
     expect(JSON.parse(String(init.body))).toEqual({
       tool: "codex",
       session_id: "agent-1",
@@ -43,7 +43,7 @@ describe("proxy recall source", () => {
       cwd: "/work/repo",
       git_toplevel: "/work/repo",
       git_remote: "https://git.example.com/org/repo.git",
-      device_id: "key-1",
+      device_id: "install-aaaa-1111",
     });
   });
 

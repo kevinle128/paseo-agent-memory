@@ -361,6 +361,8 @@ export default function contribute(server: PluginServerContext) {
     chainOpenSteps(deviceAgent.sessionOpenHook, attachMcp),
     createRecorderEnvHook({ status: () => recorder.status().tools, dir, port: RECORDER_PORT, home: paths.home }),
   );
+  // Before Paseo checks that the provider is available: Antigravity's check needs a login that has not ended.
+  server.addHook("agent.create.before", deviceAgent.agentCreateHook);
   server.addHook(
     "agent.open.before",
     chainOpenSteps(

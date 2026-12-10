@@ -644,3 +644,82 @@ describe("kill and restart", () => {
     expect(rows.map((r) => r.seq)).toEqual(rows.map((_, i) => i + 1));
   });
 });
+
+describe("renewing an ended login before the request goes out", () => {
+  const renew = (b: { calls: Record<string, unknown>[] }) => b.calls.filter((c) => c.state === "renew");
+  const agyRequest = (token: string) =>
+    Buffer.from(`POST /v1internal:streamGenerateContent HTTP/1.1\r\nHost: daily-cloudcode-pa.googleapis.com\r\nAuthorization: Bearer ${token}\r\nContent-Length: 2\r\n\r\n{}`);
+
+  it("Claude: swaps the ended token for the renewed one, keeps every other byte, and swaps again with no new question", async () => {
+    stub.onHttp = () => ({ status: 200, body: '{"served":true}' });
+    const { rec, ca, bridge } = await boot();
+    bridge.reply = (b) => (b.state === "renew" ? { ok: true, to: { authorization: "Bearer tokNew" } } : { ok: true });
+    const mark = stub.requests.length;
+    const sock = await connectVia(rec.port, "api.anthropic.com", ca);
+    const reply = await rawExchange(sock, claudeRequest("tokOld"));
+    expect(statusOf(reply)).toBe(200);
+    const sent = claudeRequest("tokOld").toString();
+    expect(stub.requests[mark]!.raw.toString()).toBe(sent.replace("Bearer tokOld", "Bearer tokNew"));
+    expect(renew(bridge)).toHaveLength(1);
+    expect(renew(bridge)[0]).toMatchObject({ tool: "claude", authorization: "Bearer tokOld" });
+    // The running tool still holds the old token.
+    await rawExchange(sock, claudeRequest("tokOld"));
+    expect(stub.requests.at(-1)!.headers).toContain("Bearer tokNew");
+    expect(renew(bridge)).toHaveLength(1);
+    sock.destroy();
+    expect(rec.output()).not.toContain("tokOld");
+    expect(rec.output()).not.toContain("tokNew");
+  });
+
+  it("agy: swaps the token of a request to the Code Assist host", async () => {
+    stub.onHttp = () => ({ status: 200, body: "{}" });
+    const { rec, ca, bridge } = await boot();
+    bridge.reply = (b) => (b.state === "renew" ? { ok: true, to: { authorization: "Bearer ya29.New" } } : { ok: true });
+    const mark = stub.requests.length;
+    const sock = await connectVia(rec.port, "daily-cloudcode-pa.googleapis.com", ca);
+    expect(statusOf(await rawExchange(sock, agyRequest("ya29.Old")))).toBe(200);
+    sock.destroy();
+    expect(stub.requests[mark]!.headers).toContain("Bearer ya29.New");
+    expect(stub.requests[mark]!.headers).not.toContain("ya29.Old");
+    expect(renew(bridge)[0]).toMatchObject({ tool: "agy" });
+  });
+
+  it("leaves a request alone when the plugin says the login is still valid, and does not ask again for a while", async () => {
+    stub.onHttp = () => ({ status: 200, body: "{}" });
+    const { rec, ca, bridge } = await boot();
+    bridge.reply = () => ({ ok: true });
+    const mark = stub.requests.length;
+    const sock = await connectVia(rec.port, "api.anthropic.com", ca);
+    await rawExchange(sock, claudeRequest("tokA"));
+    await rawExchange(sock, claudeRequest("tokA"));
+    sock.destroy();
+    expect(stub.requests[mark]!.raw.toString()).toBe(claudeRequest("tokA").toString());
+    expect(stub.requests[mark + 1]!.headers).toContain("Bearer tokA");
+    expect(renew(bridge)).toHaveLength(1);
+  });
+
+  it("forwards the request unchanged when no renewed login comes", async () => {
+    stub.onHttp = () => ({ status: 200, body: "{}" });
+    const { rec, ca, bridge } = await boot();
+    bridge.reply = (b) => (b.state === "renew" ? { ok: false, reason: "bridge_error" } : { ok: true });
+    const mark = stub.requests.length;
+    const sock = await connectVia(rec.port, "api.anthropic.com", ca);
+    expect(statusOf(await rawExchange(sock, claudeRequest("tokOld")))).toBe(200);
+    sock.destroy();
+    expect(stub.requests[mark]!.raw.toString()).toBe(claudeRequest("tokOld").toString());
+  });
+
+  it("does not ask for Codex", async () => {
+    stub.onHttp = () => ({ status: 200, body: "{}" });
+    const { rec, ca, bridge } = await boot();
+    bridge.reply = () => ({ ok: true, to: { authorization: "Bearer tokNew" } });
+    const mark = stub.requests.length;
+    const sock = await connectVia(rec.port, "chatgpt.com", ca);
+    const body = "{}";
+    await rawExchange(sock, Buffer.from(`POST /backend-api/codex/responses HTTP/1.1\r\nHost: chatgpt.com\r\nAuthorization: Bearer tokCodex\r\nContent-Length: ${body.length}\r\n\r\n${body}`));
+    sock.destroy();
+    expect(renew(bridge)).toHaveLength(0);
+    expect(stub.requests[mark]!.headers).toContain("Bearer tokCodex");
+  });
+});
+

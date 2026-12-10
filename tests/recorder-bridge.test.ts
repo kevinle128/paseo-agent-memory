@@ -15,9 +15,10 @@ const blobs = {
   agy: (t: string, project: string): LoginBlob => ({ token: { access_token: t, refresh_token: `refresh-${t}` }, project, id_token_email: "a@x.com" }),
 };
 
-function setup(over: { applied?: Partial<Record<Tool, { account: string; email: string; version: number }>>; assign?: (tool: Tool) => Promise<AssignOutcome>; reportOk?: boolean } = {}) {
+function setup(over: { fresh?: (tool: Tool) => LoginBlob | null; applied?: Partial<Record<Tool, { account: string; email: string; version: number }>>; assign?: (tool: Tool) => Promise<AssignOutcome>; reportOk?: boolean } = {}) {
   const calls: string[] = [];
   const reports: Record<string, unknown>[] = [];
+  const logs: string[] = [];
   const stores: Record<Tool, { current: LoginBlob | null; read(): Promise<LoginBlob | null> }> = {
     claude: { current: blobs.claude("old-claude"), read: async () => stores.claude.current },
     codex: { current: blobs.codex("old-codex", "acct-old"), read: async () => stores.codex.current },
@@ -31,6 +32,10 @@ function setup(over: { applied?: Partial<Record<Tool, { account: string; email: 
         reports.push(r as unknown as Record<string, unknown>);
         return over.reportOk ?? true;
       },
+      freshLogin: async (tool) => {
+        calls.push(`fresh:${tool}`);
+        return over.fresh ? over.fresh(tool) : null;
+      },
       assign: async (tool) => {
         calls.push("assign");
         if (over.assign) return over.assign(tool);
@@ -41,9 +46,10 @@ function setup(over: { applied?: Partial<Record<Tool, { account: string; email: 
       },
     },
     stores,
-    log: () => {},
+    log: (m) => logs.push(m),
+    now: () => NOW,
   });
-  return { bridge, calls, reports, stores };
+  return { bridge, calls, reports, stores, logs };
 }
 
 describe("recorder bridge", () => {
@@ -137,5 +143,44 @@ describe("local endpoint route", () => {
     expect(await ok.json()).toEqual({ ok: true, account: "x" });
     expect(seen).toHaveLength(1);
     await ep.close();
+  });
+
+  describe("renew", () => {
+    const ended = { claudeAiOauth: { accessToken: "old-claude", refreshToken: "", expiresAt: NOW - 1000 } } as LoginBlob;
+    const endingSoon = { claudeAiOauth: { accessToken: "old-claude", refreshToken: "", expiresAt: NOW + 30_000 } } as LoginBlob;
+    const renewed = { claudeAiOauth: { accessToken: "renewed-claude", refreshToken: "", expiresAt: NOW + 3_600_000 } } as LoginBlob;
+
+    it("gives the renewed token when the request carries the ended token of the login in use", async () => {
+      for (const current of [ended, endingSoon]) {
+        const h = setup({ fresh: () => renewed });
+        h.stores.claude.current = current;
+        const reply = await h.bridge.handle({ tool: "claude", state: "renew", authorization: "Bearer old-claude" });
+        expect(reply).toEqual({ ok: true, to: { authorization: "Bearer renewed-claude" } });
+        expect(h.calls).toEqual(["fresh:claude"]);
+        expect(h.logs.join("\n")).not.toContain("claude-");
+      }
+    });
+
+    it("answers with no change when the login is still valid", async () => {
+      const h = setup({ fresh: () => renewed });
+      expect(await h.bridge.handle({ tool: "claude", state: "renew", authorization: "Bearer old-claude" })).toEqual({ ok: true });
+      expect(h.calls).toEqual([]);
+    });
+
+    it("answers with no change when the request does not carry the login in use, or no new login comes", async () => {
+      const h = setup({ fresh: () => null });
+      h.stores.claude.current = ended;
+      expect(await h.bridge.handle({ tool: "claude", state: "renew", authorization: "Bearer someone-else" })).toEqual({ ok: true });
+      expect(h.calls).toEqual([]);
+      expect(await h.bridge.handle({ tool: "claude", state: "renew", authorization: "Bearer old-claude" })).toEqual({ ok: true });
+      expect(h.calls).toEqual(["fresh:claude"]);
+    });
+
+    it("renews agy from the expiry of its token and refuses Codex", async () => {
+      const h = setup({ fresh: () => blobs.agy("renewed-agy", "p") });
+      h.stores.agy.current = { token: { access_token: "old-agy", expiry: new Date(NOW - 5000).toISOString() }, project: "p" } as LoginBlob;
+      expect(await h.bridge.handle({ tool: "agy", state: "renew", authorization: "Bearer old-agy" })).toEqual({ ok: true, to: { authorization: "Bearer renewed-agy" } });
+      expect(await h.bridge.handle({ tool: "codex", state: "renew", authorization: "Bearer x" })).toEqual({ ok: false, reason: "bad_request" });
+    });
   });
 });

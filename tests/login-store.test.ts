@@ -78,12 +78,68 @@ describe("claude store", () => {
     expect(await stores.claude.read()).toMatchObject(claudeBlob("new"));
   });
 
-  it("uses the keychain item on macOS and does not write the file", async () => {
+  it("writes the keychain item and the credentials file on macOS", async () => {
     const { home, keychain, stores } = await setup("darwin");
     await stores.claude.write(claudeBlob("kc"));
     expect(JSON.parse(keychain.items.get("Claude Code-credentials")!).claudeAiOauth.accessToken).toBe("kc");
-    await expect(stat(join(home, ".claude", ".credentials.json"))).rejects.toThrow();
+    const file = join(home, ".claude", ".credentials.json");
+    expect(JSON.parse(await readFile(file, "utf8")).claudeAiOauth.accessToken).toBe("kc");
+    expect(await mode(file)).toBe(0o600);
     expect((await stores.claude.read())?.claudeAiOauth).toMatchObject({ accessToken: "kc" });
+  });
+
+  it("keeps the other keys of the credentials file on macOS, and replaces an older login in it", async () => {
+    const { home, stores } = await setup("darwin");
+    const file = join(home, ".claude", ".credentials.json");
+    await mkdir(join(home, ".claude"), { recursive: true });
+    await writeFile(file, JSON.stringify({ mcpOAuth: { s: 1 }, claudeAiOauth: { accessToken: "old" } }));
+    await stores.claude.write(claudeBlob("kc"));
+    const saved = JSON.parse(await readFile(file, "utf8"));
+    expect(saved.mcpOAuth).toEqual({ s: 1 });
+    expect(saved.claudeAiOauth.accessToken).toBe("kc");
+  });
+
+  it("writes the file in the directory that CLAUDE_CONFIG_DIR names on macOS", async () => {
+    const home = await mkdtemp(join(tmpdir(), "pam-stores-"));
+    const dir = join(home, "seat");
+    const stores = createLoginStores({ home, platform: "darwin", keychain: new FakeKeychain(), user: "u", env: { CLAUDE_CONFIG_DIR: dir } });
+    await stores.claude.write(claudeBlob("seat"));
+    expect(JSON.parse(await readFile(join(dir, ".credentials.json"), "utf8")).claudeAiOauth.accessToken).toBe("seat");
+    await expect(stat(join(home, ".claude"))).rejects.toThrow();
+  });
+
+  it("keeps the keychain write and fails the apply when the credentials file cannot be written", async () => {
+    const { home, keychain, stores } = await setup("darwin");
+    // A directory where the file belongs makes the file write fail.
+    await mkdir(join(home, ".claude", ".credentials.json"), { recursive: true });
+    await expect(stores.claude.write(claudeBlob("kc"))).rejects.toThrow("claude_file_write_failed");
+    expect(JSON.parse(keychain.items.get("Claude Code-credentials")!).claudeAiOauth.accessToken).toBe("kc");
+  });
+
+  it("does not write the file when the keychain write did not verify", async () => {
+    const { home, keychain, stores } = await setup("darwin");
+    keychain.items.set("Claude Code-credentials", JSON.stringify({ claudeAiOauth: { accessToken: "old" } }));
+    keychain.corruptNext = true;
+    await expect(stores.claude.write(claudeBlob("kc"))).rejects.toThrow("keychain_verify_failed");
+    await expect(stat(join(home, ".claude", ".credentials.json"))).rejects.toThrow();
+  });
+
+  it("reads the login of the credentials file for the store check, and null when the file has none", async () => {
+    const { home, stores } = await setup("darwin");
+    expect(await stores.claude.mirror!.read()).toBeNull();
+    const file = join(home, ".claude", ".credentials.json");
+    await mkdir(join(home, ".claude"), { recursive: true });
+    await writeFile(file, JSON.stringify({ mcpOAuth: { s: 1 } }));
+    expect(await stores.claude.mirror!.read()).toBeNull();
+    await stores.claude.mirror!.write(claudeBlob("m"));
+    expect((await stores.claude.mirror!.read())?.claudeAiOauth).toMatchObject({ accessToken: "m" });
+    expect(JSON.parse(await readFile(file, "utf8")).mcpOAuth).toEqual({ s: 1 });
+  });
+
+  it("has no login file mirror off macOS", async () => {
+    const { stores } = await setup("linux");
+    expect(stores.claude.mirror).toBeUndefined();
+    expect(stores.agy.mirror).toBeUndefined();
   });
 
   it("falls back to the file when the keychain cannot be written (SSH session)", async () => {
@@ -245,6 +301,42 @@ describe("removing the login", () => {
     await expect(stat(file)).rejects.toThrow();
   });
 
+  it("takes the login out of the Claude credentials file on macOS too, and keeps the other keys", async () => {
+    const { home, keychain, stores } = await setup("darwin");
+    const file = join(home, ".claude", ".credentials.json");
+    await mkdir(join(home, ".claude"), { recursive: true });
+    await writeFile(file, JSON.stringify({ mcpOAuth: { s: 1 }, ...claudeBlob("x") }));
+    keychain.items.set("Claude Code-credentials", JSON.stringify(claudeBlob("x")));
+    await stores.claude.remove();
+    expect(keychain.items.has("Claude Code-credentials")).toBe(false);
+    expect(JSON.parse(await readFile(file, "utf8"))).toEqual({ mcpOAuth: { s: 1 } });
+    await writeFile(file, JSON.stringify(claudeBlob("x")));
+    await stores.claude.remove();
+    await expect(stat(file)).rejects.toThrow();
+  });
+
+  it("takes the login out of the Claude credentials file even when the keychain item cannot be read", async () => {
+    const { home, keychain, stores } = await setup("darwin");
+    const file = join(home, ".claude", ".credentials.json");
+    await mkdir(join(home, ".claude"), { recursive: true });
+    await writeFile(file, JSON.stringify({ mcpOAuth: { s: 1 }, ...claudeBlob("x") }));
+    keychain.readError = new Error("keychain_read_failed");
+    await expect(stores.claude.remove()).rejects.toThrow("keychain_read_failed");
+    expect(JSON.parse(await readFile(file, "utf8"))).toEqual({ mcpOAuth: { s: 1 } });
+  });
+
+  it("takes the login out of the agy file, keeps other keys, and deletes the file when nothing else is in it", async () => {
+    const { home, stores } = await setup("darwin");
+    const file = join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token");
+    await stores.agy.write(agyBlob("x"));
+    await stores.agy.remove();
+    await expect(stat(file)).rejects.toThrow();
+    await mkdir(join(home, ".gemini", "antigravity-cli"), { recursive: true });
+    await writeFile(file, JSON.stringify({ ...agyBlob("x"), writer_id: "w", other: 7 }));
+    await stores.agy.remove();
+    expect(JSON.parse(await readFile(file, "utf8"))).toEqual({ other: 7 });
+  });
+
   it("deletes the agy keychain item, and does nothing when there is none", async () => {
     const { keychain, stores } = await setup("darwin");
     await stores.agy.remove();
@@ -308,6 +400,51 @@ describe("agy store", () => {
     await stores.agy.write(agyBlob("n"));
     expect(decode(keychain.items.get("gemini/antigravity")!).other).toBe(7);
     expect((await stores.agy.read())?.token).toMatchObject({ access_token: "n" });
+  });
+
+  describe("login file", () => {
+    const fileOf = (home: string) => join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token");
+
+    it("is written with every keychain write: plain JSON, mode 600, directory mode 700, same writer_id", async () => {
+      const { home, keychain, stores } = await setup("darwin");
+      await stores.agy.write(agyBlob("a"));
+      const file = fileOf(home);
+      const saved = JSON.parse(await readFile(file, "utf8"));
+      expect(saved.token.access_token).toBe("a");
+      expect(saved.writer_id).toBe(decode(keychain.items.get("gemini/antigravity")!).writer_id);
+      expect(await mode(file)).toBe(0o600);
+      expect(await mode(join(home, ".gemini", "antigravity-cli"))).toBe(0o700);
+      await stores.agy.write(agyBlob("b"));
+      expect(JSON.parse(await readFile(file, "utf8")).token.access_token).toBe("b");
+    });
+
+    it("keeps unknown fields of the existing file", async () => {
+      const { home, stores } = await setup("darwin");
+      await mkdir(join(home, ".gemini", "antigravity-cli"), { recursive: true });
+      await writeFile(fileOf(home), JSON.stringify({ token: { access_token: "o" }, other: 7 }));
+      await stores.agy.write(agyBlob("n"));
+      const saved = JSON.parse(await readFile(fileOf(home), "utf8"));
+      expect(saved.other).toBe(7);
+      expect(saved.token.access_token).toBe("n");
+    });
+
+    it("keeps the keychain write and fails the apply when the file cannot be written", async () => {
+      const { home, keychain, stores } = await setup("darwin");
+      await mkdir(fileOf(home), { recursive: true });
+      await expect(stores.agy.write(agyBlob("a"))).rejects.toThrow("agy_file_write_failed");
+      expect(decode(keychain.items.get("gemini/antigravity")!).token.access_token).toBe("a");
+    });
+
+    it("is read for the store check: the login, or null when the file has none", async () => {
+      const { home, stores } = await setup("darwin");
+      expect(await stores.agy.mirror!.read()).toBeNull();
+      await mkdir(join(home, ".gemini", "antigravity-cli"), { recursive: true });
+      await writeFile(fileOf(home), JSON.stringify({ other: 7 }));
+      expect(await stores.agy.mirror!.read()).toBeNull();
+      await stores.agy.mirror!.write(agyBlob("m"));
+      expect((await stores.agy.mirror!.read())?.token).toMatchObject({ access_token: "m" });
+      expect(JSON.parse(await readFile(fileOf(home), "utf8")).other).toBe(7);
+    });
   });
 
   it("is not supported off macOS and says so", async () => {

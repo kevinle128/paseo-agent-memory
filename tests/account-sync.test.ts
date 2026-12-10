@@ -79,7 +79,25 @@ class MemoryState implements StateStore {
   }
 }
 
-function fakeStore(): LoginStore & { removed: number; writes: LoginBlob[]; failWrite: boolean; live: LoginBlob | null | undefined } {
+type FakeStore = LoginStore & { removed: number; writes: LoginBlob[]; failWrite: boolean; live: LoginBlob | null | undefined };
+
+/** A store with a login file next to it (macOS): `file.value` is what the file holds, `file.writes` what the plugin put in it. */
+function withFile(store: FakeStore) {
+  const file = { value: null as LoginBlob | null, writes: [] as LoginBlob[], failWrite: false };
+  store.mirror = {
+    async read() {
+      return file.value;
+    },
+    async write(blob) {
+      if (file.failWrite) throw new Error("file_failed");
+      file.writes.push(blob);
+      file.value = blob;
+    },
+  };
+  return file;
+}
+
+function fakeStore(): FakeStore {
   const store = {
     writes: [] as LoginBlob[],
     failWrite: false,
@@ -859,6 +877,87 @@ describe("the tool's own store", () => {
     h.stores.claude.live = claudeBlob("cached");
     await vi.advanceTimersByTimeAsync(60_000);
     expect(h.state.value.foreign).toEqual({});
+  });
+});
+
+const agyLogin = (token: string): LoginBlob => ({
+  token: { access_token: token, token_type: "Bearer", refresh_token: "", expiry: "2027-01-01T00:00:00Z" },
+  auth_method: "consumer",
+  id_token_email: "a@x.com",
+});
+
+describe.each([
+  { tool: "claude" as const, login: claudeBlob },
+  { tool: "agy" as const, login: agyLogin },
+])("the login file next to the $tool keychain item", ({ tool, login }) => {
+  async function inUse() {
+    const h = setup();
+    h.state.value.accounts[ACC] = { tool, email: "a@x.com", version: 2, blob: login("cached") };
+    h.state.value.applied[tool] = { account: ACC, email: "a@x.com", version: 2 };
+    const file = withFile(h.stores[tool]);
+    h.stores[tool].live = login("cached");
+    file.value = login("cached");
+    const sock = await h.connect();
+    sock.push({ type: "current-result", accounts: {}, request_id: (sock.last("current") as { request_id: string }).request_id });
+    await flush();
+    return { ...h, sock, file, store: h.stores[tool] };
+  }
+
+  it("does nothing while both hold the assigned login", async () => {
+    const h = await inUse();
+    await vi.advanceTimersByTimeAsync(180_000);
+    expect(h.file.writes).toEqual([]);
+    expect(h.state.value.foreign).toEqual({});
+  });
+
+  it("records a file that holds another account's login as foreign and leaves it alone", async () => {
+    const h = await inUse();
+    identities[tool] = { email: "someone-else@x.com" };
+    h.file.value = login("other-person");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(h.state.value.foreign).toEqual({ [tool]: { account: ACC, reason: "mismatch" } });
+    expect(h.file.writes).toEqual([]);
+    expect(h.store.writes).toEqual([]);
+    expect(h.logs.join("\n")).not.toContain("other-person");
+  });
+
+  it("writes the login into a file that lost it, and not into the keychain", async () => {
+    const h = await inUse();
+    h.file.value = null;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(h.file.writes).toEqual([login("cached")]);
+    expect(h.store.writes).toEqual([]);
+    expect(h.state.value.foreign).toEqual({});
+  });
+
+  it("tries a file that cannot be written again on the next pass", async () => {
+    const h = await inUse();
+    h.file.value = null;
+    h.file.failWrite = true;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(h.file.writes).toEqual([]);
+    expect(h.logs.join("\n")).toContain("login file write failed");
+    h.file.failWrite = false;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(h.file.writes).toEqual([login("cached")]);
+  });
+
+  it("does not cover a foreign keychain login with the pool login in the file", async () => {
+    const h = await inUse();
+    identities[tool] = { email: "someone-else@x.com" };
+    h.store.live = login("other-person");
+    h.file.value = null;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(h.state.value.foreign).toEqual({ [tool]: { account: ACC, reason: "mismatch" } });
+    expect(h.file.writes).toEqual([]);
+  });
+
+  it("leaves an empty file alone when the keychain holds no login either: the person logged the tool out", async () => {
+    const h = await inUse();
+    h.store.live = null;
+    h.file.value = null;
+    await vi.advanceTimersByTimeAsync(180_000);
+    expect(h.file.writes).toEqual([]);
   });
 });
 

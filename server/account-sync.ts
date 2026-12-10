@@ -404,33 +404,44 @@ export function createAccountSync(deps: AccountSyncDeps) {
     void runRefresh(msg);
   }
 
-  /** What the store holds against the login the plugin gave it. It only reports; nothing is uploaded or written over. */
+  /** What the store holds against the login the plugin gave it. It reports; nothing is uploaded, and no other login is written over. */
   async function markForeign(state: AgentState, tool: Tool) {
     const applied = state.applied[tool];
     const held = applied ? state.accounts[applied.account] : undefined;
     if (!applied || !held) return;
+    const store = deps.stores[tool];
     let live: LoginBlob | null;
+    let file: LoginBlob | null | undefined;
     try {
-      live = await deps.stores[tool].read();
+      live = await store.read();
+      file = await store.mirror?.read();
     } catch {
       return;
     }
-    if (!live) return;
-    if (sameLogin(tool, live, held.blob)) {
-      delete state.foreign[tool];
-      return;
-    }
-    const mark = (reason: "mismatch" | "unidentified" | "invalid") => {
+    type Reason = "mismatch" | "unidentified" | "invalid";
+    const judge = async (found: LoginBlob): Promise<Reason | null> => {
+      if (sameLogin(tool, found, held.blob)) return null;
+      if (!checkLogin(tool, found).ok) return "invalid";
+      const who = identityMatches(tool, await deps.identify(tool, found).catch(() => null), { email: applied.email, blob: held.blob });
+      return who === "match" ? null : who === "mismatch" ? "mismatch" : "unidentified";
+    };
+    // The keychain item and the login file next to it are two stores of one tool: either one can hold another login.
+    const reason = (live ? await judge(live) : null) ?? (file ? await judge(file) : null);
+    if (reason) {
       if (state.foreign[tool]?.reason !== reason || state.foreign[tool]?.account !== applied.account) {
         deps.log(`foreign login in the ${tool} store (account ${applied.account}, ${reason}); the next push replaces it`);
       }
       state.foreign[tool] = { account: applied.account, reason };
-    };
-    if (!checkLogin(tool, live).ok) return mark("invalid");
-    const found = await deps.identify(tool, live).catch(() => null);
-    const who = identityMatches(tool, found, { email: applied.email, blob: held.blob });
-    if (who === "match") delete state.foreign[tool];
-    else mark(who === "mismatch" ? "mismatch" : "unidentified");
+      return;
+    }
+    if (live || file) delete state.foreign[tool];
+    // A file that lost the login while the keychain item still holds it gets it again (a tool or a cleanup removed it;
+    // a first run after an upgrade has none). With no login in the keychain either, the person logged the tool out
+    // and it stays so. A foreign login in the keychain is not covered up: nothing is written over until the next push.
+    if (file === null && live && store.mirror) {
+      const blob = latestBlob(state, applied.account);
+      if (blob) await store.mirror.write(blob).catch(() => deps.log(`${tool} login file write failed; it is tried again`));
+    }
   }
 
   /** Puts the assigned account's login back into the tool's store. */

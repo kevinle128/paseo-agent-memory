@@ -1,7 +1,5 @@
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
-import { z } from "zod";
-import { HTTP_TIMEOUT_MS } from "../shared/constants";
 import { mcpUrl } from "../shared/mcp-entry";
 import {
   INSTALLER_CLIENT,
@@ -15,18 +13,18 @@ import {
 import {
   SetupFailure,
   applyAgyMcp,
-  applyOmp,
   checkAgyUrl,
   dropAgyProfileRoute,
   dropAgyUrlFile,
   dropClaudeRoute,
   dropCodexRoute,
+  dropOmpRoute,
   keyDigest,
   removeAgyMcp,
   removeClaude,
   removeCodex,
   removeOmp,
-  type OmpProvider,
+  type RouteDrop,
   type Removal,
 } from "./harness-files";
 import {
@@ -67,64 +65,6 @@ export interface HarnessView {
   removing?: boolean;
   setup?: SetupView;
   removal?: RemovalView;
-}
-
-const ModelList = z.object({
-  data: z.array(z.object({ id: z.string(), source: z.string().optional(), format: z.string().optional() }).loose()),
-});
-
-const PROVIDER_FOR_FORMAT: Record<string, { name: string; api: OmpProvider["api"]; v1: boolean }> = {
-  "anthropic-messages": { name: "memory-anthropic", api: "anthropic-messages", v1: false },
-  "openai-responses": { name: "memory-responses", api: "openai-responses", v1: true },
-};
-const CHAT_PROVIDER = { name: "memory-chat", api: "openai-completions", v1: true } as const;
-
-/**
- * The omp provider is built from the models the proxy lists for this key, one provider per wire format.
- * An empty list means omp has nothing to offer, so no provider is invented.
- */
-export async function fetchOmpProviders(opts: {
-  route: string;
-  key: string;
-  signal: AbortSignal;
-  fetch?: typeof fetch;
-}): Promise<OmpProvider[]> {
-  const controller = new AbortController();
-  const abort = () => controller.abort();
-  const timer = setTimeout(abort, HTTP_TIMEOUT_MS);
-  if (opts.signal.aborted) abort();
-  else opts.signal.addEventListener("abort", abort, { once: true });
-  try {
-    const response = await (opts.fetch ?? fetch)(`${opts.route}/v1/models`, {
-      redirect: "error",
-      headers: { authorization: `Bearer ${opts.key}`, accept: "application/json" },
-      signal: controller.signal,
-    });
-    if (response.status !== 200) return [];
-    const parsed = ModelList.safeParse(await response.json());
-    if (!parsed.success) return [];
-    const groups = new Map<string, OmpProvider>();
-    for (const model of parsed.data.data) {
-      if (!model.id || !model.source || !model.format) continue;
-      const kind = PROVIDER_FOR_FORMAT[model.format] ?? CHAT_PROVIDER;
-      const existing = groups.get(kind.name);
-      if (existing) existing.models.push(model.id);
-      else {
-        groups.set(kind.name, {
-          name: kind.name,
-          api: kind.api,
-          baseUrl: kind.v1 ? `${opts.route}/v1` : opts.route,
-          models: [model.id],
-        });
-      }
-    }
-    return [...groups.values()];
-  } catch {
-    return [];
-  } finally {
-    clearTimeout(timer);
-    opts.signal.removeEventListener("abort", abort);
-  }
 }
 
 async function ompModelsFiles(paths: Paths): Promise<string[]> {
@@ -278,6 +218,10 @@ export function createHarnessSetup(deps: HarnessSetupDeps) {
         const results = [await dropAgyUrlFile(agyUrlFile(deps.paths), route, now)];
         for (const name of [".zshrc", ".bashrc"]) results.push(await dropAgyProfileRoute(join(home, name), route, now));
         removed = results.includes("removed");
+      } else if (id === "omp") {
+        const results: RouteDrop[] = [];
+        for (const file of await ompModelsFiles(deps.paths)) results.push(await dropOmpRoute(file, route, now));
+        removed = results.includes("removed");
       } else return;
       if (removed) console.log(`proxy route removed (${id})`);
     } catch (error) {
@@ -296,19 +240,7 @@ export function createHarnessSetup(deps: HarnessSetupDeps) {
     const route = `${ctx.proxyOrigin}/${INSTALLER_CLIENT[id]}/${ctx.instanceId}`;
     const failures: HarnessFailure[] = [];
     try {
-      if (id === "claude" || id === "codex" || id === "agy") {
-        await dropRoute(id, route);
-      } else if (id === "omp") {
-        const providers = await fetchOmpProviders({
-          route,
-          key: ctx.key,
-          signal,
-          fetch: deps.fetch,
-        });
-        if (providers.length === 0) throw new SetupFailure("no_models");
-        const file = (await ompModelsFiles(deps.paths))[0] ?? join(ompAgentDir(deps.paths), "models.yml");
-        await applyOmp(file, providers, ctx.key, deps.now());
-      }
+      if (id === "claude" || id === "codex" || id === "agy" || id === "omp") await dropRoute(id, route);
     } catch (error) {
       const code: HarnessErrorCode = error instanceof SetupFailure ? error.code : "write_failed";
       console.error(`harness ${id} not configured (${code})`);
@@ -606,7 +538,7 @@ export function createHarnessSetup(deps: HarnessSetupDeps) {
       await serial(async () => {
         const rec = record ?? (await deps.store.readHarness().catch(() => null));
         if (!rec?.proxyOrigin) return console.log("proxy route check skipped (no proxy address)");
-        for (const id of ["claude", "codex", "agy"] as const) {
+        for (const id of ["claude", "codex", "omp", "agy"] as const) {
           await dropRoute(id, `${rec.proxyOrigin}/${INSTALLER_CLIENT[id]}/${rec.instanceId}`);
         }
       }).catch(() => console.error("proxy route check failed"));

@@ -41,7 +41,6 @@ let hold: Promise<void> | null;
 /** How many installer calls have reached the gate and wait there. */
 let atGate: number;
 let proxyAnswer: unknown;
-let modelsAnswer: unknown;
 
 const claudeFile = () => join(home, ".claude", "settings.json");
 const codexFile = () => join(home, ".codex", "config.toml");
@@ -54,7 +53,6 @@ function fakeFetch(): typeof fetch {
     if (url.endsWith("/api/v1/meta/instances")) {
       return new Response(JSON.stringify(proxyAnswer), { status: 200 });
     }
-    if (url.endsWith("/v1/models")) return new Response(JSON.stringify(modelsAnswer), { status: 200 });
     return new Response("{}", { status: 404 });
   }) as unknown as typeof fetch;
 }
@@ -144,15 +142,6 @@ beforeEach(async () => {
   hold = null;
   atGate = 0;
   proxyAnswer = { instances: [{ instance_id: "default", proxy_endpoint: PROXY }] };
-  modelsAnswer = {
-    data: [
-      { id: "claude-x", source: "pool", format: "anthropic-messages" },
-      { id: "gpt-x", source: "pool", format: "openai-responses" },
-      { id: "deepseek-y", source: "pool", format: "openai-chat" },
-      { id: "no-source", source: "", format: "openai-chat" },
-      { id: "no-fields" },
-    ],
-  };
   await mkdir(join(home, ".claude"), { recursive: true });
   await mkdir(join(home, ".codex"), { recursive: true });
   await mkdir(join(home, ".omp", "agent"), { recursive: true });
@@ -175,14 +164,7 @@ describe("configure", () => {
     expect(await readFile(claudeFile(), "utf8")).toBe(CLAUDE_SETTINGS);
     expect(await readFile(codexFile(), "utf8")).toBe(CODEX_CONFIG);
     await expect(stat(gatewayFile())).rejects.toThrow();
-    const omp = await readFile(ompFile(), "utf8");
-    expect(omp).toContain(`baseUrl: "${PROXY}/omp/default"`);
-    expect(omp).toContain(`baseUrl: "${PROXY}/omp/default/v1"`);
-    expect(omp).toContain("memory-anthropic:");
-    expect(omp).toContain("memory-responses:");
-    expect(omp).toContain("memory-chat:");
-    expect(omp).not.toContain("no-source");
-    expect(omp).not.toContain("no-fields");
+    expect(await readFile(ompFile(), "utf8")).toBe(OMP_MODELS);
 
     expect(setup.view().setup?.harnesses).toEqual([
       { id: "claude", state: "configured" },
@@ -357,22 +339,21 @@ describe("configure", () => {
     expect(installs).toHaveLength(0);
   });
 
-  it("keeps a client set up when its file cannot be read for the old route, and marks omp failed without models", async () => {
+  it("keeps a client set up when its file cannot be read for the old route", async () => {
     await writeFile(claudeFile(), "{broken");
     await writeFile(codexFile(), 'profile = "work"\n');
-    modelsAnswer = { data: [] };
     const { setup } = build();
     setup.configure(credential());
     await settled(setup);
     expect(setup.view().setup?.harnesses).toEqual([
       { id: "claude", state: "configured" },
       { id: "codex", state: "configured" },
-      { id: "omp", state: "failed", error: "no_models", failures: [{ step: "config", error: "no_models" }] },
+      { id: "omp", state: "configured" },
       { id: "agy", state: "configured" },
     ]);
     expect(await readFile(claudeFile(), "utf8")).toBe("{broken");
     expect(await readFile(codexFile(), "utf8")).toBe('profile = "work"\n');
-    expect(installs.map((call) => call.args[1])).toEqual(["claude-code", "codex"]);
+    expect(installs.map((call) => call.args[1])).toEqual(["claude-code", "codex", "omp"]);
   });
 
   it("reports a partial setup when only the hook fails, and leaves the client file as it was", async () => {
@@ -951,39 +932,19 @@ describe("install one client", () => {
     ]);
   });
 
-  it("runs only the hook when the provider is already in place", async () => {
+  it("runs only the hook for omp and leaves its models file alone", async () => {
     installFails = (run) => run.args.includes("omp");
-    let modelCalls = 0;
-    const { setup } = build(["omp"], {
-      fetch: (async (url: string) => {
-        if (String(url).endsWith("/v1/models")) modelCalls += 1;
-        return fakeFetch()(url);
-      }) as typeof fetch,
-    });
-    setup.configure(credential());
-    await settled(setup);
-    expect(setup.view().setup?.harnesses[0].state).toBe("partial");
-    const callsAfterSetup = modelCalls;
-    modelsAnswer = { data: [] };
-    installFails = () => false;
-    expect(setup.install(credential(), "omp")).toBe(true);
-    await vi.waitFor(() => expect(setup.view().setup?.harnesses[0].state).toBe("configured"));
-    expect(modelCalls).toBe(callsAfterSetup);
-    await (await setup.beginRemoval()).done;
-    expect(await readFile(ompFile(), "utf8")).not.toContain("memory-anthropic");
-    expect(await readFile(ompFile(), "utf8")).not.toContain(PROXY);
-  });
-
-  it("sets up a client that failed before", async () => {
-    modelsAnswer = { data: [] };
     const { setup } = build(["omp"]);
     setup.configure(credential());
     await settled(setup);
-    expect(setup.view().setup?.harnesses[0].state).toBe("failed");
-    modelsAnswer = { data: [{ id: "gpt-x", source: "pool", format: "openai-responses" }] };
+    expect(setup.view().setup?.harnesses[0].state).toBe("partial");
+    expect(await readFile(ompFile(), "utf8")).toBe(OMP_MODELS);
+    installFails = () => false;
     expect(setup.install(credential(), "omp")).toBe(true);
     await vi.waitFor(() => expect(setup.view().setup?.harnesses[0].state).toBe("configured"));
-    expect(await readFile(ompFile(), "utf8")).toContain("memory-responses:");
+    expect(await readFile(ompFile(), "utf8")).toBe(OMP_MODELS);
+    await (await setup.beginRemoval()).done;
+    expect(await readFile(ompFile(), "utf8")).toBe(OMP_MODELS);
   });
 
   it("keeps the agy MCP file the plugin created as its own on a second install", async () => {

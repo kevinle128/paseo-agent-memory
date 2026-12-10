@@ -45,13 +45,13 @@ moment. It gives the same result as the Agent-Memory Guide page and `setup/hooks
 |---|---|---|
 | Claude Code | none: the plugin writes no `ANTHROPIC_BASE_URL` or `ANTHROPIC_AUTH_TOKEN`, and removes the old ones | installer `--client claude-code` |
 | Codex | none: the plugin writes no `team-proxy` provider, and removes the old one | installer `--client codex` |
-| omp | a marked provider region in `models.yml` (providers built from `<proxy>/omp/<space>/v1/models`) | installer `--client omp` |
+| omp | none: the plugin writes no provider region in `models.yml`, and removes the old one | installer `--client omp` |
 | Antigravity (agy) | none: the plugin adds the `agent-memory` MCP server to `~/.gemini/config/mcp_config.json` (see below), runs no installer, and removes the old `~/.agent-memory/antigravity.url` and shell profile block | none |
 
-- **Old proxy route.** Earlier versions wrote the proxy route into the first three tools. The clients now call their
+- **Old proxy route.** Earlier versions wrote the proxy route into Claude Code, Codex, omp and Antigravity. The clients now call their
   providers directly, so at every start of the plugin, and again when a login sets the tools up, the plugin looks for
   that route and removes it: the Claude Code env pair, the Codex `model_provider = "team-proxy"` line (also inside a
-  profile) and `[model_providers.team-proxy]` table, the Antigravity URL file and the gateway block in `~/.zshrc` and
+  profile) and `[model_providers.team-proxy]` table, the marked provider region (`memory-anthropic`, `memory-responses`, `memory-chat`) in the omp `models.yml` (the file is deleted when the region was all it held; omp has no default-model setting from the plugin to restore), the Antigravity URL file and the gateway block in `~/.zshrc` and
   `~/.bashrc`. A route counts as old when it points at the proxy address in the plugin record, whatever key it holds. A
   base URL or provider of the user that points elsewhere is never touched. The file is backed up first, nothing else in
   it changes (Claude Code settings are written again as 2-space JSON), and one log line per tool says what was
@@ -66,7 +66,7 @@ moment. It gives the same result as the Agent-Memory Guide page and `setup/hooks
   plugin changes it. Other settings are kept. A file that cannot be edited safely (invalid JSON, a
   Codex top-level `profile`, CRLF in `models.yml`) is left as it is and shown as not set up.
 - **Key handling.** The key is never put in a process argument. The installer never gets it.
-  Only omp keeps the key in its own config file (the user's file, outside the plugin data directory).
+  No tool file holds the key any more.
   When a hook install fails, the account screen can show the last lines of the installer's error
   after the key, tokens and the home directory have been removed. Those lines stay in the plugin
   process only. They are not written to the plugin log.

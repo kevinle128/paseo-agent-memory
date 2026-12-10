@@ -166,18 +166,15 @@ afterEach(async () => {
 });
 
 describe("configure", () => {
-  it("sets up every detected client and records it, without the key", async () => {
+  it("sets up every detected client and records it, without the key and without a proxy route", async () => {
     const { setup, store } = build();
     setup.configure(credential());
     await settled(setup);
 
-    const claude = JSON.parse(await readFile(claudeFile(), "utf8"));
-    expect(claude.env).toMatchObject({
-      FOO: "1",
-      ANTHROPIC_BASE_URL: `${PROXY}/claude-code/default`,
-      ANTHROPIC_AUTH_TOKEN: KEY,
-    });
-    expect(await readFile(codexFile(), "utf8")).toContain(`base_url = "${PROXY}/codex/default"`);
+    // The clients call their providers directly, so no proxy route is written into any of them.
+    expect(await readFile(claudeFile(), "utf8")).toBe(CLAUDE_SETTINGS);
+    expect(await readFile(codexFile(), "utf8")).toBe(CODEX_CONFIG);
+    await expect(stat(gatewayFile())).rejects.toThrow();
     const omp = await readFile(ompFile(), "utf8");
     expect(omp).toContain(`baseUrl: "${PROXY}/omp/default"`);
     expect(omp).toContain(`baseUrl: "${PROXY}/omp/default/v1"`);
@@ -193,18 +190,18 @@ describe("configure", () => {
       { id: "omp", state: "configured" },
       { id: "agy", state: "configured" },
     ]);
+    // Antigravity has no installer run: the installer would write its gateway URL file and a shell profile export.
     expect(installs.map((call) => call.args)).toEqual([
       ["--client", "claude-code", "--base-url", `${PROXY}/claude-code/default`],
       ["--client", "codex", "--base-url", `${PROXY}/codex/default`],
       ["--client", "omp", "--base-url", `${PROXY}/omp/default`],
-      ["--client", "antigravity", "--base-url", `${PROXY}/antigravity/default`],
     ]);
-    // The key reaches only the antigravity installer, and only through its environment.
-    expect(installs.filter((call) => call.key).map((call) => call.args[1])).toEqual(["antigravity"]);
+    expect(installs.every((call) => call.key === undefined)).toBe(true);
     expect(installs.every((call) => !call.args.some((arg) => arg.includes(KEY)))).toBe(true);
 
     const record = await readFile(join(dataDir, "harness.json"), "utf8");
     expect(record).not.toContain(KEY);
+    // The proxy address stays in the record: memory recall reads it.
     expect(await store.readHarness()).toMatchObject({ keyId: "keyid-0001", proxyOrigin: PROXY });
   });
 
@@ -227,7 +224,7 @@ describe("configure", () => {
     expect(JSON.parse(await readFile(agyMcpFile(), "utf8"))).toEqual(JSON.parse(mcpBefore));
   });
 
-  it("reports agy partial when its MCP file cannot be edited, and still installs the hook", async () => {
+  it("reports agy failed when its MCP file cannot be edited, and runs no installer", async () => {
     await mkdir(join(home, ".gemini", "config"), { recursive: true });
     await writeFile(agyMcpFile(), "{broken");
     const { setup } = build(["agy"]);
@@ -236,13 +233,13 @@ describe("configure", () => {
     expect(setup.view().setup?.harnesses).toEqual([
       {
         id: "agy",
-        state: "partial",
+        state: "failed",
         error: "settings_invalid",
         failures: [{ step: "mcp", error: "settings_invalid" }],
       },
     ]);
     expect(await readFile(agyMcpFile(), "utf8")).toBe("{broken");
-    expect(installs.map((call) => call.args[1])).toEqual(["antigravity"]);
+    expect(installs).toHaveLength(0);
   });
 
   it("keeps a pre-existing empty agy MCP file at log out, and deletes a file the plugin created", async () => {
@@ -290,7 +287,7 @@ describe("configure", () => {
     expect(setup.view().setup?.harnesses).toEqual([
       {
         id: "agy",
-        state: "partial",
+        state: "failed",
         error: "own_provider",
         failures: [{ step: "mcp", error: "own_provider" }],
       },
@@ -314,21 +311,6 @@ describe("configure", () => {
     setup.configure(credential());
     await settled(setup);
     expect(await store.readHarness()).toMatchObject({ harnesses: [{ id: "codex", state: "configured" }] });
-  });
-
-  it("records agy before the installer runs, also when the MCP step fails", async () => {
-    await mkdir(join(home, ".gemini", "config"), { recursive: true });
-    await writeFile(agyMcpFile(), "{broken");
-    let recorded: unknown;
-    const { setup, store } = build(["agy"], {
-      runInstaller: async (run) => {
-        if (!run.args.includes("--uninstall")) recorded = await store.readHarness();
-        return fakeInstaller(run);
-      },
-    });
-    setup.configure(credential());
-    await settled(setup);
-    expect(recorded).toMatchObject({ harnesses: [{ id: "agy", state: "partial" }] });
   });
 
   it("still removes the URL file and the hook when the MCP file turned invalid, and reports the failure", async () => {
@@ -375,7 +357,7 @@ describe("configure", () => {
     expect(installs).toHaveLength(0);
   });
 
-  it("marks a client failed, and runs no installer for it, when its file cannot be edited", async () => {
+  it("keeps a client set up when its file cannot be read for the old route, and marks omp failed without models", async () => {
     await writeFile(claudeFile(), "{broken");
     await writeFile(codexFile(), 'profile = "work"\n');
     modelsAnswer = { data: [] };
@@ -383,16 +365,17 @@ describe("configure", () => {
     setup.configure(credential());
     await settled(setup);
     expect(setup.view().setup?.harnesses).toEqual([
-      { id: "claude", state: "failed", error: "settings_invalid", failures: [{ step: "config", error: "settings_invalid" }] },
-      { id: "codex", state: "failed", error: "codex_profile", failures: [{ step: "config", error: "codex_profile" }] },
+      { id: "claude", state: "configured" },
+      { id: "codex", state: "configured" },
       { id: "omp", state: "failed", error: "no_models", failures: [{ step: "config", error: "no_models" }] },
       { id: "agy", state: "configured" },
     ]);
     expect(await readFile(claudeFile(), "utf8")).toBe("{broken");
-    expect(installs.map((call) => call.args[1])).toEqual(["antigravity"]);
+    expect(await readFile(codexFile(), "utf8")).toBe('profile = "work"\n');
+    expect(installs.map((call) => call.args[1])).toEqual(["claude-code", "codex"]);
   });
 
-  it("keeps the provider and reports a partial setup when only the hook fails", async () => {
+  it("reports a partial setup when only the hook fails, and leaves the client file as it was", async () => {
     installFails = (run) => run.args.includes("codex");
     const { setup } = build(["codex"]);
     setup.configure(credential());
@@ -405,22 +388,7 @@ describe("configure", () => {
         failures: [{ step: "hook", error: "installer_failed", reason: "exit", exitCode: 1, output: [] }],
       },
     ]);
-    expect(await readFile(codexFile(), "utf8")).toContain("team-proxy");
-  });
-
-  it("marks antigravity failed when its installer fails, because the installer is its only step", async () => {
-    installFails = () => true;
-    const { setup } = build(["agy"]);
-    setup.configure(credential());
-    await settled(setup);
-    expect(setup.view().setup?.harnesses).toEqual([
-      {
-        id: "agy",
-        state: "failed",
-        error: "installer_failed",
-        failures: [{ step: "hook", error: "installer_failed", reason: "exit", exitCode: 1, output: [] }],
-      },
-    ]);
+    expect(await readFile(codexFile(), "utf8")).toBe(CODEX_CONFIG);
   });
 
   it("makes no file for a client that was not detected", async () => {
@@ -474,21 +442,14 @@ describe("removeAll", () => {
     setup.configure(credential());
     await settled(setup);
 
-    await writeFile(claudeFile(), (await readFile(claudeFile(), "utf8")).replace(KEY, "user-own-token"));
     await writeFile(gatewayFile(), "https://elsewhere.example.net/gw\n");
     installs.length = 0;
 
     await (await setup.beginRemoval()).done;
 
-    expect(JSON.parse(await readFile(claudeFile(), "utf8")).env).toEqual({
-      FOO: "1",
-      ANTHROPIC_AUTH_TOKEN: "user-own-token",
-    });
     expect(await readFile(gatewayFile(), "utf8")).toBe("https://elsewhere.example.net/gw\n");
-    expect(setup.view().removal).toEqual([
-      { id: "claude", result: "kept" },
-      { id: "agy", result: "kept" },
-    ]);
+    expect(setup.view().removal).toEqual([{ id: "agy", result: "kept" }]);
+    expect(await readFile(claudeFile(), "utf8")).toBe(CLAUDE_SETTINGS);
     expect(await readFile(codexFile(), "utf8")).toBe(CODEX_CONFIG);
     expect(await store.readHarness()).toBeNull();
     // The antigravity uninstall would delete the edited URL file, so it was not run.
@@ -544,14 +505,13 @@ describe("removeAll", () => {
 
     setup.configure(credential({ key: "fake-device-key-0002", keyId: "keyid-0002" }));
     await settled(setup);
-    const claude = JSON.parse(await readFile(claudeFile(), "utf8"));
-    expect(claude.env.ANTHROPIC_AUTH_TOKEN).toBe("fake-device-key-0002");
+    expect(await readFile(claudeFile(), "utf8")).toBe(CLAUDE_SETTINGS);
     expect(setup.view().setup?.harnesses.map((item) => item.state)).toEqual(["configured", "configured"]);
   });
 });
 
 describe("a tool that already has its own provider", () => {
-  it("is skipped and reported as own_provider, and its files and hooks stay untouched", async () => {
+  it("leaves the user's own base URL and provider untouched and still installs the hooks", async () => {
     const ownClaude = `${JSON.stringify({ env: { ANTHROPIC_BASE_URL: "https://llm.example.org" } })}\n`;
     const ownCodex = 'model_provider = "openai"\n';
     await mkdir(join(home, ".claude"), { recursive: true });
@@ -562,24 +522,25 @@ describe("a tool that already has its own provider", () => {
     setup.configure(credential());
     await settled(setup);
     expect(setup.view().setup?.harnesses).toEqual([
-      { id: "claude", state: "failed", error: "own_provider", failures: [{ step: "config", error: "own_provider" }] },
-      { id: "codex", state: "failed", error: "own_provider", failures: [{ step: "config", error: "own_provider" }] },
+      { id: "claude", state: "configured" },
+      { id: "codex", state: "configured" },
     ]);
     expect(await readFile(claudeFile(), "utf8")).toBe(ownClaude);
     expect(await readFile(codexFile(), "utf8")).toBe(ownCodex);
-    expect(installs).toHaveLength(0);
+    expect(installs).toHaveLength(2);
   });
 
-  it("replaces an Agent-Memory setup that an earlier key left", async () => {
+  it("removes the route that an earlier key left, with a backup of the file", async () => {
     await mkdir(join(home, ".claude"), { recursive: true });
     await writeFile(
       claudeFile(),
-      `${JSON.stringify({ env: { ANTHROPIC_BASE_URL: `${PROXY}/claude-code/default`, ANTHROPIC_AUTH_TOKEN: "old-token" } })}\n`,
+      `${JSON.stringify({ model: "opus", env: { ANTHROPIC_BASE_URL: `${PROXY}/claude-code/default`, ANTHROPIC_AUTH_TOKEN: "old-token" } })}\n`,
     );
     const { setup } = build(["claude"]);
     setup.configure(credential());
     await settled(setup);
-    expect(JSON.parse(await readFile(claudeFile(), "utf8")).env.ANTHROPIC_AUTH_TOKEN).toBe(KEY);
+    expect(JSON.parse(await readFile(claudeFile(), "utf8"))).toEqual({ model: "opus" });
+    expect((await readdir(join(home, ".claude"))).filter((name) => name.includes("agent-memory-backup"))).toHaveLength(1);
   });
 });
 
@@ -608,8 +569,8 @@ describe("removal in the background", () => {
     ]);
     expect(await store.readHarness()).toBeNull();
     const names = await readdir(join(home, ".claude"));
-    // Only the setup's backup of the user's own file stays; the removal's backups held the key.
-    expect(names.filter((name) => name.includes("agent-memory-backup"))).toHaveLength(1);
+    // Nothing in the file needed a change, so no backup exists.
+    expect(names.filter((name) => name.includes("agent-memory-backup"))).toHaveLength(0);
   });
 });
 
@@ -766,9 +727,6 @@ describe("a removal that is interrupted", () => {
       const { setup, store } = build(["claude", "codex", "omp"]);
       setup.configure(credential());
       await reachedGate(setup);
-      // The claude provider is written; its installer is the step that is still running. `running` turns true when the
-      // setup starts, before that write, so the file itself is waited for.
-      await vi.waitFor(async () => expect(await readFile(claudeFile(), "utf8")).toContain(KEY), { timeout: 5000 });
       const begun = await setup.beginRemoval({ requireMarker: true });
       release();
       await begun.done;
@@ -879,7 +837,7 @@ describe("a removal that is interrupted", () => {
     await settled(setup);
     // The login that came last was set up after both removals.
     expect(setup.view().setup?.harnesses).toEqual([{ id: "claude", state: "configured" }]);
-    expect(JSON.parse(await readFile(claudeFile(), "utf8")).env.ANTHROPIC_AUTH_TOKEN).toBe("fake-device-key-0002");
+    expect(await readFile(claudeFile(), "utf8")).toBe(CLAUDE_SETTINGS);
     expect(before).not.toEqual(await snapshot());
   });
 });
@@ -913,23 +871,20 @@ describe("hook failure details", () => {
     expect(setup.view().setup?.harnesses[0].failures?.[0]).toMatchObject({ step: "hook", output: [] });
   });
 
-  it("keeps both the MCP failure and the hook failure for agy", async () => {
+  it("reports only the MCP failure for agy and never calls the installer", async () => {
     await mkdir(join(home, ".gemini", "config"), { recursive: true });
     await writeFile(agyMcpFile(), "{broken");
-    const { setup } = build(["agy"], {
-      runInstaller: async () => ({ ok: false, reason: "download" }),
-    });
+    const runInstaller = vi.fn(async () => ({ ok: false, reason: "download" as const }));
+    const { setup } = build(["agy"], { runInstaller });
     setup.configure(credential());
     await settled(setup);
     expect(setup.view().setup?.harnesses[0]).toMatchObject({
       id: "agy",
       state: "failed",
       error: "settings_invalid",
-      failures: [
-        { step: "mcp", error: "settings_invalid" },
-        { step: "hook", error: "installer_failed", reason: "download" },
-      ],
+      failures: [{ step: "mcp", error: "settings_invalid" }],
     });
+    expect(runInstaller).not.toHaveBeenCalled();
   });
 
   it("stores the failure codes and keeps the installer text only in memory", async () => {
@@ -1019,61 +974,56 @@ describe("install one client", () => {
     expect(await readFile(ompFile(), "utf8")).not.toContain(PROXY);
   });
 
-  it("sets up a client whose file could not be edited before", async () => {
-    await writeFile(claudeFile(), "{broken");
-    const { setup } = build(["claude"]);
+  it("sets up a client that failed before", async () => {
+    modelsAnswer = { data: [] };
+    const { setup } = build(["omp"]);
     setup.configure(credential());
     await settled(setup);
     expect(setup.view().setup?.harnesses[0].state).toBe("failed");
-    await writeFile(claudeFile(), CLAUDE_SETTINGS);
-    expect(setup.install(credential(), "claude")).toBe(true);
+    modelsAnswer = { data: [{ id: "gpt-x", source: "pool", format: "openai-responses" }] };
+    expect(setup.install(credential(), "omp")).toBe(true);
     await vi.waitFor(() => expect(setup.view().setup?.harnesses[0].state).toBe("configured"));
-    expect(JSON.parse(await readFile(claudeFile(), "utf8")).env.ANTHROPIC_AUTH_TOKEN).toBe(KEY);
+    expect(await readFile(ompFile(), "utf8")).toContain("memory-responses:");
   });
 
   it("keeps the agy MCP file the plugin created as its own on a second install", async () => {
-    installFails = () => true;
     const { setup } = build(["agy"]);
     setup.configure(credential());
     await settled(setup);
-    expect(setup.view().setup?.harnesses[0]).toMatchObject({ state: "failed", error: "installer_failed" });
-    installFails = () => false;
+    expect(setup.view().setup?.harnesses[0]).toMatchObject({ state: "configured" });
     expect(setup.install(credential(), "agy")).toBe(true);
-    await vi.waitFor(() => expect(setup.view().setup?.harnesses[0].state).toBe("configured"));
+    await vi.waitFor(() => expect(setup.view().setup?.installing).toBeUndefined());
+    expect(setup.view().setup?.harnesses[0].state).toBe("configured");
     await (await setup.beginRemoval()).done;
     await expect(stat(agyMcpFile())).rejects.toThrow();
   });
 
-  it("retries only the agy MCP step when the hook is already in place", async () => {
+  it("runs only the MCP step again for agy, and never the installer", async () => {
     await mkdir(join(home, ".gemini", "config"), { recursive: true });
     await writeFile(agyMcpFile(), "{broken");
     const { setup, store } = build(["agy"]);
     setup.configure(credential());
     await settled(setup);
-    expect(setup.view().setup?.harnesses[0]).toMatchObject({ state: "partial", error: "settings_invalid" });
-    const before = installs.length;
-    // The installer is down now: a retry that ran it again would turn agy failed.
-    installFails = () => true;
+    expect(setup.view().setup?.harnesses[0]).toMatchObject({ state: "failed", error: "settings_invalid" });
     await writeFile(agyMcpFile(), "{}");
     expect(setup.install(credential(), "agy")).toBe(true);
     await vi.waitFor(() => expect(setup.view().setup?.harnesses[0].state).toBe("configured"));
-    expect(installs.length).toBe(before);
+    expect(installs).toHaveLength(0);
     expect(JSON.parse(await readFile(agyMcpFile(), "utf8")).mcpServers["agent-memory"]).toBeDefined();
     expect((await store.readHarness())?.harnesses[0]).toMatchObject({ id: "agy", mcpWritten: true });
   });
 
-  it("keeps agy partial with its hook in place when the MCP retry fails again", async () => {
+  it("keeps agy failed with the MCP failure when the retry fails again", async () => {
     await mkdir(join(home, ".gemini", "config"), { recursive: true });
     await writeFile(agyMcpFile(), "{broken");
     const { setup } = build(["agy"]);
     setup.configure(credential());
     await settled(setup);
-    const before = installs.length;
     expect(setup.install(credential(), "agy")).toBe(true);
     await vi.waitFor(() => expect(setup.view().setup?.installing).toBeUndefined());
-    expect(installs.length).toBe(before);
+    expect(installs).toHaveLength(0);
     expect(setup.view().setup?.harnesses).toEqual([
-      { id: "agy", state: "partial", error: "settings_invalid", failures: [{ step: "mcp", error: "settings_invalid" }] },
+      { id: "agy", state: "failed", error: "settings_invalid", failures: [{ step: "mcp", error: "settings_invalid" }] },
     ]);
   });
 

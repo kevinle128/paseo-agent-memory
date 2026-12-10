@@ -298,6 +298,8 @@ export default function contribute(server: PluginServerContext) {
 
   // Keep the outcome instead of a rejected promise: an unhandled rejection would exit the subprocess.
   const initError = ensureDataDir(dir)
+    // The route that earlier versions wrote goes first: init can resume a log out that deletes the record this reads.
+    .then(() => harness.removeOldRoutes())
     .then(() => harness.init())
     .then(() => machine.init())
     .then(() => {

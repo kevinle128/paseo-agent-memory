@@ -186,19 +186,6 @@ function onProxyOrigin(url: unknown, route: string): boolean {
 const CLAUDE_URL = "ANTHROPIC_BASE_URL";
 const CLAUDE_TOKEN = "ANTHROPIC_AUTH_TOKEN";
 
-export function claudeApply(text: string | null, route: string, key: string): string {
-  const settings = text === null || text.trim() === "" ? {} : parseSettings(text);
-  const env = settings.env ?? {};
-  if (!env || typeof env !== "object" || Array.isArray(env)) throw new SetupFailure("settings_invalid");
-  // A base URL on another host is the user's own provider; one on the proxy is old Agent-Memory setup and is replaced.
-  const existing = (env as Record<string, unknown>)[CLAUDE_URL];
-  if (existing !== undefined && existing !== "" && !onProxyOrigin(existing, route)) {
-    throw new SetupFailure("own_provider");
-  }
-  settings.env = { ...(env as Record<string, unknown>), [CLAUDE_URL]: route, [CLAUDE_TOKEN]: key };
-  return `${JSON.stringify(settings, null, 2)}\n`;
-}
-
 export function claudeRemove(
   text: string,
   route: string,
@@ -225,13 +212,6 @@ export function claudeRemove(
   if (!removed) return { text, result: changed ? "changed" : "absent" };
   if (Object.keys(entries).length === 0) delete settings.env;
   return { text: `${JSON.stringify(settings, null, 2)}\n`, result: changed ? "changed" : "removed" };
-}
-
-export async function applyClaude(file: string, route: string, key: string, now: number) {
-  await guarded(async () => {
-    const before = await readIfExists(file);
-    await writeChanged(file, before, claudeApply(before, route, key), now);
-  });
 }
 
 export async function removeClaude(
@@ -295,56 +275,6 @@ function ourTables(lines: string[]): Array<{ start: number; end: number; main: b
   return found;
 }
 
-function providerBlock(route: string, key: string): string[] {
-  return [
-    `[${OURS}]`,
-    'name = "TDAI team-proxy"',
-    'wire_api = "responses"',
-    `base_url = ${JSON.stringify(route)}`,
-    `experimental_bearer_token = ${JSON.stringify(key)}`,
-    "request_max_retries = 2",
-    "stream_max_retries = 3",
-    "stream_idle_timeout_ms = 120000",
-  ];
-}
-
-export function codexApply(text: string | null, route: string, key: string): string {
-  const parts = split(text ?? "");
-  const firstTable = parts.lines.findIndex(isTableLine);
-  const topEnd = firstTable === -1 ? parts.lines.length : firstTable;
-  // With a top-level `profile`, Codex reads model_provider from the profile, so a top-level line would do nothing.
-  if (parts.lines.slice(0, topEnd).some((line) => /^\s*profile\s*=/.test(line))) {
-    throw new SetupFailure("codex_profile");
-  }
-  const topLines = parts.lines.slice(0, topEnd);
-  // An inline or dotted `model_providers` cannot be edited line by line, so it is refused.
-  if (
-    topLines.some((line) => /^\s*model_providers\s*[.=]/.test(line)) ||
-    parts.lines.some((line) => isTableLine(line) && tableName(line) === "model_providers")
-  ) {
-    throw new SetupFailure("toml_unsupported");
-  }
-  const selected = topLines.find(isModelProvider);
-  if (selected && /=\s*["']([^"']*)["']/.exec(selected)?.[1] !== PROVIDER_NAME) {
-    throw new SetupFailure("own_provider");
-  }
-  const top = topLines.filter((line) => !isModelProvider(line));
-  let rest = parts.lines.slice(topEnd);
-  const tables = ourTables(rest);
-  for (const table of tables.filter((item) => item.main)) {
-    if (!onProxyOrigin(tableValue(rest.slice(table.start, table.end), "base_url"), route)) {
-      throw new SetupFailure("own_provider");
-    }
-  }
-  const dropped = new Set<number>();
-  for (const table of tables) for (let i = table.start; i < table.end; i++) dropped.add(i);
-  rest = rest.filter((_, index) => !dropped.has(index));
-  if (tables.length > 0) while (rest.length > 0 && rest[rest.length - 1].trim() === "") rest.pop();
-  const body = [`model_provider = ${JSON.stringify(PROVIDER_NAME)}`, ...top, ...rest];
-  const gap = body[body.length - 1].trim() !== "" ? [""] : [];
-  return joinLines([...body, ...gap, ...providerBlock(route, key)], parts.eol, true);
-}
-
 function tableValue(lines: string[], name: string): string | undefined {
   for (const line of lines) {
     const match = new RegExp(`^\\s*${name}\\s*=\\s*"((?:[^"\\\\]|\\\\.)*)"\\s*(?:#.*)?$`).exec(line);
@@ -405,13 +335,6 @@ export function codexRemove(
   };
 }
 
-export async function applyCodex(file: string, route: string, key: string, now: number) {
-  await guarded(async () => {
-    const before = await readIfExists(file);
-    await writeChanged(file, before, codexApply(before, route, key), now);
-  });
-}
-
 export async function removeCodex(
   file: string,
   route: string,
@@ -426,6 +349,116 @@ export async function removeCodex(
     return result;
   });
 }
+
+// ---------------------------------------------------------------------------------------------------
+// Old proxy route: the entries earlier versions wrote so that a client called the team proxy.
+// A route counts as old when it points at the proxy origin, whatever key it holds. An address on any other
+// host is the user's own and stays. Each file is backed up before a change and keeps every other byte.
+
+export type RouteDrop = "removed" | "absent";
+
+/** Claude Code: the base URL on the proxy and the token that goes with it leave `env`. */
+export function claudeDropRoute(text: string, route: string): { text: string; result: RouteDrop } {
+  const settings = parseSettings(text);
+  const env = settings.env;
+  if (!env || typeof env !== "object" || Array.isArray(env)) return { text, result: "absent" };
+  const entries = env as Record<string, unknown>;
+  if (!onProxyOrigin(entries[CLAUDE_URL], route)) return { text, result: "absent" };
+  delete entries[CLAUDE_URL];
+  delete entries[CLAUDE_TOKEN];
+  if (Object.keys(entries).length === 0) delete settings.env;
+  return { text: `${JSON.stringify(settings, null, 2)}\n`, result: "removed" };
+}
+
+const isProfileTable = (name: string | null) => !!name && (name === "profiles" || name.startsWith("profiles."));
+const selectsOurProvider = (line: string) =>
+  isModelProvider(line) && /=\s*["']([^"']*)["']/.exec(line)?.[1] === PROVIDER_NAME;
+
+/**
+ * Codex: the `[model_providers.team-proxy]` table with its sub-tables, and the `model_provider = "team-proxy"`
+ * line, at the top level or in a profile. A table that points elsewhere is the user's own provider, so
+ * the table and the line that selects it both stay.
+ */
+export function codexDropRoute(text: string, route: string): { text: string; result: RouteDrop } {
+  const parts = split(text);
+  const { lines } = parts;
+  const tables = ourTables(lines);
+  const main = tables.find((table) => table.main);
+  if (main && !onProxyOrigin(tableValue(lines.slice(main.start, main.end), "base_url"), route)) {
+    return { text, result: "absent" };
+  }
+  // A provider that the file defines in a form this edit cannot read is not ours to judge.
+  const firstTable = lines.findIndex(isTableLine);
+  const topEnd = firstTable === -1 ? lines.length : firstTable;
+  const otherForm =
+    lines.slice(0, topEnd).some((line) => /^\s*model_providers\s*[.=]/.test(line)) ||
+    lines.some((line) => isTableLine(line) && tableName(line) === "model_providers");
+  if (!main && otherForm) return { text, result: "absent" };
+  const dropped = new Set<number>();
+  for (const table of tables) {
+    for (let i = table.start; i < table.end; i++) dropped.add(i);
+    // The plugin added the block last, after one blank line. A table in the middle keeps the blank line before it.
+    if (table.end === lines.length && table.start > 0 && lines[table.start - 1].trim() === "") dropped.add(table.start - 1);
+  }
+  let scope: "top" | "profile" | "other" = "top";
+  lines.forEach((line, index) => {
+    if (isTableLine(line)) scope = isProfileTable(tableName(line)) ? "profile" : "other";
+    if (scope !== "other" && selectsOurProvider(line)) dropped.add(index);
+  });
+  if (dropped.size === 0) return { text, result: "absent" };
+  const kept = lines.filter((_, index) => !dropped.has(index));
+  return { text: joinLines(kept, parts.eol, parts.finalNewline), result: "removed" };
+}
+
+async function dropFromFile(
+  file: string,
+  edit: (text: string) => { text: string | null; result: RouteDrop },
+  now: number,
+): Promise<RouteDrop> {
+  return guarded(async () => {
+    const before = await readIfExists(file);
+    if (before === null) return "absent";
+    const out = edit(before);
+    if (out.result === "absent") return "absent";
+    await writeChanged(file, before, out.text, now);
+    return "removed";
+  });
+}
+
+export const dropClaudeRoute = (file: string, route: string, now: number) =>
+  dropFromFile(file, (text) => claudeDropRoute(text, route), now);
+
+export const dropCodexRoute = (file: string, route: string, now: number) =>
+  dropFromFile(file, (text) => codexDropRoute(text, route), now);
+
+/** The URL file of the Antigravity gateway: deleted when its address is on the proxy. */
+export const dropAgyUrlFile = (file: string, route: string, now: number) =>
+  dropFromFile(file, (text) => ({ text: null, result: onProxyOrigin(text.trim(), route) ? "removed" : "absent" }), now);
+
+const AGY_PROFILE_BEGIN = "# >>> agent-memory: antigravity gateway >>>";
+const AGY_PROFILE_END = "# <<< agent-memory: antigravity gateway <<<";
+
+/** A shell profile: the gateway block the installer wrote leaves when it exports an address on the proxy. */
+export function agyProfileDropRoute(text: string, route: string): { text: string; result: RouteDrop } {
+  const parts = split(text);
+  const { lines } = parts;
+  const begins = lines.filter((line) => line === AGY_PROFILE_BEGIN).length;
+  const ends = lines.filter((line) => line === AGY_PROFILE_END).length;
+  const begin = lines.indexOf(AGY_PROFILE_BEGIN);
+  const end = lines.indexOf(AGY_PROFILE_END);
+  // A block with a missing or repeated marker is left as it is.
+  if (begins !== 1 || ends !== 1 || end < begin) return { text, result: "absent" };
+  const exported = lines
+    .slice(begin + 1, end)
+    .map((line) => /^\s*export\s+AGY_LLM_GATEWAY_URL=(["']?)(.*)\1\s*$/.exec(line)?.[2])
+    .find((value) => value !== undefined);
+  if (!onProxyOrigin(exported, route)) return { text, result: "absent" };
+  const kept = [...lines.slice(0, begin), ...lines.slice(end + 1)];
+  return { text: joinLines(kept, parts.eol, parts.finalNewline), result: "removed" };
+}
+
+export const dropAgyProfileRoute = (file: string, route: string, now: number) =>
+  dropFromFile(file, (text) => agyProfileDropRoute(text, route), now);
 
 // ---------------------------------------------------------------------------------------------------
 // omp: a marked provider region in models.yml

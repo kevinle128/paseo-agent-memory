@@ -1,6 +1,6 @@
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { profileBlock } from "../server/account-env";
 import {
@@ -58,6 +58,7 @@ describe("recorder service files", () => {
     expect(plist).toContain("<key>KeepAlive</key><true/>");
     expect(plist).toContain("<key>ThrottleInterval</key><integer>2</integer>");
     expect(plist).toContain(join(p.code, "recorder.mjs"));
+    expect(plist).toContain("<key>ELECTRON_RUN_AS_NODE</key><string>1</string>");
     expect(x.calls.some((c) => c.startsWith("launchctl bootstrap gui/501"))).toBe(true);
   });
 
@@ -68,7 +69,29 @@ describe("recorder service files", () => {
     const unit = await readFile(recorderPaths(join(home, "data"), home).unit, "utf8");
     expect(unit).toContain("Restart=always");
     expect(unit).toContain("RestartSec=2");
+    expect(unit).toContain('Environment="ELECTRON_RUN_AS_NODE=1"');
     expect(x.calls).toContain("systemctl --user enable --now agent-memory-recorder.service");
+  });
+
+  it("macOS: a loaded service with an old plist is unloaded and loaded again with the new one", async () => {
+    const home = await scratch();
+    const dir = join(home, "data");
+    const p = recorderPaths(dir, home);
+    await mkdir(dirname(p.plist), { recursive: true });
+    await writeFile(p.plist, "<plist>old, no ELECTRON_RUN_AS_NODE</plist>");
+    let loaded = true;
+    const calls: string[] = [];
+    const exec = async (file: string, args: string[]) => {
+      const verb = args[0];
+      calls.push(verb);
+      if (verb === "bootout") loaded = false;
+      if (verb === "bootstrap") loaded = true;
+      return { ok: verb === "print" ? loaded : true, out: "" };
+    };
+    await installRecorder({ dir, platform: "darwin", home, uid: 501, node: "/usr/bin/node", exec, log: () => {}, pluginDir });
+    expect(calls.indexOf("bootout")).toBeGreaterThanOrEqual(0);
+    expect(calls.indexOf("bootstrap")).toBeGreaterThan(calls.indexOf("bootout"));
+    expect(await readFile(p.plist, "utf8")).toContain("ELECTRON_RUN_AS_NODE");
   });
 
   it("does nothing again when nothing changed, and Windows is not supported yet", async () => {

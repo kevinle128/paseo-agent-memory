@@ -81,6 +81,8 @@ export const serviceName = (paseoHome: string) => `agent-memory-watchdog-${creat
 
 const xml = (text: string) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
+// Paseo runs plugins in an Electron helper binary, so `process.execPath` can be that helper. A service does not inherit the
+// plugin's environment, and without ELECTRON_RUN_AS_NODE the helper starts as the app and exits at once. Plain node ignores it.
 export function launchdPlist(o: { label: string; node: string; script: string; config: string; log: string; path: string; throttle?: number }): string {
   const args = [o.node, o.script, o.config].map((a) => `    <string>${xml(a)}</string>`).join("\n");
   return `<?xml version="1.0" encoding="UTF-8"?>
@@ -93,7 +95,7 @@ export function launchdPlist(o: { label: string; node: string; script: string; c
 ${args}
   </array>
   <key>EnvironmentVariables</key>
-  <dict><key>PATH</key><string>${xml(o.path)}</string></dict>
+  <dict><key>PATH</key><string>${xml(o.path)}</string><key>ELECTRON_RUN_AS_NODE</key><string>1</string></dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>${o.throttle ?? 10}</integer>
@@ -112,6 +114,7 @@ Description=${o.description ?? "Keeps the Agent-Memory Paseo plugin running"}
 
 [Service]
 Environment=${quoteUnit(`PATH=${o.path}`)}
+Environment="ELECTRON_RUN_AS_NODE=1"
 ExecStart=${[o.node, o.script, o.config].map(quoteUnit).join(" ")}
 Restart=always
 RestartSec=${o.restartSec ?? 5}

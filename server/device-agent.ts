@@ -67,8 +67,9 @@ export function createDeviceAgent(deps: DeviceAgentDeps) {
   const log = (message: string) => deps.log(message);
 
   const keychain = deps.keychain ?? securityKeychain();
-  const user = userInfo().username;
-  const rawStores = createLoginStores({ home: paths.home, platform, keychain, user, env });
+  // Claude Code reads its keychain item under the `USER` of its own process.
+  const user = env.USER || userInfo().username;
+  const rawStores = createLoginStores({ home: paths.home, platform, keychain, user, env, log });
   const stores = rawStores;
 
   let endpoints: Partial<Record<Tool, string>> | undefined;

@@ -58,7 +58,7 @@ describe("one config location for the login and the identity", () => {
     const items = new Map<string, string>();
     const keychain: Keychain = {
       read: async (service) => items.get(service) ?? null,
-      accountOf: async () => null,
+      accountsOf: async () => [],
       write: async (service, _account, value) => void items.set(service, value),
       remove: async () => {},
     };

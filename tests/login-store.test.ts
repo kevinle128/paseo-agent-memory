@@ -6,7 +6,6 @@ import { AGY_KEYCHAIN_PREFIX, createLoginStores, type Keychain } from "../server
 
 class FakeKeychain implements Keychain {
   items = new Map<string, string>();
-  accounts = new Map<string, string>();
   failWrite = false;
   /** Makes the next write store something else, as a failed write that did not throw would. */
   corruptNext = false;
@@ -14,8 +13,8 @@ class FakeKeychain implements Keychain {
   beforeRead?: (count: number) => void;
   reads = 0;
   readError: Error | null = null;
-  async accountOf(service: string) {
-    return this.accounts.get(service) ?? null;
+  async accountsOf(service: string) {
+    return [...this.items.keys()].filter((key) => key.startsWith(`${service}/`)).map((key) => key.slice(service.length + 1));
   }
   async read(service: string, account?: string) {
     if (this.readError) throw this.readError;
@@ -159,14 +158,6 @@ describe("claude store", () => {
     expect((await stores.claude.read())?.claudeAiOauth).toMatchObject({ accessToken: "old-in-keychain" });
   });
 
-  it("writes to the account the existing item has, not the OS user name (Claude Code may have made it as `unknown`)", async () => {
-    const { keychain, stores } = await setup("darwin");
-    keychain.accounts.set("Claude Code-credentials", "unknown");
-    keychain.items.set("Claude Code-credentials", JSON.stringify({ claudeAiOauth: { accessToken: "old" } }));
-    await stores.claude.write(claudeBlob("kc"));
-    expect(keychain.written).toEqual([{ service: "Claude Code-credentials", account: "unknown" }]);
-  });
-
   it("does not fall back to the file when the keychain value is too large: Claude Code would still read the old item", async () => {
     const { home, keychain, stores } = await setup("darwin");
     keychain.write = async () => {
@@ -176,16 +167,15 @@ describe("claude store", () => {
     await expect(stat(join(home, ".claude", ".credentials.json"))).rejects.toThrow();
   });
 
-  it("keeps every other key of a large item (more than 6 KB of MCP logins) and the account it has", async () => {
+  it("keeps every other key of a large item (more than 6 KB of MCP logins)", async () => {
     const { keychain, stores } = await setup("darwin");
     const mcp = { server1: { token: "t".repeat(3000) }, server2: { token: "u".repeat(3000), nested: { a: [1, 2, { b: "é漢" }] } } };
-    keychain.accounts.set("Claude Code-credentials", "unknown");
     keychain.items.set("Claude Code-credentials", JSON.stringify({ claudeAiOauth: { accessToken: "old" }, mcpOAuth: mcp }));
     await stores.claude.write(claudeBlob("kc"));
     const saved = JSON.parse(keychain.items.get("Claude Code-credentials")!);
     expect(saved.mcpOAuth).toEqual(mcp);
     expect(saved.claudeAiOauth.accessToken).toBe("kc");
-    expect(keychain.written).toEqual([{ service: "Claude Code-credentials", account: "unknown" }]);
+    expect(keychain.written).toEqual([{ service: "Claude Code-credentials", account: "dale" }]);
   });
 
   it("reads the item back after the write, and puts the previous value back when it does not match", async () => {
@@ -451,5 +441,140 @@ describe("agy store", () => {
     const { stores } = await setup("linux");
     await expect(stores.agy.write(agyBlob())).rejects.toThrow("agy_store_unsupported");
     expect(await stores.agy.read()).toBeNull();
+  });
+});
+
+// Several items of one service, as the macOS login keychain can hold: Claude Code reads the one named after its USER,
+// an older copy may sit under `unknown`. The plain `read` without an account returns the first item, as `security` does.
+class MultiAccountKeychain implements Keychain {
+  items = new Map<string, string>();
+  written: string[] = [];
+  readsWithoutAccount = 0;
+  failWriteFor?: string;
+  async accountsOf(service: string) {
+    return [...this.items.keys()].filter((key) => key.startsWith(`${service}/`)).map((key) => key.slice(service.length + 1));
+  }
+  async read(service: string, account?: string) {
+    if (account !== undefined) return this.items.get(`${service}/${account}`) ?? null;
+    this.readsWithoutAccount++;
+    const first = [...this.items.keys()].find((key) => key.startsWith(`${service}/`));
+    return first ? this.items.get(first)! : null;
+  }
+  async write(service: string, account: string, value: string) {
+    if (account === this.failWriteFor) throw new Error("User interaction is not allowed");
+    this.written.push(account);
+    this.items.set(`${service}/${account}`, value);
+  }
+  async remove(service: string, account: string) {
+    this.items.delete(`${service}/${account}`);
+  }
+}
+
+describe("Claude keychain with more than one item of the service", () => {
+  const SVC = "Claude Code-credentials";
+  const item = (token: string, extra: Record<string, unknown> = {}) => JSON.stringify({ claudeAiOauth: { accessToken: token }, ...extra });
+  const token = (keychain: MultiAccountKeychain, account: string) => JSON.parse(keychain.items.get(`${SVC}/${account}`)!).claudeAiOauth.accessToken;
+  let logs: string[] = [];
+  async function setupMulti() {
+    logs = [];
+    const home = await mkdtemp(join(tmpdir(), "pam-stores-"));
+    const keychain = new MultiAccountKeychain();
+    const stores = createLoginStores({ home, platform: "darwin", keychain, user: "dale", env: {}, log: (line) => logs.push(line) });
+    return { home, keychain, stores };
+  }
+
+  it("writes the login to the item of the user and merges it into the other item", async () => {
+    const { keychain, stores } = await setupMulti();
+    keychain.items.set(`${SVC}/unknown`, item("old-unknown", { mcpOAuth: { s: 1 } }));
+    keychain.items.set(`${SVC}/dale`, item("old-dale", { mcpOAuth: { s: 2 } }));
+    await stores.claude.write(claudeBlob("new"));
+    expect(token(keychain, "dale")).toBe("new");
+    expect(token(keychain, "unknown")).toBe("new");
+    expect(JSON.parse(keychain.items.get(`${SVC}/dale`)!).mcpOAuth).toEqual({ s: 2 });
+    expect(JSON.parse(keychain.items.get(`${SVC}/unknown`)!).mcpOAuth).toEqual({ s: 1 });
+    expect(keychain.readsWithoutAccount).toBe(0);
+  });
+
+  it("reads the item of the user for the store check, not the first item", async () => {
+    const { keychain, stores } = await setupMulti();
+    keychain.items.set(`${SVC}/unknown`, item("stale"));
+    keychain.items.set(`${SVC}/dale`, item("current"));
+    expect((await stores.claude.read())?.claudeAiOauth).toMatchObject({ accessToken: "current" });
+  });
+
+  it("creates the item of the user when only an old item exists, and updates the old item", async () => {
+    const { keychain, stores } = await setupMulti();
+    keychain.items.set(`${SVC}/unknown`, item("old", { mcpOAuth: { s: 1 } }));
+    await stores.claude.write(claudeBlob("new"));
+    expect(JSON.parse(keychain.items.get(`${SVC}/dale`)!)).toEqual(claudeBlob("new"));
+    expect(token(keychain, "unknown")).toBe("new");
+    expect(JSON.parse(keychain.items.get(`${SVC}/unknown`)!).mcpOAuth).toEqual({ s: 1 });
+    expect(keychain.items.size).toBe(2);
+  });
+
+  it("does not touch an other item that is not JSON, and does not delete any item", async () => {
+    const { keychain, stores } = await setupMulti();
+    keychain.items.set(`${SVC}/unknown`, "not json");
+    await stores.claude.write(claudeBlob("new"));
+    expect(keychain.items.get(`${SVC}/unknown`)).toBe("not json");
+    expect(token(keychain, "dale")).toBe("new");
+  });
+
+  it("logs and goes on when another item cannot be written: the user item and the file decide", async () => {
+    const { home, keychain, stores } = await setupMulti();
+    keychain.items.set(`${SVC}/unknown`, item("old"));
+    keychain.failWriteFor = "unknown";
+    await stores.claude.write(claudeBlob("new"));
+    expect(token(keychain, "dale")).toBe("new");
+    expect(token(keychain, "unknown")).toBe("old");
+    expect(JSON.parse(await readFile(join(home, ".claude", ".credentials.json"), "utf8")).claudeAiOauth.accessToken).toBe("new");
+    expect(logs).toEqual(["claude keychain: other item not updated (User interaction is not allowed)"]);
+  });
+
+  it("writes the file and succeeds when the other items cannot be listed", async () => {
+    const { home, keychain, stores } = await setupMulti();
+    keychain.accountsOf = async () => {
+      throw new Error("keychain_read_failed");
+    };
+    await stores.claude.write(claudeBlob("new"));
+    expect(token(keychain, "dale")).toBe("new");
+    expect(JSON.parse(await readFile(join(home, ".claude", ".credentials.json"), "utf8")).claudeAiOauth.accessToken).toBe("new");
+    expect(logs).toEqual(["claude keychain: other items not listed (keychain_read_failed)"]);
+  });
+
+  it("logs and goes on at log out when another item cannot be read", async () => {
+    const { keychain, stores } = await setupMulti();
+    keychain.items.set(`${SVC}/dale`, item("a"));
+    keychain.items.set(`${SVC}/unknown`, item("b"));
+    const read = keychain.read.bind(keychain);
+    keychain.read = async (service, account) => {
+      if (account === "unknown") throw new Error("keychain_read_failed");
+      return read(service, account);
+    };
+    await stores.claude.remove();
+    expect(keychain.items.has(`${SVC}/dale`)).toBe(false);
+    expect(logs).toEqual(["claude keychain: other item not cleaned (keychain_read_failed)"]);
+  });
+
+  it("restores the user item when the read-back does not match, and leaves the other item alone", async () => {
+    const { keychain, stores } = await setupMulti();
+    const before = item("old-dale", { mcpOAuth: { s: 2 } });
+    keychain.items.set(`${SVC}/dale`, before);
+    keychain.items.set(`${SVC}/unknown`, item("old-unknown"));
+    const write = keychain.write.bind(keychain);
+    let first = true;
+    keychain.write = async (service, account, value) => write(service, account, first ? ((first = false), value.slice(0, -5)) : value);
+    await expect(stores.claude.write(claudeBlob("new"))).rejects.toThrow("keychain_verify_failed");
+    expect(keychain.items.get(`${SVC}/dale`)).toBe(before);
+    expect(token(keychain, "unknown")).toBe("old-unknown");
+  });
+
+  it("removes the login from every item, keeps the other keys and deletes an item that held only the login", async () => {
+    const { keychain, stores } = await setupMulti();
+    keychain.items.set(`${SVC}/dale`, item("a", { mcpOAuth: { s: 1 } }));
+    keychain.items.set(`${SVC}/unknown`, item("b"));
+    await stores.claude.remove();
+    expect(JSON.parse(keychain.items.get(`${SVC}/dale`)!)).toEqual({ mcpOAuth: { s: 1 } });
+    expect(keychain.items.has(`${SVC}/unknown`)).toBe(false);
   });
 });

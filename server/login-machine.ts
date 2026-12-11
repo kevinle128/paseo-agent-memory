@@ -548,9 +548,19 @@ export function createLoginMachine(deps: MachineDeps) {
           const error = asApiError(raw);
           lastReason = undefined;
           lastError = undefined;
-          if (error.kind === "protocol" && error.code === "invalid_key") lastReason = "invalid_key";
-          else if (error.kind === "protocol" && error.code === "key_limit_exceeded") lastReason = "key_limit";
-          else lastError = errorCodeFor(error);
+          const refused =
+            error.kind === "protocol" && (error.code === "invalid_key" || error.code === "key_limit_exceeded");
+          if (refused) {
+            // The person chose the key over a running browser login or claim: drop those so the refusal shows.
+            attempt = null;
+            if (pending) {
+              await deps.store.deletePending();
+              pending = null;
+              nextClaimAt = null;
+              claimErrors = 0;
+            }
+            lastReason = error.code === "invalid_key" ? "invalid_key" : "key_limit";
+          } else lastError = errorCodeFor(error);
         }
         return derive();
       });

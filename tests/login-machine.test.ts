@@ -389,6 +389,14 @@ describe("login with a personal key", () => {
     expect((await machine.loginWithKey(PERSONAL_KEY)).state).toBe("connected");
   });
 
+  it("shows invalid_key when a refused key replaces a waiting browser login", async () => {
+    const machine = await fresh();
+    panel.queue("start", { body: startBody() });
+    expect((await machine.login()).state).toBe("waiting_browser");
+    panel.queue("key-login", protocol("invalid_key", 401));
+    expect(await machine.loginWithKey(PERSONAL_KEY)).toMatchObject({ state: "signed_out", reason: "invalid_key" });
+  });
+
   it("maps the key limit, rate limit and outages", async () => {
     const machine = await fresh();
     panel.queue("key-login", protocol("key_limit_exceeded", 409));

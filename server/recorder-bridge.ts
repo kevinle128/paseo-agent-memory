@@ -15,6 +15,14 @@ const isObj = (value: unknown): value is Obj => typeof value === "object" && val
 const str = (value: unknown): string => (typeof value === "string" ? value : "");
 const positive = (value: unknown): value is number => typeof value === "number" && Number.isInteger(value) && value > 0;
 
+/** Failures of one tool this close after a move belong to the move, not to the account it went to. */
+export const QUOTA_MOVE_WINDOW_MS = 60_000;
+
+/** What a move after a quota answer came to. `fromAccount` is the account that was out of quota. `joined`: the answer reused a move made a moment before, it did not make one. */
+export type QuotaMove =
+  | { ok: true; joined?: boolean; fromAccount: string; account: string; email: string; from: { project?: string }; to: { authorization?: string; accountId?: string; project?: string } }
+  | { ok: false; reason: string };
+
 export interface RecorderBridgeDeps {
   sync: {
     applied(): Promise<AgentState["applied"]>;
@@ -74,7 +82,51 @@ export function createRecorderBridge(deps: RecorderBridgeDeps) {
     return { ok: true, to: { authorization: next } };
   }
 
+  const inflight = new Map<Tool, Promise<QuotaMove>>();
+  const lastMove = new Map<Tool, { from: string; to: string; at: number; move: Extract<QuotaMove, { ok: true }> }>();
+
+  /**
+   * The one path from "this account is out of quota" to "the tool runs on the next account": tell Core, ask for the next
+   * account (Core's move order), apply it to the tool's store. The recorder and the turn-failure hook both come here.
+   * Callers that fail together move the tool once: a call for a tool that is already moving waits for that move, and
+   * a call within `QUOTA_MOVE_WINDOW_MS` after a move reuses it. A caller that names no account (a failed turn does not
+   * say which login it used) is also covered when the account it resolves is the one the move went to, because its
+   * failure came from the old login. The old project id is read before the move, because applying the new login replaces it.
+   */
+  function moveAfterQuota(t: Tool, input: { account?: string; explicitAccount?: boolean; resetAt: number; observedAt: number }): Promise<QuotaMove> {
+    const running = inflight.get(t);
+    if (running) return running;
+    const job = doMove(t, input).finally(() => inflight.delete(t));
+    inflight.set(t, job);
+    return job;
+  }
+
+  async function doMove(t: Tool, input: { account?: string; explicitAccount?: boolean; resetAt: number; observedAt: number }): Promise<QuotaMove> {
+    const account = input.account ?? (await deps.sync.applied())[t]?.account;
+    if (!account) return { ok: false, reason: "no_account" };
+    const recent = lastMove.get(t);
+    const nowMs = (deps.now ?? Date.now)();
+    if (recent && nowMs - recent.at < QUOTA_MOVE_WINDOW_MS && (account === recent.from || (!input.explicitAccount && account === recent.to))) {
+      deps.log(`${t} quota answer for ${recent.from} joined the move made ${Math.round((nowMs - recent.at) / 1000)}s ago`);
+      return { ...recent.move, joined: true };
+    }
+    const from = accountFields(t, await deps.stores[t].read().catch(() => null));
+    if (!deps.sync.reportQuota({ account, tool: t, state: "exhausted", resetAt: input.resetAt, observedAt: input.observedAt })) return { ok: false, reason: "offline" };
+    const outcome = await deps.sync.assign(t);
+    if (outcome.kind !== "use") {
+      deps.log(`${t} account move: ${outcome.kind}`);
+      return { ok: false, reason: outcome.kind };
+    }
+    const to = accountFields(t, await deps.stores[t].read().catch(() => null));
+    if (!to.authorization) return { ok: false, reason: "no_login" };
+    deps.log(`${t} moved to the next account after a quota answer`);
+    const move = { ok: true as const, fromAccount: account, account: outcome.account, email: outcome.email, from, to };
+    lastMove.set(t, { from: account, to: outcome.account, at: nowMs, move });
+    return move;
+  }
+
   return {
+    moveAfterQuota,
     async handle(body: Record<string, unknown>): Promise<Record<string, unknown>> {
       if (body.state === "renew") return renew(body);
       const tool = str(body.tool);
@@ -92,17 +144,9 @@ export function createRecorderBridge(deps: RecorderBridgeDeps) {
         const to = accountFields(t, await deps.stores[t].read().catch(() => null));
         return { ok: true, account, ...(to.authorization ? { to } : {}) };
       }
-      const from = accountFields(t, await deps.stores[t].read().catch(() => null));
-      if (!deps.sync.reportQuota({ account, tool: t, state: "exhausted", resetAt: body.reset_at as number, observedAt })) return { ok: false, reason: "offline" };
-      const outcome = await deps.sync.assign(t);
-      if (outcome.kind !== "use") {
-        deps.log(`${t} account move: ${outcome.kind}`);
-        return { ok: false, reason: outcome.kind };
-      }
-      const to = accountFields(t, await deps.stores[t].read().catch(() => null));
-      if (!to.authorization) return { ok: false, reason: "no_login" };
-      deps.log(`${t} moved to the next account after a quota answer`);
-      return { ok: true, account: outcome.account, email: outcome.email, from: from.project ? { project: from.project } : {}, to };
+      const move = await moveAfterQuota(t, { account, explicitAccount: Boolean(str(body.account)), resetAt: body.reset_at as number, observedAt });
+      if (!move.ok) return { ok: false, reason: move.reason };
+      return { ok: true, account: move.account, email: move.email, from: move.from.project ? { project: move.from.project } : {}, to: move.to };
     },
   };
 }

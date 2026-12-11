@@ -295,6 +295,8 @@ export function createDeviceAgent(deps: DeviceAgentDeps) {
       await endpoint?.close();
       endpointStarting = undefined;
     },
+    /** The shared quota move: report the account, take the next one, apply it. The recorder and the failed-turn hook both use it. */
+    moveAfterQuota: recorderBridge.moveAfterQuota,
     /** A Paseo agent was closed or archived: its session no longer counts. */
     agentEnded: (agent: string) => tracker.agentEnded(agent),
     codexRefreshHook: createCodexRefreshHook({

@@ -6,6 +6,7 @@ import { renderSurface } from "./render-surface";
 const ops: string[] = [];
 let statusMode: "connected" | "signed_out" = "connected";
 let rpcReply: unknown;
+const rpcInputs: unknown[] = [];
 
 vi.mock("react-native", () => ({
   ActivityIndicator: "ActivityIndicator",
@@ -23,6 +24,7 @@ vi.mock("@getpaseo/plugin/client/ui", () => ({
   SettingsRow: "SettingsRow",
   SettingsSection: "SettingsSection",
   SettingsSwitch: "SettingsSwitch",
+  TextInput: "TextInput",
   copyText: async () => undefined,
   useToast: () => ({ show() {}, error: (message: string) => void ops.push(`toast:${message}`) }),
 }));
@@ -31,8 +33,9 @@ vi.mock("@getpaseo/plugin/client", () => ({
   defineTranslations: () => ({ message: (key: string) => key, resources: { en: {} } }),
   openExternalUrl: async () => undefined,
   useTranslation: () => ({ locale: "en", t: (key: string) => key }),
-  useRpc: (contract: { name: string }) => async () => {
+  useRpc: (contract: { name: string }) => async (input?: unknown) => {
     ops.push(`rpc:${contract.name}`);
+    rpcInputs.push(input);
     return rpcReply ?? signedOut;
   },
   useSettings: (definition: { id: string }) => ({
@@ -122,6 +125,27 @@ describe("AccountScreen", () => {
     expect(loggedIn).toContain("connTitle");
     expect(loggedIn).not.toContain("localSkillsTitle");
     expect(loggedIn).not.toContain("LocalSkillsSection");
+  });
+
+  it("shows the key login next to the VTC login and that sends the key once and clears the field", async () => {
+    statusMode = "signed_out";
+    ops.length = 0;
+    const closed = renderSurface(createElement(AccountScreen, props));
+    // Both choices are visible at once, with a separator between them.
+    expect(closed.press.map((item) => item.label)).toEqual(expect.arrayContaining(["loginBtn", "keyLoginBtn"]));
+    expect(closed.texts).toContain("loginOr");
+    // The screen's other inputs (the connection form) stay; the key field is the one with the key placeholder.
+    const field = () => closed.inputs.find((item) => item.placeholder === "keyLoginPlaceholder");
+    expect(field()).toBeDefined();
+    field()?.onChangeText("  personal-key-xyz  ");
+    closed.rerender();
+    expect(field()?.value).toBe("  personal-key-xyz  ");
+    rpcInputs.length = 0;
+    await closed.press.find((item) => item.label === "keyLoginBtn")?.onPress?.();
+    expect(ops).toContain("rpc:account.login-key");
+    expect(rpcInputs).toEqual([{ userKey: "personal-key-xyz" }]);
+    closed.rerender();
+    expect(field()?.value).toBe("");
   });
 
   it("has no add-account card: accounts come from the team pool, and the switch card stays", async () => {

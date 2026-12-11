@@ -519,6 +519,43 @@ export function createLoginMachine(deps: MachineDeps) {
       });
     },
 
+    /**
+     * Log in with a personal Core key instead of the browser. The key is passed to one request and dropped: only
+     * the device key the server issues is stored, exactly as after a device-code login.
+     */
+    loginWithKey(userKey: string): Promise<AccountStatus> {
+      return serialize(async () => {
+        if (stopped) return derive();
+        const settings = await deps.readSettings();
+        if (!settings.origin) {
+          lastReason = settings.originError ?? "invalid_base_url";
+          return derive();
+        }
+        const origin = settings.origin;
+        const deviceName = deviceNameFor(settings);
+        try {
+          const grant = await deps.api.keyLogin(origin, {
+            install_id: installId,
+            device_name: deviceName,
+            user_key: userKey,
+          });
+          if (stopped) return derive();
+          // A device-code attempt or a waiting claim is replaced by this login.
+          attempt = null;
+          await applyApproved(grant, origin, deviceName);
+        } catch (raw) {
+          if (stopped) return derive();
+          const error = asApiError(raw);
+          lastReason = undefined;
+          lastError = undefined;
+          if (error.kind === "protocol" && error.code === "invalid_key") lastReason = "invalid_key";
+          else if (error.kind === "protocol" && error.code === "key_limit_exceeded") lastReason = "key_limit";
+          else lastError = errorCodeFor(error);
+        }
+        return derive();
+      });
+    },
+
     installHook(id: HarnessId): Promise<{ accepted: boolean; status: AccountStatus }> {
       return serialize(async () => {
         const settings = await deps.readSettings();

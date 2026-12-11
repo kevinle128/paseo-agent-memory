@@ -6,6 +6,7 @@ export const SignedOutReason = z.enum([
   "login_expired",
   "access_denied",
   "key_limit",
+  "invalid_key",
   "key_mismatch",
   "not_configured",
   "invalid_base_url",

@@ -179,6 +179,17 @@ export function createDeviceApi(opts: DeviceApiOptions) {
       );
     },
 
+    /** The key travels only in this request body; nothing here logs, stores or echoes it. */
+    keyLogin(
+      origin: string,
+      body: { install_id: string; device_name: string; user_key: string },
+    ): Promise<ApprovedGrant> {
+      return post(
+        { route: "device/key-login", url: deviceUrl(origin, "key-login"), body },
+        ApprovedResponse,
+      );
+    },
+
     claim(
       origin: string,
       body: { install_id: string; claim_token: string },

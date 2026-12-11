@@ -12,6 +12,7 @@ import {
   inventoryListRpc,
   inventoryRescanRpc,
   logoutRpc,
+  loginKeyRpc,
   loginRpc,
   pluginsInstalledRpc,
   pollRpc,
@@ -405,6 +406,10 @@ export default function contribute(server: PluginServerContext) {
   server.handle(loginRpc, async () => {
     await ready();
     return machine.login();
+  });
+  server.handle(loginKeyRpc, async ({ userKey }) => {
+    await ready();
+    return machine.loginWithKey(userKey);
   });
   server.handle(logoutRpc, async ({ force }) => {
     await ready();

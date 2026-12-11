@@ -16,11 +16,12 @@ import {
   SettingsRow,
   SettingsSection,
   SettingsSwitch,
+  TextInput,
   copyText,
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import type { HarnessId } from "../shared/harness";
-import { accountsRpc, switchAccountRpc, watchdogRpc, installHookRpc, loginRpc, logoutRpc, pollRpc, statusRpc } from "../shared/rpc";
+import { accountsRpc, switchAccountRpc, watchdogRpc, installHookRpc, loginRpc, loginKeyRpc, logoutRpc, pollRpc, statusRpc } from "../shared/rpc";
 import { connection, mcp } from "../shared/settings";
 import type { AccountStatus } from "../shared/status";
 import { mcpEnabled, refetchIntervalFor } from "../shared/view";
@@ -60,6 +61,7 @@ function useStyles(theme: Theme, compact: boolean) {
       primaryDisabled: { ...button, backgroundColor: theme.colors.accent, opacity: 0.5 },
       primaryText: { color: theme.colors.accentForeground, fontWeight: "600" },
       secondary: { ...button, borderWidth: 1, borderColor: theme.colors.border },
+      keyInput: { borderWidth: 1, borderColor: theme.colors.border, borderRadius: 8, padding: 10, color: theme.colors.foreground },
       row: { flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" },
       banner: {
         gap: 8,
@@ -104,6 +106,8 @@ type Styles = ReturnType<typeof useStyles>;
 
 interface Actions {
   login(): Promise<void>;
+  /** The key is used for this one call; the caller clears its own copy. */
+  loginWithKey(userKey: string): Promise<void>;
   logout(force?: boolean): Promise<void>;
   installHook(id: HarnessId): Promise<void>;
   openBrowser(url: string): Promise<boolean>;
@@ -347,6 +351,40 @@ function LoginCard({
         disabled={actions.busy || blocked}
       />
       <Text style={styles.muted}>{t("loginNote")}</Text>
+      <Text style={styles.muted}>{t("loginOr")}</Text>
+      <KeyLogin actions={actions} styles={styles} disabled={blocked} />
+    </View>
+  );
+}
+
+/** The key lives only in this field's state: it is cleared as soon as the request is sent, and never saved. */
+function KeyLogin({ actions, styles, disabled }: { actions: Actions; styles: Styles; disabled: boolean }) {
+  const { t } = useTranslation(messages);
+  const [userKey, setUserKey] = useState("");
+  const submit = () => {
+    const key = userKey.trim();
+    if (!key) return;
+    setUserKey("");
+    void actions.loginWithKey(key);
+  };
+  return (
+    <View style={styles.section}>
+      <Text style={styles.muted}>{t("keyLoginHint")}</Text>
+      <TextInput
+        testID="key-login-input"
+        value={userKey}
+        onChangeText={setUserKey}
+        placeholder={t("keyLoginPlaceholder")}
+        secureTextEntry
+        autoCapitalize="none"
+        autoCorrect={false}
+        autoComplete="off"
+        spellCheck={false}
+        editable={!actions.busy && !disabled}
+        onSubmitEditing={submit}
+        style={styles.keyInput}
+      />
+      <Button label={t("keyLoginBtn")} onPress={submit} styles={styles} disabled={actions.busy || disabled || !userKey.trim()} />
     </View>
   );
 }
@@ -670,6 +708,7 @@ export function AccountScreen({ theme, layout }: PluginSurfaceProps) {
   const getStatus = useRpc(statusRpc);
   const poll = useRpc(pollRpc);
   const login = useRpc(loginRpc);
+  const loginKey = useRpc(loginKeyRpc);
   const logout = useRpc(logoutRpc);
   const requestInstall = useRpc(installHookRpc);
   const [busy, setBusy] = useState(false);
@@ -724,6 +763,17 @@ export function AccountScreen({ theme, layout }: PluginSurfaceProps) {
           setBusy(false);
         }
       },
+      async loginWithKey(userKey) {
+        setBusy(true);
+        try {
+          setBrowserFailed(false);
+          await store(await loginKey({ userKey }));
+        } catch {
+          toast.error(t("errors.bad_response"));
+        } finally {
+          setBusy(false);
+        }
+      },
       async installHook(id) {
         setBusy(true);
         try {
@@ -750,7 +800,7 @@ export function AccountScreen({ theme, layout }: PluginSurfaceProps) {
         }
       },
     }),
-    [busy, browserFailed, openBrowser, login, logout, queryClient, requestInstall, store, toast, t],
+    [busy, browserFailed, openBrowser, login, loginKey, logout, queryClient, requestInstall, store, toast, t],
   );
 
   const refresh = useCallback(() => {

@@ -15,7 +15,7 @@ paseo plugin ls   # paseo-agent-memory must be running
 ```
 
 The repo is private: the daemon host needs Git access to `kevinle128`. The Paseo host
-must also reach the Agent-Memory Panel (`https://vtc.taildae6a9.ts.net:8126`, tailnet only).
+must also reach the Agent-Memory Panel (`https://am.vtczone.vn`, public address).
 
 ## What it does
 
@@ -26,8 +26,9 @@ must also reach the Agent-Memory Panel (`https://vtc.taildae6a9.ts.net:8126`, ta
 - The key is stored in `<PASEO_HOME>/plugin-data/paseo-agent-memory/credential.json`
   (file mode 0600, directory 0700). It is never stored in plugin settings.
   Removing the plugin keeps the file; "Log out" deletes it.
-- Default address is the VTC Agent-Memory Panel `https://vtc.taildae6a9.ts.net:8126`
-  (tailnet only). Change it in the Connection section of the screen for another server.
+- Default address is the VTC Agent-Memory Panel `https://am.vtczone.vn`
+  (public address; the old tailnet address `https://vtc.taildae6a9.ts.net:8126` is read as this default, so a
+  host that saved it moves to the public address and logs in again). Change it in the Connection section of the screen for another server.
   Plain `http` is accepted only for `localhost`, `127.0.0.1` and `[::1]`.
   The address must match exactly what the login link carries, so type it the same way
   every time: the login link is checked against the configured address and a different

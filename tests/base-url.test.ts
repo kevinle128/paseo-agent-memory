@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { parseBaseUrl } from "../shared/base-url";
+import { canonicalOrigin, parseBaseUrl } from "../shared/base-url";
+import { DEFAULT_ORIGIN, LEGACY_DEFAULT_ORIGIN } from "../shared/constants";
 
 describe("parseBaseUrl", () => {
   it("accepts https origins and drops a trailing slash", () => {
@@ -33,5 +34,22 @@ describe("parseBaseUrl", () => {
     expect(parseBaseUrl("")).toEqual({ ok: false, reason: "invalid" });
     expect(parseBaseUrl("not a url")).toEqual({ ok: false, reason: "invalid" });
     expect(parseBaseUrl("ftp://am.example.net")).toEqual({ ok: false, reason: "invalid" });
+  });
+
+  it("defaults to the public Panel address", () => {
+    expect(DEFAULT_ORIGIN).toBe("https://am.vtczone.vn");
+    expect(parseBaseUrl(DEFAULT_ORIGIN)).toEqual({ ok: true, origin: DEFAULT_ORIGIN });
+  });
+});
+
+describe("canonicalOrigin", () => {
+  it("moves the old tailnet default to the public default", () => {
+    expect(canonicalOrigin(LEGACY_DEFAULT_ORIGIN)).toBe(DEFAULT_ORIGIN);
+  });
+
+  it("leaves any other address alone", () => {
+    for (const other of [DEFAULT_ORIGIN, "https://am.example.net", "https://vtc.taildae6a9.ts.net:9999", "http://localhost:18125"]) {
+      expect(canonicalOrigin(other)).toBe(other);
+    }
   });
 });

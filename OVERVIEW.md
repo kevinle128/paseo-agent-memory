@@ -4,9 +4,9 @@ The MCP server is read-only. An agent can ask who you are in Agent-Memory, how A
 
 ## Setup
 
-The daemon host needs the VTC tailnet to reach the Agent-Memory Panel. The plugin repository is private, so the host also needs read access before it can be installed.
+The daemon host needs to reach the Agent-Memory Panel at its public address, `https://am.vtczone.vn`. The plugin repository is private, so the host also needs read access before it can be installed.
 
-The plugin needs Paseo `>=0.16.0 <0.17.0`. The default Panel address is the VTC tailnet address. You can change it in the Connection section of the account screen. Plain `http` is accepted only for localhost.
+The plugin needs Paseo `>=0.16.0 <0.17.0`. The default Panel address is the public address. The old tailnet address `https://vtc.taildae6a9.ts.net:8126` is read as the default too. You can change it in the Connection section of the account screen. Plain `http` is accepted only for localhost.
 
 ## Account
 

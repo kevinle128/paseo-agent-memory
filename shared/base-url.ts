@@ -1,3 +1,5 @@
+import { DEFAULT_ORIGIN, LEGACY_DEFAULT_ORIGIN } from "./constants";
+
 export type BaseUrlResult =
   | { ok: true; origin: string }
   | { ok: false; reason: "invalid" | "insecure" | "not_origin" };
@@ -24,4 +26,9 @@ export function parseBaseUrl(input: string): BaseUrlResult {
   }
   if (url.pathname !== "/" && url.pathname !== "") return { ok: false, reason: "not_origin" };
   return { ok: true, origin: url.origin };
+}
+
+/** The address the plugin talks to. The old tailnet default counts as not customised, because the Panel's login link now carries the public address. */
+export function canonicalOrigin(origin: string): string {
+  return origin === LEGACY_DEFAULT_ORIGIN ? DEFAULT_ORIGIN : origin;
 }

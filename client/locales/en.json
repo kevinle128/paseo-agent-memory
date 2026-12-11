@@ -37,7 +37,7 @@
   "removeAnyway": "Remove from this machine",
   "connTitle": "Connection",
   "baseUrl": "Agent-Memory address",
-  "baseUrlHint": "The https:// address of Agent-Memory on the tailnet.",
+  "baseUrlHint": "The https:// address of Agent-Memory. The default is https://am.vtczone.vn.",
   "deviceName": "Device name",
   "deviceNameHint": "Leave empty to use this machine's name.",
   "instanceId": "Instance ID",

@@ -37,7 +37,7 @@
   "removeAnyway": "Xóa khỏi máy này",
   "connTitle": "Kết nối",
   "baseUrl": "Địa chỉ Agent-Memory",
-  "baseUrlHint": "Địa chỉ https:// của Agent-Memory trên tailnet.",
+  "baseUrlHint": "Địa chỉ https:// của Agent-Memory. Mặc định là https://am.vtczone.vn.",
   "deviceName": "Tên máy",
   "deviceNameHint": "Để trống để dùng tên của máy này.",
   "instanceId": "Instance ID",

@@ -1,7 +1,7 @@
 import { homedir, hostname } from "node:os";
 import { delimiter, join } from "node:path";
 import type { PluginHandlerContext, PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
-import { parseBaseUrl } from "./shared/base-url";
+import { canonicalOrigin, parseBaseUrl } from "./shared/base-url";
 import { PLACEHOLDER_ORIGIN } from "./shared/constants";
 import { switchAccount } from "./server/switch-account";
 import {
@@ -86,7 +86,7 @@ function toMachineSettings(state: SettingsRead): MachineSettings {
   if (parsed.origin === PLACEHOLDER_ORIGIN) {
     return { origin: null, originError: "not_configured", deviceName, instanceId };
   }
-  return { origin: parsed.origin, deviceName, instanceId };
+  return { origin: canonicalOrigin(parsed.origin), deviceName, instanceId };
 }
 
 async function workspaceDirs(paseo: PluginHandlerContext["paseo"]): Promise<string[] | null> {

@@ -1,7 +1,10 @@
 // RFC 6761 ".invalid" never resolves; the real address is typed by the user.
 export const PLACEHOLDER_ORIGIN = "https://agent-memory.invalid";
-// The VTC Agent-Memory Panel on the tailnet; a host that saved the placeholder still counts as not configured.
-export const DEFAULT_ORIGIN = "https://vtc.taildae6a9.ts.net:8126";
+// The public VTC Agent-Memory Panel; a host that saved the placeholder still counts as not configured.
+export const DEFAULT_ORIGIN = "https://am.vtczone.vn";
+// The earlier default, reachable on the tailnet only. The Panel now puts DEFAULT_ORIGIN in its login links,
+// so a host that saved this address is moved to DEFAULT_ORIGIN (see `canonicalOrigin`).
+export const LEGACY_DEFAULT_ORIGIN = "https://vtc.taildae6a9.ts.net:8126";
 export const DATA_DIR_NAME = "paseo-agent-memory";
 /** The key of this plugin in the daemon config, and the `id` of its manifest. */
 export const PLUGIN_ID = "paseo-agent-memory";

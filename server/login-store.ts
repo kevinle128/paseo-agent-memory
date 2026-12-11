@@ -22,8 +22,8 @@ export interface LoginStore {
 /** The macOS keychain. Tests give a fake; the real one is `securityKeychain`. */
 export interface Keychain {
   read(service: string, account?: string): Promise<string | null>;
-  /** The account name of an existing item (Claude Code may have made it as `unknown`), or null when there is none. */
-  accountOf?(service: string): Promise<string | null>;
+  /** The account names of every item of this service (the keychain may hold more than one), empty when there is none. */
+  accountsOf?(service: string): Promise<string[]>;
   write(service: string, account: string, value: string): Promise<void>;
   remove(service: string, account: string): Promise<void>;
 }
@@ -75,13 +75,20 @@ export interface LoginStoreOptions {
   home: string;
   platform: NodeJS.Platform;
   keychain: Keychain;
-  /** The account name of the Claude Code keychain item. */
+  /**
+   * The account name Claude Code reads its keychain item with: the `USER` of the process that runs it, and `unknown`
+   * when that is not set. This is the item the login must reach; the keychain may hold others of the same service.
+   */
   user: string;
   env: NodeJS.ProcessEnv;
+  /** One line per problem with an item that is not Claude Code's own; never a value. */
+  log?: (message: string) => void;
 }
 
 export function createLoginStores(options: LoginStoreOptions): Record<Tool, LoginStore> {
   const { home, platform, keychain, user, env } = options;
+  const log = options.log ?? (() => undefined);
+  const codeOf = (error: unknown) => (error instanceof Error ? error.message : "keychain_error");
   const mac = platform === "darwin";
 
   const claudeCfg = claudeConfig({ home, env });
@@ -89,7 +96,7 @@ export function createLoginStores(options: LoginStoreOptions): Record<Tool, Logi
   const claudeService = claudeCfg.keychainService;
   const readClaudeKeychain = async (): Promise<LoginBlob | null> => {
     if (!mac) return null;
-    const raw = await keychain.read(claudeService);
+    const raw = await keychain.read(claudeService, user);
     if (!raw) return null;
     try {
       const parsed: unknown = JSON.parse(raw);
@@ -138,14 +145,37 @@ export function createLoginStores(options: LoginStoreOptions): Record<Tool, Logi
     else await writePrivate(claudeFile, rest);
   }
 
-  /** The login leaves the item (Claude Code keeps other keys in it); the item goes when nothing else is in it. */
+  const claudeAccounts = async (): Promise<string[]> => (await keychain.accountsOf?.(claudeService)) ?? [];
+
+  /**
+   * The login leaves every item of the service (Claude Code keeps other keys in them); an item goes when nothing else
+   * is in it. An item of another account that is not JSON is not ours to read and stays as it is.
+   */
   async function removeClaudeKeychain(): Promise<void> {
+    await removeLoginFromItem(user);
+    // The other items do not decide the result: one that cannot be read or written is logged and the rest go on.
+    let others: string[];
+    try {
+      others = (await claudeAccounts()).filter((name) => name !== user);
+    } catch (error) {
+      log(`claude keychain: other items not listed (${codeOf(error)})`);
+      return;
+    }
+    for (const account of others) {
+      try {
+        await removeLoginFromItem(account);
+      } catch (error) {
+        if (codeOf(error) !== "keychain_value_unreadable") log(`claude keychain: other item not cleaned (${codeOf(error)})`);
+      }
+    }
+  }
+
+  async function removeLoginFromItem(account: string): Promise<void> {
     for (let attempt = 0; attempt < MERGE_ATTEMPTS; attempt++) {
-      const first = await snapshotClaude();
+      const first = await snapshotClaude(account);
       if (!first.parsed || !("claudeAiOauth" in first.parsed)) return;
-      const second = await snapshotClaude();
+      const second = await snapshotClaude(account);
       if (second.raw !== first.raw) continue;
-      const account = first.account ?? user;
       const { claudeAiOauth: _login, ...rest } = first.parsed;
       if (Object.keys(rest).length === 0) await keychain.remove(claudeService, account);
       else await keychain.write(claudeService, account, JSON.stringify(rest));
@@ -154,10 +184,10 @@ export function createLoginStores(options: LoginStoreOptions): Record<Tool, Logi
     throw new Error("keychain_changed");
   }
 
-  /** One look at the item: its text, what it parses to, and the account it belongs to. Errors are errors. */
-  async function snapshotClaude() {
-    const raw = await keychain.read(claudeService);
-    if (raw === null) return { raw, parsed: null as LoginBlob | null, account: null as string | null };
+  /** One look at the item of one account: its text and what it parses to. Errors are errors. */
+  async function snapshotClaude(account: string) {
+    const raw = await keychain.read(claudeService, account);
+    if (raw === null) return { raw, parsed: null as LoginBlob | null };
     let parsed: LoginBlob | null = null;
     try {
       const value: unknown = JSON.parse(raw);
@@ -166,7 +196,7 @@ export function createLoginStores(options: LoginStoreOptions): Record<Tool, Logi
       // Handled below: an item that is not JSON is not touched.
     }
     if (!parsed) throw new Error("keychain_value_unreadable");
-    return { raw, parsed, account: (await keychain.accountOf?.(claudeService)) ?? null };
+    return { raw, parsed };
   }
 
   /**
@@ -186,43 +216,78 @@ export function createLoginStores(options: LoginStoreOptions): Record<Tool, Logi
   const sameOauth = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
   /**
-   * Replaces only `claudeAiOauth` in the item. Claude Code writes the same item (a new MCP login, a refresh), so the
+   * Replaces only `claudeAiOauth` in the item of Claude Code's account (made when missing), then in every other item of
+   * the service. Claude Code reads the item of its own account only, but a session started without `USER` reads
+   * `unknown`, and an old item that is left behind keeps a revoked token. Claude Code writes the same item, so the
    * merge starts from the value read right before the write; when the item changed between two reads the merge is
    * done again from the newer value, a bounded number of times. The write counts only when it reads back with the new
-   * login in it; otherwise the value that was there goes back and the apply fails.
+   * login in it; otherwise the value that was there goes back and the apply fails. The other items are updated and
+   * never deleted; one that is not JSON stays as it is, and one that cannot be read or written is logged, not an error.
    */
   async function writeClaudeKeychain(blob: LoginBlob): Promise<void> {
-    for (let attempt = 0; attempt < MERGE_ATTEMPTS; attempt++) {
-      const first = await snapshotClaude();
-      const text = JSON.stringify({ ...(first.parsed ?? {}), claudeAiOauth: blob.claudeAiOauth });
-      const second = await snapshotClaude();
-      if (second.raw !== first.raw) continue;
-      // The account name the item already has (Claude Code may have made it as `unknown`): another name would add a
-      // second item and leave the one Claude Code reads.
-      const account = first.account ?? user;
+    if (!(await writeClaudeItem(blob))) return;
+    // The file comes before the other items: only the user item and the file decide whether the apply worked.
+    await mirrorClaudeFile(blob);
+    let others: string[];
+    try {
+      others = (await claudeAccounts()).filter((name) => name !== user);
+    } catch (error) {
+      log(`claude keychain: other items not listed (${codeOf(error)})`);
+      return;
+    }
+    for (const account of others) {
       try {
-        await keychain.write(claudeService, account, text);
+        await updateOtherItem(account, blob);
+      } catch (error) {
+        log(`claude keychain: other item not updated (${codeOf(error)})`);
+      }
+    }
+  }
+
+  /** The login in the item of Claude Code's account. Returns false when it went to the file instead. */
+  async function writeClaudeItem(blob: LoginBlob): Promise<boolean> {
+    for (let attempt = 0; attempt < MERGE_ATTEMPTS; attempt++) {
+      const first = await snapshotClaude(user);
+      const text = JSON.stringify({ ...(first.parsed ?? {}), claudeAiOauth: blob.claudeAiOauth });
+      const second = await snapshotClaude(user);
+      if (second.raw !== first.raw) continue;
+      try {
+        await keychain.write(claudeService, user, text);
       } catch (error) {
         // Not writable (an SSH session) and no login in the keychain: Claude Code reads the file in that case. With a
         // login in the keychain it reads that one, so a file would only look like success: the failure goes on.
         if (first.raw !== null || (error instanceof Error && error.message === "keychain_value_too_large")) throw error;
         await writeClaudeFile(blob);
-        return;
+        return false;
       }
-      const back = await keychain.read(claudeService, account);
-      if (back === text) return mirrorClaudeFile(blob);
-      let backOauth: unknown;
-      try {
-        backOauth = (JSON.parse(back ?? "") as LoginBlob).claudeAiOauth;
-      } catch {
-        backOauth = undefined;
-      }
-      // Only other keys moved since the write (Claude Code added one): the new login is in, nothing to undo.
-      if (sameOauth(backOauth, blob.claudeAiOauth)) return mirrorClaudeFile(blob);
-      if (first.raw !== null) await keychain.write(claudeService, account, first.raw).catch(() => undefined);
+      const back = await keychain.read(claudeService, user);
+      if (back === text || sameOauth(oauthOf(back), blob.claudeAiOauth)) return true;
+      if (first.raw !== null) await keychain.write(claudeService, user, first.raw).catch(() => undefined);
       throw new Error("keychain_verify_failed");
     }
     throw new Error("keychain_changed");
+  }
+
+  const oauthOf = (raw: string | null): unknown => {
+    try {
+      return (JSON.parse(raw ?? "") as LoginBlob).claudeAiOauth;
+    } catch {
+      return undefined;
+    }
+  };
+
+  /** Merges the login into an item of another account. An item that is not JSON, or has gone, is left alone. */
+  async function updateOtherItem(account: string, blob: LoginBlob): Promise<void> {
+    let item: Awaited<ReturnType<typeof snapshotClaude>>;
+    try {
+      item = await snapshotClaude(account);
+    } catch (error) {
+      if (error instanceof Error && error.message === "keychain_value_unreadable") return;
+      throw error;
+    }
+    if (item.raw === null) return;
+    await keychain.write(claudeService, account, JSON.stringify({ ...item.parsed, claudeAiOauth: blob.claudeAiOauth }));
+    if (!sameOauth(oauthOf(await keychain.read(claudeService, account)), blob.claudeAiOauth)) throw new Error("keychain_verify_failed");
   }
 
   const codexFile = join(env.CODEX_HOME || join(home, ".codex"), "auth.json");

@@ -1,11 +1,13 @@
 import { execFile } from "node:child_process";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import type { Keychain } from "./login-store";
 
 type Exec = (args: string[], stdin?: string) => Promise<{ code: number; stdout: string }>;
 
 const realExec: Exec = (args, stdin) =>
   new Promise((resolve) => {
-    const child = execFile("/usr/bin/security", args, { timeout: 15_000, maxBuffer: 1 << 20 }, (error, stdout, stderr) => {
+    const child = execFile("/usr/bin/security", args, { timeout: 15_000, maxBuffer: 16 << 20 }, (error, stdout, stderr) => {
       const code = error ? (typeof (error as { code?: unknown }).code === "number" ? (error as { code: number }).code : 1) : 0;
       resolve({ code, stdout: `${stdout}${stderr}` });
     });
@@ -57,33 +59,48 @@ function decodePrinted(printed: string): string {
  * Writing through the Security framework instead was tried and rejected: an item written that way cannot be read
  * by the `security` command without a permission prompt (and the trusted-application API is not usable here).
  */
-export function securityKeychain(exec: Exec = realExec): Keychain {
+export function securityKeychain(exec: Exec = realExec, keychainPath: string = join(homedir(), "Library", "Keychains", "login.keychain-db")): Keychain {
   const quote = (text: string) => `"${text.replace(/["\\]/g, "\\$&")}"`;
   return {
     async read(service, account) {
-      const result = await exec(["find-generic-password", "-s", service, ...(account ? ["-a", account] : []), "-w"]);
+      const result = await exec(["find-generic-password", "-s", service, ...(account ? ["-a", account] : []), "-w", keychainPath]);
       if (result.code === 0) return decodePrinted(result.stdout.replace(/\r?\n$/, ""));
       return notFoundOrThrow(result.code);
     },
-    async accountOf(service) {
-      const result = await exec(["find-generic-password", "-s", service]);
-      if (result.code !== 0) return notFoundOrThrow(result.code);
-      return /"acct"<blob>="([^"]*)"/.exec(result.stdout)?.[1] ?? null;
+    async accountsOf(service) {
+      // `find-generic-password` returns one item only; the dump lists every item (attributes only, no secret).
+      // Every command names the login keychain, so System and other keychains are never read or written. Claude Code
+      // uses the default search list, whose first entry is the login keychain, so it reaches the same item.
+      const result = await exec(["dump-keychain", keychainPath]);
+      if (result.code !== 0) throw new Error("keychain_read_failed");
+      const accounts: string[] = [];
+      // A name with non-ASCII bytes is printed as `0x<hex>  "<text>"`.
+      const accountOf = (entry: string): string | undefined => {
+        const match = /"acct"<blob>=(?:"([^"]*)"|0x([0-9A-Fa-f]+))/.exec(entry);
+        if (!match) return undefined;
+        return match[1] ?? Buffer.from(match[2], "hex").toString("utf8");
+      };
+      for (const entry of result.stdout.split(/^keychain: /m)) {
+        if (!entry.includes(`"svce"<blob>=${quote(service)}`)) continue;
+        const account = accountOf(entry);
+        if (account !== undefined && !accounts.includes(account)) accounts.push(account);
+      }
+      return accounts;
     },
     async write(service, account, value) {
       const hex = Buffer.from(value, "utf8").toString("hex");
-      const command = `add-generic-password -U -s ${quote(service)} -a ${quote(account)} -X ${hex}`;
+      const command = `add-generic-password -U -s ${quote(service)} -a ${quote(account)} -X ${hex} ${quote(keychainPath)}`;
       if (command.length <= MAX_COMMAND_CHARS) {
         const result = await exec(["-i"], `${command}\n`);
         if (result.code !== 0 || SECURITY_FAILURE.test(result.stdout)) throw new Error("keychain_write_failed");
         return;
       }
       if (Buffer.byteLength(value) > MAX_ARGV_VALUE_BYTES) throw new Error("keychain_value_too_large");
-      const result = await exec(["add-generic-password", "-U", "-s", service, "-a", account, "-X", hex]);
+      const result = await exec(["add-generic-password", "-U", "-s", service, "-a", account, "-X", hex, keychainPath]);
       if (result.code !== 0) throw new Error("keychain_write_failed");
     },
     async remove(service, account) {
-      await exec(["delete-generic-password", "-s", service, "-a", account]);
+      await exec(["delete-generic-password", "-s", service, "-a", account, keychainPath]);
     },
   };
 }

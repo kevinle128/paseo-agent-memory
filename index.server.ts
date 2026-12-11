@@ -43,6 +43,7 @@ import { codexHookCommand, createHooksList, migrateCodexHooks } from "./server/c
 import { chainOpenSteps } from "./server/agy-gateway-env";
 import { createDeviceAgent } from "./server/device-agent";
 import { createCaptureTurnHook } from "./server/capture-hook";
+import { createQuotaTurnHook } from "./server/quota-switch";
 import { createCapturePost } from "./server/capture-transport";
 import { createCaptureUploader } from "./server/capture-uploader";
 import { RECORDER_PORT, createRecorderEnvHook, createRecorderService, recorderPaths } from "./server/recorder-service";
@@ -376,6 +377,11 @@ export default function contribute(server: PluginServerContext) {
   server.addHook("agent.close.after", async (payload) => deviceAgent.agentEnded(payload.agent.id));
   server.addHook("agent.archive.after", async (payload) => deviceAgent.agentEnded(payload.agent.id));
   server.addHook("agent.turn.after", createCaptureTurnHook({ noteTurnEnd }));
+  // A turn that failed on the account's quota moves the tool to the next account and sends the message again, for sessions the recorder does not see too.
+  server.addHook(
+    "agent.turn.after",
+    createQuotaTurnHook({ moveAfterQuota: (tool, input) => deviceAgent.moveAfterQuota(tool, input), log: (message) => console.error(message) }),
+  );
   server.addHook(
     "agent.turn.after",
     createSkillUsageHook({

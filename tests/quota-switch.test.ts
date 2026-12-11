@@ -175,6 +175,23 @@ describe("quota turn hook", () => {
     expect(h.logs.at(-1)).toMatch(/a new turn is running/);
   });
 
+  it("a skipped re-send for a running turn does not use up a slot or mark the turn as sent", async () => {
+    const h = hookSetup({ active: true });
+    for (let i = 0; i < MAX_RESENDS; i++) await h.fail("claude", "t1");
+    h.state.active = false;
+    await h.fail("claude", "t1");
+    expect(h.send).toHaveBeenCalledExactlyOnceWith("build the thing");
+  });
+
+  it("a send that failed is not counted as sent again after the move", async () => {
+    const h = hookSetup({ move: { ok: true, joined: true, fromAccount: "claude:a", account: "claude:b", email: "b@x.com", from: {}, to: {} } });
+    h.send.mockRejectedValueOnce(new Error("daemon gone"));
+    await h.fail("claude", "t1");
+    await h.fail("claude", "t2");
+    expect(h.send).toHaveBeenCalledTimes(2);
+    expect(h.send).toHaveBeenLastCalledWith(CONTINUE_PROMPT);
+  });
+
   it("does not send again when the agent was sent again after this move and the answer only joined it", async () => {
     let joined = false;
     const h = hookSetup({ move: async () => ({ ok: true, joined, fromAccount: "claude:a", account: "claude:b", email: "b@x.com", from: {}, to: {} }) });

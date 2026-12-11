@@ -161,16 +161,18 @@ export function createQuotaTurnHook(deps: QuotaTurnDeps) {
       if (move.joined && resentAfter.get(agent.id) === moveKey) return deps.log(`no re-send for agent ${agent.id}: it was already sent again after this ${tool} move and failed again`);
       if (agent.background) return deps.log(`no re-send for agent ${agent.id}: background agent`);
       const key = `${agent.id}:${turnId ?? outcome.error.message}`;
+      if (resent.has(key)) return deps.log(`no re-send for agent ${agent.id}: this turn was already sent again`);
+
+      const handle = context.paseo.agents.ref(agent.id);
+      // The user may have typed the message again meanwhile: a running turn is not interrupted, and nothing is sent twice.
+      // Checked before the attempt is recorded, so a skipped re-send does not use up a slot.
+      await handle.refresh();
+      if (handle.activeTurn) return deps.log(`no re-send for agent ${agent.id}: a new turn is running`);
       const refused = allowResend(agent.id, key);
       if (refused) return deps.log(`no re-send for agent ${agent.id}: ${refused}`);
       resent.add(key);
       if (resent.size > 500) resent.delete(resent.values().next().value as string);
       perAgent.set(agent.id, [...(perAgent.get(agent.id) ?? []), now()]);
-
-      const handle = context.paseo.agents.ref(agent.id);
-      // The user may have typed the message again meanwhile: a running turn is not interrupted, and nothing is sent twice.
-      await handle.refresh();
-      if (handle.activeTurn) return deps.log(`no re-send for agent ${agent.id}: a new turn is running`);
       let prompt = CONTINUE_PROMPT;
       let source = "continue prompt";
       try {
@@ -186,8 +188,14 @@ export function createQuotaTurnHook(deps: QuotaTurnDeps) {
       // A running process can keep the login it started with. Reopening the session resumes the same conversation
       // on the new login, so the re-send does not depend on whether the tool re-reads its login.
       await handle.reload();
+      // Set before the send, so a re-sent turn that fails at once still finds it; undone when nothing was sent.
       resentAfter.set(agent.id, moveKey);
-      await handle.send(prompt);
+      try {
+        await handle.send(prompt);
+      } catch (error) {
+        if (resentAfter.get(agent.id) === moveKey) resentAfter.delete(agent.id);
+        throw error;
+      }
       deps.log(`re-sent to agent ${agent.id} (${source}) after the ${tool} move to ${move.account}`);
     } catch (error) {
       deps.log(`quota switch for agent ${agent.id} failed (${error instanceof Error ? error.name : "unknown"})`);

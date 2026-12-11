@@ -72,6 +72,10 @@ describe("service files", () => {
   it("names the service from the Paseo home so a test daemon never collides with a real one", () => {
     expect(serviceName("/a/.paseo")).not.toBe(serviceName("/b/.paseo"));
   });
+  it("runs an Electron helper as plain node, in the plist and in the unit", () => {
+    expect(launchdPlist({ label: "x", node: "/n", script: "/s", config: "/c", log: "/l", path: "/p" })).toContain("<key>ELECTRON_RUN_AS_NODE</key><string>1</string>");
+    expect(systemdUnit({ node: "/n", script: "/s", config: "/c", path: "/p" })).toContain('Environment="ELECTRON_RUN_AS_NODE=1"');
+  });
   it("restarts the watchdog by itself", () => {
     expect(launchdPlist({ label: "x", node: "/n", script: "/s", config: "/c", log: "/l", path: "/p/bin:/usr/bin" })).toContain("<key>PATH</key><string>/p/bin:/usr/bin</string>");
     expect(launchdPlist({ label: "x", node: "/n", script: "/s", config: "/c", log: "/l", path: "/p/bin:/usr/bin" })).toContain("<key>KeepAlive</key>");

@@ -122,10 +122,15 @@ export function createDeviceAgent(deps: DeviceAgentDeps) {
     now: deps.now,
     log,
     onRevoked: () => void agent.wipeLocal().catch(() => log("device agent wipe failed")),
-    removeLogins: async () => {
-      for (const tool of ["claude", "codex", "agy"] as const) {
-        await stores[tool].remove().catch(() => log(`device agent could not remove the ${tool} login`));
+    removeLogins: async (tools) => {
+      let failed = false;
+      for (const tool of tools) {
+        await stores[tool].remove().catch(() => {
+          failed = true;
+          log(`device agent could not remove the ${tool} login`);
+        });
       }
+      if (failed) throw new Error("login removal failed");
     },
     // Only a Core that answers gets the files outside the plugin's directory; with Core's device feature off
     // the machine keeps what it has (the older `/sub` and the profile).

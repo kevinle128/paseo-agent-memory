@@ -103,8 +103,11 @@ export interface AccountSyncDeps {
   onApplied?(tool: Tool): void;
   /** Core answered after the sync of a new connection. The files that only make sense once Core works are written here. */
   onSynced?(): void;
-  /** Takes the logins Core put in the tools' stores out again; a logout and a revoke call it. */
-  removeLogins?(): Promise<void>;
+  /**
+   * Takes the logins of these tools out of their stores; a logout and a revoke call it. The plugin has already checked
+   * that each store holds the login this install applied, so nothing else is removed. It throws when a removal failed.
+   */
+  removeLogins?(tools: Tool[]): Promise<void>;
 }
 
 export type AssignOutcome =
@@ -794,12 +797,55 @@ export function createAccountSync(deps: AccountSyncDeps) {
     old?.close();
   }
 
+  /**
+   * Does the store of this tool hold only a login this install applied? A store that holds another login (the user
+   * logged in by hand, or another install wrote it) or one that cannot be read is left alone.
+   */
+  async function holdsOnlyOwn(tool: Tool, own: LoginBlob[]): Promise<boolean> {
+    const store = deps.stores[tool];
+    let found: LoginBlob[];
+    try {
+      found = [await store.read(), await store.mirror?.read()].filter((blob): blob is LoginBlob => !!blob);
+    } catch {
+      deps.log(`the ${tool} store was not read; its login stays`);
+      return false;
+    }
+    if (found.length === 0) return false;
+    // A login with no access token cannot be told from another one with none.
+    const ours = (blob: LoginBlob) => !sameLogin(tool, blob, {}) && own.some((held) => sameLogin(tool, blob, held));
+    if (found.every(ours)) return true;
+    deps.log(`the ${tool} store holds a login this install did not apply; it stays`);
+    return false;
+  }
+
+  /**
+   * A log out or a revoke takes out only the logins this install applied, and only while the store still holds them.
+   * The state is cleared after the removal, so a removal that failed or was cut short by a crash is tried again by the
+   * next wipe, and it still removes only what this install applied.
+   */
   async function wipe() {
     generation++;
+    // A result that waits for its ack can be newer than the cached login, and the store may already hold it.
+    const waiting = new Map<string, LoginBlob[]>();
+    for (const result of results.values()) waiting.set(result.account, [...(waiting.get(result.account) ?? []), result.blob]);
     halt();
     await locked(async () => {
+      const state = await deps.state.read();
+      const tools: Tool[] = [];
+      for (const [tool, applied] of Object.entries(state.applied) as [Tool, AppliedAccount][]) {
+        const own = [state.accounts[applied.account]?.blob, ...(waiting.get(applied.account) ?? [])].filter((blob): blob is LoginBlob => !!blob);
+        if (own.length > 0 && (await holdsOnlyOwn(tool, own))) tools.push(tool);
+      }
+      if (tools.length > 0) {
+        try {
+          await deps.removeLogins?.(tools);
+        } catch {
+          // The state stays: the next wipe finds the logins again and removes them.
+          deps.log("a login could not be removed; the next log out tries again");
+          return;
+        }
+      }
       await deps.state.clear();
-      await deps.removeLogins?.();
     });
   }
 

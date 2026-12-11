@@ -305,4 +305,55 @@ describe("device agent", () => {
     expect(await res.json()).toEqual({ ok: false, reason: "no_account" });
     await agent.stop();
   });
+
+  describe("log out against the tools' own files", () => {
+    // Every path lives in a temporary home (platform linux, no keychain): the machine's own logins are never read.
+    const claudeLogin = (token: string) => ({ claudeAiOauth: { accessToken: token, refreshToken: "", expiresAt: 1_900_000_000_000, scopes: [] } });
+    const codexLogin = (token: string) => ({ OPENAI_API_KEY: null, tokens: { access_token: token, refresh_token: "", id_token: "i-1", account_id: "acc-1" } });
+    const claudeFile = (home: string) => join(home, ".claude", ".credentials.json");
+    const codexFile = (home: string) => join(home, ".codex", "auth.json");
+    const exists = (file: string) => stat(file).then(() => true, () => false);
+
+    it("leaves the logins of another install alone when this install applied none", async () => {
+      const { agent, home } = await setup();
+      await writeFile(claudeFile(home), JSON.stringify({ ...claudeLogin("foreign-claude"), mcpOAuth: { s: 1 } }));
+      await writeFile(codexFile(home), JSON.stringify(codexLogin("foreign-codex")));
+      const before = [await readFile(claudeFile(home), "utf8"), await readFile(codexFile(home), "utf8")];
+      await agent.wipeLocal();
+      expect([await readFile(claudeFile(home), "utf8"), await readFile(codexFile(home), "utf8")]).toEqual(before);
+    });
+
+    async function applyLogins(agent: Awaited<ReturnType<typeof setup>>["agent"], opened: Awaited<ReturnType<typeof setup>>["opened"]) {
+      await agent.start();
+      await until(() => opened.length === 1);
+      const sock = opened[0]!.sock;
+      sock.open();
+      await until(() => sock.sent.some((m) => m.type === "current"));
+      sock.push({ type: "login", account: "claude:a@x.com", version: 1, blob: claudeLogin("own-claude") });
+      sock.push({ type: "use", tool: "claude", account: "claude:a@x.com", email: "a@x.com", version: 1, delivery_id: "d-1" });
+      sock.push({ type: "login", account: "codex:c@x.com", version: 1, blob: codexLogin("own-codex") });
+      sock.push({ type: "use", tool: "codex", account: "codex:c@x.com", email: "c@x.com", version: 1, delivery_id: "d-2" });
+      return sock;
+    }
+
+    it("removes the logins this install applied and keeps the other keys of the Claude file", async () => {
+      const { agent, home, opened } = await setup();
+      await writeFile(claudeFile(home), JSON.stringify({ mcpOAuth: { server: { token: "keep" } } }));
+      await applyLogins(agent, opened);
+      await until(async () => (await exists(codexFile(home))) && (await readFile(claudeFile(home), "utf8")).includes("own-claude"));
+      await agent.wipeLocal();
+      expect(JSON.parse(await readFile(claudeFile(home), "utf8"))).toEqual({ mcpOAuth: { server: { token: "keep" } } });
+      expect(await exists(codexFile(home))).toBe(false);
+    });
+
+    it("leaves a login that the user put in a store after this install applied its own", async () => {
+      const { agent, home, opened } = await setup();
+      await applyLogins(agent, opened);
+      await until(async () => (await exists(codexFile(home))) && (await exists(claudeFile(home))));
+      await writeFile(codexFile(home), JSON.stringify(codexLogin("typed-by-hand")));
+      await agent.wipeLocal();
+      expect(JSON.parse(await readFile(codexFile(home), "utf8"))).toEqual(codexLogin("typed-by-hand"));
+      expect(await exists(claudeFile(home))).toBe(false);
+    });
+  });
 });

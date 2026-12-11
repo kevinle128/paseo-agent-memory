@@ -113,6 +113,7 @@ function fakeStore(): FakeStore {
     removed: 0,
     async remove() {
       store.removed++;
+      store.live = null;
     },
   };
   return store;
@@ -131,6 +132,7 @@ function setup(
     tools?: () => Promise<Tool[]>;
     sessions?: () => Partial<Record<Tool, number>>;
     onApplied?: (tool: Tool) => void;
+    failRemove?: boolean;
   } = {},
 ) {
   const onSynced = vi.fn();
@@ -153,8 +155,9 @@ function setup(
     tools: over.tools,
     sessions: over.sessions,
     onApplied: over.onApplied,
-    removeLogins: async () => {
-      for (const tool of ["claude", "codex", "agy"] as const) await stores[tool].remove();
+    removeLogins: async (tools) => {
+      if (over.failRemove) throw new Error("remove_failed");
+      for (const tool of tools) await stores[tool].remove();
     },
     os: "darwin",
     now: () => Date.now(),
@@ -1140,13 +1143,86 @@ describe("logout and revoke", () => {
 });
 
 describe("logout", () => {
-  it("wipes the held state and removes the logins from the tool stores", async () => {
-    const h = setup();
-    h.state.value.accounts[ACC] = { tool: "claude", email: "a@x.com", version: 1, blob: claudeBlob("a") };
-    await h.connect();
+  /** A machine this install gave a login to in each tool. */
+  function appliedEverywhere(over: Parameters<typeof setup>[0] = {}) {
+    const h = setup(over);
+    const logins: Record<Tool, LoginBlob> = { claude: claudeBlob("own-claude"), codex: codexBlob("own-codex"), agy: { token: { access_token: "own-agy", refresh_token: "" } } };
+    for (const tool of ["claude", "codex", "agy"] as const) {
+      const account = `${tool}:a@x.com`;
+      h.state.value.accounts[account] = { tool, email: "a@x.com", version: 1, blob: logins[tool] };
+      h.state.value.applied[tool] = { account, email: "a@x.com", version: 1 };
+      h.stores[tool].live = logins[tool];
+    }
+    return { h, logins };
+  }
+
+  it("removes the logins this install applied and clears the held state", async () => {
+    const { h } = appliedEverywhere();
     await h.sync.wipe();
     expect(h.state.value).toEqual(emptyState());
     expect([h.stores.claude.removed, h.stores.codex.removed, h.stores.agy.removed]).toEqual([1, 1, 1]);
+  });
+
+  it("removes a login whose refresh token differs, because the access token is what tells logins apart", async () => {
+    const { h } = appliedEverywhere();
+    h.stores.claude.live = claudeWithRefresh("own-claude", "tool-refreshed");
+    await h.sync.wipe();
+    expect(h.stores.claude.removed).toBe(1);
+  });
+
+  it("leaves a store untouched when it holds another login than the one this install applied", async () => {
+    const { h } = appliedEverywhere();
+    h.stores.claude.live = claudeBlob("typed-by-hand");
+    h.stores.codex.live = codexBlob("another-install");
+    await h.sync.wipe();
+    expect([h.stores.claude.removed, h.stores.codex.removed, h.stores.agy.removed]).toEqual([0, 0, 1]);
+    expect(await h.stores.claude.read()).toEqual(claudeBlob("typed-by-hand"));
+    expect(h.state.value).toEqual(emptyState());
+    expect(h.logs.some((m) => m.includes("claude store holds a login this install did not apply"))).toBe(true);
+    expect(h.logs.join("\n")).not.toContain("typed-by-hand");
+  });
+
+  it("leaves a store untouched when its login file holds another login than the keychain item", async () => {
+    const { h } = appliedEverywhere();
+    const file = withFile(h.stores.claude);
+    file.value = claudeBlob("typed-by-hand");
+    await h.sync.wipe();
+    expect(h.stores.claude.removed).toBe(0);
+  });
+
+  it("touches no store when this install applied nothing, as at the start of a fresh install", async () => {
+    const h = setup();
+    h.stores.claude.live = claudeBlob("foreign-claude");
+    h.stores.codex.live = codexBlob("foreign-codex");
+    h.stores.agy.live = { token: { access_token: "foreign-agy" } };
+    await h.sync.wipe();
+    expect([h.stores.claude.removed, h.stores.codex.removed, h.stores.agy.removed]).toEqual([0, 0, 0]);
+    expect(h.logs).toEqual([]);
+  });
+
+  it("does not touch a store that holds no login", async () => {
+    const { h } = appliedEverywhere();
+    h.stores.codex.live = null;
+    await h.sync.wipe();
+    expect(h.stores.codex.removed).toBe(0);
+  });
+
+  it("keeps the state when a removal fails, and the next wipe still removes only this install's login", async () => {
+    const { h: failing, logins } = appliedEverywhere({ failRemove: true });
+    failing.stores.codex.live = codexBlob("typed-by-hand");
+    await failing.sync.wipe();
+    expect(failing.state.value.applied.claude).toBeDefined();
+    expect(failing.stores.codex.removed).toBe(0);
+
+    // The wipe that was cut short runs again at the next start with the state that survived.
+    const next = setup();
+    next.state.value = structuredClone(failing.state.value);
+    next.stores.claude.live = logins.claude;
+    next.stores.codex.live = codexBlob("typed-by-hand");
+    next.stores.agy.live = logins.agy;
+    await next.sync.wipe();
+    expect([next.stores.claude.removed, next.stores.codex.removed, next.stores.agy.removed]).toEqual([1, 0, 1]);
+    expect(next.state.value).toEqual(emptyState());
   });
 });
 

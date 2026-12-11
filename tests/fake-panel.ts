@@ -5,6 +5,7 @@ export type FakeRoute =
   | "start"
   | "token"
   | "claim"
+  | "key-login"
   | "logout"
   | "team-list"
   | "inventory-replace"
@@ -18,6 +19,7 @@ const PATHS: Record<string, FakeRoute> = {
   "/api/v1/ext/vtc/device/start": "start",
   "/api/v1/ext/vtc/device/token": "token",
   "/api/v1/ext/vtc/device/claim": "claim",
+  "/api/v1/ext/vtc/device/key-login": "key-login",
   "/api/v1/ext/vtc/device/logout": "logout",
   "/api/v1/meta/team/list": "team-list",
   "/api/v1/skill/local-inventory/replace": "inventory-replace",
@@ -59,6 +61,7 @@ export async function startFakePanel(): Promise<FakePanel> {
     start: [],
     token: [],
     claim: [],
+    "key-login": [],
     logout: [],
     "team-list": [],
     "inventory-replace": [],

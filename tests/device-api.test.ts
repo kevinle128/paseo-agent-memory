@@ -3,6 +3,7 @@ import { ApiError, createDeviceApi } from "../server/device-api";
 import { startFakePanel, type FakePanel } from "./fake-panel";
 
 const SECRET_KEY = "fake-key-secret-1";
+const PERSONAL_KEY = "personal-user-key-1";
 const DEVICE_CODE = "fake-device-code-1";
 const CLAIM_TOKEN = "fake-claim-token-1";
 
@@ -76,6 +77,41 @@ describe("device api requests", () => {
       ["token", { device_code: DEVICE_CODE }],
       ["claim", { install_id: "install-0001", claim_token: CLAIM_TOKEN }],
     ]);
+  });
+
+  it("sends the pasted key only in the key-login body and returns the approved grant", async () => {
+    panel.queue("key-login", { body: approved });
+    const grant = await api().keyLogin(panel.origin, {
+      install_id: "install-0001",
+      device_name: "laptop",
+      user_key: PERSONAL_KEY,
+    });
+    expect(grant).toMatchObject({ status: "approved", key_id: "key-1234", user_key: SECRET_KEY });
+    expect(panel.requests).toHaveLength(1);
+    expect(panel.requests[0].route).toBe("key-login");
+    expect(panel.requests[0].body).toEqual({
+      install_id: "install-0001",
+      device_name: "laptop",
+      user_key: PERSONAL_KEY,
+    });
+    expect(JSON.stringify(panel.requests[0].headers)).not.toContain(PERSONAL_KEY);
+  });
+
+  it("maps a refused key to a protocol error and never logs or echoes the key", async () => {
+    panel.queue("key-login", { status: 401, body: { error: "invalid_key" } });
+    const error = await rejection(
+      api().keyLogin(panel.origin, { install_id: "install-0001", device_name: "laptop", user_key: PERSONAL_KEY }),
+    );
+    expect(error).toMatchObject({ kind: "protocol", code: "invalid_key", status: 401 });
+    expect(error.message).not.toContain(PERSONAL_KEY);
+    expect(logs.join("\n")).toContain("device/key-login failed (401 invalid_key)");
+    expect(logs.join("\n")).not.toContain(PERSONAL_KEY);
+
+    panel.queue("key-login", { status: 429, body: { error: "slow_down" } });
+    expect(
+      await rejection(api().keyLogin(panel.origin, { install_id: "install-0001", device_name: "laptop", user_key: PERSONAL_KEY })),
+    ).toMatchObject({ kind: "rate_limited" });
+    expect(logs.join("\n")).not.toContain(PERSONAL_KEY);
   });
 
   it("sends the key only in the key header on logout", async () => {

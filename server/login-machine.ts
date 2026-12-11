@@ -519,6 +519,53 @@ export function createLoginMachine(deps: MachineDeps) {
       });
     },
 
+    /**
+     * Log in with a personal Core key instead of the browser. The key is passed to one request and dropped: only
+     * the device key the server issues is stored, exactly as after a device-code login.
+     */
+    loginWithKey(userKey: string): Promise<AccountStatus> {
+      return serialize(async () => {
+        if (stopped) return derive();
+        const settings = await deps.readSettings();
+        if (!settings.origin) {
+          lastReason = settings.originError ?? "invalid_base_url";
+          return derive();
+        }
+        const origin = settings.origin;
+        const deviceName = deviceNameFor(settings);
+        try {
+          const grant = await deps.api.keyLogin(origin, {
+            install_id: installId,
+            device_name: deviceName,
+            user_key: userKey,
+          });
+          if (stopped) return derive();
+          // A device-code attempt or a waiting claim is replaced by this login.
+          attempt = null;
+          await applyApproved(grant, origin, deviceName);
+        } catch (raw) {
+          if (stopped) return derive();
+          const error = asApiError(raw);
+          lastReason = undefined;
+          lastError = undefined;
+          const refused =
+            error.kind === "protocol" && (error.code === "invalid_key" || error.code === "key_limit_exceeded");
+          if (refused) {
+            // The person chose the key over a running browser login or claim: drop those so the refusal shows.
+            attempt = null;
+            if (pending) {
+              await deps.store.deletePending();
+              pending = null;
+              nextClaimAt = null;
+              claimErrors = 0;
+            }
+            lastReason = error.code === "invalid_key" ? "invalid_key" : "key_limit";
+          } else lastError = errorCodeFor(error);
+        }
+        return derive();
+      });
+    },
+
     installHook(id: HarnessId): Promise<{ accepted: boolean; status: AccountStatus }> {
       return serialize(async () => {
         const settings = await deps.readSettings();

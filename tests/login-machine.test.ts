@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -17,10 +17,12 @@ import { startFakePanel, type FakePanel, type Scripted } from "./fake-panel";
 
 const KEY = "fake-user-key-aaaa";
 const OTHER_KEY = "fake-user-key-bbbb";
+// The personal Core key the person pastes; it must never be stored, shown or logged.
+const PERSONAL_KEY = "personal-user-key-0001";
 const DEVICE_CODE = "fake-device-code-0001";
 const CLAIM_TOKEN = "fake-claim-token-0001";
 const KEY_ID = "keyid-wxyz-0001";
-const SECRETS = [KEY, OTHER_KEY, DEVICE_CODE, CLAIM_TOKEN];
+const SECRETS = [KEY, OTHER_KEY, DEVICE_CODE, CLAIM_TOKEN, PERSONAL_KEY];
 const T0 = Date.UTC(2026, 10, 24, 3, 0, 0);
 const DAY = 24 * 60 * 60 * 1000;
 
@@ -91,6 +93,7 @@ function build(harness?: HarnessSetup, onLoggedOut?: () => void | Promise<void>)
     status: () => record(machine.status()),
     poll: () => record(machine.poll()),
     login: () => record(machine.login()),
+    loginWithKey: (userKey: string) => record(machine.loginWithKey(userKey)),
     logout: (force = false) => record(machine.logout(force)),
     installHook: async (id: HarnessId) => {
       const reply = await machine.installHook(id);
@@ -309,6 +312,106 @@ describe("new device login", () => {
     advance(60_000);
     await machine.poll();
     expect(panel.count("token")).toBe(1);
+  });
+});
+
+describe("login with a personal key", () => {
+  const grantBody = (extra: Record<string, unknown> = {}) => approved(clock, { user: { user_id: "u2", display_name: "Intern" }, ...extra });
+
+  async function filesText(): Promise<string> {
+    const names = await readdir(dir);
+    const parts = await Promise.all(names.map((name) => readFile(join(dir, name), "utf8").catch(() => "")));
+    return parts.join("\n");
+  }
+
+  it("connects like a device-code login and stores only the device credential", async () => {
+    const machine = await fresh();
+    panel.queue("key-login", { body: grantBody() });
+    const status = await machine.loginWithKey(PERSONAL_KEY);
+    expect(status).toMatchObject({
+      state: "connected",
+      account: { username: "Intern" },
+      teams: [{ name: "Core", role: "member" }],
+      deviceName: "test-host",
+    });
+    expect(panel.requests).toHaveLength(1);
+    expect(panel.requests[0].body).toMatchObject({ device_name: "test-host", user_key: PERSONAL_KEY });
+    expect(typeof panel.requests[0].body.install_id).toBe("string");
+
+    const saved = await fileOf("credential.json");
+    expect(saved).toMatchObject({ key: KEY, keyId: KEY_ID, origin: panel.origin, account: { userId: "u2" } });
+    expect(await filesText()).not.toContain(PERSONAL_KEY);
+    // The afterEach check also proves no status or log line carries the key.
+  });
+
+  it("sets up the tools and starts the scan like a normal login", async () => {
+    const configure = vi.fn();
+    const onConnected = vi.fn();
+    const store = createStore(dir);
+    const machine = createLoginMachine({
+      store,
+      api: createDeviceApi({ signal: controller.signal, timeoutMs: 2_000 }),
+      readSettings: async () => ({ ...settings }),
+      now: () => clock,
+      setTimer: () => () => undefined,
+      hostName: () => "test-host",
+      harness: { configure, view: () => undefined, resumedRemovalKeyId: () => undefined } as unknown as HarnessSetup,
+      onConnected,
+    });
+    await machine.init();
+    panel.queue("key-login", { body: grantBody() });
+    await machine.loginWithKey(PERSONAL_KEY);
+    expect(configure).toHaveBeenCalledWith(expect.objectContaining({ key: KEY }));
+    expect(onConnected).toHaveBeenCalledTimes(1);
+  });
+
+  it("replaces a waiting browser login and an expired credential", async () => {
+    const machine = await fresh();
+    panel.queue("start", { body: startBody() });
+    expect((await machine.login()).state).toBe("waiting_browser");
+    panel.queue("key-login", { body: grantBody() });
+    expect((await machine.loginWithKey(PERSONAL_KEY)).state).toBe("connected");
+    advance(8 * DAY);
+    expect((await machine.status()).state).toBe("expired");
+    panel.queue("key-login", { body: grantBody({ key_id: "keyid-wxyz-0002", expires_at: new Date(clock + 7 * DAY).toISOString() }) });
+    expect(await machine.loginWithKey(PERSONAL_KEY)).toMatchObject({ state: "connected" });
+    expect((await fileOf("credential.json")).keyId).toBe("keyid-wxyz-0002");
+  });
+
+  it("shows invalid_key for a refused key and stores nothing", async () => {
+    const machine = await fresh();
+    panel.queue("key-login", protocol("invalid_key", 401));
+    expect(await machine.loginWithKey(PERSONAL_KEY)).toMatchObject({ state: "signed_out", reason: "invalid_key" });
+    await expect(readFile(join(dir, "credential.json"), "utf8")).rejects.toThrow();
+    expect(await filesText()).not.toContain(PERSONAL_KEY);
+    // A later good key clears the reason.
+    panel.queue("key-login", { body: grantBody() });
+    expect((await machine.loginWithKey(PERSONAL_KEY)).state).toBe("connected");
+  });
+
+  it("shows invalid_key when a refused key replaces a waiting browser login", async () => {
+    const machine = await fresh();
+    panel.queue("start", { body: startBody() });
+    expect((await machine.login()).state).toBe("waiting_browser");
+    panel.queue("key-login", protocol("invalid_key", 401));
+    expect(await machine.loginWithKey(PERSONAL_KEY)).toMatchObject({ state: "signed_out", reason: "invalid_key" });
+  });
+
+  it("maps the key limit, rate limit and outages", async () => {
+    const machine = await fresh();
+    panel.queue("key-login", protocol("key_limit_exceeded", 409));
+    expect(await machine.loginWithKey(PERSONAL_KEY)).toMatchObject({ state: "signed_out", reason: "key_limit" });
+    panel.queue("key-login", protocol("slow_down", 429));
+    expect(await machine.loginWithKey(PERSONAL_KEY)).toMatchObject({ state: "signed_out", lastError: "rate_limited" });
+    panel.queue("key-login", { status: 503, body: { error: "temporarily_unavailable" } });
+    expect(await machine.loginWithKey(PERSONAL_KEY)).toMatchObject({ state: "signed_out", lastError: "server_unavailable" });
+  });
+
+  it("makes no request while the address is not configured", async () => {
+    settings = { origin: null, originError: "not_configured", deviceName: "", instanceId: "default" };
+    const machine = await fresh();
+    expect(await machine.loginWithKey(PERSONAL_KEY)).toMatchObject({ state: "signed_out", reason: "not_configured" });
+    expect(panel.requests).toHaveLength(0);
   });
 });
 

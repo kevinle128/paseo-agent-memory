@@ -110,7 +110,13 @@ export function profileBlock(kind: "posix" | "powershell", recorder?: RecorderPr
   if (kind === "posix" && recorder) {
     for (const { tool, env } of recorder.tools) {
       const vars = Object.entries(env).map(([k, v]) => `${k}=${shellQuote(v)}`).join(" ");
-      lines.push(`alias ${tool} >/dev/null 2>&1 || eval ${shellQuote(`${tool}() { ${vars} command ${tool} "$@"; }`)}`);
+      // The bundle is checked at each call: OpenSSL and Go clients treat a missing SSL_CERT_FILE as "no roots", so without
+      // the file the tool runs direct, as if the recorder were off.
+      const bundle = env.SSL_CERT_FILE;
+      const body = bundle
+        ? `if [ -f ${shellQuote(bundle)} ]; then ${vars} command ${tool} "$@"; else command ${tool} "$@"; fi`
+        : `${vars} command ${tool} "$@"`;
+      lines.push(`alias ${tool} >/dev/null 2>&1 || eval ${shellQuote(`${tool}() { ${body}; }`)}`);
     }
   }
   return [BEGIN, ...lines, END, ""].join("\n");

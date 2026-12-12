@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { mkdir, readFile, rm, stat } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import http from "node:http";
 import { homedir } from "node:os";
 import net from "node:net";
@@ -144,7 +145,7 @@ export async function removeRecorder(d: Omit<RecorderInstallDeps, "pluginDir" | 
   for (const path of [p.code, p.shared, p.data, p.log]) await rm(path, { recursive: true, force: true });
 }
 
-/** Where a macOS or Linux machine keeps its trusted roots. agy (Go) uses a file given in SSL_CERT_FILE instead of them. */
+/** Where a macOS or Linux machine keeps its trusted roots. OpenSSL and Go clients (agy) use a file given in SSL_CERT_FILE instead of them. */
 const LINUX_ROOT_FILES = ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem"];
 
 export async function buildCaBundle(o: {
@@ -168,12 +169,33 @@ export async function buildCaBundle(o: {
   await writeAtomic(o.file, `${roots.endsWith("\n") ? roots : `${roots}\n`}${o.caPem}`, true);
 }
 
-/** The proxy and the trust variable a tool reads. A Paseo session passes its agent id, which names the caller in the queue. */
+/**
+ * The proxy and the trust variables. A child process inherits HTTPS_PROXY whatever tool it is, so every session gets the
+ * variable of each tool (Node, Codex, Go and OpenSSL clients), not only the one of its own tool. A Paseo session passes
+ * its agent id, which names the caller in the queue.
+ */
 export function recorderEnv(tool: Tool, o: { dir: string; port: number; agent?: string; home?: string }): Record<string, string> {
   const p = recorderPaths(o.dir, o.home);
   const proxy = o.agent ? `http://${o.agent}:x@127.0.0.1:${o.port}` : `http://127.0.0.1:${o.port}`;
-  const trust: Record<string, string> = tool === "claude" ? { NODE_EXTRA_CA_CERTS: p.ca } : tool === "codex" ? { CODEX_CA_CERTIFICATE: p.ca } : { SSL_CERT_FILE: p.bundle };
-  return { HTTPS_PROXY: proxy, ...trust };
+  return { HTTPS_PROXY: proxy, NODE_EXTRA_CA_CERTS: p.ca, CODEX_CA_CERTIFICATE: p.ca, SSL_CERT_FILE: p.bundle };
+}
+
+let bundleMissingLogged = false;
+
+/**
+ * The environment to hand to a session, or undefined when the trust bundle file is missing. OpenSSL and Go clients read only
+ * SSL_CERT_FILE and treat a missing file as "no roots", so a proxy without a valid bundle would break their HTTPS; the
+ * session then goes direct and is not recorded. Checked when the environment is handed out, not once at start, because the
+ * file can vanish later. The log line appears once per gap.
+ */
+export function recorderEnvIfReady(tool: Tool, o: { dir: string; port: number; agent?: string; home?: string }, log?: (message: string) => void): Record<string, string> | undefined {
+  if (!existsSync(recorderPaths(o.dir, o.home).bundle)) {
+    if (!bundleMissingLogged) log?.("sessions are not recorded: the trust bundle file is missing");
+    bundleMissingLogged = true;
+    return undefined;
+  }
+  bundleMissingLogged = false;
+  return recorderEnv(tool, o);
 }
 
 export type ToolCapability = { proxied: true } | { proxied: false; reason: string };
@@ -189,9 +211,10 @@ interface EnvHookDeps {
   dir: string;
   port: number;
   home?: string;
+  log?(message: string): void;
 }
 
-/** The agent open hook: a session of a tool that passed the check gets the proxy and the trust variable. */
+/** The agent open hook: a session of a tool that passed the check gets the proxy and the trust variables. */
 export function createRecorderEnvHook(deps: EnvHookDeps) {
   return async <Request extends { provider: string; env: Record<string, string> }>({ request }: { request: Request }): Promise<Request | undefined> => {
     const tool = PROVIDER_TOOL[request.provider];
@@ -200,7 +223,8 @@ export function createRecorderEnvHook(deps: EnvHookDeps) {
     if (request.env.HTTPS_PROXY || request.env.https_proxy) return undefined;
     const id = (request as { agentId?: string }).agentId ?? "";
     const agent = /^[A-Za-z0-9._-]{1,100}$/.test(id) ? id : undefined;
-    return { ...request, env: { ...request.env, ...recorderEnv(tool, { dir: deps.dir, port: deps.port, agent, home: deps.home }) } };
+    const env = recorderEnvIfReady(tool, { dir: deps.dir, port: deps.port, agent, home: deps.home }, deps.log);
+    return env ? { ...request, env: { ...request.env, ...env } } : undefined;
   };
 }
 
@@ -367,7 +391,7 @@ export function createRecorderService(deps: RecorderServiceDeps) {
       // Up, but it cannot write its queue, so it serves no provider traffic: a restart would not help.
       else if (lastFault) next[tool] = { proxied: false, reason: `recorder_cannot_write_${lastFault}` };
       else if (!probed.http || !probed.upgrade) next[tool] = { proxied: false, reason: "proxy_probe_failed" };
-      else if (tool === "agy" && !(await bundleExists())) next[tool] = { proxied: false, reason: "bundle_missing" };
+      else if (!(await bundleExists())) next[tool] = { proxied: false, reason: "bundle_missing" };
       // The tool itself must get through: its own proxy and trust handling is what a Node client cannot show.
       else if (deps.toolProbe && !(await deps.toolProbe(tool, binary).catch(() => ({ ok: false }))).ok) next[tool] = { proxied: false, reason: "tool_probe_failed" };
       else next[tool] = { proxied: true };
@@ -415,13 +439,13 @@ export function createRecorderService(deps: RecorderServiceDeps) {
     /** Starts the periodic health check (start() does this too) and runs one round now: for tests. */
     watch: () => monitor.start(),
     tick: () => monitor.tick(),
-    /** Installs the service, builds the agy bundle once the recorder has made its CA, checks the tools, and starts watching. */
+    /** Installs the service, builds the trust bundle once the recorder has made its CA, checks the tools, and starts watching. */
     async start() {
       const result = await installRecorder(deps);
       supported = result === "installed";
       if (!supported) return;
       if (await waitFor(() => stat(paths.ca).then(() => true, () => false), 8000)) {
-        await buildCaBundle({ file: paths.bundle, caPem: await readFile(paths.ca, "utf8"), platform: deps.platform, exec: run, readFile: (f) => readFile(f, "utf8") }).catch(() => deps.log("agy trust bundle could not be built"));
+        await buildCaBundle({ file: paths.bundle, caPem: await readFile(paths.ca, "utf8"), platform: deps.platform, exec: run, readFile: (f) => readFile(f, "utf8") }).catch(() => deps.log("the trust bundle could not be built"));
       }
       await waitFor(health, 5000);
       await check();
@@ -429,7 +453,12 @@ export function createRecorderService(deps: RecorderServiceDeps) {
     },
     /** The tools that go through the recorder, for the shell profile. */
     profile(): RecorderProfile {
-      return { port, tools: TOOLS.filter((t) => tools[t].proxied).map((tool) => ({ tool, env: recorderEnv(tool, { dir: deps.dir, port, home: deps.home }) })) };
+      const ready: RecorderProfile["tools"] = [];
+      for (const tool of TOOLS) {
+        const env = tools[tool].proxied ? recorderEnvIfReady(tool, { dir: deps.dir, port, home: deps.home }, deps.log) : undefined;
+        if (env) ready.push({ tool, env });
+      }
+      return { port, tools: ready };
     },
     stop() {
       monitor.stop();

@@ -206,7 +206,7 @@ export function createLoginMachine(deps: MachineDeps) {
       key = grant.user_key;
     } else {
       const previous = credential;
-      if (!previous || previous.origin !== origin || previous.keyId !== grant.key_id) {
+      if (!previous || !credentialMatchesOrigin(origin, previous.origin) || previous.keyId !== grant.key_id) {
         // The server renewed a key this device cannot prove it holds: start clean. What the old key set up in
         // the tools is removed as a log out would.
         if (previous) await deps.harness?.beginRemoval();
@@ -486,7 +486,7 @@ export function createLoginMachine(deps: MachineDeps) {
         }
         const origin = settings.origin;
         const deviceName = deviceNameFor(settings);
-        const hasKey = credential !== null && credential.origin === origin;
+        const hasKey = credential !== null && credentialMatchesOrigin(origin, credential.origin);
         try {
           const started = await deps.api.start(origin, {
             install_id: installId,

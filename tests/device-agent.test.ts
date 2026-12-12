@@ -43,7 +43,7 @@ function fakeSock(): FakeSock {
   return sock as unknown as FakeSock;
 }
 
-async function setup(env: NodeJS.ProcessEnv = {}, recorder?: import("../server/device-agent").DeviceAgentDeps["recorder"], captureWipe?: () => Promise<void>) {
+async function setup(env: NodeJS.ProcessEnv = {}, recorder?: import("../server/device-agent").DeviceAgentDeps["recorder"], captureWipe?: () => Promise<void>, origins?: { credential: string; settings: string }) {
   const home = await mkdtemp(join(tmpdir(), "pam-agent-"));
   dirs.push(home);
   const dir = join(home, "data");
@@ -54,7 +54,7 @@ async function setup(env: NodeJS.ProcessEnv = {}, recorder?: import("../server/d
   const store = createStore(dir);
   const credential: CredentialFile = {
     version: 1,
-    origin: "https://am.example.net",
+    origin: origins?.credential ?? "https://am.example.net",
     instanceId: "default",
     installId: "11111111-2222-3333-4444-555555555555",
     keyId: "key-abcd",
@@ -75,7 +75,7 @@ async function setup(env: NodeJS.ProcessEnv = {}, recorder?: import("../server/d
     platform: "linux",
     recorder,
     captureWipe,
-    readSettingsOrigin: async () => credential.origin,
+    readSettingsOrigin: async () => origins?.settings ?? credential.origin,
     now: Date.now,
     log: () => {},
     openSocket: (url, headers) => {
@@ -108,6 +108,17 @@ describe("device agent", () => {
       "x-tdai-service-id": "default",
       "x-tdai-install-id": "11111111-2222-3333-4444-555555555555",
     });
+    await agent.stop();
+  });
+
+  it("keeps the channel open for a login saved with the old default address once the settings use the new default", async () => {
+    const { agent, opened } = await setup({}, undefined, undefined, {
+      credential: "https://vtc.taildae6a9.ts.net:8126",
+      settings: "https://am.vtczone.vn",
+    });
+    await agent.start();
+    await until(() => opened.length === 1);
+    expect(opened[0]!.url).toBe("wss://vtc.taildae6a9.ts.net:8126/v1/devices/connect");
     await agent.stop();
   });
 

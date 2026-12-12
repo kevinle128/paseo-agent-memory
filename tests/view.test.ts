@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { RENEW_WINDOW_MS } from "../shared/constants";
 import type { AccountStatus } from "../shared/status";
-import { isRenewDue, refetchIntervalFor, screenFor } from "../shared/view";
+import { credentialMatchesOrigin, isRenewDue, refetchIntervalFor, screenFor } from "../shared/view";
 
 const origin = "https://am.example.net";
 const account = { username: "an" };
@@ -46,5 +46,26 @@ describe("isRenewDue", () => {
     expect(isRenewDue(now + 1, now)).toBe(true);
     expect(isRenewDue(now, now)).toBe(false);
     expect(isRenewDue(now - 1, now)).toBe(false);
+  });
+});
+
+describe("credentialMatchesOrigin", () => {
+  const legacy = "https://vtc.taildae6a9.ts.net:8126";
+  const current = "https://am.vtczone.vn";
+  it("matches a login saved with the old default address against the new default", () => {
+    expect(credentialMatchesOrigin(current, legacy)).toBe(true);
+  });
+  it("matches the old default address on both sides", () => {
+    expect(credentialMatchesOrigin(legacy, legacy)).toBe(true);
+  });
+  it("matches identical custom origins", () => {
+    expect(credentialMatchesOrigin(origin, origin)).toBe(true);
+  });
+  it("does not match different custom origins", () => {
+    expect(credentialMatchesOrigin(origin, "https://other.example.net")).toBe(false);
+    expect(credentialMatchesOrigin(origin, legacy)).toBe(false);
+  });
+  it("does not match when the settings have no origin", () => {
+    expect(credentialMatchesOrigin(null, legacy)).toBe(false);
   });
 });

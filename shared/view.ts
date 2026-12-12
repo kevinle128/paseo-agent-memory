@@ -1,9 +1,10 @@
+import { canonicalOrigin } from "./base-url";
 import { RENEW_WINDOW_MS } from "./constants";
 import type { AccountStatus } from "./status";
 
-/** A saved login counts only for the server that the settings point at now. */
+/** A saved login counts only for the server that the settings point at now. Canonical origins are compared so a login saved with the old default address still matches the new default. */
 export function credentialMatchesOrigin(settingsOrigin: string | null, credentialOrigin: string): boolean {
-  return settingsOrigin !== null && settingsOrigin === credentialOrigin;
+  return settingsOrigin !== null && canonicalOrigin(settingsOrigin) === canonicalOrigin(credentialOrigin);
 }
 
 /** The switch value of the `mcp` settings document. Only a document that is ready can turn the MCP on. */

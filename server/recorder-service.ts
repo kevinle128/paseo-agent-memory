@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, readFile, rm, stat } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, rm, stat } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import http from "node:http";
 import { homedir } from "node:os";
@@ -130,7 +130,16 @@ export async function installRecorder(d: RecorderInstallDeps): Promise<"installe
   return "installed";
 }
 
-/** Stops the service and deletes its files. A log out also deletes the CA key and the queue, which hold secrets. */
+/**
+ * Stops the service and deletes its files. A log out also deletes the queue, the leaf keys and every other file of the
+ * data folder that holds recorded or secret data, but it keeps the CA (`ca/ca.pem` and `ca/ca.key`).
+ *
+ * Why the CA stays: a session reads its trusted CA once, at its start (NODE_EXTRA_CA_CERTS). If the next log in made a new
+ * CA, every session that began before it would still trust the old one and fail with UNABLE_TO_VERIFY_LEAF_SIGNATURE
+ * until it is restarted. The key lives only in this plugin's private data folder (mode 600) and is trusted only by
+ * sessions that Paseo starts with this CA in their environment, so keeping it adds little exposure. The trust bundle is
+ * not kept: the next start builds it again with the same CA.
+ */
 export async function removeRecorder(d: Omit<RecorderInstallDeps, "pluginDir" | "env" | "node" | "port">): Promise<void> {
   if (d.platform !== "darwin" && d.platform !== "linux") return;
   const run = d.exec ?? defaultExec;
@@ -142,7 +151,47 @@ export async function removeRecorder(d: Omit<RecorderInstallDeps, "pluginDir" | 
     await run("systemctl", ["--user", "disable", "--now", `${UNIT}.service`]);
     await rm(p.unit, { force: true });
   }
-  for (const path of [p.code, p.shared, p.data, p.log]) await rm(path, { recursive: true, force: true });
+  for (const path of [p.code, p.shared, p.log]) await rm(path, { recursive: true, force: true });
+  await removeAllBut(p.data, new Map([["ca", new Set(["ca.pem", "ca.key"])]]));
+}
+
+/**
+ * Deletes everything under `root` except the files listed per sub-folder. Only real directories are walked: a symlink
+ * (the root, a kept sub-folder or any entry) is removed as a link, so the cleanup never deletes files in its target.
+ * Every other entry is removed before the kept sub-folders are looked at, and the first error is thrown only after all
+ * deletions were tried, so a broken CA folder cannot leave the queue on disk.
+ */
+async function removeAllBut(root: string, keep: Map<string, Set<string>>): Promise<void> {
+  const info = await lstat(root).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return undefined;
+    throw error;
+  });
+  if (!info) return;
+  if (!info.isDirectory()) {
+    await rm(root, { force: true });
+    return;
+  }
+  const entries = await readdir(root, { withFileTypes: true });
+  const kept = entries.filter((e) => e.isDirectory() && keep.has(e.name));
+  const errors: unknown[] = [];
+  const attempt = async (step: () => Promise<unknown>) => {
+    try {
+      await step();
+    } catch (error) {
+      errors.push(error);
+    }
+  };
+  for (const e of entries) if (!kept.includes(e)) await attempt(() => rm(join(root, e.name), { recursive: true, force: true }));
+  for (const e of kept) {
+    const inside = keep.get(e.name)!;
+    await attempt(async () => {
+      for (const child of await readdir(join(root, e.name), { withFileTypes: true })) {
+        if (inside.has(child.name) && child.isFile()) continue;
+        await attempt(() => rm(join(root, e.name, child.name), { recursive: true, force: true }));
+      }
+    });
+  }
+  if (errors.length) throw errors[0];
 }
 
 /** Where a macOS or Linux machine keeps its trusted roots. OpenSSL and Go clients (agy) use a file given in SSL_CERT_FILE instead of them. */

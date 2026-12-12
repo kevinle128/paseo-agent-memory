@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { tmpdir } from "node:os";
 import tls from "node:tls";
@@ -142,6 +142,48 @@ describe("recorder service files", () => {
   it("removal with no data folder does not fail", async () => {
     const home = await scratch();
     await removeRecorder({ dir: join(home, "data"), platform: "linux", home, exec: fakeExec().exec, log: () => {} });
+  });
+
+  it("removal unlinks symlinks in the data folder and never deletes files in their targets", async () => {
+    const home = await scratch();
+    const dir = join(home, "data");
+    const p = recorderPaths(dir, home);
+    const outside = join(home, "outside");
+    await mkdir(outside, { recursive: true });
+    await writeFile(join(outside, "precious.txt"), "keep me");
+    await writeFile(join(outside, "ca.key"), "foreign key");
+    await mkdir(p.data, { recursive: true });
+    await symlink(outside, join(p.data, "ca"));
+    await symlink(outside, join(p.data, "queue"));
+    await removeRecorder({ dir, platform: "linux", home, exec: fakeExec().exec, log: () => {} });
+    expect(await readFile(join(outside, "precious.txt"), "utf8")).toBe("keep me");
+    expect(await readFile(join(outside, "ca.key"), "utf8")).toBe("foreign key");
+    for (const f of [join(p.data, "ca"), join(p.data, "queue")]) await expect(lstat(f)).rejects.toThrow();
+  });
+
+  it("removal does not follow a symlinked data folder", async () => {
+    const home = await scratch();
+    const dir = join(home, "data");
+    const p = recorderPaths(dir, home);
+    const outside = join(home, "outside");
+    await mkdir(outside, { recursive: true });
+    await writeFile(join(outside, "precious.txt"), "keep me");
+    await mkdir(dirname(p.data), { recursive: true });
+    await symlink(outside, p.data);
+    await removeRecorder({ dir, platform: "linux", home, exec: fakeExec().exec, log: () => {} });
+    expect(await readFile(join(outside, "precious.txt"), "utf8")).toBe("keep me");
+    await expect(lstat(p.data)).rejects.toThrow();
+  });
+
+  it("removal still wipes the queue when the CA folder is a regular file", async () => {
+    const home = await scratch();
+    const dir = join(home, "data");
+    const p = recorderPaths(dir, home);
+    await mkdir(join(p.data, "queue"), { recursive: true });
+    await writeFile(join(p.data, "queue", "seg-000000000001.jsonl"), "{}\n");
+    await writeFile(join(p.data, "ca"), "not a folder");
+    await removeRecorder({ dir, platform: "linux", home, exec: fakeExec().exec, log: () => {} });
+    for (const f of [join(p.data, "queue"), join(p.data, "ca")]) await expect(stat(f)).rejects.toThrow();
   });
 
   it("a real CA survives log out and the next recorder start keeps it, so sessions that started earlier still trust it", async () => {

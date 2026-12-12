@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, readdir, readFile, rm, stat } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, rm, stat } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import http from "node:http";
 import { homedir } from "node:os";
@@ -155,22 +155,43 @@ export async function removeRecorder(d: Omit<RecorderInstallDeps, "pluginDir" | 
   await removeAllBut(p.data, new Map([["ca", new Set(["ca.pem", "ca.key"])]]));
 }
 
-/** Deletes everything under `root` except the files listed per sub-folder. */
+/**
+ * Deletes everything under `root` except the files listed per sub-folder. Only real directories are walked: a symlink
+ * (the root, a kept sub-folder or any entry) is removed as a link, so the cleanup never deletes files in its target.
+ * Every other entry is removed before the kept sub-folders are looked at, and the first error is thrown only after all
+ * deletions were tried, so a broken CA folder cannot leave the queue on disk.
+ */
 async function removeAllBut(root: string, keep: Map<string, Set<string>>): Promise<void> {
-  const names = await readdir(root).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === "ENOENT") return [] as string[];
+  const info = await lstat(root).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return undefined;
     throw error;
   });
-  for (const name of names) {
-    const inside = keep.get(name);
-    if (!inside) {
-      await rm(join(root, name), { recursive: true, force: true });
-      continue;
-    }
-    for (const child of await readdir(join(root, name))) {
-      if (!inside.has(child)) await rm(join(root, name, child), { recursive: true, force: true });
-    }
+  if (!info) return;
+  if (!info.isDirectory()) {
+    await rm(root, { force: true });
+    return;
   }
+  const entries = await readdir(root, { withFileTypes: true });
+  const kept = entries.filter((e) => e.isDirectory() && keep.has(e.name));
+  const errors: unknown[] = [];
+  const attempt = async (step: () => Promise<unknown>) => {
+    try {
+      await step();
+    } catch (error) {
+      errors.push(error);
+    }
+  };
+  for (const e of entries) if (!kept.includes(e)) await attempt(() => rm(join(root, e.name), { recursive: true, force: true }));
+  for (const e of kept) {
+    const inside = keep.get(e.name)!;
+    await attempt(async () => {
+      for (const child of await readdir(join(root, e.name), { withFileTypes: true })) {
+        if (inside.has(child.name) && child.isFile()) continue;
+        await attempt(() => rm(join(root, e.name, child.name), { recursive: true, force: true }));
+      }
+    });
+  }
+  if (errors.length) throw errors[0];
 }
 
 /** Where a macOS or Linux machine keeps its trusted roots. OpenSSL and Go clients (agy) use a file given in SSL_CERT_FILE instead of them. */

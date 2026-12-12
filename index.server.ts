@@ -363,7 +363,7 @@ export default function contribute(server: PluginServerContext) {
   // The last step removes API keys and custom base URLs, including the Antigravity gateway URL, from every session.
   const openWithRecorder = chainOpenSteps(
     chainOpenSteps(deviceAgent.sessionOpenHook, attachMcp),
-    createRecorderEnvHook({ status: () => recorder.status().tools, dir, port: RECORDER_PORT, home: paths.home }),
+    createRecorderEnvHook({ status: () => recorder.status().tools, dir, port: RECORDER_PORT, home: paths.home, log: (message) => console.error(message) }),
   );
   // Before Paseo checks that the provider is available: Antigravity's check needs a login that has not ended.
   server.addHook("agent.create.before", deviceAgent.agentCreateHook);

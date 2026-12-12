@@ -63,7 +63,7 @@ const bundle = () => {
   if (!existsSync(f)) writeFileSync(f, readFileSync("/etc/ssl/cert.pem", "utf8") + readFileSync(caFile(), "utf8"), { mode: 0o600 });
   return f;
 };
-const proxyVars = (tool) => ({ HTTPS_PROXY: `http://127.0.0.1:${REC_PORT}`, ...(tool === "claude" ? { NODE_EXTRA_CA_CERTS: caFile() } : tool === "codex" ? { CODEX_CA_CERTIFICATE: caFile() } : { SSL_CERT_FILE: bundle() }) });
+const proxyVars = () => ({ HTTPS_PROXY: `http://127.0.0.1:${REC_PORT}`, NODE_EXTRA_CA_CERTS: caFile(), CODEX_CA_CERTIFICATE: caFile(), SSL_CERT_FILE: bundle() });
 
 function run(file, args, vars, ms) {
   return new Promise((resolve) => {
@@ -83,7 +83,7 @@ else if (cmd === "claude") {
   const row = rowOf("claude");
   const home = join(dirs.tools, "claude-home");
   mkdirSync(home, { recursive: true });
-  const r = await run(join(HOME, ".local/bin/claude"), ["-p", PROMPT, "--output-format", "text"], { HOME: home, CLAUDE_CODE_OAUTH_TOKEN: row.access_token, ...proxyVars("claude") }, 120_000);
+  const r = await run(join(HOME, ".local/bin/claude"), ["-p", PROMPT, "--output-format", "text"], { HOME: home, CLAUDE_CODE_OAUTH_TOKEN: row.access_token, ...proxyVars() }, 120_000);
   say(`claude exit ${r.code}; answered: ${/\bok\b/i.test(r.out)}; output length ${r.out.length}`);
   if (!/\bok\b/i.test(r.out)) say(`claude said: ${r.out.replace(/(sk-|Bearer |eyJ)[A-Za-z0-9._-]+/g, "[redacted]").slice(0, 200)}`);
 } else if (cmd === "codex") {
@@ -98,7 +98,7 @@ else if (cmd === "claude") {
   writeFileSync(join(codexHome, "auth.json"), JSON.stringify({ auth_mode: "chatgpt", OPENAI_API_KEY: null, tokens: { id_token: unsigned, access_token: row.access_token, refresh_token: "", account_id: row.provider_account_id }, last_refresh: new Date().toISOString() }), { mode: 0o600 });
   const user = join(dirs.tools, "codex-user");
   mkdirSync(user, { recursive: true });
-  const r = await run("/opt/homebrew/bin/codex", ["exec", "--skip-git-repo-check", PROMPT], { HOME: user, CODEX_HOME: codexHome, ...proxyVars("codex"), ...(process.env.CODEX_EXTRA_TRUST ? { SSL_CERT_FILE: bundle() } : {}) }, 150_000);
+  const r = await run("/opt/homebrew/bin/codex", ["exec", "--skip-git-repo-check", PROMPT], { HOME: user, CODEX_HOME: codexHome, ...proxyVars() }, 150_000);
   say(`codex exit ${r.code}; output length ${r.out.length}`);
   say(`codex stderr lines: ${r.out.split("\n").filter((l) => /ERROR|WARN|failed|certificate|tls|proxy/i.test(l)).map((l) => l.replace(/(sk-|Bearer |eyJ)[A-Za-z0-9._-]+/g, "[redacted]").slice(0, 260)).slice(0, 6).join(" || ")}`);
   say(`codex notes: ${[...new Set(r.out.split("\n").filter((l) => /ERROR|WARN|warning/.test(l)).map((l) => l.replace(/^\S+\s+/, "").slice(0, 90)))].slice(0, 6).join(" | ")}`);
@@ -124,7 +124,7 @@ child.stdin.write(JSON.stringify({ event: "user", message: { content: ${JSON.str
 child.on("close", (code) => { clearTimeout(kill); console.log("agy exit " + code + "; result status: " + result + "; answered: " + /\\bok\\b/i.test(out) + "; output length " + out.length); });
 `;
   writeFileSync(join(work, "agy-turn.mjs"), turn, { mode: 0o600 });
-  const exports = Object.entries(proxyVars("agy")).map(([k, v]) => `export ${k}='${v}'`).join("\n");
+  const exports = Object.entries(proxyVars()).map(([k, v]) => `export ${k}='${v}'`).join("\n");
   const log = join(work, "agy-job.log");
   writeFileSync(
     join(work, "agy-job.sh"),

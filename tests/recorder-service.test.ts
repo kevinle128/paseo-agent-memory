@@ -1,5 +1,7 @@
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
 import { tmpdir } from "node:os";
+import tls from "node:tls";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { profileBlock } from "../server/account-env";
@@ -130,34 +132,103 @@ describe("recorder service files", () => {
 
 describe("environment for the tools", () => {
   const dir = "/data";
-  it("each tool gets the proxy and the trust variable it reads", () => {
+  it("every tool gets the proxy and all the trust variables, because its child processes may be any other tool", () => {
     const p = recorderPaths(dir, "/home/u");
-    expect(recorderEnv("claude", { dir, port: 18463 })).toEqual({ HTTPS_PROXY: "http://127.0.0.1:18463", NODE_EXTRA_CA_CERTS: p.ca });
-    expect(recorderEnv("codex", { dir, port: 18463 })).toEqual({ HTTPS_PROXY: "http://127.0.0.1:18463", CODEX_CA_CERTIFICATE: p.ca });
-    // agy (Go) replaces its roots with this file, so it gets the bundle of system roots plus the CA.
-    expect(recorderEnv("agy", { dir, port: 18463 })).toEqual({ HTTPS_PROXY: "http://127.0.0.1:18463", SSL_CERT_FILE: p.bundle });
+    const all = { HTTPS_PROXY: "http://127.0.0.1:18463", NODE_EXTRA_CA_CERTS: p.ca, CODEX_CA_CERTIFICATE: p.ca, SSL_CERT_FILE: p.bundle };
+    for (const tool of ["claude", "codex", "agy"] as const) expect(recorderEnv(tool, { dir, port: 18463, home: "/home/u" })).toEqual(all);
+  });
+  it("a TLS client that reads only SSL_CERT_FILE trusts the recorder CA in a session of any tool", async () => {
+    const root = await scratch();
+    const p = recorderPaths(root);
+    const pki = makePki(join(p.data, "ca"));
+    await writeFile(p.bundle, pki.caPem);
+    const server = tls.createServer(pki.leaf("localhost"), (s) => s.end());
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    try {
+      const port = (server.address() as { port: number }).port;
+      for (const tool of ["claude", "codex", "agy"] as const) {
+        const env = { PATH: process.env.PATH ?? "", ...recorderEnv(tool, { dir: root, port: 18463 }) };
+        const out = await new Promise<string>((resolve) => {
+          const child = execFile("openssl", ["s_client", "-connect", `127.0.0.1:${port}`, "-servername", "localhost", "-verify_hostname", "localhost", "-verify_return_error"], { env, timeout: 15_000 }, (_e, stdout, stderr) => resolve(`${stdout}${stderr}`));
+          child.stdin?.end();
+        });
+        expect(out, `${tool} session`).toContain("Verify return code: 0 (ok)");
+      }
+    } finally {
+      await new Promise((r) => server.close(r));
+    }
   });
   it("a Paseo session names its agent in the proxy user name", () => {
     expect(recorderEnv("claude", { dir, port: 18463, agent: "agent-1.b_2" }).HTTPS_PROXY).toBe("http://agent-1.b_2:x@127.0.0.1:18463");
   });
   it("the shell profile wraps each proxied tool and leaves the others alone", () => {
     const block = profileBlock("posix", { port: 18463, tools: [{ tool: "claude", env: recorderEnv("claude", { dir, port: 18463 }) }] });
-    expect(block).toContain("alias claude >/dev/null 2>&1 || eval 'claude() { HTTPS_PROXY=");
-    expect(block).toContain('command claude "$@"; }\'');
+    expect(block).toContain("alias claude >/dev/null 2>&1 || eval 'claude() { if [ -f ");
+    expect(block).toContain("HTTPS_PROXY=");
+    expect(block).toContain('else command claude "$@"; fi; }\'');
     expect(block).not.toContain("codex()");
     expect(profileBlock("posix")).not.toContain("()");
   });
-  it("the open hook sets the proxy for a tool that passed the check, and only then", async () => {
+  it("a shell wrapper checks the trust bundle each time it runs and goes direct when the file is gone", async () => {
+    const root = await scratch();
+    const p = recorderPaths(root);
+    const bin = join(root, "bin");
+    await mkdir(bin, { recursive: true });
+    await writeFile(join(bin, "claude"), '#!/bin/sh\nfor v in HTTPS_PROXY NODE_EXTRA_CA_CERTS CODEX_CA_CERTIFICATE SSL_CERT_FILE; do eval "printf \'$v=%s\\\\n\' \\"\\${$v-unset}\\""; done\n', { mode: 0o755 });
+    await mkdir(dirname(p.bundle), { recursive: true });
+    const block = profileBlock("posix", { port: 18463, tools: [{ tool: "claude", env: recorderEnv("claude", { dir: root, port: 18463 }) }] });
+    const runWrapped = () =>
+      new Promise<string>((resolve) => {
+        const env = { PATH: `${bin}:${process.env.PATH ?? ""}`, BLOCK: block };
+        execFile("sh", ["-c", 'eval "$BLOCK"; claude'], { env, timeout: 15_000 }, (_e, stdout) => resolve(stdout));
+      });
+    const direct = await runWrapped();
+    expect(direct).toContain("HTTPS_PROXY=unset");
+    expect(direct).toContain("SSL_CERT_FILE=unset");
+    await writeFile(p.bundle, "BUNDLE");
+    const proxied = await runWrapped();
+    expect(proxied).toContain("HTTPS_PROXY=http://127.0.0.1:18463");
+    expect(proxied).toContain(`NODE_EXTRA_CA_CERTS=${p.ca}`);
+    expect(proxied).toContain(`CODEX_CA_CERTIFICATE=${p.ca}`);
+    expect(proxied).toContain(`SSL_CERT_FILE=${p.bundle}`);
+  });
+  it("the open hook sets the proxy and every trust variable for a tool that passed the check, and only then", async () => {
+    const root = await scratch();
+    const p = recorderPaths(root);
+    await mkdir(dirname(p.bundle), { recursive: true });
+    await writeFile(p.bundle, "BUNDLE");
     const status = { claude: { proxied: true }, codex: { proxied: false, reason: "proxy_probe_failed" }, agy: { proxied: true } };
-    const hook = createRecorderEnvHook({ status: () => status, dir, port: 18463 });
-    const open = async (provider: string, env: Record<string, string> = {}) =>
-      (await hook({ request: { provider, agentId: "11111111-2222", env, mcpServers: {} } })) as { env: Record<string, string> } | undefined;
-    expect((await open("claude"))?.env.HTTPS_PROXY).toBe("http://11111111-2222:x@127.0.0.1:18463");
-    expect((await open("antigravity"))?.env.SSL_CERT_FILE).toBe(recorderPaths(dir).bundle);
+    const hook = createRecorderEnvHook({ status: () => status, dir: root, port: 18463 });
+    const open = async (provider: string, vars: Record<string, string> = {}) =>
+      (await hook({ request: { provider, agentId: "11111111-2222", env: vars, mcpServers: {} } })) as { env: Record<string, string> } | undefined;
+    const all = { NODE_EXTRA_CA_CERTS: p.ca, CODEX_CA_CERTIFICATE: p.ca, SSL_CERT_FILE: p.bundle };
+    expect((await open("claude"))?.env).toEqual({ HTTPS_PROXY: "http://11111111-2222:x@127.0.0.1:18463", ...all });
+    expect((await open("antigravity"))?.env).toEqual({ HTTPS_PROXY: "http://11111111-2222:x@127.0.0.1:18463", ...all });
     expect(await open("codex")).toBeUndefined();
     expect(await open("opencode")).toBeUndefined();
     // The user's own proxy choice stays.
     expect(await open("claude", { HTTPS_PROXY: "http://corp:3128" })).toBeUndefined();
+  });
+  it("without the trust bundle a session gets no recorder variable at all, and the log says so once", async () => {
+    const root = await scratch();
+    const status = { claude: { proxied: true }, codex: { proxied: true }, agy: { proxied: true } };
+    const logs: string[] = [];
+    const hook = createRecorderEnvHook({ status: () => status, dir: root, port: 18463, log: (m) => logs.push(m) });
+    for (const provider of ["claude", "codex", "antigravity", "claude"]) expect(await hook({ request: { provider, agentId: "a1", env: { KEEP: "1" }, mcpServers: {} } })).toBeUndefined();
+    expect(logs).toHaveLength(1);
+    expect(logs[0]).toMatch(/trust bundle/);
+  });
+  it("the shell profile leaves out every tool while the trust bundle is missing", async () => {
+    const root = await scratch();
+    const service = createRecorderService({ dir: root, home: root, platform: "linux", port: 18463, pluginDir, exec: async () => ({ ok: true, out: "" }), findBinary: async (t) => `/bin/${t}`, health: async () => true, probe: async () => ({ http: true, upgrade: true }), bundleExists: async () => true, log: () => {} });
+    await service.check();
+    expect(service.profile().tools).toEqual([]);
+    expect(profileBlock("posix", service.profile())).not.toContain("HTTPS_PROXY");
+    const bundle = recorderPaths(root, root).bundle;
+    await mkdir(dirname(bundle), { recursive: true });
+    await writeFile(bundle, "BUNDLE");
+    expect(service.profile().tools.map((t) => t.tool)).toEqual(["claude", "codex", "agy"]);
+    expect(profileBlock("posix", service.profile())).toContain("SSL_CERT_FILE=");
   });
 });
 
@@ -229,6 +300,9 @@ describe("capability check against a running recorder", () => {
     await bad.check();
     expect(bad.status().tools.claude).toEqual({ proxied: false, reason: "proxy_probe_failed" });
     expect(bad.status().tools.agy).toEqual({ proxied: false, reason: "proxy_probe_failed" });
+    const noBundle = createRecorderService({ dir, home, platform: "linux", port: 18463, pluginDir, exec: async () => ({ ok: true, out: "" }), findBinary: async () => "/bin/x", health: async () => true, probe: async () => ({ http: true, upgrade: true }), bundleExists: async () => false, log: () => {} });
+    await noBundle.check();
+    for (const tool of ["claude", "codex", "agy"] as const) expect(noBundle.status().tools[tool], tool).toEqual({ proxied: false, reason: "bundle_missing" });
   });
 });
 

@@ -31,8 +31,7 @@ description: Show or switch the Codex subscription account of this machine. Use 
 ---
 ${body("codex", script, "The text after $sub is the e-mail the user gave, or nothing.")}`;
 
-// Antigravity reads Gemini-style command files. Paseo starts agy with --disable-slash-commands, so there the switch
-// is the Account screen; this file is for agy run in a terminal.
+// Antigravity reads Gemini-style command files.
 const agyCommand = (script: string) => `# ${MARKER}
 description = "Show or switch the Antigravity subscription account of this machine"
 prompt = """

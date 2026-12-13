@@ -453,18 +453,5 @@
     "member_required": "Bạn không phải thành viên đang hoạt động của team này.",
     "rejected": "Agent-Memory từ chối thao tác này."
   },
-  "toolName": {
-    "claude": "Claude Code",
-    "codex": "Codex",
-    "agy": "Antigravity"
-  },
-  "watchdogGaveUp": "Plugin Agent-Memory bị dừng và không tự khởi động lại được. Hãy tải lại plugin trong cài đặt Paseo, rồi xem nhật ký plugin.",
-  "swTitle": "Tài khoản đang dùng",
-  "swNone": "chưa có",
-  "swEmail": "E-mail của tài khoản",
-  "swBtn": "Chuyển",
-  "swDone": "Đã chuyển {{tool}} sang {{email}}. Phiên mới sẽ dùng tài khoản này.",
-  "swFail": "Chưa chuyển được ({{reason}}).",
-  "recNotProxied": "Chưa được ghi lại, và lượt đang chạy sẽ không tự chuyển tài khoản khi hết quota ({{reason}}).",
-  "swNoPermission": "Chỉ quản trị viên của nhóm mới đổi được tài khoản."
+  "watchdogGaveUp": "Plugin Agent-Memory bị dừng và không tự khởi động lại được. Hãy tải lại plugin trong cài đặt Paseo, rồi xem nhật ký plugin."
 }

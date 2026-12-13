@@ -21,7 +21,7 @@ import {
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import type { HarnessId } from "../shared/harness";
-import { accountsRpc, switchAccountRpc, watchdogRpc, installHookRpc, loginRpc, loginKeyRpc, logoutRpc, pollRpc, statusRpc } from "../shared/rpc";
+import { watchdogRpc, installHookRpc, loginRpc, loginKeyRpc, logoutRpc, pollRpc, statusRpc } from "../shared/rpc";
 import { connection, mcp } from "../shared/settings";
 import type { AccountStatus } from "../shared/status";
 import { mcpEnabled, refetchIntervalFor } from "../shared/view";
@@ -482,8 +482,6 @@ function PendingCard({
   );
 }
 
-const SWITCH_TOOLS = ["claude", "codex", "agy"] as const;
-
 function WatchdogNotice({ styles }: { styles: Styles }) {
   const { t } = useTranslation(messages);
   const read = useRpc(watchdogRpc);
@@ -494,49 +492,6 @@ function WatchdogNotice({ styles }: { styles: Styles }) {
       <Text style={styles.error}>{t("watchdogGaveUp")}</Text>
     </View>
   ) : null;
-}
-
-function SwitchAccountCard({ styles }: { styles: Styles }) {
-  const { t } = useTranslation(messages);
-  const toast = useToast();
-  const queryClient = useQueryClient();
-  const read = useRpc(accountsRpc);
-  const doSwitch = useRpc(switchAccountRpc);
-  const query = useQuery({ queryKey: ["accounts-in-use"], queryFn: () => read({}) });
-  const [emails, setEmails] = useState<Record<string, string>>({});
-  const data = query.data as { accounts?: Record<string, { email: string }>; recorder?: { tools: Record<string, { proxied: boolean; reason?: string }> } } | undefined;
-  const accounts = data?.accounts ?? {};
-  // A tool that is not installed, or not checked yet, is not a failure; the other reasons are shown.
-  const recorderProblem = (tool: string) => {
-    const entry = data?.recorder?.tools[tool];
-    return entry && !entry.proxied && entry.reason && !["tool_not_found", "not_checked", "not_installed"].includes(entry.reason) ? entry.reason : null;
-  };
-  const press = async (tool: (typeof SWITCH_TOOLS)[number]) => {
-    try {
-      const reply = (await doSwitch({ tool, email: emails[tool] ?? "" })) as { ok?: boolean; reason?: string; email?: string };
-      if (reply.ok) toast.show(t("swDone", { tool: t(`toolName.${tool}`), email: reply.email ?? "" }), { variant: "success" });
-      else if (reply.reason === "no_permission") toast.error(t("swNoPermission"));
-      else toast.error(t("swFail", { reason: reply.reason ?? "error" }));
-      void queryClient.invalidateQueries({ queryKey: ["accounts-in-use"] });
-    } catch {
-      toast.error(t("errors.bad_response"));
-    }
-  };
-  return (
-    <View style={styles.card}>
-      <Text style={styles.title}>{t("swTitle")}</Text>
-      {SWITCH_TOOLS.map((tool) => (
-        <View key={tool} style={styles.card}>
-          <SettingsRow label={t(`toolName.${tool}`)}>
-            <Text style={styles.text}>{accounts[tool]?.email ?? t("swNone")}</Text>
-          </SettingsRow>
-          {recorderProblem(tool) ? <Text style={styles.text}>{t("recNotProxied", { reason: recorderProblem(tool) })}</Text> : null}
-          <SettingsInput label={t("swEmail")} initialValue="" onChangeText={(value) => setEmails((all) => ({ ...all, [tool]: value }))} />
-          <Button label={`${t("swBtn")} ${t(`toolName.${tool}`)}`} onPress={() => void press(tool)} styles={styles} kind="secondary" />
-        </View>
-      ))}
-    </View>
-  );
 }
 
 function ConnectedCard({
@@ -586,7 +541,6 @@ function ConnectedCard({
       ) : null}
       <McpSwitch styles={styles} />
       <WatchdogNotice styles={styles} />
-      <SwitchAccountCard styles={styles} />
       {status.setup ? <SetupSummary setup={status.setup} actions={actions} styles={styles} /> : null}
       <TextLink label={t("logout")} onPress={logout} styles={styles} />
     </View>

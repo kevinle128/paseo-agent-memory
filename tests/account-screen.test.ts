@@ -148,30 +148,15 @@ describe("AccountScreen", () => {
     expect(field()?.value).toBe("");
   });
 
-  it("has no add-account card: accounts come from the team pool, and the switch card stays", async () => {
+  it("has no add-account card and no account-in-use card: accounts come from the team pool", async () => {
     statusMode = "connected";
     ops.length = 0;
     const rendered = renderSurface(createElement(AccountScreen, props));
     const text = rendered.texts.join("\n");
     expect(text).not.toContain("addTitle");
-    expect(text).toContain("swTitle");
-    expect(rendered.press.filter((item) => item.label?.startsWith("swBtn")).map((item) => item.label)).toEqual(["swBtn toolName.claude", "swBtn toolName.codex", "swBtn toolName.agy"]);
-    expect(ops.filter((op) => op.startsWith("rpc:account.add"))).toEqual([]);
-  });
-
-  it("tells the person that only an admin can switch the account when Core refuses with no_permission", async () => {
-    statusMode = "connected";
-    ops.length = 0;
-    rpcReply = { ok: false, reason: "no_permission" };
-    try {
-      const rendered = renderSurface(createElement(AccountScreen, props));
-      await rendered.press.find((item) => item.label === "swBtn toolName.claude")?.onPress?.();
-      expect(ops).toContain("rpc:account.switch");
-      expect(ops).toContain("toast:swNoPermission");
-      expect(ops.some((op) => op.startsWith("toast:swFail"))).toBe(false);
-    } finally {
-      rpcReply = undefined;
-    }
+    expect(text).not.toContain("swTitle");
+    expect(rendered.press.filter((item) => item.label?.startsWith("swBtn"))).toEqual([]);
+    expect(ops.filter((op) => op.startsWith("rpc:account.add") || op.startsWith("rpc:account.switch"))).toEqual([]);
   });
 
   it("clears inventory and skill hub caches on logout and after the connection save", async () => {

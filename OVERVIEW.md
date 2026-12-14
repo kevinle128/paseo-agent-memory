@@ -63,6 +63,10 @@ An upload is the one case where the plugin sends file contents. It reads only th
 
 A tool that did not finish setup shows the failed step and a short reason on the account screen. Install hook or Try again runs that tool again. A tool you install after logging in is not set up automatically.
 
+## Plane task sessions
+
+A Paseo pane that has `metadata.plane` (a Plane work item) is reported to Agent-Memory as a task session, with the device key and the Panel meta routes. The plugin sends the task and the bind once, then a full snapshot at each change: state (`active` at a turn start, `idle` at a turn end, `completed` when the pane is archived), harness, repository path (`owner/name`), turns since the link, and start and end times. The Paseo agent id is the session id. A pane without a Plane link, a background agent, and a Plane workspace that Agent-Memory has no team for are never reported; the last case logs the refusal code and the workspace slug only. The plugin never logs the key, the title, the URL or a server message. What is still to be sent is kept in `task-sessions.json` next to the other plugin data (mode 0600, no secret) so that a restart or a server outage loses nothing.
+
 ## Accounts on this machine
 
 While you are logged in, the plugin keeps each tool (Claude Code, Codex, Antigravity) on one subscription account per machine, using the logins that Agent-Memory stores. It opens a WebSocket to the device channel of Core (`/v1/devices/connect`) with the device key and the install id of this machine (`x-tdai-install-id`, also sent on the capture, recall and logout calls; Core keys a machine by it), sends a heartbeat every 15 s, reconnects with a growing wait (1 s up to 30 s), and sends `sync` after each connect. When Core's device feature is off, the channel stays down and sessions are not held up.

@@ -92,6 +92,15 @@ moment. It gives the same result as the Agent-Memory Guide page and `setup/hooks
 
 For an item the team catalog installed, a file, link or folder at one of those destinations that this plugin did not install is removed (never when its folder is reached through a link), and the team copy takes its place. No backup is kept: not of that copy, not of an edited team copy, not of a personal skill after you added it to a team plugin. If the removal fails, the copy stays and the hub reports it. For an entry you put in `~/.agent-memory` yourself, such a destination is left in place. An Antigravity install name already used by another catalog plugin stays with that plugin. The team catalog holds plugins only; a team skill item installed by an earlier version is removed on the next sync. Removing a skill or plugin from `~/.agent-memory` removes only the symlink, Cursor copy, or Antigravity plugin this catalog installed. While you are logged in, the same startup, login, hub-open, and pre-scan pass syncs the team catalog into `~/.agent-memory` (only the plugins you installed) before that publish. The local-inventory report includes `cursor`. A Paseo turn that reads a local `SKILL.md` or calls the `Skill` tool sends a usage event through `agent.turn.after`. A CLI or IDE session outside Paseo has no file-read hook here, so it does not send usage unless it calls `/api/v1/skill/usage/record`.
 
+## Plane task sessions
+
+A Paseo pane that is linked to a Plane work item (`metadata.plane`, written by the Plane plugin) is reported to Agent-Memory as a task session. The first turn after the link sends the task (Plane host and workspace, work item key, title, URL) and binds the pane to it once. After that every change sends the session state:
+
+- `active` at a turn start, `idle` at a turn end, and `completed` when the pane is archived. Closing the Paseo runtime (daemon stop, idle release) is not an archive: a pane that is closed during a turn goes `idle`, and an archived pane that is opened again becomes `active` again.
+- The harness (`Claude Code`, `Codex`, `Cursor`, `Antigravity`, `omp`, or the provider id), the repository as `owner/name` from the git remote (no host, user or `.git`), the number of turns since the link, and the start and end times.
+
+Nothing is sent for a pane without a Plane link, for a background agent, or while you are not signed in. Agent-Memory chooses the team from the Plane workspace. When it has no team for that workspace, it refuses the task, the plugin logs one line with the refusal code and the workspace, and nothing else is sent for that pane until the next session start. A server that has no task session routes yet is tried again every minute. The plugin keeps what it still has to send in `task-sessions.json` in its data folder (no key in it, mode 0600), and removes a finished or refused record after a week or a month, only when Paseo no longer has that pane.
+
 ## The agent-memory MCP
 
 The Panel serves a read-only MCP server at `<panel>/api/v1/mcp`. While you are logged in, the plugin

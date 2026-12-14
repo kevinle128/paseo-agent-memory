@@ -206,6 +206,42 @@ const PENDING_NAME = "pending.json";
 const HARNESS_NAME = "harness.json";
 const MANAGED_NAME = "managed.json";
 const AGENT_STATE_NAME = "device-agent.json";
+const TASK_SESSIONS_NAME = "task-sessions.json";
+
+/**
+ * One Plane-linked pane as the task-session reporter tracks it. It holds no secret: the Paseo agent id is the key of the
+ * file, and `scope` says which server, instance and account the pane was reported to. Times are epoch milliseconds.
+ */
+const TaskSessionRecord = z.object({
+  scope: z.object({ origin: z.string(), instanceId: z.string(), userId: z.string() }),
+  taskId: z.string().min(1),
+  planeHost: z.string().min(1),
+  workspaceSlug: z.string().min(1),
+  key: z.string().min(1),
+  title: z.string(),
+  url: z.string().min(1),
+  harness: z.string(),
+  repo: z.string().nullable(),
+  startedAt: z.number(),
+  endedAt: z.number().nullable(),
+  state: z.enum(["active", "idle", "completed"]),
+  turns: z.number().int().nonnegative(),
+  currentTurnId: z.string().nullable(),
+  boundTaskId: z.string().nullable(),
+  dirty: z.boolean(),
+  generation: z.number().int().nonnegative(),
+  refused: z.boolean(),
+  refusedCode: z.string().nullable(),
+  rebinds: z.number().int().nonnegative(),
+  updatedAt: z.number(),
+});
+export type TaskSessionRecord = z.infer<typeof TaskSessionRecord>;
+
+const TaskSessionsFile = z.object({
+  version: z.literal(1),
+  sessions: z.record(z.string(), TaskSessionRecord),
+});
+export type TaskSessionsFile = z.infer<typeof TaskSessionsFile>;
 
 export function createStore(dir: string) {
   // Temp file with mode 0600, fsync, then rename over the target: a reader never sees a partial file.
@@ -277,6 +313,8 @@ export function createStore(dir: string) {
     readPending: () => readValidated(PENDING_NAME, PendingFile),
     writePending: (pending: PendingFile) => writePrivate(PENDING_NAME, pending),
     deletePending: () => rm(join(dir, PENDING_NAME), { force: true }),
+    readTaskSessions: () => readValidated(TASK_SESSIONS_NAME, TaskSessionsFile),
+    writeTaskSessions: (file: TaskSessionsFile) => writePrivate(TASK_SESSIONS_NAME, file),
     readHarness: () => readValidated(HARNESS_NAME, HarnessFile),
     writeHarness: (record: HarnessFile) => writePrivate(HARNESS_NAME, record),
     deleteHarness: () => rm(join(dir, HARNESS_NAME), { force: true }),

@@ -34,6 +34,7 @@ import { createInventorySync } from "./server/inventory-sync";
 import { localSkillNameError } from "./shared/inventory";
 import { createSkillUsageHook } from "./server/skill-usage";
 import { createTeamCatalogSync } from "./server/team-catalog";
+import { createTaskSessionReporter } from "./server/task-session";
 import { createTeamRequests } from "./server/team-requests";
 import { createLoginMachine, type MachineSettings } from "./server/login-machine";
 import { createHarnessSetup } from "./server/harness-setup";
@@ -367,6 +368,21 @@ export default function contribute(server: PluginServerContext) {
   );
   // Before Paseo checks that the provider is available: Antigravity's check needs a login that has not ended.
   server.addHook("agent.create.before", deviceAgent.agentCreateHook);
+  // Registered before the hooks below: the plugin host awaits the handlers of one invocation in order, so the reporter
+  // handles an event first and is never delayed by the capture handler. It only queues the event and returns.
+  const taskSessions = createTaskSessionReporter({
+    store,
+    api,
+    readSettingsOrigin: async () => toMachineSettings(await settings.read()).origin,
+    git: gitIdentity,
+    now: Date.now,
+    log: (message) => console.error(message),
+  });
+  server.addHook("agent.turn.before", taskSessions.turnBefore);
+  server.addHook("agent.turn.after", taskSessions.turnAfter);
+  server.addHook("agent.close.after", taskSessions.closed);
+  server.addHook("agent.archive.after", taskSessions.archived);
+  taskSessions.start().catch(() => console.error("task sessions start failed"));
   server.addHook(
     "agent.open.before",
     chainOpenSteps(
@@ -534,10 +550,13 @@ export default function contribute(server: PluginServerContext) {
   const captureTimer = setInterval(() => void capture.tick().catch(() => undefined), 5_000);
   captureTimer.unref?.();
 
-  return () => {
+  return async () => {
     clearInterval(captureTimer);
     capture.stop();
+    const taskSessionsStopped = taskSessions.stop();
     machine.stop();
     void deviceAgent.stop();
+    // A reload loads the task-session file after this resolves: the old reporter's running write must be done by then.
+    await taskSessionsStopped;
   };
 }

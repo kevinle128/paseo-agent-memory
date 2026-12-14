@@ -290,3 +290,44 @@ describe("agent state file", () => {
     expect((await readdir(dir)).some((name) => name.startsWith("device-agent.json.corrupt-"))).toBe(true);
   });
 });
+
+describe("task sessions file", () => {
+  const record = {
+    scope: { origin: "https://am.example.net", instanceId: "default", userId: "u1" },
+    taskId: "w1",
+    planeHost: "https://plane.example.com",
+    workspaceSlug: "vtc",
+    key: "VTC-1",
+    title: "Fix",
+    url: "https://plane.example.com/vtc/browse/VTC-1",
+    harness: "Claude Code",
+    repo: "vtc/core/x",
+    startedAt: 1,
+    endedAt: null,
+    state: "active" as const,
+    turns: 1,
+    currentTurnId: "t1",
+    boundTaskId: null,
+    dirty: true,
+    generation: 1,
+    refused: false,
+    refusedCode: null,
+    rebinds: 0,
+    updatedAt: 1,
+  };
+
+  it("round trips with mode 0600 and is empty when missing", async () => {
+    const store = createStore(dir);
+    expect(await store.readTaskSessions()).toBeNull();
+    await store.writeTaskSessions({ version: 1, sessions: { "agent-1": record } });
+    expect(await store.readTaskSessions()).toEqual({ version: 1, sessions: { "agent-1": record } });
+    expect(await mode(join(dir, "task-sessions.json"))).toBe(0o600);
+  });
+
+  it("moves an unreadable file aside", async () => {
+    await writeFile(join(dir, "task-sessions.json"), '{"version":2}');
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    expect(await createStore(dir).readTaskSessions()).toBeNull();
+    expect((await readdir(dir)).some((name) => name.startsWith("task-sessions.json.corrupt-"))).toBe(true);
+  });
+});

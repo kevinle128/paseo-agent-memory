@@ -337,6 +337,24 @@ export function createLoginStores(options: LoginStoreOptions): Record<Tool, Logi
   };
   // agy compares writer_id to know its own writes: every write gets a new one.
   const newWriterId = () => randomBytes(32).toString("base64url");
+  // On Linux the file may hold a personal login the plugin never applied (a wipe also runs before the first sign-in).
+  // This marker names the login the plugin wrote, so a log out takes only that one; it stays until the removal worked.
+  const agyMarker = join(home, ".gemini", "antigravity-cli", ".paseo-agent-memory-applied");
+  const writeLinuxAgy = async (blob: LoginBlob): Promise<void> => {
+    const writerId = newWriterId();
+    const email = typeof blob.id_token_email === "string" ? blob.id_token_email : null;
+    await writePrivate(agyMarker, { writer_id: writerId, email }, 0o700);
+    await writeAgyFile(blob, writerId);
+  };
+  const removeLinuxAgy = async (): Promise<void> => {
+    const marker = await readJson(agyMarker);
+    if (!marker) return;
+    const file = await readJson(agyFile);
+    // agy writes its own writer_id when it refreshes the token; the account's email still names the login then.
+    const ours = !!file && (file.writer_id === marker.writer_id || (typeof marker.email === "string" && file.id_token_email === marker.email));
+    if (ours) await dropAgyFileLogin();
+    await rm(agyMarker, { force: true });
+  };
   const agy: LoginStore = {
     async read() {
       if (linux) return readAgyFile();
@@ -346,7 +364,7 @@ export function createLoginStores(options: LoginStoreOptions): Record<Tool, Logi
     mirror: mac ? { read: readAgyFile, write: (blob) => writeAgyFile(blob, newWriterId()) } : undefined,
     async write(blob) {
       // Without a keychain, agy reads this file as its store.
-      if (linux) return writeAgyFile(blob, newWriterId());
+      if (linux) return writeLinuxAgy(blob);
       if (!mac) throw new Error("agy_store_unsupported");
       const current = await this.read();
       const writerId = newWriterId();
@@ -363,8 +381,9 @@ export function createLoginStores(options: LoginStoreOptions): Record<Tool, Logi
       }
     },
     async remove() {
-      if (!mac && !linux) return;
-      if (mac && (await this.read())) await keychain.remove(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT);
+      if (linux) return removeLinuxAgy();
+      if (!mac) return;
+      if (await this.read()) await keychain.remove(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT);
       await dropAgyFileLogin();
     },
   };

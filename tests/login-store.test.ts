@@ -500,10 +500,35 @@ describe("agy store", () => {
       await stores.agy.write(agyBlob("x"));
       await stores.agy.remove();
       await expect(stat(fileOf(home))).rejects.toThrow();
-      await writeFile(fileOf(home), JSON.stringify({ ...agyBlob("x"), writer_id: "w", other: 7 }));
+      await writeFile(fileOf(home), JSON.stringify({ other: 7 }));
+      await stores.agy.write(agyBlob("x"));
       await stores.agy.remove();
       expect(JSON.parse(await readFile(fileOf(home), "utf8"))).toEqual({ other: 7 });
       expect(calls).toBe(0);
+    });
+
+    it("leaves a personal login the plugin never applied, as on a signed-out start", async () => {
+      const { home, stores } = await setup("linux");
+      await mkdir(join(home, ".gemini", "antigravity-cli"), { recursive: true });
+      const personal = { ...agyBlob("me"), writer_id: "agy" };
+      await writeFile(fileOf(home), JSON.stringify(personal));
+      await stores.agy.remove();
+      expect(JSON.parse(await readFile(fileOf(home), "utf8"))).toEqual(personal);
+      expect(await stores.agy.read()).not.toBeNull();
+    });
+
+    it("removes the applied login after agy refreshed it, and not a different login put in its place", async () => {
+      const { home, stores } = await setup("linux");
+      await stores.agy.write(agyBlob("x"));
+      // agy refreshed the token and wrote its own writer_id: the account is still the one the plugin applied.
+      await writeFile(fileOf(home), JSON.stringify({ ...agyBlob("x2"), writer_id: "agy" }));
+      await stores.agy.remove();
+      await expect(stat(fileOf(home))).rejects.toThrow();
+      await stores.agy.write(agyBlob("y"));
+      const other = { ...agyBlob("me"), id_token_email: "me@home.z", writer_id: "agy" };
+      await writeFile(fileOf(home), JSON.stringify(other));
+      await stores.agy.remove();
+      expect(JSON.parse(await readFile(fileOf(home), "utf8"))).toEqual(other);
     });
   });
 

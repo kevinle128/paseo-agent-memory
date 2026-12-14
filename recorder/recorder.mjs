@@ -4,7 +4,7 @@
 // When a provider says "out of quota" it hides that error, asks the plugin for the next account, and sends the request
 // again with only the account-bound fields changed. Usage: node recorder.mjs <config.json>
 import { execFile } from "node:child_process";
-import { randomBytes, createHash } from "node:crypto";
+import { randomBytes, createHash, timingSafeEqual } from "node:crypto";
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
@@ -27,6 +27,13 @@ const OK_TO_REPORT_EVERY_MS = 60_000;
 /** Only an answer to a model call says the account still has quota; a profile or usage call does not. */
 const INFERENCE_PATH = { claude: /^\/v1\/messages(\?|$)/, codex: /^\/backend-api\/codex\/responses(\?|$)/, agy: /:(stream)?[gG]enerateContent(\?|$)/ };
 const NO_ACCOUNT_BACKOFF_MS = 15_000;
+/**
+ * Codex asks this once per login, before any model call, and goes on only when the answer lists the account it holds
+ * (the one in its own auth file). It is never moved to another account and never treated as a quota answer.
+ */
+const isRoutingDiscovery = (tool, path) => tool === "codex" && /^\/backend-api\/wham\/accounts\/check(\?|$)/.test(path);
+/** A request body that the plugin's apply event can carry is small. */
+const APPLIED_BODY_LIMIT = 4096;
 const HOLD_LIMIT = 1024 * 1024;
 const KEEP_LIMIT = 64 * 1024 * 1024;
 const MOVE_BUDGET_MS = 25_000;
@@ -241,6 +248,21 @@ function syncMove(tool, reply) {
   st.to = { authorization: now.authorization, accountId: now.accountId ?? st.to.accountId, project: now.project ?? st.to.project };
 }
 
+/**
+ * The plugin applied an account to a tool's store (an owner's choice, Core's order, or the answer to our own move).
+ * A move to a different account is then stale: the tool will send the applied login and it must not be moved off it.
+ * A move in flight is waited for first: its own apply produces this event too, and its reply may still install the move,
+ * so only the settled `lastAccount` can say whether the event is about a different account.
+ */
+async function onAppliedEvent(tool, account) {
+  while (inflight[tool]) await inflight[tool].catch(() => undefined);
+  if (!moves[tool] || lastAccount[tool] === account) return;
+  delete moves[tool];
+  delete renewSeen[tool];
+  lastAccount[tool] = account;
+  log("move-dropped", { tool });
+}
+
 // ---------------------------------------------------------------------------------------------------
 // Who is calling. A Paseo session puts its agent token in the proxy user name; a native session has none, and the
 // client process is found from its local port.
@@ -339,14 +361,15 @@ function handle(cli, host, agent, pid) {
 
   function onReqHead(ev) {
     const watched = tool === "codex" ? /^\/backend-api\/(codex|wham)\//.test(ev.path) : true;
-    const x = { ex: `${BOOT}-${++counter}`, watched, tool, path: ev.path, auth: ev.headers.authorization, upgrade: /websocket/i.test(ev.headers.upgrade ?? ""), raws: [], size: 0, truncated: false, hold: null, retried: false, res: null, wire: ev.headers };
+    const exempt = isRoutingDiscovery(tool, ev.path);
+    const x = { ex: `${BOOT}-${++counter}`, watched, exempt, tool, path: ev.path, auth: ev.headers.authorization, upgrade: /websocket/i.test(ev.headers.upgrade ?? ""), raws: [], size: 0, truncated: false, hold: null, retried: false, res: null, wire: ev.headers };
     conn.pending.push(x);
     conn.curReq = x;
     // The disk is proved writable before the first byte of the request goes on.
     if (watched && !rec({ kind: "open", ex: x.ex })) return;
     let head = ev.raw;
     const st = moves[tool];
-    const movedAway = watched && st?.to && carriesOldLogin(ev.headers, st.olds);
+    const movedAway = watched && !exempt && st?.to && carriesOldLogin(ev.headers, st.olds);
     // The token this request would carry after a move; the plugin is asked about that one.
     const renewal = watched ? renewalOf(tool, movedAway ? st.to.authorization : ev.headers.authorization) : null;
     if (renewal) x.hold = [ev.raw];
@@ -386,15 +409,17 @@ function handle(cli, host, agent, pid) {
     x.hold = null;
     (x.renew ?? Promise.resolve()).then(() => {
       const st = moves[tool];
-      const whole = st?.to ? rewriteRequest(held, st.olds, st.to) : held;
+      const whole = st?.to && !x.exempt ? rewriteRequest(held, st.olds, st.to) : held;
       x.wire = headersOfHead(whole);
       keep(x, whole);
       toUp(whole);
       finishRequest(x);
     });
   }
+  // A request that kept a login the recorder moves off went out as that old account, whose name the recorder does not know.
+  const accountOf = (x) => (x.exempt && moves[tool] && carriesOldLogin(x.wire, moves[tool].olds) ? null : (lastAccount[tool] ?? null));
   function finishRequest(x) {
-    if (x.watched) rec({ kind: "req", ex: x.ex, login: fingerprint(x.wire.authorization), account: lastAccount[tool] ?? null, raw: Buffer.concat(x.raws).toString("base64"), ...(x.truncated ? { truncated: true } : {}) }, true);
+    if (x.watched) rec({ kind: "req", ex: x.ex, login: fingerprint(x.wire.authorization), account: accountOf(x), raw: Buffer.concat(x.raws).toString("base64"), ...(x.truncated ? { truncated: true } : {}) }, true);
   }
 
   // ----- provider to client. One at a time, so a reply that waits for the plugin keeps its order.
@@ -447,7 +472,7 @@ function handle(cli, host, agent, pid) {
         return toCli(ev.raw);
       }
       x.res = { status: ev.status, headers: ev.headers, chunks: [ev.raw], size: ev.raw.length, held: false, truncated: false };
-      if (x.watched && ev.status === 429 && !x.retried && cfg.bridgeFile) x.res.held = true;
+      if (x.watched && !x.exempt && ev.status === 429 && !x.retried && cfg.bridgeFile) x.res.held = true;
       else toCli(ev.raw);
       return;
     }
@@ -494,8 +519,10 @@ function handle(cli, host, agent, pid) {
         const moved = await ensureMove(tool, { auth: wire.authorization, accountId: wire["chatgpt-account-id"], resetAt: verdict.resetAt }).finally(() => {
           conn.moving = false;
         });
-        if (moved.ok && !x.truncated) {
-          const st = moves[tool];
+        // The plugin may have applied another account while this move waited; the move is then gone and the answer is the
+        // provider's own.
+        const st = moves[tool];
+        if (moved.ok && st && !x.truncated && !x.exempt) {
           recordRes(x, { hidden: true });
           const again = rewriteRequest(Buffer.concat(x.raws), st.olds, st.to);
           x.retried = true;
@@ -593,8 +620,42 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, { "content-type": "application/json" });
     return res.end(JSON.stringify({ hits: probeHits }));
   }
+  if (req.method === "POST" && req.url === "/applied") return onAppliedRoute(req, res);
   res.writeHead(404).end();
 });
+
+/** The plugin tells the recorder which account it just applied to a tool. Same secret as the quota bridge; loopback only. */
+function onAppliedRoute(req, res) {
+  const sent = Buffer.from(String(req.headers["x-pam-token"] ?? ""));
+  let known = "";
+  try {
+    known = /^token=(\S+)/m.exec(readFileSync(cfg.bridgeFile ?? "", "utf8"))?.[1] ?? "";
+  } catch {
+    // No bridge file: nobody can prove who they are.
+  }
+  const want = Buffer.from(known);
+  if (!known || sent.length !== want.length || !timingSafeEqual(sent, want)) return void res.writeHead(401).end();
+  const parts = [];
+  let size = 0;
+  req.on("data", (c) => {
+    size += c.length;
+    if (size > APPLIED_BODY_LIMIT) req.destroy();
+    else parts.push(c);
+  });
+  req.on("end", () => {
+    let body;
+    try {
+      body = JSON.parse(Buffer.concat(parts).toString("utf8"));
+    } catch {
+      return void res.writeHead(400).end();
+    }
+    const { tool, account } = body ?? {};
+    if (!Object.values(TOOL_OF_HOST).includes(tool) || typeof account !== "string" || !account || account.length > 256) return void res.writeHead(400).end();
+    // Answered at once: the plugin must not wait for a move in flight, because that move waits for the plugin.
+    res.writeHead(204).end();
+    void onAppliedEvent(tool, account);
+  });
+}
 
 server.on("connect", async (req, sock, head) => {
   sock.on("error", () => {});

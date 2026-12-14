@@ -114,6 +114,40 @@ describe("recorder bridge", () => {
   });
 });
 
+describe("reusing a move that was just made", () => {
+  const exhausted = (account?: string) => ({ tool: "claude", state: "exhausted", reset_at: NOW + 3_600_000, observed_at: NOW, ...(account ? { account } : {}) });
+  /** The fake plugin applies the account an assign picks, as the real one does. */
+  const applying = () => {
+    const applied: Partial<Record<Tool, { account: string; email: string; version: number }>> = { claude: { account: "claude:a@x.com", email: "a@x.com", version: 1 } };
+    const h = setup({
+      applied,
+      assign: async (tool) => {
+        applied[tool] = { account: `${tool}:b@x.com`, email: "b@x.com", version: 1 };
+        return { kind: "use", account: `${tool}:b@x.com`, email: "b@x.com" };
+      },
+    });
+    return { h, applied };
+  };
+
+  it("joins a second caller that fails with the old account while the tool still runs on the new one", async () => {
+    const { h } = applying();
+    await h.bridge.handle(exhausted());
+    const second = await h.bridge.handle(exhausted("claude:a@x.com"));
+    expect(second).toMatchObject({ ok: true, account: "claude:b@x.com" });
+    expect(h.calls.filter((c) => c === "assign")).toHaveLength(1);
+  });
+
+  it("assigns again when the owner applied the old account again and that account runs out within the window", async () => {
+    const { h, applied } = applying();
+    await h.bridge.handle(exhausted());
+    applied.claude = { account: "claude:a@x.com", email: "a@x.com", version: 1 };
+    const again = await h.bridge.handle(exhausted("claude:a@x.com"));
+    expect(again).toMatchObject({ ok: true, account: "claude:b@x.com" });
+    expect(h.calls.filter((c) => c === "assign")).toHaveLength(2);
+    expect(h.calls.filter((c) => c === "quota")).toHaveLength(2);
+  });
+});
+
 describe("local endpoint route", () => {
   const dirs: string[] = [];
   afterEach(async () => {

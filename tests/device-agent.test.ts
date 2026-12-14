@@ -1,6 +1,7 @@
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import http from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Sock } from "../server/account-sync";
 import { createDeviceAgent } from "../server/device-agent";
@@ -43,7 +44,7 @@ function fakeSock(): FakeSock {
   return sock as unknown as FakeSock;
 }
 
-async function setup(env: NodeJS.ProcessEnv = {}, recorder?: import("../server/device-agent").DeviceAgentDeps["recorder"], captureWipe?: () => Promise<void>, origins?: { credential: string; settings: string }) {
+async function setup(env: NodeJS.ProcessEnv = {}, recorder?: import("../server/device-agent").DeviceAgentDeps["recorder"], captureWipe?: () => Promise<void>, origins?: { credential: string; settings: string }, extra: Partial<import("../server/device-agent").DeviceAgentDeps> = {}) {
   const home = await mkdtemp(join(tmpdir(), "pam-agent-"));
   dirs.push(home);
   const dir = join(home, "data");
@@ -83,6 +84,7 @@ async function setup(env: NodeJS.ProcessEnv = {}, recorder?: import("../server/d
       opened.push({ url, headers, sock });
       return sock;
     },
+    ...extra,
   });
   return { agent, store, home, dir, opened };
 }
@@ -222,6 +224,62 @@ describe("device agent", () => {
     await expect(stat(urlFile)).rejects.toThrow();
     await expect(stat(join(dir, "codex-endpoint.json"))).rejects.toThrow();
     await agent.stop();
+  });
+
+  describe("telling the recorder about an applied account", () => {
+    const login = { OPENAI_API_KEY: null, tokens: { access_token: "a.b.c", refresh_token: "", id_token: "i-1", account_id: "acc-1" } };
+    const fakeRecorder = async () => {
+      const seen: { url?: string; token?: string; body: string }[] = [];
+      const server = http.createServer((req, res) => {
+        let body = "";
+        req.on("data", (c) => (body += c));
+        req.on("end", () => {
+          seen.push({ url: req.url, token: String(req.headers["x-pam-token"]), body });
+          res.writeHead(204).end();
+        });
+      });
+      await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+      return { seen, port: (server.address() as { port: number }).port, close: () => new Promise<void>((r) => (server.close(() => r()), server.closeAllConnections())) };
+    };
+
+    it("posts the tool and the account to the recorder, with the token of the local endpoint, once the account is applied", async () => {
+      const recorder = await fakeRecorder();
+      const { agent, dir, opened } = await setup({}, undefined, undefined, undefined, { recorderPort: recorder.port });
+      await agent.start();
+      await until(() => opened.length === 1);
+      opened[0]!.sock.open();
+      await until(() => opened[0]!.sock.sent.some((m) => m.type === "current"));
+      opened[0]!.sock.answerSync();
+      // The recorder moves nothing before the endpoint (its secret) exists, so the account is applied after it.
+      await until(() => stat(join(dir, "sub-endpoint")).then(() => true, () => false));
+      opened[0]!.sock.push({ type: "login", account: "codex:c@x.com", version: 1, blob: login });
+      opened[0]!.sock.push({ type: "use", tool: "codex", account: "codex:c@x.com", email: "c@x.com", version: 1, delivery_id: "d-1" });
+      await until(() => recorder.seen.length === 1);
+      const token = /^token=(\S+)/m.exec(await readFile(join(dir, "sub-endpoint"), "utf8"))?.[1];
+      expect(recorder.seen[0]).toEqual({ url: "/applied", token, body: JSON.stringify({ tool: "codex", account: "codex:c@x.com" }) });
+      await agent.stop();
+      await recorder.close();
+    });
+
+    it("applies the account and only logs when the recorder cannot be reached", async () => {
+      const probe = await fakeRecorder();
+      const port = probe.port;
+      await probe.close();
+      const logs: string[] = [];
+      const { agent, opened, home, dir } = await setup({}, undefined, undefined, undefined, { recorderPort: port, log: (m: string) => void logs.push(m) });
+      await agent.start();
+      await until(() => opened.length === 1);
+      opened[0]!.sock.open();
+      await until(() => opened[0]!.sock.sent.some((m) => m.type === "current"));
+      opened[0]!.sock.answerSync();
+      await until(() => stat(join(dir, "sub-endpoint")).then(() => true, () => false));
+      opened[0]!.sock.push({ type: "login", account: "codex:c@x.com", version: 1, blob: login });
+      opened[0]!.sock.push({ type: "use", tool: "codex", account: "codex:c@x.com", email: "c@x.com", version: 1, delivery_id: "d-1" });
+      await until(() => logs.some((m) => m.includes("recorder not told about the codex account: not reachable")));
+      expect(JSON.parse(await readFile(join(home, ".codex", "auth.json"), "utf8"))).toMatchObject({ tokens: { account_id: "acc-1" } });
+      expect(logs.join("\n")).not.toMatch(/a\.b\.c|x-pam-token/);
+      await agent.stop();
+    });
   });
 
   it("closes the channel on a logout and opens it again on the next login", async () => {

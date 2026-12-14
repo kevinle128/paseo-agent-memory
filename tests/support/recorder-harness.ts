@@ -122,7 +122,8 @@ export async function startStub(pki: Pki): Promise<Stub> {
 /** What the fake plugin endpoint received and what it answers. */
 export interface Bridge {
   calls: Record<string, unknown>[];
-  reply: (body: Record<string, unknown>) => Record<string, unknown>;
+  /** May return a promise: the answer waits for it, so a test can hold a reply back. */
+  reply: (body: Record<string, unknown>) => Record<string, unknown> | Promise<Record<string, unknown>>;
   file: string;
   close(): Promise<void>;
 }
@@ -140,8 +141,10 @@ export async function startBridge(dir: string): Promise<Bridge> {
     req.on("end", () => {
       const body = JSON.parse(raw) as Record<string, unknown>;
       bridge.calls.push(body);
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify(bridge.reply(body)));
+      void Promise.resolve(bridge.reply(body)).then((answer) => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(answer));
+      });
     });
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));

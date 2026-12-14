@@ -10,7 +10,7 @@ import { codexDir, detectHarnesses, searchDirs, type Paths } from "./harness-pat
 import { securityKeychain } from "./keychain-cli";
 import { readIdentity } from "./login-identity";
 import { createRecorderBridge } from "./recorder-bridge";
-import type { RecorderService } from "./recorder-service";
+import { notifyRecorderApplied, type RecorderService } from "./recorder-service";
 import { createSessionHooks } from "./session-open";
 import { installSubCommands, removeSubCommands } from "./sub-commands";
 import { writeAtomic } from "./harness-files";
@@ -45,6 +45,8 @@ export interface DeviceAgentDeps {
   isProcessAlive?(pid: number): boolean;
   /** The local recorder service. Without it the machine keeps its direct connections (and a test installs no OS service). */
   recorder?: Pick<RecorderService, "start" | "stop" | "wipe" | "profile" | "subscribe">;
+  /** The recorder's port. Tests use an ephemeral one; the default is the machine's fixed port. */
+  recorderPort?: number;
   /** Drops what the capture upload buffered for the owner; runs after the recorder's queue is gone. */
   captureWipe?(): Promise<void>;
   /** A native tool's end-of-turn hook, through the local endpoint. */
@@ -132,7 +134,9 @@ export function createDeviceAgent(deps: DeviceAgentDeps) {
     // the machine keeps what it has (the older `/sub` and the profile).
     onSynced: () => void installLocal().catch(() => log("device agent local setup failed")),
     // The first Codex account of this machine: Codex's refresh address is made known to the shells and sessions.
-    onApplied: (tool) => {
+    onApplied: (tool, account) => {
+      // Not awaited: a quota move waits for the plugin, and the recorder waits for that move before it reads this event.
+      void notifyRecorderApplied({ dir: deps.dir, port: deps.recorderPort, tool, account, log });
       if (tool === "codex") void publishCodexUrl().catch(() => log("codex refresh address failed"));
     },
   });

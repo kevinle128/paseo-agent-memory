@@ -130,7 +130,7 @@ function setup(
     connectNull?: boolean;
     tools?: () => Promise<Tool[]>;
     sessions?: () => Partial<Record<Tool, number>>;
-    onApplied?: (tool: Tool) => void;
+    onApplied?: (tool: Tool, account: string) => void;
   } = {},
 ) {
   const onSynced = vi.fn();
@@ -353,6 +353,20 @@ describe("use (account move)", () => {
     expect(sock.last("ack")).toEqual({ type: "ack", account: ACC, version: 2, tool: "claude", delivery_id: "d-1" });
     expect(state.value.applied.claude).toMatchObject({ account: ACC, version: 2, deliveryId: "d-1" });
     expect(state.value.appliedDeliveries.claude).toBe("d-1");
+  });
+
+  it("tells its owner which account was applied only after the store and the state were written", async () => {
+    const seen: { tool: Tool; account: string; writes: number; recorded: string | undefined }[] = [];
+    let stateOf: () => string | undefined = () => undefined;
+    let writesOf: () => number = () => 0;
+    const { connect, state, stores } = setup({ onApplied: (tool, account) => seen.push({ tool, account, writes: writesOf(), recorded: stateOf() }) });
+    stateOf = () => state.value.applied.claude?.account;
+    writesOf = () => stores.claude.writes.length;
+    state.value.accounts[ACC] = { tool: "claude", email: "a@x.com", version: 2, blob: claudeBlob("a") };
+    const sock = await connect();
+    sock.push({ type: "use", tool: "claude", account: ACC, email: "a@x.com", version: 2, delivery_id: "d-1" });
+    await flush();
+    expect(seen).toEqual([{ tool: "claude", account: ACC, writes: 1, recorded: ACC }]);
   });
 
   it("asks for the login first when it does not hold it, then applies it", async () => {

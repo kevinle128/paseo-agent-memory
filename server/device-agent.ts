@@ -1,4 +1,4 @@
-import { rm } from "node:fs/promises";
+import { access, mkdir, rm, writeFile } from "node:fs/promises";
 import { userInfo } from "node:os";
 import { delimiter, join } from "node:path";
 import { credentialMatchesOrigin } from "../shared/view";
@@ -82,14 +82,30 @@ export function createDeviceAgent(deps: DeviceAgentDeps) {
   }
   const refresh = createRefresher({ now: deps.now, env, endpoints });
 
+  // A log out removes the agy token file, so the token once seen there is kept as a note: the next sign-in still
+  // reports agy and Core can assign it an account.
+  const agyFileStoreNote = join(deps.dir, "agy-file-store");
+  async function agyFileStoreSeen(): Promise<boolean> {
+    if ((await stores.agy.read().catch(() => null)) !== null) {
+      if (!(await access(agyFileStoreNote).then(() => true, () => false))) {
+        await mkdir(deps.dir, { recursive: true }).then(() => writeFile(agyFileStoreNote, "")).catch(() => log("agy file store note write failed"));
+      }
+      return true;
+    }
+    return access(agyFileStoreNote).then(() => true, () => false);
+  }
   // The Client Types installed here, as Core knows them. The check reads the disk, so a result is kept for a minute.
   let toolsCache: { at: number; tools: Tool[] } | undefined;
   async function installedTools(): Promise<Tool[]> {
     if (toolsCache && deps.now() - toolsCache.at < TOOLS_CACHE_MS) return toolsCache.tools;
     const found = await detectHarnesses(paths, env, { platform });
-    // The other tools Paseo knows (omp) have no pool login. Antigravity keeps its login in the macOS keychain only, so
-    // anywhere else Core would bind an account that can never be applied.
-    const tools = found.filter((id): id is Tool => id === "claude" || id === "codex" || (id === "agy" && platform === "darwin"));
+    // The other tools Paseo knows (omp) have no pool login. Antigravity keeps its login in the macOS keychain, or in its
+    // token file on Linux; with no token in that file, agy may read an OS keyring and an account could never be applied.
+    const tools: Tool[] = [];
+    for (const id of found) {
+      if (id === "claude" || id === "codex") tools.push(id);
+      else if (id === "agy" && (platform === "darwin" || (platform === "linux" && (await agyFileStoreSeen())))) tools.push(id);
+    }
     toolsCache = { at: deps.now(), tools };
     return tools;
   }

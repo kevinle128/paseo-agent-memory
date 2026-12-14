@@ -317,30 +317,75 @@ export function createLoginStores(options: LoginStoreOptions): Record<Tool, Logi
   const agyFile = join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token");
   // Keys of the agy store that belong to the login: all of them go on a log out, any other key stays.
   const AGY_LOGIN_KEYS = ["token", "auth_method", "id_token_email", "project", "user_tier", "writer_id"];
+  const linux = platform === "linux";
+  // A key the new login does not have (project, user_tier) must not survive from the old account; other keys stay.
   const writeAgyFile = async (blob: LoginBlob, writerId: string): Promise<void> => {
     const current = (await readJson(agyFile)) ?? {};
-    await writePrivate(agyFile, { ...current, ...blob, writer_id: writerId }, 0o700);
+    const kept = Object.fromEntries(Object.entries(current).filter(([key]) => !AGY_LOGIN_KEYS.includes(key)));
+    await writePrivate(agyFile, { ...kept, ...blob, writer_id: writerId }, 0o700);
+  };
+  const readAgyFile = async (): Promise<LoginBlob | null> => {
+    const file = await readJson(agyFile);
+    return file && file.token ? file : null;
+  };
+  const dropAgyFileLogin = async (): Promise<void> => {
+    const file = await readJson(agyFile);
+    if (!file || !AGY_LOGIN_KEYS.some((key) => key in file)) return;
+    const rest = Object.fromEntries(Object.entries(file).filter(([key]) => !AGY_LOGIN_KEYS.includes(key)));
+    if (Object.keys(rest).length === 0) await rm(agyFile, { force: true });
+    else await writePrivate(agyFile, rest);
+  };
+  // agy compares writer_id to know its own writes: every write gets a new one.
+  const newWriterId = () => randomBytes(32).toString("base64url");
+  // On Linux the file may hold a personal login the plugin never applied (a wipe also runs before the first sign-in).
+  // This marker names the login the plugin wrote, so a log out takes only that one; it stays until the removal worked.
+  const agyMarker = join(home, ".gemini", "antigravity-cli", ".paseo-agent-memory-applied");
+  const writeLinuxAgy = async (blob: LoginBlob): Promise<void> => {
+    const writerId = newWriterId();
+    const email = typeof blob.id_token_email === "string" ? blob.id_token_email : null;
+    const before = await readJson(agyMarker);
+    // Until the new login is in the file, the marker still names the one it replaces: a write that fails or stops
+    // half way leaves the old applied login removable on a log out. After an earlier switch stopped half way, the
+    // login on disk is the marker's previous one, so the entry kept is the one that names the file as it is now.
+    const file = before ? await readJson(agyFile) : null;
+    const owner = file ? [before, before?.previous].find((entry) => appliedBy(file, entry)) : undefined;
+    const previous = owner ? { writer_id: (owner as LoginBlob).writer_id, email: (owner as LoginBlob).email } : null;
+    await writePrivate(agyMarker, { writer_id: writerId, email, previous }, 0o700);
+    await writeAgyFile(blob, writerId);
+    await writePrivate(agyMarker, { writer_id: writerId, email }, 0o700);
+  };
+  // agy writes its own writer_id when it rewrites the file; the account's email still names the login then. A login
+  // with its own refresh token is a sign-in made in agy (the plugin writes it empty), so the email alone is not enough.
+  const appliedBy = (file: LoginBlob, entry: unknown): boolean => {
+    if (!entry || typeof entry !== "object") return false;
+    const { writer_id, email } = entry as { writer_id?: unknown; email?: unknown };
+    if (typeof writer_id === "string" && file.writer_id === writer_id) return true;
+    const token = file.token as { refresh_token?: unknown } | undefined;
+    const ownRefresh = !!token && typeof token === "object" && typeof token.refresh_token === "string" && token.refresh_token !== "";
+    return typeof email === "string" && file.id_token_email === email && !ownRefresh;
+  };
+  const removeLinuxAgy = async (): Promise<void> => {
+    const marker = await readJson(agyMarker);
+    if (!marker) return;
+    const file = await readJson(agyFile);
+    if (file && (appliedBy(file, marker) || appliedBy(file, marker.previous))) await dropAgyFileLogin();
+    await rm(agyMarker, { force: true });
   };
   const agy: LoginStore = {
     async read() {
+      if (linux) return readAgyFile();
       if (!mac) return null;
       return decodeAgy(await keychain.read(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT).catch(() => null));
     },
-    mirror: mac
-      ? {
-          async read() {
-            const file = await readJson(agyFile);
-            return file && file.token ? file : null;
-          },
-          write: (blob) => writeAgyFile(blob, randomBytes(32).toString("base64url")),
-        }
-      : undefined,
+    mirror: mac ? { read: readAgyFile, write: (blob) => writeAgyFile(blob, newWriterId()) } : undefined,
     async write(blob) {
+      // Without a keychain, agy reads this file as its store.
+      if (linux) return writeLinuxAgy(blob);
       if (!mac) throw new Error("agy_store_unsupported");
       const current = await this.read();
-      // agy compares writer_id to know its own writes: every write gets a new one.
-      const writerId = randomBytes(32).toString("base64url");
-      const merged = { ...(current ?? {}), ...blob, writer_id: writerId };
+      const writerId = newWriterId();
+      const kept = Object.entries(current ?? {}).filter(([key]) => !AGY_LOGIN_KEYS.includes(key));
+      const merged = { ...Object.fromEntries(kept), ...blob, writer_id: writerId };
       await keychain.write(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT, AGY_KEYCHAIN_PREFIX + Buffer.from(JSON.stringify(merged)).toString("base64"));
       // agy reads this file when it cannot unlock the keychain (an SSH session). The keychain write stays; a file that
       // cannot be written fails the apply with its own error, so the store check writes it again and Core is not told
@@ -352,13 +397,10 @@ export function createLoginStores(options: LoginStoreOptions): Record<Tool, Logi
       }
     },
     async remove() {
+      if (linux) return removeLinuxAgy();
       if (!mac) return;
       if (await this.read()) await keychain.remove(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT);
-      const file = await readJson(agyFile);
-      if (!file || !AGY_LOGIN_KEYS.some((key) => key in file)) return;
-      const rest = Object.fromEntries(Object.entries(file).filter(([key]) => !AGY_LOGIN_KEYS.includes(key)));
-      if (Object.keys(rest).length === 0) await rm(agyFile, { force: true });
-      else await writePrivate(agyFile, rest);
+      await dropAgyFileLogin();
     },
   };
 

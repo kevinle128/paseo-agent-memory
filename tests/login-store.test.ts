@@ -553,6 +553,18 @@ describe("agy store", () => {
       await stores.agy.remove();
       await expect(stat(fileOf(home))).rejects.toThrow();
     });
+
+    it("still removes the applied login after two switches stopped before the new one reached the file", async () => {
+      const { home, stores } = await setup("linux");
+      await stores.agy.write(pooled("a"));
+      // A value JSON cannot hold makes the token file write fail after the marker names the new login.
+      const broken = { ...pooled("b"), id_token_email: "b@y.z", bad: 1n };
+      await expect(stores.agy.write(broken)).rejects.toThrow();
+      await expect(stores.agy.write(broken)).rejects.toThrow();
+      expect((await stores.agy.read())?.token).toMatchObject({ access_token: "a" });
+      await stores.agy.remove();
+      await expect(stat(fileOf(home))).rejects.toThrow();
+    });
   });
 
   it("leaves no project or tier of the old account in the macOS keychain item after a switch", async () => {

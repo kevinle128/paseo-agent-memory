@@ -345,8 +345,11 @@ export function createLoginStores(options: LoginStoreOptions): Record<Tool, Logi
     const email = typeof blob.id_token_email === "string" ? blob.id_token_email : null;
     const before = await readJson(agyMarker);
     // Until the new login is in the file, the marker still names the one it replaces: a write that fails or stops
-    // half way leaves the old applied login removable on a log out.
-    const previous = before ? { writer_id: before.writer_id, email: before.email } : null;
+    // half way leaves the old applied login removable on a log out. After an earlier switch stopped half way, the
+    // login on disk is the marker's previous one, so the entry kept is the one that names the file as it is now.
+    const file = before ? await readJson(agyFile) : null;
+    const owner = file ? [before, before?.previous].find((entry) => appliedBy(file, entry)) : undefined;
+    const previous = owner ? { writer_id: (owner as LoginBlob).writer_id, email: (owner as LoginBlob).email } : null;
     await writePrivate(agyMarker, { writer_id: writerId, email, previous }, 0o700);
     await writeAgyFile(blob, writerId);
     await writePrivate(agyMarker, { writer_id: writerId, email }, 0o700);

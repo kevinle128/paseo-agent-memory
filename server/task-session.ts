@@ -38,21 +38,30 @@ export function sessionHarness(provider: string): string {
   return id ? HARNESS_LABELS[id] : provider;
 }
 
-/** The repository as `owner/name` from a git remote: no scheme, host, user or `.git`. `null` when there is no remote. */
+/**
+ * The repository as `owner/name` from a git remote: no scheme, host, user or `.git`. `null` when there is no remote or
+ * the remote is a local path (`/srv/x`, `../x`, `file://...`, `C:\x`), so no local directory name leaves the machine.
+ */
 export function repoPath(remote: string | null | undefined): string | null {
   if (!remote) return null;
   const text = remote.trim();
   let path: string;
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(text)) {
     // A URL remote: only the parsed path is kept, so user info, a query and a fragment never leave the machine.
+    let url: URL;
     try {
-      path = new URL(text).pathname;
+      url = new URL(text);
     } catch {
       return null;
     }
+    if (url.protocol === "file:") return null;
+    path = url.pathname;
   } else {
-    // scp-like `user@host:owner/repo`: drop the user and host, and anything after a `?` or `#`.
-    path = text.replace(/^[^@/\s]+@[^:/\s]+:/, "").replace(/[?#].*$/, "");
+    // scp-like `[user@]host:owner/repo`: drop the user and host, and anything after a `?` or `#`. Anything else, and a
+    // Windows drive (`C:\x`, `C:/x`), is a local path.
+    const scp = /^(?:[^@/\s]+@)?([^:/\\\s]+):/.exec(text);
+    if (!scp || /^[a-zA-Z]:[\\/]/.test(text)) return null;
+    path = text.slice(scp[0].length).replace(/[?#].*$/, "");
   }
   path = path.replace(/^\/+/, "").replace(/\/+$/, "").replace(/\.git$/, "").replace(/\/+$/, "");
   return path.length > 0 ? path : null;
@@ -83,7 +92,7 @@ export interface TaskSessionDeps {
 type Credential = Pick<CredentialFile, "origin" | "instanceId" | "keyId" | "key" | "account">;
 type Scope = TaskSessionRecord["scope"];
 
-const sameScope = (a: Scope, b: Scope) => a.origin === b.origin && a.userId === b.userId;
+const sameScope = (a: Scope, b: Scope) => a.origin === b.origin && a.instanceId === b.instanceId && a.userId === b.userId;
 
 function defaultSetTimer(fn: () => void, ms: number): () => void {
   const timer = setTimeout(fn, ms);
@@ -167,7 +176,11 @@ export function createTaskSessionReporter(deps: TaskSessionDeps) {
     if (!credentialMatchesOrigin(await deps.readSettingsOrigin(), credential.origin)) return null;
     return credential;
   }
-  const scopeOf = (credential: Credential): Scope => ({ origin: canonicalOrigin(credential.origin), userId: credential.account.userId });
+  const scopeOf = (credential: Credential): Scope => ({
+    origin: canonicalOrigin(credential.origin),
+    instanceId: credential.instanceId,
+    userId: credential.account.userId,
+  });
 
   // ---- reconcile with Paseo ----
 

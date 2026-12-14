@@ -550,11 +550,13 @@ export default function contribute(server: PluginServerContext) {
   const captureTimer = setInterval(() => void capture.tick().catch(() => undefined), 5_000);
   captureTimer.unref?.();
 
-  return () => {
+  return async () => {
     clearInterval(captureTimer);
     capture.stop();
-    void taskSessions.stop();
+    const taskSessionsStopped = taskSessions.stop();
     machine.stop();
     void deviceAgent.stop();
+    // A reload loads the task-session file after this resolves: the old reporter's running write must be done by then.
+    await taskSessionsStopped;
   };
 }

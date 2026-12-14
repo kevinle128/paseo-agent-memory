@@ -237,6 +237,8 @@ export function classifyMetaResult(status: number, json: unknown): TaskSessionRe
   if (prefix === "session_not_found") return { ok: false, kind: "missing_session", code: prefix };
   if (prefix === "task_not_found") return { ok: false, kind: "missing_task", code: prefix };
   if (status === 404 || code === 404 || message === "UNKNOWN_META_ACTION") return { ok: false, kind: "server_outdated" };
+  // A rate limit is temporary: the snapshot stays pending and is sent again, it never refuses the pane.
+  if (status === 429 || code === 429) return { ok: false, kind: "server_unavailable" };
   const refusal = (): TaskSessionResult => ({ ok: false, kind: "refused", ...(prefix ? { code: prefix } : {}) });
   if (code !== undefined) {
     if (code >= 50_000 || (code >= 500 && code <= 599)) return { ok: false, kind: "server_unavailable" };

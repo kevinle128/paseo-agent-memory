@@ -210,10 +210,10 @@ const TASK_SESSIONS_NAME = "task-sessions.json";
 
 /**
  * One Plane-linked pane as the task-session reporter tracks it. It holds no secret: the Paseo agent id is the key of the
- * file, and `scope` says which server and account the pane was reported to. Times are epoch milliseconds.
+ * file, and `scope` says which server, instance and account the pane was reported to. Times are epoch milliseconds.
  */
 const TaskSessionRecord = z.object({
-  scope: z.object({ origin: z.string(), userId: z.string() }),
+  scope: z.object({ origin: z.string(), instanceId: z.string(), userId: z.string() }),
   taskId: z.string().min(1),
   planeHost: z.string().min(1),
   workspaceSlug: z.string().min(1),

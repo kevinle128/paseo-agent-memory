@@ -163,7 +163,7 @@ const updates = () => calls.filter((call) => call.method === "updateSession").ma
 
 function seedRecord(extra: Partial<TaskSessionRecord> = {}): TaskSessionRecord {
   return {
-    scope: { origin: canonicalOrigin(ORIGIN), userId: "u1" },
+    scope: { origin: canonicalOrigin(ORIGIN), instanceId: "default", userId: "u1" },
     taskId: "w1",
     planeHost: "https://plane.example.com",
     workspaceSlug: "vtc",
@@ -237,6 +237,19 @@ describe("which panes are reported", () => {
     await before(r);
     calls.length = 0;
     await login({ account: { userId: "u2", username: "bo" }, keyId: "key-2" });
+    await after(r);
+    expect(calls).toEqual([]);
+    await before(r, agent(), "t2");
+    expect(names()).toEqual(["upsertTask", "bindSession", "updateSession"]);
+    expect(updates()[0]).toMatchObject({ turns: 1, state: "active" });
+  });
+
+  it("sends nothing to another instance of the same server, and a new instance starts a new record", async () => {
+    await login();
+    const r = make();
+    await before(r);
+    calls.length = 0;
+    await login({ instanceId: "other", keyId: "key-2" });
     await after(r);
     expect(calls).toEqual([]);
     await before(r, agent(), "t2");
@@ -850,6 +863,12 @@ describe("helpers", () => {
     ["https://host/team/repo.git?token=abc#frag", "team/repo"],
     ["https://user:pw@host/team/repo?x=1", "team/repo"],
     ["git@host:team/repo.git?token=abc", "team/repo"],
+    ["host.example:team/repo.git", "team/repo"],
+    ["/home/an/src/secret-repo", null],
+    ["../secret-repo", null],
+    ["file:///home/an/src/secret-repo.git", null],
+    ["C:\\Users\\an\\secret-repo", null],
+    ["C:/Users/an/secret-repo", null],
     ["", null],
     [null, null],
   ])("repoPath %s", (remote, expected) => {

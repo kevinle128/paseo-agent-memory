@@ -293,7 +293,7 @@ describe("agent state file", () => {
 
 describe("task sessions file", () => {
   const record = {
-    scope: { origin: "https://am.example.net", userId: "u1" },
+    scope: { origin: "https://am.example.net", instanceId: "default", userId: "u1" },
     taskId: "w1",
     planeHost: "https://plane.example.com",
     workspaceSlug: "vtc",

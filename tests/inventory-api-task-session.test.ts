@@ -67,6 +67,8 @@ describe("classifyMetaResult", () => {
     ["401 by status", 401, { code: 401, message: "bad key" }, { ok: false, kind: "auth_failed" }],
     ["401 by code only", 200, { code: 401, message: "bad key" }, { ok: false, kind: "auth_failed" }],
     ["Core 50000 behind a 502", 502, { code: 50_000, message: "internal: x" }, { ok: false, kind: "server_unavailable" }],
+    ["429 by status", 429, { code: 429, message: "rate_limited: slow down" }, { ok: false, kind: "server_unavailable" }],
+    ["429 by code behind a 502", 502, { code: 429, message: "rate_limited: slow down" }, { ok: false, kind: "server_unavailable" }],
     ["500", 500, { code: 500, message: "oops" }, { ok: false, kind: "server_unavailable" }],
     ["5xx with no envelope", 503, "<html>", { ok: false, kind: "server_unavailable" }],
     ["200 with a bad body", 200, "nope", { ok: false, kind: "server_unavailable" }],

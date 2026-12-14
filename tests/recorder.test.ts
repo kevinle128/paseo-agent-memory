@@ -684,6 +684,37 @@ describe("renewing an ended login before the request goes out", () => {
     expect(rec.output()).not.toContain("tokNew");
   });
 
+  it("Claude: names no account for a renewed login the recorder did not put on the wire", async () => {
+    const exhausted = () => ({
+      status: 429,
+      headers: { "content-type": "application/json", "anthropic-ratelimit-unified-status": "rejected", "anthropic-ratelimit-unified-reset": String(Math.floor(Date.now() / 1000) + 3600) },
+      body: '{"type":"error","error":{"type":"rate_limit_error","message":"limit"}}',
+    });
+    const out = new Set<string>();
+    stub.onHttp = (r) => (out.has(String(r.headers.authorization)) ? exhausted() : { status: 200, body: "{}" });
+    const { rec, ca, bridge } = await boot();
+    bridge.reply = (b) => {
+      if (b.state === "renew") return b.authorization === "Bearer tokB" ? { ok: true, to: { authorization: "Bearer tokB2" } } : { ok: true };
+      if (b.state === "exhausted") return { ok: false, reason: "none" };
+      return { ok: true };
+    };
+    // The recorder last heard of A; the plugin already applied B and its event has not come yet.
+    expect((await postApplied(rec.port, { tool: "claude", account: "acct-a" })).status).toBe(204);
+    await sleep(150);
+    const sock = await connectVia(rec.port, "api.anthropic.com", ca);
+    await rawExchange(sock, claudeRequest("tokB"));
+    expect(stub.requests.at(-1)!.headers).toContain("Bearer tokB2");
+    // The event for B comes; a request sent with the renewed B login runs out.
+    expect((await postApplied(rec.port, { tool: "claude", account: "acct-b" })).status).toBe(204);
+    await sleep(150);
+    out.add("Bearer tokB2");
+    expect(statusOf(await rawExchange(sock, claudeRequest("tokB2")))).toBe(429);
+    sock.destroy();
+    const asked = bridge.calls.filter((c) => c.state === "exhausted");
+    expect(asked).toHaveLength(1);
+    expect(asked[0]!.account).toBeUndefined();
+  });
+
   it("Claude: names the account of a renewed moved login in a quota answer after the move was dropped", async () => {
     const exhausted = () => ({
       status: 429,
@@ -876,17 +907,35 @@ describe("Codex after the plugin applied an account", () => {
     // A proof binds one body and one send time: another body, an old proof, or the same event again is refused.
     expect((await postApplied(rec.port, { tool: "codex", account: "acct-b" }, { payload: JSON.stringify({ tool: "codex", account: "acct-a" }) })).status).toBe(401);
     expect((await postApplied(rec.port, { tool: "codex", account: "acct-a" }, { at: Date.now() - 120_000 })).status).toBe(401);
+    // The event for the account the move went to is the move's own apply.
     const at = Date.now();
     expect((await postApplied(rec.port, { tool: "codex", account: "acct-b" }, { at })).status).toBe(204);
     expect((await postApplied(rec.port, { tool: "codex", account: "acct-b" }, { at })).status).toBe(401);
     expect((await applied(rec.port, { tool: "gpt", account: "acct-a" })).status).toBe(400);
-    // The event for the account the move went to is the move's own apply.
-    expect((await applied(rec.port, { tool: "codex", account: "acct-b" })).status).toBe(204);
     await settle();
     await rawExchange(sock, model("cdxA", "acct-a-chatgpt"));
     sock.destroy();
     expect(lastWire()).toContain("Bearer cdxB");
     expect(rec.output()).not.toContain("move-dropped");
+  });
+
+  it("ignores an apply event older than one already accepted, and keeps the move to the account applied last", async () => {
+    serve();
+    const { rec, ca, bridge } = await boot();
+    bridge.reply = (b) => (b.state === "exhausted" ? toB : { ok: true });
+    const sock = await connectVia(rec.port, "chatgpt.com", ca);
+    await rawExchange(sock, model("cdxA", "acct-a-chatgpt"));
+    expect(lastWire()).toContain("Bearer cdxB");
+    // The plugin applied A, then B; the post for B arrives first.
+    const at = Date.now();
+    expect((await postApplied(rec.port, { tool: "codex", account: "acct-b" }, { at })).status).toBe(204);
+    expect((await postApplied(rec.port, { tool: "codex", account: "acct-a" }, { at: at - 5 })).status).toBe(204);
+    await settle();
+    await rawExchange(sock, model("cdxA", "acct-a-chatgpt"));
+    sock.destroy();
+    expect(lastWire()).toContain("Bearer cdxB");
+    expect(rec.output()).not.toContain("move-dropped");
+    expect(rec.output()).toContain("applied-stale");
   });
 
   it("names the applied account on a record after a second apply with no move left", async () => {

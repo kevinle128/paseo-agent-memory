@@ -32,11 +32,12 @@ export const RECORDER_PORT = 18463;
 export const recorderAppliedProof = (token: string, at: number, payload: string): string =>
   createHmac("sha256", token).update(`recorder-applied\n${at}\n${payload}`).digest("hex");
 export async function notifyRecorderApplied(o: { dir: string; port?: number; tool: Tool; account: string; log(message: string): void }): Promise<void> {
+  // The apply time, taken before any wait, so the recorder can order events that arrive out of order.
+  const at = Date.now();
   try {
     const token = /^token=(\S+)/m.exec(await readFile(join(o.dir, "sub-endpoint"), "utf8"))?.[1];
     if (!token) return o.log(`recorder not told about the ${o.tool} account: no local endpoint`);
     const payload = JSON.stringify({ tool: o.tool, account: o.account });
-    const at = Date.now();
     await new Promise<void>((resolve) => {
       const req = http.request(
         { host: "127.0.0.1", port: o.port ?? RECORDER_PORT, path: "/applied", method: "POST", timeout: 3000, headers: { "content-type": "application/json", "content-length": Buffer.byteLength(payload), "x-pam-applied": recorderAppliedProof(token, at, payload), "x-pam-applied-at": String(at) } },

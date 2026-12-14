@@ -156,8 +156,9 @@ function renewalOf(tool, auth) {
   const seen = renewSeen[tool];
   if (seen?.auth === auth && Date.now() - seen.at < RENEW_RECHECK_MS) return null;
   if (renewing[tool]?.auth === auth) return renewing[tool].promise;
-  // The account this login is known to belong to when it is sent: one this recorder put on the wire, else the tool's own.
-  const owner = wireAccounts[tool]?.get(auth) ?? (!moves[tool] || moves[tool].to?.authorization === auth ? lastAccount[tool] : undefined);
+  // The account this login is known to belong to: only one this recorder put on the wire. `lastAccount` is not proof, as an
+  // apply event may still be on its way; a login of unknown owner stays unknown and the plugin resolves it to the applied one.
+  const owner = wireAccounts[tool]?.get(auth);
   const promise = (async () => {
     const reply = await bridgeCall({ tool, state: "renew", authorization: auth }, RENEW_CALL_MS);
     renewSeen[tool] = { auth, at: Date.now() };
@@ -276,8 +277,10 @@ function syncMove(tool, reply) {
  * A move in flight is waited for first: its own apply produces this event too, and its reply may still install the move,
  * so only the settled `lastAccount` can say whether the event is about a different account.
  */
-async function onAppliedEvent(tool, account) {
+async function onAppliedEvent(tool, account, at) {
   while (inflight[tool]) await inflight[tool].catch(() => undefined);
+  // A later apply arrived while this one waited: it is the one in the tool's store.
+  if (appliedLatest[tool] !== at) return;
   const stale = moves[tool] && lastAccount[tool] !== account;
   // The applied account names the tool's own login from now on, with or without a move to drop.
   lastAccount[tool] = account;
@@ -657,6 +660,8 @@ const server = http.createServer((req, res) => {
 const appliedProof = (token, at, body) => createHmac("sha256", token).update(`recorder-applied\n${at}\n${body}`).digest("hex");
 /** Accepted proofs until their send time leaves the window. */
 const appliedSeen = new Map();
+/** Per tool: the send time of the newest accepted apply event. The plugin posts them without waiting, so they can arrive out of order. */
+const appliedLatest = {};
 function onAppliedRoute(req, res) {
   const parts = [];
   let size = 0;
@@ -693,7 +698,10 @@ function onAppliedRoute(req, res) {
     appliedSeen.set(sent, at);
     // Answered at once: the plugin must not wait for a move in flight, because that move waits for the plugin.
     res.writeHead(204).end();
-    void onAppliedEvent(tool, account);
+    // An event older than one already accepted for the tool names an account that is no longer applied.
+    if (at < (appliedLatest[tool] ?? 0)) return void log("applied-stale", { tool });
+    appliedLatest[tool] = at;
+    void onAppliedEvent(tool, account, at);
   });
 }
 

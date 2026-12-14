@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.2.0...v0.3.0) (2026-12-14)
+
+
+### Features
+
+* report Plane-linked panes to Agent-Memory as task sessions ([#40](https://github.com/kevinle128/paseo-agent-memory/issues/40)) ([6bc89f8](https://github.com/kevinle128/paseo-agent-memory/commit/6bc89f82e095c4c6cff3ddb69e883e3caf514904))
+
 ## [0.2.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.1.0...v0.2.0) (2026-12-14)
 
 

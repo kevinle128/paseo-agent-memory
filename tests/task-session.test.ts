@@ -2,7 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { TaskSessionResult } from "../server/inventory-api";
+import { classifyMetaResult, type TaskSessionResult } from "../server/inventory-api";
 import { createStore, type CredentialFile, type Store, type TaskSessionRecord } from "../server/store";
 import { createTaskSessionReporter, repoPath, sessionHarness, type TaskSessionDeps } from "../server/task-session";
 import { canonicalOrigin } from "../shared/base-url";
@@ -826,8 +826,12 @@ describe("prune and logs", () => {
 
   it("never logs the key, the title, the URL or a server message", async () => {
     await login();
-    script.upsertTask.push(fail("refused", "plane_workspace_not_mapped"));
-    script.updateSession.push(fail("refused", "bad_state"));
+    script.upsertTask.push(
+      classifyMetaResult(409, { code: 409, message: `plane_workspace_not_mapped: ${SERVER_TEXT}` }),
+      ok,
+      () => Promise.reject(new Error(SERVER_TEXT)),
+    );
+    script.updateSession.push(classifyMetaResult(409, { code: 409, message: `bad_state: ${SERVER_TEXT}` }));
     const r = make({
       git: async () => {
         throw new Error(SERVER_TEXT);
@@ -836,13 +840,16 @@ describe("prune and logs", () => {
     await r.start();
     await before(r);
     await before(r, agent("a2", { plane: { work_item_id: "w2" } }));
+    await before(r, agent("a3", { plane: { work_item_id: "w3" } }));
     await tick(r, 120_000);
     const text = logs.join("\n");
+    expect(text).toContain("a1 not reported, workspace vtc (plane_workspace_not_mapped)");
+    expect(text).toContain("update refused for a2 (bad_state)");
+    expect(text).toContain("task sessions send failed");
     expect(text).not.toContain(KEY);
     expect(text).not.toContain(TITLE);
     expect(text).not.toContain(URL_TEXT);
     expect(text).not.toContain(SERVER_TEXT);
-    expect(logs.length).toBeGreaterThan(0);
   });
 });
 

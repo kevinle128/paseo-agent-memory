@@ -230,12 +230,12 @@ describe("device agent", () => {
   describe("telling the recorder about an applied account", () => {
     const login = { OPENAI_API_KEY: null, tokens: { access_token: "a.b.c", refresh_token: "", id_token: "i-1", account_id: "acc-1" } };
     const fakeRecorder = async () => {
-      const seen: { url?: string; token?: string; body: string }[] = [];
+      const seen: { url?: string; token?: string; at?: string; body: string }[] = [];
       const server = http.createServer((req, res) => {
         let body = "";
         req.on("data", (c) => (body += c));
         req.on("end", () => {
-          seen.push({ url: req.url, token: String(req.headers["x-pam-applied"]), body });
+          seen.push({ url: req.url, token: String(req.headers["x-pam-applied"]), at: String(req.headers["x-pam-applied-at"]), body });
           res.writeHead(204).end();
         });
       });
@@ -258,7 +258,11 @@ describe("device agent", () => {
       await until(() => recorder.seen.length === 1);
       const token = /^token=(\S+)/m.exec(await readFile(join(dir, "sub-endpoint"), "utf8"))?.[1];
       // The endpoint's token itself never goes to the recorder's port.
-      expect(recorder.seen[0]).toEqual({ url: "/applied", token: recorderAppliedProof(token!), body: JSON.stringify({ tool: "codex", account: "codex:c@x.com" }) });
+      // The proof signs this body at the send time it names.
+      const body = JSON.stringify({ tool: "codex", account: "codex:c@x.com" });
+      const at = recorder.seen[0]!.at!;
+      expect(at).toMatch(/^\d+$/);
+      expect(recorder.seen[0]).toEqual({ url: "/applied", token: recorderAppliedProof(token!, Number(at), body), at, body });
       expect(recorder.seen[0]!.token).not.toContain(token!);
       await agent.stop();
       await recorder.close();

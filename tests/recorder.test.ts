@@ -1,9 +1,10 @@
-import { createHash, createHmac } from "node:crypto";
+import { createHash } from "node:crypto";
 import { readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
+import { recorderAppliedProof } from "../server/recorder-service";
 import {
   connectDirect,
   connectVia,
@@ -645,6 +646,18 @@ describe("kill and restart", () => {
   });
 });
 
+const BRIDGE_TOKEN = "bridge-token-for-tests";
+/** The plugin's apply event, signed as the plugin signs it. `at` and `payload` default to now and the given body. */
+const postApplied = (port: number, body: Record<string, unknown>, o: { token?: string; at?: number; payload?: string } = {}) => {
+  const at = o.at ?? Date.now();
+  const signed = JSON.stringify(body);
+  return fetch(`http://127.0.0.1:${port}/applied`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-pam-applied": recorderAppliedProof(o.token ?? BRIDGE_TOKEN, at, signed), "x-pam-applied-at": String(at) },
+    body: o.payload ?? signed,
+  });
+};
+
 describe("renewing an ended login before the request goes out", () => {
   const renew = (b: { calls: Record<string, unknown>[] }) => b.calls.filter((c) => c.state === "renew");
   const agyRequest = (token: string) =>
@@ -669,6 +682,36 @@ describe("renewing an ended login before the request goes out", () => {
     sock.destroy();
     expect(rec.output()).not.toContain("tokOld");
     expect(rec.output()).not.toContain("tokNew");
+  });
+
+  it("Claude: names the account of a renewed moved login in a quota answer after the move was dropped", async () => {
+    const exhausted = () => ({
+      status: 429,
+      headers: { "content-type": "application/json", "anthropic-ratelimit-unified-status": "rejected", "anthropic-ratelimit-unified-reset": String(Math.floor(Date.now() / 1000) + 3600) },
+      body: '{"type":"error","error":{"type":"rate_limit_error","message":"limit"}}',
+    });
+    const out = new Set(["Bearer tokA"]);
+    stub.onHttp = (r) => (out.has(String(r.headers.authorization)) ? exhausted() : { status: 200, body: "{}" });
+    const { rec, ca, bridge } = await boot();
+    bridge.reply = (b) => {
+      if (b.state === "renew") return b.authorization === "Bearer tokB" ? { ok: true, to: { authorization: "Bearer tokB2" } } : { ok: true };
+      if (b.state === "exhausted") return bridge.calls.filter((c) => c.state === "exhausted").length === 1 ? { ok: true, account: "acct-b", from: {}, to: { authorization: "Bearer tokB" } } : { ok: false, reason: "none" };
+      return { ok: true };
+    };
+    const sock = await connectVia(rec.port, "api.anthropic.com", ca);
+    expect(statusOf(await rawExchange(sock, claudeRequest("tokA")))).toBe(200);
+    // The moved login B is renewed on the next request; the request goes out with the renewed login.
+    await rawExchange(sock, claudeRequest("tokA"));
+    expect(stub.requests.at(-1)!.headers).toContain("Bearer tokB2");
+    // The owner applies C, then a request sent with the renewed B login runs out.
+    expect((await postApplied(rec.port, { tool: "claude", account: "acct-c" })).status).toBe(204);
+    await sleep(150);
+    out.add("Bearer tokB2");
+    expect(statusOf(await rawExchange(sock, claudeRequest("tokB2")))).toBe(429);
+    sock.destroy();
+    const asked = bridge.calls.filter((c) => c.state === "exhausted");
+    expect(asked).toHaveLength(2);
+    expect(asked[1]!.account).toBe("acct-b");
   });
 
   it("agy: swaps the token of a request to the Code Assist host", async () => {
@@ -725,7 +768,6 @@ describe("renewing an ended login before the request goes out", () => {
 
 
 describe("Codex after the plugin applied an account", () => {
-  const BRIDGE_TOKEN = "bridge-token-for-tests";
   const codexCall = (path: string, token: string, account: string, method = "POST") => {
     const body = method === "POST" ? "{}" : "";
     return Buffer.from(`${method} ${path} HTTP/1.1\r\nhost: chatgpt.com\r\nauthorization: Bearer ${token}\r\nchatgpt-account-id: ${account}\r\ncontent-type: application/json\r\ncontent-length: ${body.length}\r\n\r\n${body}`);
@@ -737,8 +779,7 @@ describe("Codex after the plugin applied an account", () => {
   const listOf = (token: string) => JSON.stringify({ accounts: [{ id: token === "cdxA" ? "acct-a-chatgpt" : "acct-b-chatgpt" }] });
   const toB = { ok: true, account: "acct-b", from: {}, to: { authorization: "Bearer cdxB", accountId: "acct-b-chatgpt" } };
   const toC = { ok: true, account: "acct-c", from: {}, to: { authorization: "Bearer cdxC", accountId: "acct-c-chatgpt" } };
-  const applied = (port: number, body: Record<string, unknown>, token = BRIDGE_TOKEN) =>
-    fetch(`http://127.0.0.1:${port}/applied`, { method: "POST", headers: { "content-type": "application/json", "x-pam-applied": createHmac("sha256", token).update("recorder-applied").digest("hex") }, body: JSON.stringify(body) });
+  const applied = (port: number, body: Record<string, unknown>, token = BRIDGE_TOKEN) => postApplied(port, body, { token });
   const lastWire = () => stub.requests.at(-1)!.headers.join("\n");
   /** A is out of quota unless the test lets it through; B is out of quota once `bOut` is set. */
   const gate = { aOut: true, bOut: false };
@@ -832,6 +873,12 @@ describe("Codex after the plugin applied an account", () => {
     // The bridge token itself is not the proof: the plugin never sends it to this port.
     const raw = await fetch(`http://127.0.0.1:${rec.port}/applied`, { method: "POST", headers: { "content-type": "application/json", "x-pam-token": BRIDGE_TOKEN, "x-pam-applied": BRIDGE_TOKEN }, body: JSON.stringify({ tool: "codex", account: "acct-a" }) });
     expect(raw.status).toBe(401);
+    // A proof binds one body and one send time: another body, an old proof, or the same event again is refused.
+    expect((await postApplied(rec.port, { tool: "codex", account: "acct-b" }, { payload: JSON.stringify({ tool: "codex", account: "acct-a" }) })).status).toBe(401);
+    expect((await postApplied(rec.port, { tool: "codex", account: "acct-a" }, { at: Date.now() - 120_000 })).status).toBe(401);
+    const at = Date.now();
+    expect((await postApplied(rec.port, { tool: "codex", account: "acct-b" }, { at })).status).toBe(204);
+    expect((await postApplied(rec.port, { tool: "codex", account: "acct-b" }, { at })).status).toBe(401);
     expect((await applied(rec.port, { tool: "gpt", account: "acct-a" })).status).toBe(400);
     // The event for the account the move went to is the move's own apply.
     expect((await applied(rec.port, { tool: "codex", account: "acct-b" })).status).toBe(204);

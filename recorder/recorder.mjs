@@ -34,6 +34,8 @@ const NO_ACCOUNT_BACKOFF_MS = 15_000;
 const isRoutingDiscovery = (tool, path) => tool === "codex" && /^\/backend-api\/wham\/accounts\/check(\?|$)/.test(path);
 /** A request body that the plugin's apply event can carry is small. */
 const APPLIED_BODY_LIMIT = 4096;
+/** How far an apply event's send time may be from now. A proof past it is refused, and one is accepted only once. */
+const APPLIED_FRESH_MS = 30_000;
 const HOLD_LIMIT = 1024 * 1024;
 const KEEP_LIMIT = 64 * 1024 * 1024;
 const MOVE_BUDGET_MS = 25_000;
@@ -154,6 +156,8 @@ function renewalOf(tool, auth) {
   const seen = renewSeen[tool];
   if (seen?.auth === auth && Date.now() - seen.at < RENEW_RECHECK_MS) return null;
   if (renewing[tool]?.auth === auth) return renewing[tool].promise;
+  // The account this login is known to belong to when it is sent: one this recorder put on the wire, else the tool's own.
+  const owner = wireAccounts[tool]?.get(auth) ?? (!moves[tool] || moves[tool].to?.authorization === auth ? lastAccount[tool] : undefined);
   const promise = (async () => {
     const reply = await bridgeCall({ tool, state: "renew", authorization: auth }, RENEW_CALL_MS);
     renewSeen[tool] = { auth, at: Date.now() };
@@ -164,6 +168,8 @@ function renewalOf(tool, auth) {
     if (st.to?.authorization) st.olds.auth.add(st.to.authorization);
     st.olds.auth.delete(next);
     st.to = { ...(st.to ?? {}), authorization: next };
+    // A quota answer to a request sent with the renewed login is about the same account, also after the move is dropped.
+    rememberWireAccount(tool, next, owner);
     renewSeen[tool] = { auth: next, at: Date.now() };
     log("renewed", { tool });
   })()
@@ -644,19 +650,14 @@ const server = http.createServer((req, res) => {
 
 /**
  * The plugin tells the recorder which account it just applied to a tool. The proof is derived from the quota bridge's
- * secret, never the secret itself: whatever listens on the fixed port must not learn the plugin's endpoint token.
+ * secret, never the secret itself: whatever listens on the fixed port must not learn the plugin's endpoint token. It
+ * signs the exact body and its send time, so a proof captured by such a listener cannot carry another event, expires
+ * after `APPLIED_FRESH_MS`, and is accepted only once.
  */
-const appliedProof = (token) => createHmac("sha256", token).update("recorder-applied").digest("hex");
+const appliedProof = (token, at, body) => createHmac("sha256", token).update(`recorder-applied\n${at}\n${body}`).digest("hex");
+/** Accepted proofs until their send time leaves the window. */
+const appliedSeen = new Map();
 function onAppliedRoute(req, res) {
-  const sent = Buffer.from(String(req.headers["x-pam-applied"] ?? ""));
-  let known = "";
-  try {
-    known = /^token=(\S+)/m.exec(readFileSync(cfg.bridgeFile ?? "", "utf8"))?.[1] ?? "";
-  } catch {
-    // No bridge file: nobody can prove who they are.
-  }
-  const want = Buffer.from(known ? appliedProof(known) : "");
-  if (!known || sent.length !== want.length || !timingSafeEqual(sent, want)) return void res.writeHead(401).end();
   const parts = [];
   let size = 0;
   req.on("data", (c) => {
@@ -665,14 +666,31 @@ function onAppliedRoute(req, res) {
     else parts.push(c);
   });
   req.on("end", () => {
+    const raw = Buffer.concat(parts).toString("utf8");
+    const sent = String(req.headers["x-pam-applied"] ?? "");
+    const atText = String(req.headers["x-pam-applied-at"] ?? "");
+    const at = /^\d{1,16}$/.test(atText) ? Number(atText) : NaN;
+    let known = "";
+    try {
+      known = /^token=(\S+)/m.exec(readFileSync(cfg.bridgeFile ?? "", "utf8"))?.[1] ?? "";
+    } catch {
+      // No bridge file: nobody can prove who they are.
+    }
+    const now = Date.now();
+    for (const [p, t] of appliedSeen) if (now - t > APPLIED_FRESH_MS) appliedSeen.delete(p);
+    const want = Buffer.from(known && Number.isFinite(at) ? appliedProof(known, at, raw) : "");
+    const got = Buffer.from(sent);
+    if (!want.length || got.length !== want.length || !timingSafeEqual(got, want)) return void res.writeHead(401).end();
+    if (Math.abs(now - at) > APPLIED_FRESH_MS || appliedSeen.has(sent)) return void res.writeHead(401).end();
     let body;
     try {
-      body = JSON.parse(Buffer.concat(parts).toString("utf8"));
+      body = JSON.parse(raw);
     } catch {
       return void res.writeHead(400).end();
     }
     const { tool, account } = body ?? {};
     if (!Object.values(TOOL_OF_HOST).includes(tool) || typeof account !== "string" || !account || account.length > 256) return void res.writeHead(400).end();
+    appliedSeen.set(sent, at);
     // Answered at once: the plugin must not wait for a move in flight, because that move waits for the plugin.
     res.writeHead(204).end();
     void onAppliedEvent(tool, account);

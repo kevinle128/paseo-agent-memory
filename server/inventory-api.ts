@@ -186,6 +186,67 @@ export const UsageEvent = z.object({
 });
 export type UsageEvent = z.infer<typeof UsageEvent>;
 
+/** The Panel routes of the task-session reporter, under `/api/v1/meta/`. */
+export const TASK_SESSION_ROUTES = {
+  upsert: "task/upsert",
+  bind: "session/bind",
+  update: "session/update",
+} as const;
+
+export interface TaskUpsertBody {
+  task_id: string;
+  /** The bare web origin of Plane: scheme and host with the port, no path. */
+  plane_host: string;
+  workspace_slug: string;
+  source_type: "plane";
+  source_key: string;
+  source_url?: string;
+  title: string;
+}
+export interface SessionBindBody {
+  session_id: string;
+  task_id: string;
+}
+export interface SessionUpdateBody {
+  session_id: string;
+  state?: "active" | "idle" | "completed";
+  harness?: string;
+  repo?: string | null;
+  turns?: number;
+  started_at?: string;
+  ended_at?: string | null;
+}
+
+export type TaskSessionFailure = "auth_failed" | "missing_session" | "missing_task" | "server_outdated" | "refused" | "server_unavailable" | "network";
+/** The outcome of one task-session call. `code` is the stable prefix of the Core message, never the message text. */
+export type TaskSessionResult = { ok: true } | { ok: false; kind: TaskSessionFailure; code?: string };
+
+const MetaEnvelope = z.object({ code: z.number().optional(), message: z.string().optional() }).loose();
+
+/**
+ * Classifies an answer of a Panel meta route. The body decides first: the Panel hands a Core business code on as HTTP
+ * 502 unless the code is 400-599. Core writes `message` as `<error code>: <text>`; only the prefix is read.
+ */
+export function classifyMetaResult(status: number, json: unknown): TaskSessionResult {
+  const envelope = MetaEnvelope.safeParse(json);
+  const code = envelope.success ? envelope.data.code : undefined;
+  const message = envelope.success ? envelope.data.message : undefined;
+  const prefix = message === undefined ? undefined : /^([a-z_]+):/.exec(message)?.[1];
+  if (status === 200 && code === 0) return { ok: true };
+  if (status === 401 || code === 401) return { ok: false, kind: "auth_failed" };
+  if (prefix === "session_not_found") return { ok: false, kind: "missing_session", code: prefix };
+  if (prefix === "task_not_found") return { ok: false, kind: "missing_task", code: prefix };
+  if (status === 404 || code === 404 || message === "UNKNOWN_META_ACTION") return { ok: false, kind: "server_outdated" };
+  const refusal = (): TaskSessionResult => ({ ok: false, kind: "refused", ...(prefix ? { code: prefix } : {}) });
+  if (code !== undefined) {
+    if (code >= 50_000 || (code >= 500 && code <= 599)) return { ok: false, kind: "server_unavailable" };
+    if ((code >= 400 && code <= 499) || (code >= 40_000 && code < 50_000)) return refusal();
+  }
+  if (status >= 500) return { ok: false, kind: "server_unavailable" };
+  if (status >= 400) return refusal();
+  return { ok: false, kind: "server_unavailable" };
+}
+
 function kindFor(status: number, json: unknown): InventoryErrorCode | "ok" {
   const parsed = Envelope.safeParse(json);
   const code = parsed.success ? parsed.data.code : undefined;
@@ -311,6 +372,16 @@ export function createInventoryApi(opts: InventoryApiOptions) {
       throw new CatalogRequestRefused(refused);
     }
     return interpret(route, status, json);
+  }
+
+  /** One task-session call. A network failure or a timeout is an outcome, not a throw. */
+  async function metaCall(route: string, origin: string, instanceId: string, key: string, body: unknown): Promise<TaskSessionResult> {
+    try {
+      const { status, json } = await send(route, `${origin}/api/v1/meta/${route}`, instanceId, key, body);
+      return classifyMetaResult(status, json);
+    } catch {
+      return { ok: false, kind: "network" };
+    }
   }
 
   return {
@@ -575,6 +646,13 @@ export function createInventoryApi(opts: InventoryApiOptions) {
       }
       return page.data.items;
     },
+
+    /** Creates or updates the Plane task of a pane in Agent-Memory. It never throws: the outcome says what to do next. */
+    upsertTask: (origin: string, instanceId: string, key: string, body: TaskUpsertBody) => metaCall(TASK_SESSION_ROUTES.upsert, origin, instanceId, key, body),
+    /** Binds a Paseo agent, as a session, to its task. */
+    bindSession: (origin: string, instanceId: string, key: string, body: SessionBindBody) => metaCall(TASK_SESSION_ROUTES.bind, origin, instanceId, key, body),
+    /** Sends the full snapshot of the session. */
+    updateSession: (origin: string, instanceId: string, key: string, body: SessionUpdateBody) => metaCall(TASK_SESSION_ROUTES.update, origin, instanceId, key, body),
 
     async recordUsage(origin: string, instanceId: string, key: string, events: readonly UsageEvent[]): Promise<void> {
       const body = { user_key: key, events: events.map((event) => UsageEvent.parse(event)) };

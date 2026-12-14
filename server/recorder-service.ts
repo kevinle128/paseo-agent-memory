@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createHmac } from "node:crypto";
 import { lstat, mkdir, readdir, readFile, rm, stat } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import http from "node:http";
@@ -21,6 +22,45 @@ import { launchdPlist, systemdUnit } from "./watchdog";
 
 /** One fixed port per machine, so the proxy address in a session's environment stays valid across restarts. */
 export const RECORDER_PORT = 18463;
+/**
+ * Tell the running recorder which account was applied to a tool, so it stops moving requests off that account. The proof
+ * is derived from the token of the plugin's local endpoint, which the recorder also reads for its quota calls; the token
+ * itself never goes to the fixed port, whose listener may be any local process. The proof signs the exact body and the
+ * time it was sent, so a captured proof cannot carry another event and expires. Never throws: a recorder that is down
+ * has no move to forget, and it starts without one.
+ */
+export const recorderAppliedProof = (token: string, at: number, payload: string): string =>
+  createHmac("sha256", token).update(`recorder-applied\n${at}\n${payload}`).digest("hex");
+export async function notifyRecorderApplied(o: { dir: string; port?: number; tool: Tool; account: string; log(message: string): void }): Promise<void> {
+  // The apply time, taken before any wait, so the recorder can order events that arrive out of order.
+  const at = Date.now();
+  try {
+    const token = /^token=(\S+)/m.exec(await readFile(join(o.dir, "sub-endpoint"), "utf8"))?.[1];
+    if (!token) return o.log(`recorder not told about the ${o.tool} account: no local endpoint`);
+    const payload = JSON.stringify({ tool: o.tool, account: o.account });
+    await new Promise<void>((resolve) => {
+      const req = http.request(
+        { host: "127.0.0.1", port: o.port ?? RECORDER_PORT, path: "/applied", method: "POST", timeout: 3000, headers: { "content-type": "application/json", "content-length": Buffer.byteLength(payload), "x-pam-applied": recorderAppliedProof(token, at, payload), "x-pam-applied-at": String(at) } },
+        (res) => {
+          res.resume();
+          res.on("end", () => {
+            if (res.statusCode !== 204) o.log(`recorder not told about the ${o.tool} account: status ${res.statusCode}`);
+            resolve();
+          });
+        },
+      );
+      req.on("timeout", () => req.destroy());
+      req.on("error", () => {
+        o.log(`recorder not told about the ${o.tool} account: not reachable`);
+        resolve();
+      });
+      req.end(payload);
+    });
+  } catch {
+    o.log(`recorder not told about the ${o.tool} account: no local endpoint`);
+  }
+}
+
 export const RECORDER_FILES = ["recorder.mjs", "http-parser.mjs", "pki.mjs", "quota.mjs", "rewrite.mjs", "ws.mjs"] as const;
 /**
  * The queue module, shared by the recorder and the uploader. It lives in `server/` (the plugin compiler takes no other

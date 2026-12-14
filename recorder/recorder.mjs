@@ -4,7 +4,7 @@
 // When a provider says "out of quota" it hides that error, asks the plugin for the next account, and sends the request
 // again with only the account-bound fields changed. Usage: node recorder.mjs <config.json>
 import { execFile } from "node:child_process";
-import { randomBytes, createHash } from "node:crypto";
+import { randomBytes, createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
@@ -27,6 +27,15 @@ const OK_TO_REPORT_EVERY_MS = 60_000;
 /** Only an answer to a model call says the account still has quota; a profile or usage call does not. */
 const INFERENCE_PATH = { claude: /^\/v1\/messages(\?|$)/, codex: /^\/backend-api\/codex\/responses(\?|$)/, agy: /:(stream)?[gG]enerateContent(\?|$)/ };
 const NO_ACCOUNT_BACKOFF_MS = 15_000;
+/**
+ * Codex asks this once per login, before any model call, and goes on only when the answer lists the account it holds
+ * (the one in its own auth file). It is never moved to another account and never treated as a quota answer.
+ */
+const isRoutingDiscovery = (tool, path) => tool === "codex" && /^\/backend-api\/wham\/accounts\/check(\?|$)/.test(path);
+/** A request body that the plugin's apply event can carry is small. */
+const APPLIED_BODY_LIMIT = 4096;
+/** How far an apply event's send time may be from now. A proof past it is refused, and one is accepted only once. */
+const APPLIED_FRESH_MS = 30_000;
 const HOLD_LIMIT = 1024 * 1024;
 const KEEP_LIMIT = 64 * 1024 * 1024;
 const MOVE_BUDGET_MS = 25_000;
@@ -147,6 +156,9 @@ function renewalOf(tool, auth) {
   const seen = renewSeen[tool];
   if (seen?.auth === auth && Date.now() - seen.at < RENEW_RECHECK_MS) return null;
   if (renewing[tool]?.auth === auth) return renewing[tool].promise;
+  // The account this login is known to belong to: only one this recorder put on the wire. `lastAccount` is not proof, as an
+  // apply event may still be on its way; a login of unknown owner stays unknown and the plugin resolves it to the applied one.
+  const owner = wireAccounts[tool]?.get(auth);
   const promise = (async () => {
     const reply = await bridgeCall({ tool, state: "renew", authorization: auth }, RENEW_CALL_MS);
     renewSeen[tool] = { auth, at: Date.now() };
@@ -157,6 +169,8 @@ function renewalOf(tool, auth) {
     if (st.to?.authorization) st.olds.auth.add(st.to.authorization);
     st.olds.auth.delete(next);
     st.to = { ...(st.to ?? {}), authorization: next };
+    // A quota answer to a request sent with the renewed login is about the same account, also after the move is dropped.
+    rememberWireAccount(tool, next, owner);
     renewSeen[tool] = { auth: next, at: Date.now() };
     log("renewed", { tool });
   })()
@@ -174,6 +188,19 @@ const lastAccount = {};
 const inflight = {};
 const noAccountUntil = {};
 const lastOk = {};
+/**
+ * Per tool: the account of each login this recorder put on the wire in a move. A socket opened during a move keeps that
+ * login after the move is dropped, and a quota answer on it is about that account, not the one applied now.
+ */
+const wireAccounts = {};
+const WIRE_ACCOUNTS_LIMIT = 16;
+function rememberWireAccount(tool, auth, account) {
+  if (!auth || !account) return;
+  const m = (wireAccounts[tool] ??= new Map());
+  m.delete(auth);
+  m.set(auth, account);
+  if (m.size > WIRE_ACCOUNTS_LIMIT) m.delete(m.keys().next().value);
+}
 
 async function ensureMove(tool, ctx) {
   const st = moves[tool];
@@ -181,11 +208,11 @@ async function ensureMove(tool, ctx) {
   if (st && ctx.auth && st.olds.auth.has(ctx.auth)) return { ok: true };
   if (inflight[tool]) return inflight[tool];
   if ((noAccountUntil[tool] ?? 0) > Date.now()) return { ok: false };
-  // Only a login this recorder put on the wire is known to be that account's; any other is what the tool holds, and the
-  // plugin knows that one (it is the account applied to the tool's store).
-  const assignedOnWire = !!ctx.auth && st?.to?.authorization === ctx.auth;
+  // Only a login whose account this recorder confirmed (a move or a sync put it on the wire) is known to be that account's.
+  // Any other, a renewed login of unknown owner included, is resolved by the plugin to the account applied to the tool.
+  const wireAccount = ctx.auth ? wireAccounts[tool]?.get(ctx.auth) : undefined;
   inflight[tool] = (async () => {
-    const reply = await bridgeCall({ tool, state: "exhausted", reset_at: ctx.resetAt, observed_at: Date.now(), ...(assignedOnWire && lastAccount[tool] ? { account: lastAccount[tool] } : {}) }, MOVE_BUDGET_MS);
+    const reply = await bridgeCall({ tool, state: "exhausted", reset_at: ctx.resetAt, observed_at: Date.now(), ...(wireAccount ? { account: wireAccount } : {}) }, MOVE_BUDGET_MS);
     // The plugin may name the account that just ran out (nothing else has quota): that is no move.
     if (!reply?.ok || !reply.to?.authorization || reply.to.authorization === ctx.auth) {
       noAccountUntil[tool] = Date.now() + NO_ACCOUNT_BACKOFF_MS;
@@ -206,6 +233,7 @@ async function ensureMove(tool, ctx) {
     next.to = { authorization: reply.to.authorization, accountId: reply.to.accountId, project: reply.to.project };
     const before = lastAccount[tool] ?? null;
     lastAccount[tool] = reply.account ?? null;
+    rememberWireAccount(tool, next.to.authorization, lastAccount[tool]);
     appendRow({ kind: "move", tool, from: before, to: lastAccount[tool], reset_at: ctx.resetAt });
     log("move", { tool });
     return { ok: true };
@@ -239,6 +267,26 @@ function syncMove(tool, reply) {
   if (st.to.authorization) st.olds.auth.add(st.to.authorization);
   st.olds.auth.delete(now.authorization);
   st.to = { authorization: now.authorization, accountId: now.accountId ?? st.to.accountId, project: now.project ?? st.to.project };
+  rememberWireAccount(tool, now.authorization, reply.account);
+}
+
+/**
+ * The plugin applied an account to a tool's store (an owner's choice, Core's order, or the answer to our own move).
+ * A move to a different account is then stale: the tool will send the applied login and it must not be moved off it.
+ * A move in flight is waited for first: its own apply produces this event too, and its reply may still install the move,
+ * so only the settled `lastAccount` can say whether the event is about a different account.
+ */
+async function onAppliedEvent(tool, account, at) {
+  while (inflight[tool]) await inflight[tool].catch(() => undefined);
+  // A later apply arrived while this one waited: it is the one in the tool's store.
+  if (appliedLatest[tool] !== at) return;
+  const stale = moves[tool] && lastAccount[tool] !== account;
+  // The applied account names the tool's own login from now on, with or without a move to drop.
+  lastAccount[tool] = account;
+  if (!stale) return;
+  delete moves[tool];
+  delete renewSeen[tool];
+  log("move-dropped", { tool });
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -339,14 +387,15 @@ function handle(cli, host, agent, pid) {
 
   function onReqHead(ev) {
     const watched = tool === "codex" ? /^\/backend-api\/(codex|wham)\//.test(ev.path) : true;
-    const x = { ex: `${BOOT}-${++counter}`, watched, tool, path: ev.path, auth: ev.headers.authorization, upgrade: /websocket/i.test(ev.headers.upgrade ?? ""), raws: [], size: 0, truncated: false, hold: null, retried: false, res: null, wire: ev.headers };
+    const exempt = isRoutingDiscovery(tool, ev.path);
+    const x = { ex: `${BOOT}-${++counter}`, watched, exempt, tool, path: ev.path, auth: ev.headers.authorization, upgrade: /websocket/i.test(ev.headers.upgrade ?? ""), raws: [], size: 0, truncated: false, hold: null, retried: false, res: null, wire: ev.headers };
     conn.pending.push(x);
     conn.curReq = x;
     // The disk is proved writable before the first byte of the request goes on.
     if (watched && !rec({ kind: "open", ex: x.ex })) return;
     let head = ev.raw;
     const st = moves[tool];
-    const movedAway = watched && st?.to && carriesOldLogin(ev.headers, st.olds);
+    const movedAway = watched && !exempt && st?.to && carriesOldLogin(ev.headers, st.olds);
     // The token this request would carry after a move; the plugin is asked about that one.
     const renewal = watched ? renewalOf(tool, movedAway ? st.to.authorization : ev.headers.authorization) : null;
     if (renewal) x.hold = [ev.raw];
@@ -386,15 +435,17 @@ function handle(cli, host, agent, pid) {
     x.hold = null;
     (x.renew ?? Promise.resolve()).then(() => {
       const st = moves[tool];
-      const whole = st?.to ? rewriteRequest(held, st.olds, st.to) : held;
+      const whole = st?.to && !x.exempt ? rewriteRequest(held, st.olds, st.to) : held;
       x.wire = headersOfHead(whole);
       keep(x, whole);
       toUp(whole);
       finishRequest(x);
     });
   }
+  // A request that kept a login the recorder moves off went out as that old account, whose name the recorder does not know.
+  const accountOf = (x) => (x.exempt && moves[tool] && carriesOldLogin(x.wire, moves[tool].olds) ? null : (lastAccount[tool] ?? null));
   function finishRequest(x) {
-    if (x.watched) rec({ kind: "req", ex: x.ex, login: fingerprint(x.wire.authorization), account: lastAccount[tool] ?? null, raw: Buffer.concat(x.raws).toString("base64"), ...(x.truncated ? { truncated: true } : {}) }, true);
+    if (x.watched) rec({ kind: "req", ex: x.ex, login: fingerprint(x.wire.authorization), account: accountOf(x), raw: Buffer.concat(x.raws).toString("base64"), ...(x.truncated ? { truncated: true } : {}) }, true);
   }
 
   // ----- provider to client. One at a time, so a reply that waits for the plugin keeps its order.
@@ -447,7 +498,7 @@ function handle(cli, host, agent, pid) {
         return toCli(ev.raw);
       }
       x.res = { status: ev.status, headers: ev.headers, chunks: [ev.raw], size: ev.raw.length, held: false, truncated: false };
-      if (x.watched && ev.status === 429 && !x.retried && cfg.bridgeFile) x.res.held = true;
+      if (x.watched && !x.exempt && ev.status === 429 && !x.retried && cfg.bridgeFile) x.res.held = true;
       else toCli(ev.raw);
       return;
     }
@@ -494,8 +545,10 @@ function handle(cli, host, agent, pid) {
         const moved = await ensureMove(tool, { auth: wire.authorization, accountId: wire["chatgpt-account-id"], resetAt: verdict.resetAt }).finally(() => {
           conn.moving = false;
         });
-        if (moved.ok && !x.truncated) {
-          const st = moves[tool];
+        // The plugin may have applied another account while this move waited; the move is then gone and the answer is the
+        // provider's own.
+        const st = moves[tool];
+        if (moved.ok && st && !x.truncated && !x.exempt) {
           recordRes(x, { hidden: true });
           const again = rewriteRequest(Buffer.concat(x.raws), st.olds, st.to);
           x.retried = true;
@@ -593,8 +646,63 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, { "content-type": "application/json" });
     return res.end(JSON.stringify({ hits: probeHits }));
   }
+  if (req.method === "POST" && req.url === "/applied") return onAppliedRoute(req, res);
   res.writeHead(404).end();
 });
+
+/**
+ * The plugin tells the recorder which account it just applied to a tool. The proof is derived from the quota bridge's
+ * secret, never the secret itself: whatever listens on the fixed port must not learn the plugin's endpoint token. It
+ * signs the exact body and its send time, so a proof captured by such a listener cannot carry another event, expires
+ * after `APPLIED_FRESH_MS`, and is accepted only once.
+ */
+const appliedProof = (token, at, body) => createHmac("sha256", token).update(`recorder-applied\n${at}\n${body}`).digest("hex");
+/** Accepted proofs until their send time leaves the window. */
+const appliedSeen = new Map();
+/** Per tool: the send time of the newest accepted apply event. The plugin posts them without waiting, so they can arrive out of order. */
+const appliedLatest = {};
+function onAppliedRoute(req, res) {
+  const parts = [];
+  let size = 0;
+  req.on("data", (c) => {
+    size += c.length;
+    if (size > APPLIED_BODY_LIMIT) req.destroy();
+    else parts.push(c);
+  });
+  req.on("end", () => {
+    const raw = Buffer.concat(parts).toString("utf8");
+    const sent = String(req.headers["x-pam-applied"] ?? "");
+    const atText = String(req.headers["x-pam-applied-at"] ?? "");
+    const at = /^\d{1,16}$/.test(atText) ? Number(atText) : NaN;
+    let known = "";
+    try {
+      known = /^token=(\S+)/m.exec(readFileSync(cfg.bridgeFile ?? "", "utf8"))?.[1] ?? "";
+    } catch {
+      // No bridge file: nobody can prove who they are.
+    }
+    const now = Date.now();
+    for (const [p, t] of appliedSeen) if (now - t > APPLIED_FRESH_MS) appliedSeen.delete(p);
+    const want = Buffer.from(known && Number.isFinite(at) ? appliedProof(known, at, raw) : "");
+    const got = Buffer.from(sent);
+    if (!want.length || got.length !== want.length || !timingSafeEqual(got, want)) return void res.writeHead(401).end();
+    if (Math.abs(now - at) > APPLIED_FRESH_MS || appliedSeen.has(sent)) return void res.writeHead(401).end();
+    let body;
+    try {
+      body = JSON.parse(raw);
+    } catch {
+      return void res.writeHead(400).end();
+    }
+    const { tool, account } = body ?? {};
+    if (!Object.values(TOOL_OF_HOST).includes(tool) || typeof account !== "string" || !account || account.length > 256) return void res.writeHead(400).end();
+    appliedSeen.set(sent, at);
+    // Answered at once: the plugin must not wait for a move in flight, because that move waits for the plugin.
+    res.writeHead(204).end();
+    // An event older than one already accepted for the tool names an account that is no longer applied.
+    if (at < (appliedLatest[tool] ?? 0)) return void log("applied-stale", { tool });
+    appliedLatest[tool] = at;
+    void onAppliedEvent(tool, account, at);
+  });
+}
 
 server.on("connect", async (req, sock, head) => {
   sock.on("error", () => {});

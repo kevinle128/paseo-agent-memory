@@ -82,6 +82,8 @@ describe.skipIf(!E2E)("recorder as an OS service with the real tools", () => {
   const platform = process.platform;
   let caPem = "";
   let codexBefore = new Set<number>();
+  /** Set when the machine already runs a recorder: nothing was installed, so nothing is removed or stopped. */
+  let refused = false;
 
   const patchConfig = async () => {
     const config = JSON.parse(await readFile(service.paths.config, "utf8")) as Record<string, unknown>;
@@ -95,6 +97,15 @@ describe.skipIf(!E2E)("recorder as an OS service with the real tools", () => {
   };
 
   beforeAll(async () => {
+    // The run installs the service under the real label and port and removes it at the end. On a machine whose plugin runs a
+    // recorder, that would replace it and then take it away, and every session that holds the proxy address would lose its
+    // provider. Such a machine is refused before anything is touched.
+    const unit = platform === "darwin" ? join(HOME, "Library", "LaunchAgents", "com.vtc.agent-memory-recorder.plist") : join(HOME, ".config", "systemd", "user", "agent-memory-recorder.service");
+    const installed = await readFile(unit, "utf8").then(() => true, () => false);
+    if (installed || (await healthy(RECORDER_PORT))) {
+      refused = true;
+      throw new Error(`a recorder is already installed or listening on port ${RECORDER_PORT}; run the e2e suite on a machine without the plugin's recorder`);
+    }
     codexBefore = new Set((await codexProcesses()).map((p) => p.pid));
     root = await mkdtemp(join(HOME, "am-recorder-e2e-run-"));
     dir = join(root, "data");
@@ -137,6 +148,7 @@ describe.skipIf(!E2E)("recorder as an OS service with the real tools", () => {
   }, 120_000);
 
   afterAll(async () => {
+    if (refused) return;
     for (const p of await codexProcesses()) {
       if (codexBefore.has(p.pid) || p.ppid !== 1) continue;
       try {
@@ -252,10 +264,14 @@ describe.skipIf(!E2E)("recorder as an OS service with the real tools", () => {
     stub.upgrades.length = 0;
     stub.requests.length = 0;
     moves.length = 0;
-    // The answer of `wham/accounts/check` is a real one (tests/fixtures), with the account ids replaced; both accounts are listed.
+    // The answer of `wham/accounts/check` is a real one (tests/fixtures), with the account ids replaced. As at the provider, it
+    // lists only the account that owns the token it was asked with.
     const fixture = JSON.parse(await readFile(join(__dirname, "..", "fixtures", "codex-accounts-check.json"), "utf8")) as { accounts: Record<string, unknown>[] };
     const entry = (id: string) => JSON.parse(JSON.stringify(fixture.accounts[0]).replaceAll("__ACCOUNT_ID__", id)) as Record<string, unknown>;
-    const accountsCheck = { accounts: [entry("acct-a-chatgpt"), entry("acct-b-chatgpt")], default_account_id: "acct-a-chatgpt", account_ordering: ["acct-a-chatgpt", "acct-b-chatgpt"] };
+    const accountsCheckFor = (authorization: unknown) => {
+      const id = String(authorization).includes("fake-codex-token-B") ? "acct-b-chatgpt" : "acct-a-chatgpt";
+      return { accounts: [entry(id)], default_account_id: id, account_ordering: [id] };
+    };
     const jwt = (claims: Record<string, unknown>) => `${Buffer.from('{"alg":"none","typ":"JWT"}').toString("base64url")}.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.unsigned`;
     const exp = Math.floor(Date.now() / 1000) + 86_400;
     const claims = { exp, iat: exp - 3600, email: "a@example.invalid", "https://api.openai.com/auth": { chatgpt_account_id: "acct-a-chatgpt", chatgpt_plan_type: "plus", chatgpt_user_id: "user-a" } };
@@ -275,8 +291,9 @@ describe.skipIf(!E2E)("recorder as an OS service with the real tools", () => {
         else for (const frame of answer) ws.send(JSON.stringify(frame));
       });
     };
-    stub.onHttp = (r) => ({ status: 200, headers: { "content-type": "application/json" }, body: r.url.includes("/accounts/check") ? JSON.stringify(accountsCheck) : r.url.includes("/codex/models") ? '{"models":[]}' : "{}" });
+    stub.onHttp = (r) => ({ status: 200, headers: { "content-type": "application/json" }, body: r.url.includes("/accounts/check") ? JSON.stringify(accountsCheckFor(r.headers.authorization)) : r.url.includes("/codex/models") ? '{"models":[]}' : "{}" });
     const codex = await findCliBinary("codex", { ...process.env, PATH }, resolvePaths());
+    console.log(`codex binary: ${codex}`);
     const env = { HOME: join(root, "codex-user-ws"), CODEX_HOME: codexHome, ...recorderEnv("codex", { dir, port: RECORDER_PORT, home: HOME }) };
     await mkdir(env.HOME, { recursive: true });
     const result = await runTool(codex!, ["exec", "--skip-git-repo-check", "say hello"], env, 90_000);
@@ -287,7 +304,19 @@ describe.skipIf(!E2E)("recorder as an OS service with the real tools", () => {
     expect(moves.filter((m) => m.state === "exhausted")).toHaveLength(1);
     expect(result.out).toContain("hello from the second account");
     expect(result.out).not.toMatch(/usage limit/i);
-  }, 180_000);
+    // A new Codex process (no routing cached from the first) while the move to B stands: its discovery is answered for A, the
+    // account in its own auth file, and its model call still goes out as B.
+    stub.upgrades.length = 0;
+    stub.requests.length = 0;
+    const again = await runTool(codex!, ["exec", "--skip-git-repo-check", "say hello"], env, 90_000);
+    const discovery = stub.requests.filter((r) => r.url.includes("/accounts/check"));
+    console.log(`second codex exit ${again.code}; discovery requests ${discovery.length}; sockets ${stub.upgrades.length}`);
+    expect(discovery.length).toBeGreaterThan(0);
+    for (const d of discovery) expect(d.headers.join("\n")).not.toContain("fake-codex-token-B");
+    expect(again.out).not.toMatch(/routing discovery/i);
+    expect(stub.upgrades.some((u) => String(u.headers.authorization).includes("fake-codex-token-B") && u.headers["chatgpt-account-id"] === "acct-b-chatgpt")).toBe(true);
+    expect(again.out).toContain("hello from the second account");
+  }, 240_000);
 
   it("with the service stopped a tool fails with a connection error and does not go to the provider directly", async () => {
     // A bypass would reach the real api.anthropic.com with a made-up token and come back as an authentication error.

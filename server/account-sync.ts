@@ -99,8 +99,8 @@ export interface AccountSyncDeps {
   onRevoked(): void;
   /** How often the tools' own stores are looked at. Defaults to a minute; tests shorten it. */
   watchMs?: number;
-  /** A tool now uses an account from Core (a `use` was applied to its store). */
-  onApplied?(tool: Tool): void;
+  /** A tool now uses an account from Core (a `use` was applied to its store and recorded in the state). */
+  onApplied?(tool: Tool, account: string): void;
   /** Core answered after the sync of a new connection. The files that only make sense once Core works are written here. */
   onSynced?(): void;
   /** Takes the logins Core put in the tools' stores out again; a logout and a revoke call it. */
@@ -388,7 +388,7 @@ export function createAccountSync(deps: AccountSyncDeps) {
     await deps.state.write(state);
     ack();
     notifyFresh();
-    deps.onApplied?.(msg.tool);
+    deps.onApplied?.(msg.tool, msg.account);
     settleAll({ kind: "use", account: msg.account, email: msg.email });
   }
 

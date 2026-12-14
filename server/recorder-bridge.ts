@@ -106,7 +106,10 @@ export function createRecorderBridge(deps: RecorderBridgeDeps) {
     if (!account) return { ok: false, reason: "no_account" };
     const recent = lastMove.get(t);
     const nowMs = (deps.now ?? Date.now)();
-    if (recent && nowMs - recent.at < QUOTA_MOVE_WINDOW_MS && (account === recent.from || (!input.explicitAccount && account === recent.to))) {
+    // A recent move is reused only while the tool still runs on the account that move went to. After the owner applied
+    // another account again, a new quota answer needs a new move: the old one would leave the store where it is.
+    const stillApplied = recent ? (await deps.sync.applied())[t]?.account === recent.to : false;
+    if (recent && stillApplied && nowMs - recent.at < QUOTA_MOVE_WINDOW_MS && (account === recent.from || (!input.explicitAccount && account === recent.to))) {
       deps.log(`${t} quota answer for ${recent.from} joined the move made ${Math.round((nowMs - recent.at) / 1000)}s ago`);
       return { ...recent.move, joined: true };
     }

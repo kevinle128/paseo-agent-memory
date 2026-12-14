@@ -437,10 +437,94 @@ describe("agy store", () => {
     });
   });
 
-  it("is not supported off macOS and says so", async () => {
-    const { stores } = await setup("linux");
+  it("is not supported on Windows and says so", async () => {
+    const { stores } = await setup("win32");
     await expect(stores.agy.write(agyBlob())).rejects.toThrow("agy_store_unsupported");
     expect(await stores.agy.read()).toBeNull();
+    await expect(stores.agy.remove()).resolves.toBeUndefined();
+  });
+
+  describe("file store on Linux", () => {
+    const fileOf = (home: string) => join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token");
+
+    it("writes the login file and reads it back, with a new writer_id on every write", async () => {
+      const { home, keychain, stores } = await setup("linux");
+      await stores.agy.write(agyBlob("a"));
+      const one = JSON.parse(await readFile(fileOf(home), "utf8"));
+      expect(one.token.access_token).toBe("a");
+      expect(one.writer_id).toMatch(/^[A-Za-z0-9_-]{43}$/);
+      expect(await mode(fileOf(home))).toBe(0o600);
+      expect((await stores.agy.read())?.token).toMatchObject({ access_token: "a" });
+      await stores.agy.write(agyBlob("b"));
+      const two = JSON.parse(await readFile(fileOf(home), "utf8"));
+      expect(two.writer_id).not.toBe(one.writer_id);
+      expect(two.token.access_token).toBe("b");
+      expect(keychain.written).toEqual([]);
+    });
+
+    it("replaces the login keys and keeps any other key", async () => {
+      const { home, stores } = await setup("linux");
+      await mkdir(join(home, ".gemini", "antigravity-cli"), { recursive: true });
+      await writeFile(fileOf(home), JSON.stringify({ ...agyBlob("o"), project: "p1", user_tier: "pro", writer_id: "w", other: 7 }));
+      await stores.agy.write(agyBlob("n"));
+      const saved = JSON.parse(await readFile(fileOf(home), "utf8"));
+      expect(saved.other).toBe(7);
+      expect(saved.token.access_token).toBe("n");
+      expect(saved).not.toHaveProperty("project");
+      expect(saved).not.toHaveProperty("user_tier");
+      expect(saved.writer_id).not.toBe("w");
+    });
+
+    it("leaves no project or tier of the old account after a switch to a login without them", async () => {
+      const { home, stores } = await setup("linux");
+      await stores.agy.write({ ...agyBlob("a"), project: "p1", user_tier: "pro" });
+      await stores.agy.write(agyBlob("b"));
+      const saved = JSON.parse(await readFile(fileOf(home), "utf8"));
+      expect(saved).not.toHaveProperty("project");
+      expect(saved).not.toHaveProperty("user_tier");
+    });
+
+    it("reads null for a file without a token or a missing file", async () => {
+      const { home, stores } = await setup("linux");
+      expect(await stores.agy.read()).toBeNull();
+      await mkdir(join(home, ".gemini", "antigravity-cli"), { recursive: true });
+      await writeFile(fileOf(home), JSON.stringify({ other: 7 }));
+      expect(await stores.agy.read()).toBeNull();
+    });
+
+    it("removes the login keys, deletes an otherwise empty file, and makes no keychain call", async () => {
+      const { home, keychain, stores } = await setup("linux");
+      let calls = 0;
+      keychain.read = async () => (calls++, null);
+      keychain.remove = async () => void calls++;
+      await stores.agy.write(agyBlob("x"));
+      await stores.agy.remove();
+      await expect(stat(fileOf(home))).rejects.toThrow();
+      await writeFile(fileOf(home), JSON.stringify({ ...agyBlob("x"), writer_id: "w", other: 7 }));
+      await stores.agy.remove();
+      expect(JSON.parse(await readFile(fileOf(home), "utf8"))).toEqual({ other: 7 });
+      expect(calls).toBe(0);
+    });
+  });
+
+  it("leaves no project or tier of the old account in the macOS keychain item after a switch", async () => {
+    const { keychain, stores } = await setup("darwin");
+    await stores.agy.write({ ...agyBlob("a"), project: "p1", user_tier: "pro", other: 7 });
+    await stores.agy.write(agyBlob("b"));
+    const saved = decode(keychain.items.get("gemini/antigravity")!);
+    expect(saved.token.access_token).toBe("b");
+    expect(saved).not.toHaveProperty("project");
+    expect(saved).not.toHaveProperty("user_tier");
+  });
+
+  it("replaces the login keys of the macOS mirror file on a switch", async () => {
+    const { home, stores } = await setup("darwin");
+    await stores.agy.write({ ...agyBlob("a"), project: "p1", user_tier: "pro" });
+    await stores.agy.write(agyBlob("b"));
+    const saved = JSON.parse(await readFile(join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token"), "utf8"));
+    expect(saved.token.access_token).toBe("b");
+    expect(saved).not.toHaveProperty("project");
+    expect(saved).not.toHaveProperty("user_tier");
   });
 });
 

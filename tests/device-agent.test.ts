@@ -125,6 +125,35 @@ describe("device agent", () => {
     await agent.stop();
   });
 
+  describe("agy as an installed tool", () => {
+    const agyFile = (home: string) => join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token");
+    async function heartbeatTools(platform: NodeJS.Platform, content?: unknown) {
+      const { agent, opened, home } = await setup({}, undefined, undefined, undefined, { platform });
+      await mkdir(join(home, ".gemini", "antigravity-cli"), { recursive: true });
+      if (content !== undefined) await writeFile(agyFile(home), JSON.stringify(content));
+      await agent.start();
+      await until(() => opened.length === 1);
+      opened[0]!.sock.open();
+      await until(() => opened[0]!.sock.sent.some((m) => m.type === "heartbeat"));
+      const tools = (opened[0]!.sock.sent.find((m) => m.type === "heartbeat") as { tools: string[] }).tools;
+      await agent.stop();
+      return tools;
+    }
+
+    it("is reported on linux when the agy file holds a token", async () => {
+      expect(await heartbeatTools("linux", { token: { access_token: "a" }, auth_method: "consumer" })).toContain("agy");
+    });
+
+    it("is not reported on linux when the agy file is missing or has no token", async () => {
+      expect(await heartbeatTools("linux")).not.toContain("agy");
+      expect(await heartbeatTools("linux", { other: 1 })).not.toContain("agy");
+    });
+
+    it("is never reported on win32", async () => {
+      expect(await heartbeatTools("win32", { token: { access_token: "a" } })).not.toContain("agy");
+    });
+  });
+
   it("reports the installed Client Types and the session counts in its heartbeat", async () => {
     // The test home has the Claude and Codex config directories; omp and agy are not there.
     const { agent, opened } = await setup();

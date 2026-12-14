@@ -87,9 +87,13 @@ export function createDeviceAgent(deps: DeviceAgentDeps) {
   async function installedTools(): Promise<Tool[]> {
     if (toolsCache && deps.now() - toolsCache.at < TOOLS_CACHE_MS) return toolsCache.tools;
     const found = await detectHarnesses(paths, env, { platform });
-    // The other tools Paseo knows (omp) have no pool login. Antigravity keeps its login in the macOS keychain only, so
-    // anywhere else Core would bind an account that can never be applied.
-    const tools = found.filter((id): id is Tool => id === "claude" || id === "codex" || (id === "agy" && platform === "darwin"));
+    // The other tools Paseo knows (omp) have no pool login. Antigravity keeps its login in the macOS keychain, or in its
+    // token file on Linux; with no token in that file, agy may read an OS keyring and an account could never be applied.
+    const tools: Tool[] = [];
+    for (const id of found) {
+      if (id === "claude" || id === "codex") tools.push(id);
+      else if (id === "agy" && (platform === "darwin" || (platform === "linux" && (await stores.agy.read().catch(() => null)) !== null))) tools.push(id);
+    }
     toolsCache = { at: deps.now(), tools };
     return tools;
   }

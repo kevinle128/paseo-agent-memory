@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
@@ -738,7 +738,7 @@ describe("Codex after the plugin applied an account", () => {
   const toB = { ok: true, account: "acct-b", from: {}, to: { authorization: "Bearer cdxB", accountId: "acct-b-chatgpt" } };
   const toC = { ok: true, account: "acct-c", from: {}, to: { authorization: "Bearer cdxC", accountId: "acct-c-chatgpt" } };
   const applied = (port: number, body: Record<string, unknown>, token = BRIDGE_TOKEN) =>
-    fetch(`http://127.0.0.1:${port}/applied`, { method: "POST", headers: { "content-type": "application/json", "x-pam-token": token }, body: JSON.stringify(body) });
+    fetch(`http://127.0.0.1:${port}/applied`, { method: "POST", headers: { "content-type": "application/json", "x-pam-applied": createHmac("sha256", token).update("recorder-applied").digest("hex") }, body: JSON.stringify(body) });
   const lastWire = () => stub.requests.at(-1)!.headers.join("\n");
   /** A is out of quota unless the test lets it through; B is out of quota once `bOut` is set. */
   const gate = { aOut: true, bOut: false };
@@ -829,6 +829,9 @@ describe("Codex after the plugin applied an account", () => {
     const sock = await connectVia(rec.port, "chatgpt.com", ca);
     await rawExchange(sock, model("cdxA", "acct-a-chatgpt"));
     expect((await applied(rec.port, { tool: "codex", account: "acct-a" }, "wrong-token")).status).toBe(401);
+    // The bridge token itself is not the proof: the plugin never sends it to this port.
+    const raw = await fetch(`http://127.0.0.1:${rec.port}/applied`, { method: "POST", headers: { "content-type": "application/json", "x-pam-token": BRIDGE_TOKEN, "x-pam-applied": BRIDGE_TOKEN }, body: JSON.stringify({ tool: "codex", account: "acct-a" }) });
+    expect(raw.status).toBe(401);
     expect((await applied(rec.port, { tool: "gpt", account: "acct-a" })).status).toBe(400);
     // The event for the account the move went to is the move's own apply.
     expect((await applied(rec.port, { tool: "codex", account: "acct-b" })).status).toBe(204);
@@ -837,6 +840,43 @@ describe("Codex after the plugin applied an account", () => {
     sock.destroy();
     expect(lastWire()).toContain("Bearer cdxB");
     expect(rec.output()).not.toContain("move-dropped");
+  });
+
+  it("names the applied account on a record after a second apply with no move left", async () => {
+    serve();
+    const { rec, ca, bridge } = await boot();
+    bridge.reply = (b) => (b.state === "exhausted" ? toB : { ok: true });
+    const sock = await connectVia(rec.port, "chatgpt.com", ca);
+    await rawExchange(sock, model("cdxA", "acct-a-chatgpt"));
+    gate.aOut = false;
+    await applied(rec.port, { tool: "codex", account: "acct-a" });
+    await settle();
+    await applied(rec.port, { tool: "codex", account: "acct-c" });
+    await settle();
+    await rawExchange(sock, discovery("cdxC", "acct-c-chatgpt"));
+    sock.destroy();
+    await sleep(100);
+    const reqs = (readQueueFiles(rec.dir) as { kind: string; account?: string | null; raw?: string }[]).filter((r) => r.kind === "req");
+    const path = (r: { raw?: string }) => Buffer.from(r.raw ?? "", "base64").toString("latin1").split(" ")[1] ?? "";
+    expect(reqs.filter((r) => path(r).includes("/accounts/check")).map((r) => r.account)).toEqual(["acct-c"]);
+  });
+
+  it("still names the account a moved login belongs to after the move was dropped", async () => {
+    serve();
+    const { rec, ca, bridge } = await boot();
+    bridge.reply = (b) => (b.state === "exhausted" ? (bridge.calls.filter((c) => c.state === "exhausted").length === 1 ? toB : { ok: false, reason: "none" }) : { ok: true });
+    const sock = await connectVia(rec.port, "chatgpt.com", ca);
+    await rawExchange(sock, model("cdxA", "acct-a-chatgpt"));
+    expect(lastWire()).toContain("Bearer cdxB");
+    // The owner applies C; a client that still holds B's login (a socket opened during the move) then runs out on B.
+    await applied(rec.port, { tool: "codex", account: "acct-c" });
+    await settle();
+    gate.bOut = true;
+    expect(statusOf(await rawExchange(sock, model("cdxB", "acct-b-chatgpt")))).toBe(429);
+    sock.destroy();
+    const exhausted = bridge.calls.filter((c) => c.state === "exhausted");
+    expect(exhausted).toHaveLength(2);
+    expect(exhausted[1]!.account).toBe("acct-b");
   });
 
   it("moves again when the account it was applied back to runs out", async () => {

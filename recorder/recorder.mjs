@@ -4,7 +4,7 @@
 // When a provider says "out of quota" it hides that error, asks the plugin for the next account, and sends the request
 // again with only the account-bound fields changed. Usage: node recorder.mjs <config.json>
 import { execFile } from "node:child_process";
-import { randomBytes, createHash, timingSafeEqual } from "node:crypto";
+import { randomBytes, createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
@@ -181,6 +181,19 @@ const lastAccount = {};
 const inflight = {};
 const noAccountUntil = {};
 const lastOk = {};
+/**
+ * Per tool: the account of each login this recorder put on the wire in a move. A socket opened during a move keeps that
+ * login after the move is dropped, and a quota answer on it is about that account, not the one applied now.
+ */
+const wireAccounts = {};
+const WIRE_ACCOUNTS_LIMIT = 16;
+function rememberWireAccount(tool, auth, account) {
+  if (!auth || !account) return;
+  const m = (wireAccounts[tool] ??= new Map());
+  m.delete(auth);
+  m.set(auth, account);
+  if (m.size > WIRE_ACCOUNTS_LIMIT) m.delete(m.keys().next().value);
+}
 
 async function ensureMove(tool, ctx) {
   const st = moves[tool];
@@ -191,8 +204,9 @@ async function ensureMove(tool, ctx) {
   // Only a login this recorder put on the wire is known to be that account's; any other is what the tool holds, and the
   // plugin knows that one (it is the account applied to the tool's store).
   const assignedOnWire = !!ctx.auth && st?.to?.authorization === ctx.auth;
+  const wireAccount = assignedOnWire && lastAccount[tool] ? lastAccount[tool] : ctx.auth ? wireAccounts[tool]?.get(ctx.auth) : undefined;
   inflight[tool] = (async () => {
-    const reply = await bridgeCall({ tool, state: "exhausted", reset_at: ctx.resetAt, observed_at: Date.now(), ...(assignedOnWire && lastAccount[tool] ? { account: lastAccount[tool] } : {}) }, MOVE_BUDGET_MS);
+    const reply = await bridgeCall({ tool, state: "exhausted", reset_at: ctx.resetAt, observed_at: Date.now(), ...(wireAccount ? { account: wireAccount } : {}) }, MOVE_BUDGET_MS);
     // The plugin may name the account that just ran out (nothing else has quota): that is no move.
     if (!reply?.ok || !reply.to?.authorization || reply.to.authorization === ctx.auth) {
       noAccountUntil[tool] = Date.now() + NO_ACCOUNT_BACKOFF_MS;
@@ -213,6 +227,7 @@ async function ensureMove(tool, ctx) {
     next.to = { authorization: reply.to.authorization, accountId: reply.to.accountId, project: reply.to.project };
     const before = lastAccount[tool] ?? null;
     lastAccount[tool] = reply.account ?? null;
+    rememberWireAccount(tool, next.to.authorization, lastAccount[tool]);
     appendRow({ kind: "move", tool, from: before, to: lastAccount[tool], reset_at: ctx.resetAt });
     log("move", { tool });
     return { ok: true };
@@ -246,6 +261,7 @@ function syncMove(tool, reply) {
   if (st.to.authorization) st.olds.auth.add(st.to.authorization);
   st.olds.auth.delete(now.authorization);
   st.to = { authorization: now.authorization, accountId: now.accountId ?? st.to.accountId, project: now.project ?? st.to.project };
+  rememberWireAccount(tool, now.authorization, reply.account);
 }
 
 /**
@@ -256,10 +272,12 @@ function syncMove(tool, reply) {
  */
 async function onAppliedEvent(tool, account) {
   while (inflight[tool]) await inflight[tool].catch(() => undefined);
-  if (!moves[tool] || lastAccount[tool] === account) return;
+  const stale = moves[tool] && lastAccount[tool] !== account;
+  // The applied account names the tool's own login from now on, with or without a move to drop.
+  lastAccount[tool] = account;
+  if (!stale) return;
   delete moves[tool];
   delete renewSeen[tool];
-  lastAccount[tool] = account;
   log("move-dropped", { tool });
 }
 
@@ -624,16 +642,20 @@ const server = http.createServer((req, res) => {
   res.writeHead(404).end();
 });
 
-/** The plugin tells the recorder which account it just applied to a tool. Same secret as the quota bridge; loopback only. */
+/**
+ * The plugin tells the recorder which account it just applied to a tool. The proof is derived from the quota bridge's
+ * secret, never the secret itself: whatever listens on the fixed port must not learn the plugin's endpoint token.
+ */
+const appliedProof = (token) => createHmac("sha256", token).update("recorder-applied").digest("hex");
 function onAppliedRoute(req, res) {
-  const sent = Buffer.from(String(req.headers["x-pam-token"] ?? ""));
+  const sent = Buffer.from(String(req.headers["x-pam-applied"] ?? ""));
   let known = "";
   try {
     known = /^token=(\S+)/m.exec(readFileSync(cfg.bridgeFile ?? "", "utf8"))?.[1] ?? "";
   } catch {
     // No bridge file: nobody can prove who they are.
   }
-  const want = Buffer.from(known);
+  const want = Buffer.from(known ? appliedProof(known) : "");
   if (!known || sent.length !== want.length || !timingSafeEqual(sent, want)) return void res.writeHead(401).end();
   const parts = [];
   let size = 0;

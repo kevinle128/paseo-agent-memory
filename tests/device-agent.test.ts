@@ -5,6 +5,7 @@ import http from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Sock } from "../server/account-sync";
 import { createDeviceAgent } from "../server/device-agent";
+import { recorderAppliedProof } from "../server/recorder-service";
 import { ensureDataDir } from "../server/data-dir";
 import { createStore, type CredentialFile } from "../server/store";
 
@@ -234,7 +235,7 @@ describe("device agent", () => {
         let body = "";
         req.on("data", (c) => (body += c));
         req.on("end", () => {
-          seen.push({ url: req.url, token: String(req.headers["x-pam-token"]), body });
+          seen.push({ url: req.url, token: String(req.headers["x-pam-applied"]), body });
           res.writeHead(204).end();
         });
       });
@@ -242,7 +243,7 @@ describe("device agent", () => {
       return { seen, port: (server.address() as { port: number }).port, close: () => new Promise<void>((r) => (server.close(() => r()), server.closeAllConnections())) };
     };
 
-    it("posts the tool and the account to the recorder, with the token of the local endpoint, once the account is applied", async () => {
+    it("posts the tool and the account to the recorder, with a proof derived from the local endpoint's token, once the account is applied", async () => {
       const recorder = await fakeRecorder();
       const { agent, dir, opened } = await setup({}, undefined, undefined, undefined, { recorderPort: recorder.port });
       await agent.start();
@@ -256,7 +257,9 @@ describe("device agent", () => {
       opened[0]!.sock.push({ type: "use", tool: "codex", account: "codex:c@x.com", email: "c@x.com", version: 1, delivery_id: "d-1" });
       await until(() => recorder.seen.length === 1);
       const token = /^token=(\S+)/m.exec(await readFile(join(dir, "sub-endpoint"), "utf8"))?.[1];
-      expect(recorder.seen[0]).toEqual({ url: "/applied", token, body: JSON.stringify({ tool: "codex", account: "codex:c@x.com" }) });
+      // The endpoint's token itself never goes to the recorder's port.
+      expect(recorder.seen[0]).toEqual({ url: "/applied", token: recorderAppliedProof(token!), body: JSON.stringify({ tool: "codex", account: "codex:c@x.com" }) });
+      expect(recorder.seen[0]!.token).not.toContain(token!);
       await agent.stop();
       await recorder.close();
     });

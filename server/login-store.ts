@@ -343,16 +343,29 @@ export function createLoginStores(options: LoginStoreOptions): Record<Tool, Logi
   const writeLinuxAgy = async (blob: LoginBlob): Promise<void> => {
     const writerId = newWriterId();
     const email = typeof blob.id_token_email === "string" ? blob.id_token_email : null;
-    await writePrivate(agyMarker, { writer_id: writerId, email }, 0o700);
+    const before = await readJson(agyMarker);
+    // Until the new login is in the file, the marker still names the one it replaces: a write that fails or stops
+    // half way leaves the old applied login removable on a log out.
+    const previous = before ? { writer_id: before.writer_id, email: before.email } : null;
+    await writePrivate(agyMarker, { writer_id: writerId, email, previous }, 0o700);
     await writeAgyFile(blob, writerId);
+    await writePrivate(agyMarker, { writer_id: writerId, email }, 0o700);
+  };
+  // agy writes its own writer_id when it rewrites the file; the account's email still names the login then. A login
+  // with its own refresh token is a sign-in made in agy (the plugin writes it empty), so the email alone is not enough.
+  const appliedBy = (file: LoginBlob, entry: unknown): boolean => {
+    if (!entry || typeof entry !== "object") return false;
+    const { writer_id, email } = entry as { writer_id?: unknown; email?: unknown };
+    if (typeof writer_id === "string" && file.writer_id === writer_id) return true;
+    const token = file.token as { refresh_token?: unknown } | undefined;
+    const ownRefresh = !!token && typeof token === "object" && typeof token.refresh_token === "string" && token.refresh_token !== "";
+    return typeof email === "string" && file.id_token_email === email && !ownRefresh;
   };
   const removeLinuxAgy = async (): Promise<void> => {
     const marker = await readJson(agyMarker);
     if (!marker) return;
     const file = await readJson(agyFile);
-    // agy writes its own writer_id when it refreshes the token; the account's email still names the login then.
-    const ours = !!file && (file.writer_id === marker.writer_id || (typeof marker.email === "string" && file.id_token_email === marker.email));
-    if (ours) await dropAgyFileLogin();
+    if (file && (appliedBy(file, marker) || appliedBy(file, marker.previous))) await dropAgyFileLogin();
     await rm(agyMarker, { force: true });
   };
   const agy: LoginStore = {

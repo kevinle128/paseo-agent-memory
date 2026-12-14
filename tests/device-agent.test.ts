@@ -149,6 +149,27 @@ describe("device agent", () => {
       expect(await heartbeatTools("linux", { other: 1 })).not.toContain("agy");
     });
 
+    it("is still reported on linux after a log out removed the token file", async () => {
+      let clock = Date.now();
+      const { agent, opened, home } = await setup({}, undefined, undefined, undefined, { platform: "linux", now: () => clock });
+      await mkdir(join(home, ".gemini", "antigravity-cli"), { recursive: true });
+      await writeFile(agyFile(home), JSON.stringify({ token: { access_token: "a" }, auth_method: "consumer" }));
+      const toolsOf = async (index: number) => {
+        await until(() => opened.length === index + 1);
+        opened[index]!.sock.open();
+        await until(() => opened[index]!.sock.sent.some((m) => m.type === "heartbeat"));
+        return (opened[index]!.sock.sent.find((m) => m.type === "heartbeat") as { tools: string[] }).tools;
+      };
+      await agent.start();
+      expect(await toolsOf(0)).toContain("agy");
+      await agent.stop();
+      await rm(agyFile(home), { force: true });
+      clock += 120_000;
+      await agent.start();
+      expect(await toolsOf(1)).toContain("agy");
+      await agent.stop();
+    });
+
     it("is never reported on win32", async () => {
       expect(await heartbeatTools("win32", { token: { access_token: "a" } })).not.toContain("agy");
     });

@@ -48,6 +48,8 @@ const agyBlob = (token = "a1") => ({
   auth_method: "consumer",
   id_token_email: "x@y.z",
 });
+// A pool login as the device sync writes it: the refresh token is there and empty.
+const pooled = (token = "a1") => ({ ...agyBlob(token), token: { ...agyBlob(token).token, refresh_token: "" } });
 
 async function setup(platform: NodeJS.Platform) {
   const home = await mkdtemp(join(tmpdir(), "pam-stores-"));
@@ -519,9 +521,9 @@ describe("agy store", () => {
 
     it("removes the applied login after agy refreshed it, and not a different login put in its place", async () => {
       const { home, stores } = await setup("linux");
-      await stores.agy.write(agyBlob("x"));
-      // agy refreshed the token and wrote its own writer_id: the account is still the one the plugin applied.
-      await writeFile(fileOf(home), JSON.stringify({ ...agyBlob("x2"), writer_id: "agy" }));
+      await stores.agy.write(pooled("x"));
+      // agy rewrote the file with its own writer_id: the account is still the one the plugin applied.
+      await writeFile(fileOf(home), JSON.stringify({ ...pooled("x2"), writer_id: "agy" }));
       await stores.agy.remove();
       await expect(stat(fileOf(home))).rejects.toThrow();
       await stores.agy.write(agyBlob("y"));
@@ -529,6 +531,27 @@ describe("agy store", () => {
       await writeFile(fileOf(home), JSON.stringify(other));
       await stores.agy.remove();
       expect(JSON.parse(await readFile(fileOf(home), "utf8"))).toEqual(other);
+    });
+
+    it("keeps a sign-in made in agy with the applied account's email and its own refresh token", async () => {
+      const { home, stores } = await setup("linux");
+      await stores.agy.write(pooled("x"));
+      const native = { ...agyBlob("mine"), writer_id: "agy" };
+      await writeFile(fileOf(home), JSON.stringify(native));
+      await stores.agy.remove();
+      expect(JSON.parse(await readFile(fileOf(home), "utf8"))).toEqual(native);
+    });
+
+    it("still removes the previous applied login when a switch stopped before the new one reached the file", async () => {
+      const { home, stores } = await setup("linux");
+      await stores.agy.write(pooled("a"));
+      // The marker of a switch to b@y.z that stopped before the token file was replaced, as writeLinuxAgy leaves it.
+      const markerFile = join(home, ".gemini", "antigravity-cli", ".paseo-agent-memory-applied");
+      const before = JSON.parse(await readFile(markerFile, "utf8"));
+      await writeFile(markerFile, JSON.stringify({ writer_id: "new", email: "b@y.z", previous: before }));
+      expect((await stores.agy.read())?.token).toMatchObject({ access_token: "a" });
+      await stores.agy.remove();
+      await expect(stat(fileOf(home))).rejects.toThrow();
     });
   });
 

@@ -208,10 +208,9 @@ async function ensureMove(tool, ctx) {
   if (st && ctx.auth && st.olds.auth.has(ctx.auth)) return { ok: true };
   if (inflight[tool]) return inflight[tool];
   if ((noAccountUntil[tool] ?? 0) > Date.now()) return { ok: false };
-  // Only a login this recorder put on the wire is known to be that account's; any other is what the tool holds, and the
-  // plugin knows that one (it is the account applied to the tool's store).
-  const assignedOnWire = !!ctx.auth && st?.to?.authorization === ctx.auth;
-  const wireAccount = assignedOnWire && lastAccount[tool] ? lastAccount[tool] : ctx.auth ? wireAccounts[tool]?.get(ctx.auth) : undefined;
+  // Only a login whose account this recorder confirmed (a move or a sync put it on the wire) is known to be that account's.
+  // Any other, a renewed login of unknown owner included, is resolved by the plugin to the account applied to the tool.
+  const wireAccount = ctx.auth ? wireAccounts[tool]?.get(ctx.auth) : undefined;
   inflight[tool] = (async () => {
     const reply = await bridgeCall({ tool, state: "exhausted", reset_at: ctx.resetAt, observed_at: Date.now(), ...(wireAccount ? { account: wireAccount } : {}) }, MOVE_BUDGET_MS);
     // The plugin may name the account that just ran out (nothing else has quota): that is no move.

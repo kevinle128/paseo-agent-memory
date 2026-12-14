@@ -715,6 +715,33 @@ describe("renewing an ended login before the request goes out", () => {
     expect(asked[0]!.account).toBeUndefined();
   });
 
+  it("Claude: names no account for a renewed login of unknown owner while the apply event is still on its way", async () => {
+    const exhausted = () => ({
+      status: 429,
+      headers: { "content-type": "application/json", "anthropic-ratelimit-unified-status": "rejected", "anthropic-ratelimit-unified-reset": String(Math.floor(Date.now() / 1000) + 3600) },
+      body: '{"type":"error","error":{"type":"rate_limit_error","message":"limit"}}',
+    });
+    const out = new Set<string>(["Bearer tokB2"]);
+    stub.onHttp = (r) => (out.has(String(r.headers.authorization)) ? exhausted() : { status: 200, body: "{}" });
+    const { rec, ca, bridge } = await boot();
+    bridge.reply = (b) => {
+      if (b.state === "renew") return b.authorization === "Bearer tokB" ? { ok: true, to: { authorization: "Bearer tokB2" } } : { ok: true };
+      if (b.state === "exhausted") return { ok: false, reason: "none" };
+      return { ok: true };
+    };
+    // The recorder last heard of A; the plugin applied B, and its event is late or its post failed.
+    expect((await postApplied(rec.port, { tool: "claude", account: "acct-a" })).status).toBe(204);
+    await sleep(150);
+    const sock = await connectVia(rec.port, "api.anthropic.com", ca);
+    // The renewed B login runs out on its first request: the reply is not A's, so no account is named.
+    expect(statusOf(await rawExchange(sock, claudeRequest("tokB")))).toBe(429);
+    expect(stub.requests.at(-1)!.headers).toContain("Bearer tokB2");
+    sock.destroy();
+    const asked = bridge.calls.filter((c) => c.state === "exhausted");
+    expect(asked).toHaveLength(1);
+    expect(asked[0]!.account).toBeUndefined();
+  });
+
   it("Claude: names the account of a renewed moved login in a quota answer after the move was dropped", async () => {
     const exhausted = () => ({
       status: 429,

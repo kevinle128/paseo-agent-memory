@@ -633,10 +633,11 @@ describe("sending", () => {
     await login();
     script.bindSession.push(fail("missing_task", "task_not_found"), fail("missing_task", "task_not_found"));
     const r = make();
+    await r.start();
     await before(r);
     expect(names()).toEqual(["upsertTask", "bindSession", "upsertTask", "bindSession"]);
     expect((await saved()).a1).toMatchObject({ refused: true, refusedCode: "task_not_found" });
-    await vi.advanceTimersByTimeAsync(200_000);
+    await tick(r, 200_000);
     expect(calls).toHaveLength(4);
   });
 
@@ -691,7 +692,7 @@ describe("sending", () => {
     await r.start();
     await before(r);
     await after(r);
-    await vi.advanceTimersByTimeAsync(200_000);
+    await tick(r, 200_000);
     expect(names()).toEqual(["upsertTask"]);
     expect((await saved()).a1).toMatchObject({ refused: true, refusedCode: code });
     const lines = logs.filter((line) => line.includes(code));
@@ -827,11 +828,15 @@ describe("prune and logs", () => {
     await login();
     script.upsertTask.push(fail("refused", "plane_workspace_not_mapped"));
     script.updateSession.push(fail("refused", "bad_state"));
-    const r = make();
+    const r = make({
+      git: async () => {
+        throw new Error(SERVER_TEXT);
+      },
+    });
     await r.start();
     await before(r);
     await before(r, agent("a2", { plane: { work_item_id: "w2" } }));
-    await vi.advanceTimersByTimeAsync(120_000);
+    await tick(r, 120_000);
     const text = logs.join("\n");
     expect(text).not.toContain(KEY);
     expect(text).not.toContain(TITLE);

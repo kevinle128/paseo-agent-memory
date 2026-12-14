@@ -79,12 +79,16 @@ describe("overlapping hook invocations with a slow capture handler", () => {
     await reporter.idle();
     const firstEnd = host.fire("agent.turn.after", { agent, turnId: "t1", outcome: { kind: "completed" } });
     await vi.advanceTimersByTimeAsync(100);
+    await reporter.idle();
+    // The slow handler still holds the invocation, yet the reporter has already sent the turn end.
+    expect(states).toEqual(["active", "idle"]);
     await host.fire("agent.turn.before", { agent, turnId: "t2" });
     await reporter.idle();
     await vi.advanceTimersByTimeAsync(2_000);
     await firstEnd;
     await reporter.idle();
-    reporter.stop();
+    await reporter.stop();
+    expect(states).toEqual(["active", "idle", "active"]);
     // The reporter handled the first end at once, and a send carries the newest snapshot: the last one is the second turn.
     expect(states.at(-1)).toBe("active");
     expect((await createStore(dir).readTaskSessions())!.sessions.a1).toMatchObject({ state: "active", currentTurnId: "t2", turns: 2 });
@@ -106,7 +110,7 @@ describe("overlapping hook invocations with a slow capture handler", () => {
     await vi.advanceTimersByTimeAsync(2_000);
     await firstEnd;
     await reporter.idle();
-    reporter.stop();
+    await reporter.stop();
     expect(states).toEqual(["active", "active"]);
     expect((await createStore(dir).readTaskSessions())!.sessions.a1).toMatchObject({ state: "active", currentTurnId: "t2", turns: 2 });
   });

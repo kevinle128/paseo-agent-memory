@@ -88,13 +88,13 @@ describe("reporter over the real api", () => {
   } satisfies CredentialFile;
 
   it.each([
-    ["https://plane.example.com/", "https://plane.example.com"],
-    ["https://plane.example.com:8443/x", "https://plane.example.com:8443"],
-  ])("sends plane_host %s as the bare origin and maps both 409 refusals to a refusal", async (host, origin) => {
+    ["https://plane.example.com/", "https://plane.example.com", "plane_workspace_not_mapped"],
+    ["https://plane.example.com:8443/x", "https://plane.example.com:8443", "task_team_mismatch"],
+  ])("sends plane_host %s as the bare origin and maps both 409 refusals to a refusal", async (host, origin, code) => {
     const bodies: Record<string, unknown>[] = [];
     const impl = (async (url: string, init: RequestInit) => {
       bodies.push({ url, ...JSON.parse(init.body as string) });
-      return envelope(409, 409, "plane_workspace_not_mapped: server-detail-text-xyz");
+      return envelope(409, 409, `${code}: server-detail-text-xyz`);
     }) as unknown as typeof fetch;
     let saved: TaskSessionsFile | null = null;
     const reporter = createTaskSessionReporter({
@@ -107,11 +107,11 @@ describe("reporter over the real api", () => {
     const agent = { id: "a1", provider: "claude", cwd: "/w", background: false, metadata: { plane: { host, workspace_slug: "vtc", project_id: "p", work_item_id: "w1", key: "VTC-1", title: "T", url: "https://plane.example.com/vtc/browse/VTC-1" } } };
     await reporter.turnBefore({ agent, turnId: "t1" } as never, {} as never);
     await reporter.idle();
-    reporter.stop();
+    await reporter.stop();
     expect(bodies).toHaveLength(1);
     expect(bodies[0]).toMatchObject({ url: `${ORIGIN}/api/v1/meta/task/upsert`, plane_host: origin });
     expect(logs.join("\n")).not.toContain("server-detail-text-xyz");
     expect(logs.join("\n")).not.toContain(SECRET);
-    expect(saved!.sessions.a1).toMatchObject({ refused: true, refusedCode: "plane_workspace_not_mapped" });
+    expect(saved!.sessions.a1).toMatchObject({ refused: true, refusedCode: code });
   });
 });

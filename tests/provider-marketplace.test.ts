@@ -338,12 +338,14 @@ describe("provider marketplaces", () => {
     const report = await f2.reconcile();
 
     const ids = () => claude.plugins.map((row) => `${row.id}/${row.scope}`).sort();
-    // Gone: the user's own enabled copy. Left alone: a disabled copy, a link of an earlier pull, another scope, another plugin.
-    expect(ids()).toEqual(["other@pengi/user", "pengi@off/user", "pengi@project-market/project", "pengi@skills-dir/user", `${ID}/user`].sort());
+    // Gone: every copy of the plugin from another marketplace, a disabled one included. Left alone: a link of an
+    // earlier pull, a copy in another scope, another plugin.
+    expect(ids()).toEqual(["other@pengi/user", "pengi@project-market/project", "pengi@skills-dir/user", `${ID}/user`].sort());
+    expect(claude.calls).toContainEqual(["plugin", "uninstall", "--json", "-s", "user", "--keep-data", "pengi@off"]);
     // Claude Code deletes the plugin's data folder unless it is told to keep it.
     expect(claude.calls).toContainEqual(["plugin", "uninstall", "--json", "-s", "user", "--keep-data", "pengi@pengi"]);
     expect(claude.verbs("disable", "enable")).toHaveLength(0);
-    expect(codex.others.map((row) => row.id)).toEqual(["pengi@pengi-off"]);
+    expect(codex.others).toEqual([]);
     expect([...codex.installed]).toEqual([ID]);
     expect(report.replaced).toEqual(expect.arrayContaining([{ kind: "plugin", name: "pengi", targetId: "claude" }, { kind: "plugin", name: "pengi", targetId: "codex" }]));
     // The config file of Codex is not edited: nothing is disabled any more.
@@ -357,9 +359,9 @@ describe("provider marketplaces", () => {
     // Removing the team plugin removes the team copy only. The user's removed copy does not come back.
     await rm(dir, { recursive: true });
     await f2.reconcile();
-    expect(ids()).toEqual(["other@pengi/user", "pengi@off/user", "pengi@project-market/project", "pengi@skills-dir/user"].sort());
+    expect(ids()).toEqual(["other@pengi/user", "pengi@project-market/project", "pengi@skills-dir/user"].sort());
     expect(claude.verbs("enable")).toHaveLength(0);
-    expect(codex.others.map((row) => row.id)).toEqual(["pengi@pengi-off"]);
+    expect(codex.others).toEqual([]);
     const after = await f.store.readManaged();
     expect(after?.claudePlugins).toEqual([]);
     expect(after?.codexPlugins).toEqual([]);
@@ -384,6 +386,94 @@ describe("provider marketplaces", () => {
     claude.fail.when = null;
     await f.homeApi().reconcileOnce({ force: true });
     expect(claude.plugins.map((row) => row.id)).toEqual([ID]);
+  });
+
+  it("updates Claude Code and Codex when the version they run differs from the team plugin, and leaves a matching version alone", async () => {
+    const claude = fakeClaude();
+    const codex = fakeCodex();
+    const f = await fixture({ claude, codex });
+    await teamPlugin(f, "pengi");
+    await ownByTeam(f, "pengi");
+    await f.reconcile();
+    claude.calls.length = 0;
+    codex.calls.length = 0;
+    await f.homeApi().reconcileOnce({ force: true });
+    expect(claude.verbs("install", "update")).toHaveLength(0);
+    expect(codex.calls.filter((argv) => argv[1] === "add")).toHaveLength(0);
+
+    // The tools now run an older version than the team plugin declares (1.0.0).
+    claude.plugins.find((row) => row.id === ID)!.version = "0.9.0";
+    codex.versions.set(ID, "0.9.0");
+    const report = await f.homeApi().reconcileOnce({ force: true });
+    expect(claude.calls).toContainEqual(["plugin", "update", "--json", "-s", "user", ID]);
+    expect(codex.calls).toContainEqual(["plugin", "add", "--json", ID]);
+    expect(report.limitations).toEqual([]);
+    expect(claude.plugins.find((row) => row.id === ID)?.version).toBe("1.0.0");
+    expect(codex.versions.has(ID)).toBe(false);
+  });
+
+  it("finds an older version on a normal pass once the tool has written its own state, and runs no command while that state is unchanged", async () => {
+    const claude = fakeClaude();
+    const codex = fakeCodex();
+    const f = await fixture({ claude, codex });
+    await teamPlugin(f, "pengi");
+    await ownByTeam(f, "pengi");
+    await f.reconcile();
+    claude.calls.length = 0;
+    codex.calls.length = 0;
+    await f.reconcile();
+    expect(claude.calls).toEqual([]);
+    expect(codex.calls).toEqual([]);
+
+    // An update or install by the tool rewrites its state files, which is what moves the fingerprint.
+    claude.plugins.find((row) => row.id === ID)!.version = "0.9.0";
+    codex.versions.set(ID, "0.9.0");
+    await mkdir(join(f.home, ".claude", "plugins"), { recursive: true });
+    await writeFile(join(f.home, ".claude", "plugins", "installed_plugins.json"), "{}");
+    await writeFile(f.configFile, "# rewritten by the tool\n");
+    await f.reconcile();
+    expect(claude.calls).toContainEqual(["plugin", "update", "--json", "-s", "user", ID]);
+    expect(codex.calls).toContainEqual(["plugin", "add", "--json", ID]);
+  });
+
+  it("still updates the team copy in Claude Code and Codex when a same-name plugin of another marketplace cannot be removed", async () => {
+    const claude = fakeClaude();
+    const f = await fixture({ claude });
+    const codex = fakeCodex(f.configFile);
+    const home = (extra: Partial<ManagedHomeDeps> = {}) => f.homeApi({ runCodex: codex.run, ...extra });
+    const dir = await teamPlugin(f, "pengi");
+    await ownByTeam(f, "pengi");
+    await home().reconcile();
+    // The user adds the same plugin from a local marketplace, and a new version of the team plugin arrives.
+    claude.plugins.push({ id: "pengi@pengi-local", scope: "user", enabled: true });
+    codex.others.push({ id: "pengi@pengi-local", name: "pengi", marketplace: "pengi-local" });
+    await writeFile(join(dir, "skills", "child", "SKILL.md"), "body-2");
+    await writeJson(dir, ".claude-plugin/plugin.json", { name: "pengi", version: "2.0.0" });
+    await writeJson(dir, ".codex-plugin/plugin.json", { name: "pengi", version: "2.0.0" });
+    await ownByTeam(f, "pengi");
+    claude.fail.when = (argv) => argv[1] === "uninstall";
+    codex.fail.when = (argv) => argv[1] === "remove";
+
+    const report = await home().reconcile();
+
+    expect(report.limitations).toEqual(
+      expect.arrayContaining([
+        { code: "claude_plugin_command_failed", targetId: "claude", name: "pengi" },
+        { code: "codex_plugin_command_failed", targetId: "codex", name: "pengi" },
+      ]),
+    );
+    // The team copy is on the new version although the other copy stayed.
+    expect(claude.calls).toContainEqual(["plugin", "update", "--json", "-s", "user", ID]);
+    expect(codex.calls.filter((argv) => argv[1] === "add").length).toBeGreaterThan(1);
+    expect(report.replaced.some((row) => row.targetId === "claude" || row.targetId === "codex")).toBe(false);
+
+    // The next pass, with the commands working, removes the other copy.
+    claude.fail.when = null;
+    codex.fail.when = null;
+    const later = await home().reconcileOnce({ force: true });
+    expect(claude.plugins.map((row) => row.id)).toEqual([ID]);
+    expect(codex.others).toEqual([]);
+    expect(later.limitations).toEqual([]);
   });
 
   it("skips list rows of a kind it does not know instead of failing the list", async () => {

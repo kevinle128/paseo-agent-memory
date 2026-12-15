@@ -55,6 +55,8 @@ export interface LocalPlugin {
   hasCodexManifest: boolean;
   /** The plugin has hooks, MCP, commands, agents, or rules, which a link of its skills does not carry to Codex. */
   hasCodexParts: boolean;
+  /** The `version` each manifest declares, by manifest path. A manifest without one is not listed. */
+  versions?: Partial<Record<string, string>>;
 }
 
 export interface LocalCatalog {
@@ -104,6 +106,30 @@ async function readManifests(rootReal: string): Promise<ManifestHit[]> {
     if (value !== undefined) hits.push({ rel, value });
   }
   return hits;
+}
+
+function versionsOf(manifests: readonly ManifestHit[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const hit of manifests) {
+    const version = hit.value && typeof hit.value === "object" && !Array.isArray(hit.value) ? (hit.value as { version?: unknown }).version : undefined;
+    if (typeof version === "string" && version.length > 0) out[hit.rel] = version;
+  }
+  return out;
+}
+
+/** The version an Antigravity or Cursor install shows: the first manifest in the order those tools read them that declares one. */
+export function installedVersion(versions: Partial<Record<string, string>>): string | undefined {
+  for (const rel of [...INSTALLED_NAME_ORDER, CODEX_MANIFEST]) if (versions[rel]) return versions[rel];
+  return undefined;
+}
+
+/** `installedVersion` of the plugin folder `dir`, read from its own manifests. */
+export async function readInstalledVersion(dir: string): Promise<string | undefined> {
+  try {
+    return installedVersion(versionsOf(await readManifests(await realpath(dir))));
+  } catch {
+    return undefined;
+  }
 }
 
 export async function readInstalledName(dir: string): Promise<string> {
@@ -359,6 +385,7 @@ async function loadPlugin(rootReal: string, name: string, pluginPath: string, pl
     skills: await listContainedSkills(pluginReal, join(pluginReal, "skills")),
     hasCodexManifest: await isRegularFileInside(pluginReal, join(pluginReal, ".codex-plugin", "plugin.json")),
     hasCodexParts: hasCodexParts(names, manifests),
+    versions: versionsOf(manifests),
   };
 }
 

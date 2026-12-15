@@ -6,6 +6,8 @@ export interface Other {
   id: string;
   scope: string;
   enabled: boolean;
+  /** What `claude plugin list` reports. Left out: 1.0.0, the version the test plugins declare. */
+  version?: string;
 }
 
 /** A stand-in for `claude plugin`: it keeps the marketplaces and plugins in memory and refuses what the real CLI refuses. */
@@ -25,7 +27,7 @@ export function fakeClaude(seed: Other[] = []) {
       marketplaces.set(manifest.name, argv[4]!);
       return "{}";
     }
-    if (command === "list") return JSON.stringify(plugins.map((row) => ({ ...row, version: "1.0.0" })));
+    if (command === "list") return JSON.stringify(plugins.map((row) => ({ ...row, version: row.version ?? "1.0.0" })));
     const id = argv[argv.length - 1]!;
     const at = plugins.findIndex((row) => row.id === id && row.scope === (flag("-s") ?? "user"));
     if (command === "install") {
@@ -39,7 +41,11 @@ export function fakeClaude(seed: Other[] = []) {
       if (at === -1) plugins.push({ id, scope: "user", enabled: true });
       return "{}";
     }
-    if (command === "update") return at === -1 ? Promise.reject(new Error("not installed")) : JSON.stringify({ updateOutcome: "updated" });
+    if (command === "update") {
+      if (at === -1) throw new Error("not installed");
+      if (plugins[at]!.version !== undefined) plugins[at]!.version = "1.0.0";
+      return JSON.stringify({ updateOutcome: "updated" });
+    }
     if (command === "uninstall") {
       if (at === -1) throw new Error("not installed");
       plugins.splice(at, 1);
@@ -61,6 +67,8 @@ export function fakeCodex(configFile?: string, seed: { id: string; name: string;
   const others = [...seed];
   const marketplaces = new Map<string, string>();
   const installed = new Set<string>();
+  /** What `codex plugin list` reports per plugin id. An id that is not here reports 1.0.0, the version the test plugins declare. */
+  const versions = new Map<string, string>();
   const calls: string[][] = [];
   const fail = { when: null as null | ((argv: string[]) => boolean) };
   const run: ProviderCliRunner = async ({ argv }) => {
@@ -83,7 +91,7 @@ export function fakeCodex(configFile?: string, seed: { id: string; name: string;
     if (command === "list") {
       const config = configFile ? await readFile(configFile, "utf8").catch(() => "") : "";
       const enabled = (id: string) => !new RegExp(`\\[plugins\\."${id}"\\]\\nenabled = false`).test(config);
-      const ours = [...installed].map((id) => ({ pluginId: id, name: id.split("@")[0], marketplaceName: id.split("@")[1], enabled: enabled(id) }));
+      const ours = [...installed].map((id) => ({ pluginId: id, name: id.split("@")[0], marketplaceName: id.split("@")[1], version: versions.get(id) ?? "1.0.0", enabled: enabled(id) }));
       const theirs = others.map((row) => ({ pluginId: row.id, name: row.name, marketplaceName: row.marketplace, enabled: enabled(row.id) }));
       return JSON.stringify({ installed: [...ours, ...theirs], available: [] });
     }
@@ -96,6 +104,7 @@ export function fakeCodex(configFile?: string, seed: { id: string; name: string;
       // Codex refuses a plugin without its own manifest.
       await readFile(join(root, "plugins", name, ".codex-plugin", "plugin.json"));
       installed.add(id);
+      versions.delete(id);
       // Adding a plugin again turns it on, as the real command does.
       if (configFile) {
         const config = await readFile(configFile, "utf8").catch(() => "");
@@ -112,5 +121,5 @@ export function fakeCodex(configFile?: string, seed: { id: string; name: string;
     }
     throw new Error(`unexpected codex command ${argv.join(" ")}`);
   };
-  return { run, marketplaces, installed, others, calls, fail };
+  return { run, marketplaces, installed, versions, others, calls, fail };
 }

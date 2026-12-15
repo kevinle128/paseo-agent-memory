@@ -21,6 +21,8 @@ export interface ToolCopy {
   foreign?: boolean;
   /** The tool holds the copy but does not load it. It is not installed until `enable` ran. */
   disabled?: boolean;
+  /** The version the tool runs for this copy. Left out when the tool does not say. */
+  version?: string;
 }
 
 /**
@@ -42,6 +44,11 @@ export interface ToolAdapter {
   sameSlot(left: string, right: string): Promise<boolean>;
   /** True when a copy at this slot can be replaced or removed: it is not reached through a link. */
   guard(slot: string): Promise<boolean>;
+  /**
+   * The version of the plugin as this tool reads it from the plugin's own files. A copy that reports another version
+   * is reinstalled: the record only says what Agent-Memory last asked for, not what the tool runs.
+   */
+  expectedVersion?(plugin: ToolPlugin): string | undefined;
   /** Installs the plugin, or updates the copy that `existing` says is there. */
   install(plugin: ToolPlugin, existing: boolean): Promise<void>;
   /**
@@ -92,6 +99,12 @@ export interface ToolPassResult {
 
 const slotOf = (record: ManagedToolPlugin) => record.installedName ?? record.pluginName;
 
+/** Names the failed step and the kind of failure only: a command's own message can quote what the tool printed. */
+function logStep(tool: string, step: string, error: unknown): void {
+  const kind = error instanceof Error ? ((error as { code?: unknown }).code ?? error.name) : "unknown";
+  console.error(`tool pass: ${tool} ${step} failed (${String(kind)})`);
+}
+
 /**
  * One pass for one tool: find what the tool holds, remove a same-name copy that Agent-Memory did not install,
  * install or update the team copy, record it, and remove the copy of a plugin that left the catalog.
@@ -126,6 +139,7 @@ export async function syncTool(input: ToolPassInput): Promise<ToolPassResult> {
     return await pass(input, wanted, keep, result, unreachable);
   } catch (error) {
     // A tool that fails in a way no step expected must not stop the other tools.
+    logStep(adapter.id, "pass", error);
     return unreachable("command_failed");
   }
 }
@@ -161,6 +175,8 @@ async function pass(
     if ((await adapter.open(wanted)) === "cli_missing") return unreachable("cli_missing");
     copies = await adapter.list();
   } catch (error) {
+    // The card names the tool; the log says which step of it failed, so a pass that fails every time can be traced.
+    logStep(adapter.id, "open or list", error);
     return unreachable("command_failed");
   }
 
@@ -226,17 +242,23 @@ async function pass(
       continue;
     }
     let removed = true;
+    let slotBlocked = false;
     for (const copy of unmanaged) {
       if (copy === here && adapter.replacesInPlace) continue;
       try {
         await adapter.remove(copy);
       } catch (error) {
-          removed = false;
+        logStep(adapter.id, "remove of another install", error);
+        removed = false;
+        slotBlocked ||= copy === here;
         result.failed.set(plugin.name, "command_failed");
       }
     }
-    // The team copy is not put on top of a copy that stays.
-    if (!removed) {
+    // The team copy is not put on top of a copy that stays in its own slot, and a first install is not made next to a
+    // copy of another source that stays. Its own copy that is already there is still updated: leaving it would keep the
+    // tool on an old version for as long as the other copy cannot be removed. The failure is reported and retried.
+    const ownInPlace = here !== undefined && !unmanaged.includes(here);
+    if (!removed && (slotBlocked || !ownInPlace)) {
       stay(here);
       continue;
     }
@@ -244,8 +266,12 @@ async function pass(
     // 2. Install, or update when the record is not this content.
     const swapped = here !== undefined && unmanaged.includes(here) && adapter.replacesInPlace === true;
     const slotCopy = here !== undefined && unmanaged.includes(here) && !swapped ? undefined : here;
+    const expected = adapter.expectedVersion?.(plugin);
+    // The version is judged only when both sides name one. A copy on another version is not the copy the record describes.
+    const drifted = expected !== undefined && slotCopy?.version !== undefined && slotCopy.version !== expected;
     // A record under another spelling of the name or the slot is renewed by an install, so it names what is there.
     const current =
+      !drifted &&
       prior !== undefined &&
       slotCopy !== undefined &&
       prior.pluginName === plugin.name &&
@@ -259,6 +285,7 @@ async function pass(
         await adapter.enable(slotCopy);
         return true;
       } catch (error) {
+        logStep(adapter.id, "enable", error);
         result.failed.set(plugin.name, "command_failed");
         return false;
       }
@@ -272,6 +299,7 @@ async function pass(
     try {
       await adapter.install(plugin, slotCopy !== undefined);
     } catch (error) {
+      logStep(adapter.id, "install", error);
       result.failed.set(plugin.name, "command_failed");
       stay(slotCopy);
       continue;
@@ -286,7 +314,7 @@ async function pass(
     });
     if (on) result.installed.add(plugin.name);
     // Reported only once the team copy is in place: the other copy is gone either way, but the card says it was replaced.
-    if (unmanaged.length > 0) result.replaced.add(plugin.name);
+    if (unmanaged.length > 0 && removed) result.replaced.add(plugin.name);
   }
 
   // 3. A plugin that left the catalog, or was uninstalled: its copy is removed and nothing is put back.
@@ -312,6 +340,7 @@ async function pass(
     try {
       await adapter.remove(copy);
     } catch (error) {
+      logStep(adapter.id, "remove", error);
       result.failed.set(old.pluginName, "command_failed");
       result.records.push(old);
     }

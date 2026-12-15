@@ -71,6 +71,10 @@ let reporters: ReturnType<typeof createTaskSessionReporter>[];
 let listed: Array<{ id: string; status: string; archivedAt: string | null }>;
 let listCalls: number;
 let listFails: number;
+/** Paseo hosts that stream agent updates: `streamed` holds the listeners, `streamOpened` counts the list subscriptions. */
+let streaming: boolean;
+let streamed: Array<(update: unknown) => void>;
+let streamOpened: number;
 
 beforeEach(async () => {
   vi.useFakeTimers();
@@ -86,6 +90,9 @@ beforeEach(async () => {
   listed = [];
   listCalls = 0;
   listFails = 0;
+  streaming = false;
+  streamed = [];
+  streamOpened = 0;
 });
 afterEach(async () => {
   for (const reporter of reporters) await reporter.stop();
@@ -97,7 +104,16 @@ const context = () =>
   ({
     paseo: {
       agents: {
-        list: async () => {
+        ...(streaming
+          ? {
+              subscribe: (listener: (update: unknown) => void) => {
+                streamed.push(listener);
+                return () => void streamed.splice(streamed.indexOf(listener), 1);
+              },
+            }
+          : {}),
+        list: async (options?: { subscribe?: object }) => {
+          if (options?.subscribe) streamOpened += 1;
           listCalls += 1;
           if (listFails > 0) {
             listFails -= 1;
@@ -188,6 +204,97 @@ function seedRecord(extra: Partial<TaskSessionRecord> = {}): TaskSessionRecord {
   };
 }
 const seed = (sessions: Record<string, TaskSessionRecord>) => createStore(dir).writeTaskSessions({ version: 1, sessions });
+
+/** What Paseo streams when the agent changes: the agent snapshot with its status and metadata. */
+const emit = async (r: Reporter, a: ReturnType<typeof agent>, status = "running") => {
+  for (const listener of [...streamed]) listener({ kind: "upsert", agent: { ...a, status, archivedAt: null } });
+  await r.idle();
+};
+
+describe("a pane that is linked during a turn", () => {
+  it("sends the session when the link appears, before the turn ends, and counts the running turn once", async () => {
+    streaming = true;
+    await login();
+    const r = make();
+    await before(r, agent("a1", { plane: null }));
+    expect(streamOpened).toBe(1);
+    expect(calls).toEqual([]);
+    await emit(r, agent());
+    expect(names()).toEqual(["upsertTask", "bindSession", "updateSession"]);
+    expect(updates().at(-1)).toMatchObject({ state: "active", turns: 1, harness: "Claude Code", repo: "vtc/core/x" });
+    await emit(r, agent());
+    expect(calls).toHaveLength(3);
+    await after(r, agent(), "t1");
+    expect(updates().at(-1)).toMatchObject({ state: "idle", turns: 1 });
+    await before(r, agent(), "t2");
+    expect(updates().at(-1)).toMatchObject({ state: "active", turns: 2 });
+  });
+
+  it("ignores updates of a background agent, an unlinked agent, an agent that is not running, and a pane the turn hooks already report", async () => {
+    streaming = true;
+    await login();
+    const r = make();
+    await before(r, agent("a1", { plane: null }));
+    await emit(r, agent("b1", { background: true }));
+    await emit(r, agent("c1", { plane: null }));
+    await emit(r, agent("d1"), "idle");
+    expect(calls).toEqual([]);
+    await before(r, agent("e1"));
+    calls.length = 0;
+    await emit(r, agent("e1"));
+    expect(calls).toEqual([]);
+  });
+
+  it("starts a new session when an idle pane is relinked to its task during a turn", async () => {
+    streaming = true;
+    await login();
+    const r = make();
+    await before(r, agent(), "t1");
+    await after(r, agent(), "t1");
+    expect(updates().at(-1)).toMatchObject({ state: "idle", turns: 1 });
+    await before(r, agent("a1", { plane: null }), "t2");
+    await emit(r, agent());
+    expect(updates().at(-1)).toMatchObject({ state: "active", turns: 2 });
+    await after(r, agent(), "t2");
+    expect(updates().at(-1)).toMatchObject({ state: "idle", turns: 2 });
+  });
+
+  it("matches the turn end by its id again after a close ended a turn that was linked midway", async () => {
+    streaming = true;
+    await login();
+    const r = make();
+    await before(r, agent("a1", { plane: null }), "t1");
+    await emit(r, agent());
+    await closed(r);
+    expect(updates().at(-1)).toMatchObject({ state: "idle", turns: 1 });
+    await before(r, agent(), "t2");
+    expect(updates().at(-1)).toMatchObject({ state: "active", turns: 2 });
+    const sent = calls.length;
+    await after(r, agent(), "t1");
+    expect(calls).toHaveLength(sent);
+    await after(r, agent(), "t2");
+    expect(updates().at(-1)).toMatchObject({ state: "idle", turns: 2 });
+  });
+
+  it("sends the session at the turn end with one turn when the host has no update stream", async () => {
+    await login();
+    const r = make();
+    await before(r, agent("a1", { plane: null }));
+    vi.setSystemTime(T0 + 30_000);
+    await after(r, agent());
+    expect(names()).toEqual(["upsertTask", "bindSession", "updateSession"]);
+    expect(updates().at(-1)).toMatchObject({ state: "idle", turns: 1, started_at: new Date(T0).toISOString(), ended_at: null });
+  });
+
+  it("sends nothing at the turn end for a background agent, an unlinked agent, or without a credential", async () => {
+    const r = make();
+    await after(r, agent("a1", { plane: null }));
+    await after(r, agent("b1", { background: true }));
+    await after(r, agent("c1"));
+    expect(calls).toEqual([]);
+    expect(await saved()).toEqual({});
+  });
+});
 
 describe("which panes are reported", () => {
   it("ignores an unlinked agent", async () => {
@@ -451,10 +558,10 @@ describe("saved records before Paseo is asked", () => {
     await tick(r, 60_000);
     expect(calls).toEqual([]);
     listFails = 1;
-    await after(r, agent("other"), "t1");
+    await after(r, agent("other", { plane: null }), "t1");
     await tick(r, 60_000);
     expect(calls).toEqual([]);
-    await after(r, agent("other"), "t1");
+    await after(r, agent("other", { plane: null }), "t1");
     expect(updates()).toEqual([expect.objectContaining({ session_id: "a1", state: "completed" })]);
   });
 });
@@ -477,7 +584,7 @@ describe("reconcile with Paseo", () => {
     const at = new Date(T0 - 5_000).toISOString();
     listed = [{ id: "a1", status: "closed", archivedAt: at }];
     const r = make();
-    await after(r, agent("other"), "t1");
+    await after(r, agent("other", { plane: null }), "t1");
     expect(updates()).toEqual([expect.objectContaining({ session_id: "a1", state: "completed", ended_at: at })]);
   });
 
@@ -485,7 +592,7 @@ describe("reconcile with Paseo", () => {
     await login();
     await seed({ a1: seedRecord({ state: "active" }) });
     const r = make();
-    await after(r, agent("other"), "t1");
+    await after(r, agent("other", { plane: null }), "t1");
     expect(updates()).toEqual([expect.objectContaining({ session_id: "a1", state: "idle" })]);
   });
 
@@ -494,7 +601,7 @@ describe("reconcile with Paseo", () => {
     await seed({ a1: seedRecord({ state: "active" }) });
     listed = [{ id: "a1", status: "idle", archivedAt: null }];
     const r = make();
-    await after(r, agent("other"), "t1");
+    await after(r, agent("other", { plane: null }), "t1");
     expect(updates()).toEqual([expect.objectContaining({ state: "idle" })]);
   });
 
@@ -503,13 +610,13 @@ describe("reconcile with Paseo", () => {
     await seed({ a1: seedRecord({ state: "active" }) });
     listFails = 1;
     const r = make();
-    await after(r, agent("other"), "t1");
+    await after(r, agent("other", { plane: null }), "t1");
     expect(logs.filter((line) => line.includes("reconcile failed"))).toHaveLength(1);
     expect(updates()).toEqual([]);
-    await after(r, agent("other"), "t1");
+    await after(r, agent("other", { plane: null }), "t1");
     expect(listCalls).toBe(2);
     expect(updates()).toEqual([expect.objectContaining({ state: "idle" })]);
-    await after(r, agent("other"), "t1");
+    await after(r, agent("other", { plane: null }), "t1");
     expect(listCalls).toBe(2);
   });
 });
@@ -811,7 +918,7 @@ describe("prune and logs", () => {
       { id: "refusedPresent", status: "idle", archivedAt: null },
     ];
     const r = make();
-    await after(r, agent("other"), "t1");
+    await after(r, agent("other", { plane: null }), "t1");
     expect(Object.keys(await saved()).sort()).toEqual(["dirty", "recent", "refusedNew", "refusedPresent", "restorable", "unbound"]);
   });
 

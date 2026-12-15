@@ -110,6 +110,12 @@ export function createTaskSessionReporter(deps: TaskSessionDeps) {
   const retryTimers = new Map<string, () => void>();
   /** Agents that had a turn start in this plugin process. */
   const seen = new Set<string>();
+  /** When the running turn of an agent started, for a session that is created only at the end of that turn. */
+  const turnStarts = new Map<string, number>();
+  /** Agents whose session started from an update stream while a turn ran: the turn id is not known, so its end is not matched. */
+  const startedMidTurn = new Set<string>();
+  let streamContext: PluginHookContext | null = null;
+  let stopStream: (() => void) | null = null;
   let pausedKeyId: string | null = null;
   let outdatedLogged = false;
   let stopped = false;
@@ -247,7 +253,28 @@ export function createTaskSessionReporter(deps: TaskSessionDeps) {
 
   // ---- event queue ----
 
+  /**
+   * Opens the agent update stream of the host once, from the first hook: the stream only delivers while a subscribed
+   * agent list is open. A host without it keeps the turn-end fallback.
+   */
+  function watchLinks(context: PluginHookContext): void {
+    if (streamContext || stopped) return;
+    const agents = context.paseo?.agents;
+    if (typeof agents?.subscribe !== "function") return;
+    streamContext = context;
+    stopStream = agents.subscribe((update) => {
+      if (update.kind !== "upsert" || update.agent.status !== "running") return;
+      const agent = update.agent as unknown as PluginAgent;
+      if (agent.background || !PlaneLink.safeParse(agent.metadata?.plane).success) return;
+      const existing = records.get(agent.id);
+      if (existing?.state === "active") return;
+      enqueue(agent.id, context, () => handleLinkedWhileRunning(agent));
+    });
+    agents.list({ subscribe: {}, filter: { includeBackground: false } }).catch(() => deps.log("task sessions update stream failed"));
+  }
+
   function enqueue(agentId: string, context: PluginHookContext, job: () => Promise<void>): void {
+    watchLinks(context);
     const previous = chains.get(agentId) ?? Promise.resolve();
     const next: Promise<void> = previous.then(async () => {
       try {
@@ -301,19 +328,24 @@ export function createTaskSessionReporter(deps: TaskSessionDeps) {
     }
   }
 
-  async function handleTurnBefore(payload: PluginHookPayload<"agent.turn.before">): Promise<void> {
-    const { agent } = payload;
-    if (agent.background) return;
+  /** The Plane link and the account scope of a pane that is to be reported, or null when it is not. */
+  async function reportable(agent: PluginAgent): Promise<{ link: PlaneLink; scope: Scope } | null> {
+    if (agent.background) return null;
     const parsed = PlaneLink.safeParse(agent.metadata.plane);
-    if (!parsed.success) return;
-    const link = parsed.data;
-    if (!planeOrigin(link.host)) {
+    if (!parsed.success) return null;
+    if (!planeOrigin(parsed.data.host)) {
       deps.log(`task sessions: ${agent.id} has an unreadable Plane host`);
-      return;
+      return null;
     }
     const credential = await currentCredential();
-    if (!credential) return;
-    const scope = scopeOf(credential);
+    return credential ? { link: parsed.data, scope: scopeOf(credential) } : null;
+  }
+
+  async function handleTurnBefore(payload: PluginHookPayload<"agent.turn.before">): Promise<void> {
+    const { agent } = payload;
+    const target = await reportable(agent);
+    if (!target) return;
+    const { link, scope } = target;
 
     const existing = records.get(agent.id);
     const sessionStart = !seen.has(agent.id) || existing?.state === "idle" || existing?.state === "completed";
@@ -335,26 +367,100 @@ export function createTaskSessionReporter(deps: TaskSessionDeps) {
     record.state = "active";
     record.endedAt = null;
     record.currentTurnId = payload.turnId;
+    // The turn start is known now: its end is matched by the turn id, not by an earlier link during a turn.
+    startedMidTurn.delete(agent.id);
     record.dirty = true;
     fromFile.delete(agent.id);
     await changed(record);
     kick(agent.id);
   }
 
+  /**
+   * A running pane got its Plane link after its turn had started (the link tool writes the metadata during the turn, so
+   * the turn start saw none). The session starts now and counts that running turn.
+   */
+  async function handleLinkedWhileRunning(agent: PluginAgent): Promise<void> {
+    const target = await reportable(agent);
+    if (!target) return;
+    const { link, scope } = target;
+    const existing = records.get(agent.id);
+    if (existing && existing.taskId === link.work_item_id && sameScope(existing.scope, scope)) {
+      // An active record for this task and account is already followed by the turn hooks.
+      if (existing.state === "active") return;
+      // The pane was relinked to the task of its idle or completed record: a new session counts the running turn.
+      if (existing.refused && existing.refusedCode === WORKSPACE_NOT_MAPPED) {
+        existing.refused = false;
+        existing.refusedCode = null;
+        existing.boundTaskId = null;
+        existing.rebinds = 0;
+      }
+      seen.add(agent.id);
+      existing.turns += 1;
+      existing.state = "active";
+      existing.endedAt = null;
+      existing.currentTurnId = null;
+      existing.dirty = true;
+      startedMidTurn.add(agent.id);
+      fromFile.delete(agent.id);
+      await changed(existing);
+      kick(agent.id);
+      return;
+    }
+    seen.add(agent.id);
+    const record = newRecord(agent, link, scope, existing, await repoOf(agent.cwd));
+    const startedAt = turnStarts.get(agent.id);
+    if (startedAt !== undefined) record.startedAt = startedAt;
+    record.turns = 1;
+    record.state = "active";
+    record.dirty = true;
+    records.set(agent.id, record);
+    startedMidTurn.add(agent.id);
+    fromFile.delete(agent.id);
+    await changed(record);
+    kick(agent.id);
+  }
+
+  /** The turn ended for a pane that has no record: it was linked during that turn and no update stream told us. */
+  async function handleUnrecordedTurnAfter(agent: PluginAgent): Promise<void> {
+    const target = await reportable(agent);
+    if (!target) return;
+    seen.add(agent.id);
+    const record = newRecord(agent, target.link, target.scope, undefined, await repoOf(agent.cwd));
+    const startedAt = turnStarts.get(agent.id);
+    if (startedAt !== undefined) record.startedAt = startedAt;
+    record.turns = 1;
+    fromFile.delete(agent.id);
+    records.set(agent.id, record);
+    await changed(record);
+    kick(agent.id);
+  }
+
   async function handleTurnAfter(payload: PluginHookPayload<"agent.turn.after">): Promise<void> {
-    const record = records.get(payload.agent.id);
-    if (!record || record.state !== "active") return;
+    const { agent } = payload;
+    const startedAt = turnStarts.get(agent.id);
+    turnStarts.delete(agent.id);
+    // A link during a turn is matched only by the end of that turn.
+    const midTurn = startedMidTurn.delete(agent.id);
+    const record = records.get(agent.id);
+    if (!record) {
+      if (startedAt !== undefined) turnStarts.set(agent.id, startedAt);
+      await handleUnrecordedTurnAfter(agent);
+      turnStarts.delete(agent.id);
+      return;
+    }
+    if (record.state !== "active") return;
     // The end of an older turn, or an end that cannot be matched to the running turn, changes nothing.
-    if (payload.turnId !== record.currentTurnId) return;
+    if (!midTurn && payload.turnId !== record.currentTurnId) return;
     record.state = "idle";
     record.dirty = true;
-    fromFile.delete(payload.agent.id);
+    fromFile.delete(agent.id);
     await changed(record);
-    kick(payload.agent.id);
+    kick(agent.id);
   }
 
   async function handleClosed(payload: PluginHookPayload<"agent.close.after">): Promise<void> {
     // A close is a runtime release (daemon stop, idle collection), not the end of the pane: it never completes.
+    startedMidTurn.delete(payload.agent.id);
     const record = records.get(payload.agent.id);
     if (!record || record.state !== "active") return;
     record.state = "idle";
@@ -365,6 +471,7 @@ export function createTaskSessionReporter(deps: TaskSessionDeps) {
   }
 
   async function handleArchived(payload: PluginHookPayload<"agent.archive.after">): Promise<void> {
+    startedMidTurn.delete(payload.agent.id);
     const record = records.get(payload.agent.id);
     if (!record) return;
     const at = Date.parse(payload.archivedAt);
@@ -567,6 +674,7 @@ export function createTaskSessionReporter(deps: TaskSessionDeps) {
 
   return {
     turnBefore: async (payload: PluginHookPayload<"agent.turn.before">, context: PluginHookContext): Promise<void> => {
+      turnStarts.set(payload.agent.id, deps.now());
       enqueue(payload.agent.id, context, () => handleTurnBefore(payload));
     },
     turnAfter: async (payload: PluginHookPayload<"agent.turn.after">, context: PluginHookContext): Promise<void> => {
@@ -587,6 +695,8 @@ export function createTaskSessionReporter(deps: TaskSessionDeps) {
     /** Stops the timers and revokes the write access; resolves when a write that was already running has finished. */
     async stop(): Promise<void> {
       stopped = true;
+      stopStream?.();
+      stopStream = null;
       cancelSweep?.();
       cancelSweep = null;
       for (const cancel of retryTimers.values()) cancel();

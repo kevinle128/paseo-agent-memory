@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1](https://github.com/kevinle128/paseo-agent-memory/compare/v0.3.0...v0.3.1) (2026-12-15)
+
+
+### Bug Fixes
+
+* **team-plugins:** keep each tool on the team plugin version and remove every other install of it ([#42](https://github.com/kevinle128/paseo-agent-memory/issues/42)) ([a8c8515](https://github.com/kevinle128/paseo-agent-memory/commit/a8c8515aec54ac56c63aaa2091412090ae2380d0))
+
 ## [0.3.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.2.0...v0.3.0) (2026-12-14)
 
 

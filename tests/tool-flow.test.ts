@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ManagedToolPlugin } from "../server/store";
 import { syncTool, type ToolAdapter, type ToolCopy, type ToolPassInput, type ToolPlugin } from "../server/tool-flow";
 
@@ -434,5 +434,22 @@ describe("the one flow every tool goes through", () => {
     expect(result.failed.get("pack")).toBe("command_failed");
     expect(result.records.map((row) => row.pluginName)).toEqual(["pack"]);
     expect(result.installed.has("pack")).toBe(false);
+  });
+
+  describe("the log of a failed step", () => {
+    afterEach(() => vi.restoreAllMocks());
+
+    it("names the tool, the step and the kind of failure, never the command's own message", async () => {
+      const log = vi.spyOn(console, "error").mockImplementation(() => {});
+      const off = fakeTool([{ slot: "pack", name: "pack", ours: true, disabled: true }]);
+      off.refuse.enable.add("pack");
+      await pass(off, { plugins: [plugin("pack")], records: [record("pack")] });
+      const gone = fakeTool([{ slot: "gone", name: "gone" }]);
+      gone.refuse.remove.add("gone");
+      await pass(gone, { plugins: [], records: [record("gone")] });
+      const id = off.adapter.id;
+      // Exactly these lines: the error's message ("enable failed", "remove failed") is never printed after the kind.
+      expect(log.mock.calls).toEqual([[`tool pass: ${id} enable failed (Error)`], [`tool pass: ${id} remove failed (Error)`]]);
+    });
   });
 });

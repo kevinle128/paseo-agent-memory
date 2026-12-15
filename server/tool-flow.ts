@@ -285,6 +285,7 @@ async function pass(
         await adapter.enable(slotCopy);
         return true;
       } catch (error) {
+        logStep(adapter.id, "enable", error);
         result.failed.set(plugin.name, "command_failed");
         return false;
       }
@@ -339,6 +340,7 @@ async function pass(
     try {
       await adapter.remove(copy);
     } catch (error) {
+      logStep(adapter.id, "remove", error);
       result.failed.set(old.pluginName, "command_failed");
       result.records.push(old);
     }

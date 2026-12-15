@@ -469,6 +469,7 @@ export function createTaskSessionReporter(deps: TaskSessionDeps) {
   async function handleClosed(payload: PluginHookPayload<"agent.close.after">): Promise<void> {
     // A close is a runtime release (daemon stop, idle collection), not the end of the pane: it never completes.
     startedMidTurn.delete(payload.agent.id);
+    turnStarts.delete(payload.agent.id);
     const record = records.get(payload.agent.id);
     if (!record || record.state !== "active") return;
     record.state = "idle";
@@ -480,6 +481,7 @@ export function createTaskSessionReporter(deps: TaskSessionDeps) {
 
   async function handleArchived(payload: PluginHookPayload<"agent.archive.after">): Promise<void> {
     startedMidTurn.delete(payload.agent.id);
+    turnStarts.delete(payload.agent.id);
     const record = records.get(payload.agent.id);
     if (!record) return;
     const at = Date.parse(payload.archivedAt);
@@ -700,10 +702,16 @@ export function createTaskSessionReporter(deps: TaskSessionDeps) {
     },
     metadataAfter: async (payload: MetadataAfterPayload, context: PluginHookContext): Promise<void> => {
       const agent = payload.agent;
+      // A turn that began before a plugin reload left no turn start here; the host status still says it runs.
+      const hostRunning = (agent as { status?: string }).status === "running";
+      const running = () => turnStarts.has(agent.id) || hostRunning;
       // A link made while idle starts at the next turn start; only a running turn needs the session now.
-      if (agent.background || !turnStarts.has(agent.id) || !PlaneLink.safeParse(agent.metadata?.plane).success) return;
+      if (agent.background || !running() || !PlaneLink.safeParse(agent.metadata?.plane).success) return;
       if (records.get(agent.id)?.state === "active") return;
-      enqueue(agent.id, context, () => handleLinkedWhileRunning(agent));
+      // Checked again in the queue: a turn end queued before this link clears the turn start only when it runs.
+      enqueue(agent.id, context, async () => {
+        if (running()) await handleLinkedWhileRunning(agent);
+      });
     },
     /** Loads the saved records and starts the sweep that sends what a failed request left behind. */
     async start(): Promise<void> {

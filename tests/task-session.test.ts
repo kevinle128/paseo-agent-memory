@@ -329,6 +329,24 @@ describe("a pane that is linked during a turn, on a host with the metadata hook"
     expect(updates().at(-1)).toMatchObject({ state: "active", turns: 1 });
   });
 
+  it("creates nothing for a link written right after a turn end that is still queued", async () => {
+    await login();
+    const r = make();
+    r.useMetadataHook();
+    await before(r, agent("a1", { plane: null }));
+    await r.turnAfter({ agent: agent("a1", { plane: null }), turnId: "t1", outcome: { kind: "completed" } } as never, context());
+    await metadata(r, { ...agent(), status: "idle" } as never);
+    expect(calls).toEqual([]);
+  });
+
+  it("starts the session for a link during a turn that began before a plugin reload", async () => {
+    await login();
+    const r = make();
+    r.useMetadataHook();
+    await metadata(r, { ...agent(), status: "running" } as never);
+    expect(updates().at(-1)).toMatchObject({ state: "active", turns: 1 });
+  });
+
   it("ignores a background agent and an invalid or missing link", async () => {
     await login();
     const r = make();

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.3.2...v0.4.0) (2026-12-15)
+
+
+### Features
+
+* start the task session from the agent metadata hook ([#46](https://github.com/kevinle128/paseo-agent-memory/issues/46)) ([09e573b](https://github.com/kevinle128/paseo-agent-memory/commit/09e573b451a90a10cca07ceb8ff059cc00a2bf92))
+
 ## [0.3.2](https://github.com/kevinle128/paseo-agent-memory/compare/v0.3.1...v0.3.2) (2026-12-15)
 
 

@@ -3,13 +3,19 @@ import { dirname, join } from "node:path";
 import { agyPluginsDir, cursorLocalPluginsDir, type Paths } from "./harness-paths";
 import { ownParentInside } from "./own-parent";
 import { replaceWithCopy } from "./replace-folder";
-import { isStrictlyInside } from "./local-tree";
+import { installedVersion, isStrictlyInside, readInstalledVersion } from "./local-tree";
 import { sameFolder } from "./team-catalog";
 import type { ToolAdapter, ToolCopy } from "./tool-flow";
 
 async function entriesOf(root: string): Promise<ToolCopy[]> {
   try {
-    return (await readdir(root)).filter((name) => !name.startsWith(".")).map((name) => ({ slot: name, name }));
+    const names = (await readdir(root)).filter((name) => !name.startsWith("."));
+    return await Promise.all(
+      names.map(async (name) => {
+        const version = await readInstalledVersion(join(root, name));
+        return { slot: name, name, ...(version ? { version } : {}) };
+      }),
+    );
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw error;
@@ -53,6 +59,7 @@ export function createAgyAdapter(deps: AgyAdapterDeps): ToolAdapter {
     supports: (plugin) => !plugin.codexOnly,
     open: async () => (deps.available ? "ready" : "cli_missing"),
     list: () => entriesOf(root),
+    expectedVersion: (plugin) => installedVersion(plugin.versions ?? {}),
     slot: (plugin) => plugin.installedName,
     sameSlot: (left, right) => sameFolder(join(root, left), join(root, right)),
     // A parent that does not exist yet is fine: the tool creates its own folder.
@@ -89,6 +96,7 @@ export function createCursorAdapter(deps: CursorAdapterDeps): ToolAdapter {
       return "ready";
     },
     list: () => entriesOf(root),
+    expectedVersion: (plugin) => installedVersion(plugin.versions ?? {}),
     slot: (plugin) => plugin.name,
     sameSlot: (left, right) => sameFolder(join(root, left), join(root, right)),
     // The entry of another slot, reached through a link here, is not this slot's to replace or remove.

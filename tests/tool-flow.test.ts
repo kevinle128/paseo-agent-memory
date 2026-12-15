@@ -159,6 +159,48 @@ describe("the one flow every tool goes through", () => {
     expect(result.replaced.has("pack")).toBe(false);
   });
 
+  it("updates the copy when the version the tool runs differs from the team plugin, although the record matches", async () => {
+    const tool = fakeTool([{ slot: "pack", name: "pack", ours: true, version: "1.0.0" }]);
+    tool.adapter.expectedVersion = () => "2.0.0";
+    const result = await pass(tool, { plugins: [plugin("pack")], records: [record("pack")] });
+    expect(tool.calls).toEqual(["open", "install pack update"]);
+    expect(result.records).toEqual([record("pack")]);
+    expect([...result.installed]).toEqual(["pack"]);
+  });
+
+  it("leaves a copy alone when its version matches, or when the tool or the plugin names no version", async () => {
+    const same = fakeTool([{ slot: "pack", name: "pack", ours: true, version: "2.0.0" }]);
+    same.adapter.expectedVersion = () => "2.0.0";
+    await pass(same, { plugins: [plugin("pack")], records: [record("pack")] });
+    expect(same.calls).toEqual(["open"]);
+
+    const unreported = fakeTool([{ slot: "pack", name: "pack", ours: true }]);
+    unreported.adapter.expectedVersion = () => "2.0.0";
+    await pass(unreported, { plugins: [plugin("pack")], records: [record("pack")] });
+    expect(unreported.calls).toEqual(["open"]);
+
+    const undeclared = fakeTool([{ slot: "pack", name: "pack", ours: true, version: "1.0.0" }]);
+    undeclared.adapter.expectedVersion = () => undefined;
+    await pass(undeclared, { plugins: [plugin("pack")], records: [record("pack")] });
+    expect(undeclared.calls).toEqual(["open"]);
+  });
+
+  it("still updates its own copy when a same-name copy of another source cannot be removed, and reports the plugin", async () => {
+    const tool = fakeTool([
+      { slot: "pack@team", name: "pack", ours: true, version: "1.0.0" },
+      { slot: "pack@other", name: "pack", foreign: true },
+    ]);
+    tool.adapter.slot = () => "pack@team";
+    tool.refuse.remove.add("pack@other");
+    const result = await pass(tool, { plugins: [plugin("pack", { contentHash: HASH("c") })], records: [record("pack", { installedName: "pack@team" })] });
+    expect(tool.calls).toEqual(["open", "remove pack@other", "install pack update"]);
+    expect(result.failed.get("pack")).toBe("command_failed");
+    expect(result.records).toEqual([record("pack", { installedName: "pack@team", contentHash: HASH("c") })]);
+    expect(result.replaced.has("pack")).toBe(false);
+    // A pass with a failure leaves no fingerprint, so the next sync runs its commands again.
+    expect(result.fingerprint).toBeUndefined();
+  });
+
   it("keeps the old install and its record when an update fails, and drops the record when a fresh install fails", async () => {
     const tool = fakeTool([{ slot: "old", name: "old" }]);
     tool.refuse.install.add("old");

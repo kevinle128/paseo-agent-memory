@@ -3,7 +3,7 @@ import { lstat, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile 
 import { dirname, join, resolve } from "node:path";
 import { z } from "zod";
 import { MARKETPLACE_NAME } from "./harness-paths";
-import { hashTree } from "./local-tree";
+import { CODEX_MANIFEST, hashTree } from "./local-tree";
 import { replaceWithCopy } from "./replace-folder";
 import type { ToolAdapter, ToolCopy, ToolPlugin } from "./tool-flow";
 
@@ -36,12 +36,13 @@ interface Installed {
   marketplace: string;
   enabled: boolean;
   scope: string;
+  version?: string;
 }
 
 const ClaudeMarketplace = z.object({ name: z.string(), path: z.string().optional() });
-const ClaudePlugin = z.object({ id: z.string(), scope: z.string(), enabled: z.boolean() });
+const ClaudePlugin = z.object({ id: z.string(), scope: z.string(), enabled: z.boolean(), version: z.string().optional() });
 const CodexMarketplace = z.object({ name: z.string(), root: z.string().optional() });
-const CodexPlugin = z.object({ pluginId: z.string(), name: z.string(), marketplaceName: z.string(), enabled: z.boolean() });
+const CodexPlugin = z.object({ pluginId: z.string(), name: z.string(), marketplaceName: z.string(), enabled: z.boolean(), version: z.string().optional() });
 
 /** The rows of a list that fit `schema`. A row of another shape (a marketplace or plugin kind this code does not know) is skipped. */
 function rows<T>(schema: z.ZodType<T>, value: unknown): T[] {
@@ -187,7 +188,7 @@ async function register(input: Pick<MarketplaceInput, "tool" | "root">, run: Pro
 async function listInstalled(tool: ProviderTool, run: ProviderRun): Promise<Installed[]> {
   const out = JSON.parse(await run(["plugin", "list", "--json"])) as unknown;
   if (tool === "claude") {
-    return rows(ClaudePlugin, out).map((row) => ({ id: row.id, ...splitId(row.id), enabled: row.enabled, scope: row.scope }));
+    return rows(ClaudePlugin, out).map((row) => ({ id: row.id, ...splitId(row.id), enabled: row.enabled, scope: row.scope, ...(row.version ? { version: row.version } : {}) }));
   }
   return rows(CodexPlugin, field(out, "installed")).map((row) => ({
     id: row.pluginId,
@@ -195,6 +196,7 @@ async function listInstalled(tool: ProviderTool, run: ProviderRun): Promise<Inst
     marketplace: row.marketplaceName,
     enabled: row.enabled,
     scope: "user",
+    ...(row.version ? { version: row.version } : {}),
   }));
 }
 
@@ -249,11 +251,14 @@ function createMarketplaceAdapter(tool: ProviderTool, deps: MarketplaceAdapterDe
       const out: ToolCopy[] = [];
       for (const row of await listInstalled(tool, need())) {
         if (row.scope !== "user") continue; // A copy in another scope is not the user-scope install, so the install is made.
-        if (row.marketplace === MARKETPLACE_NAME) out.push({ slot: row.id, name: row.name, ours: true, ...(row.enabled ? {} : { disabled: true }) });
-        else if (row.marketplace !== "skills-dir" && row.enabled) out.push({ slot: row.id, name: row.name, foreign: true });
+        const version = row.version ? { version: row.version } : {};
+        if (row.marketplace === MARKETPLACE_NAME) out.push({ slot: row.id, name: row.name, ours: true, ...(row.enabled ? {} : { disabled: true }), ...version });
+        // A copy that is switched off is still an install of the plugin: it would run next to the team copy once it is switched on.
+        else if (row.marketplace !== "skills-dir") out.push({ slot: row.id, name: row.name, foreign: true });
       }
       return out;
     },
+    expectedVersion: (plugin) => plugin.versions?.[tool === "claude" ? ".claude-plugin/plugin.json" : CODEX_MANIFEST],
     slot: (plugin) => pluginId(plugin.name),
     sameSlot: async (left, right) => left === right,
     guard: async () => true,

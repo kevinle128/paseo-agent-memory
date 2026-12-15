@@ -160,6 +160,40 @@ describe("one install flow for Claude Code, Codex, Antigravity and Cursor", () =
     expect(await readFile(join(w.agyPlugins, "pengi", "skills", "child", "SKILL.md"), "utf8")).toBe("body-2");
   });
 
+  it("brings a tool that runs an older version back to the team version in all four tools, and then stays quiet", async () => {
+    const w = await toolWorld();
+    await w.put("body-1");
+    await w.asTeam();
+    await w.managed.reconcile();
+
+    // The tools keep an older copy, as when a tool did not take the last update. The records still match the folder.
+    w.claude.plugins.find((row) => row.id === ID)!.version = "0.9.0";
+    w.codex.versions.set(ID, "0.9.0");
+    await writeAt(join(w.agyPlugins, "pengi"), ".antigravity-plugin/plugin.json", JSON.stringify({ name: "pengi", version: "0.9.0" }));
+    await writeAt(join(w.home, ".cursor", "plugins", "local", "pengi"), ".claude-plugin/plugin.json", JSON.stringify({ name: "pengi", version: "0.9.0" }));
+    w.claude.calls.length = 0;
+    w.codex.calls.length = 0;
+    w.agy.calls.length = 0;
+
+    const report = await w.managed.reconcileOnce({ force: true });
+
+    expect(report.limitations).toEqual([]);
+    expect(w.claude.calls).toContainEqual(["plugin", "update", "--json", "-s", "user", ID]);
+    expect(w.codex.calls).toContainEqual(["plugin", "add", "--json", ID]);
+    expect(w.agy.calls.map((argv) => argv[1])).toEqual(["uninstall", "install"]);
+    expect(JSON.parse(await readFile(join(w.home, ".cursor", "plugins", "local", "pengi", ".claude-plugin", "plugin.json"), "utf8")).version).toBe("1.0.0");
+    expect(await exists(join(w.agyPlugins, "pengi", ".antigravity-plugin", "plugin.json"))).toBe(true);
+
+    // Every tool runs the team version now, so a forced pass changes nothing.
+    w.claude.calls.length = 0;
+    w.codex.calls.length = 0;
+    w.agy.calls.length = 0;
+    await w.managed.reconcileOnce({ force: true });
+    expect(w.claude.verbs("install", "update")).toHaveLength(0);
+    expect(w.codex.calls.filter((argv) => argv[1] === "add")).toHaveLength(0);
+    expect(w.agy.calls).toEqual([]);
+  });
+
   it("removes the copy the user already had in each of the four tools, and keeps no backup of any", async () => {
     const w = await toolWorld();
     w.claude.plugins.push({ id: "pengi@pengi", scope: "user", enabled: true });
@@ -432,11 +466,12 @@ describe("a team plugin is installed only on request, kept up to date, and remov
 
     await w.sync();
 
-    // Nothing was downloaded or uninstalled; the records now name where each tool holds the plugin.
+    // Nothing was downloaded and the team copies stay. The copy the previous build had only switched off is another
+    // install of the plugin, so it is uninstalled now; the records name where each tool holds the plugin.
     expect(panel!.count("team-catalog-get")).toBe(0);
-    expect(w.claude.verbs("uninstall")).toHaveLength(0);
+    expect(w.claude.calls.filter((argv) => argv[1] === "uninstall").map((argv) => argv[argv.length - 1])).toEqual(["pengi@pengi"]);
     expect(w.codex.calls.filter((argv) => argv[1] === "remove")).toHaveLength(0);
-    expect(w.claude.plugins.map((row) => `${row.id}:${row.enabled}`).sort()).toEqual([`${ID}:true`, "pengi@pengi:false"]);
+    expect(w.claude.plugins.map((row) => `${row.id}:${row.enabled}`)).toEqual([`${ID}:true`]);
     const saved = (await w.store.readManaged())!;
     expect(saved.optedIn).toEqual([{ teamId: "team-a", name: "pengi", userId: "u1" }]);
     expect(saved.claudePlugins.map((row) => row.installedName)).toEqual([ID]);
@@ -444,7 +479,7 @@ describe("a team plugin is installed only on request, kept up to date, and remov
     expect(saved.agyPlugins.map((row) => row.installedName)).toEqual(["pengi"]);
     expect(saved.cursorPlugins.map((row) => row.pluginName)).toEqual(["pengi"]);
     expect(JSON.stringify(saved)).not.toContain("disabledOthers");
-    expect(await w.state()).toMatchObject({ claude: [ID, "pengi@pengi"].sort(), codex: [ID], agy: ["pengi"], cursor: ["pengi"] });
+    expect(await w.state()).toMatchObject({ claude: [ID], codex: [ID], agy: ["pengi"], cursor: ["pengi"] });
     w.close();
   });
 

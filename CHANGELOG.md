@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.2](https://github.com/kevinle128/paseo-agent-memory/compare/v0.3.1...v0.3.2) (2026-12-15)
+
+
+### Bug Fixes
+
+* report the task session when a pane is linked during a turn ([#44](https://github.com/kevinle128/paseo-agent-memory/issues/44)) ([3575956](https://github.com/kevinle128/paseo-agent-memory/commit/3575956957f3394dd9fc41f965ee7fa8b015f222))
+
 ## [0.3.1](https://github.com/kevinle128/paseo-agent-memory/compare/v0.3.0...v0.3.1) (2026-12-15)
 
 

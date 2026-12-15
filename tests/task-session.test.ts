@@ -245,6 +245,37 @@ describe("a pane that is linked during a turn", () => {
     expect(calls).toEqual([]);
   });
 
+  it("starts a new session when an idle pane is relinked to its task during a turn", async () => {
+    streaming = true;
+    await login();
+    const r = make();
+    await before(r, agent(), "t1");
+    await after(r, agent(), "t1");
+    expect(updates().at(-1)).toMatchObject({ state: "idle", turns: 1 });
+    await before(r, agent("a1", { plane: null }), "t2");
+    await emit(r, agent());
+    expect(updates().at(-1)).toMatchObject({ state: "active", turns: 2 });
+    await after(r, agent(), "t2");
+    expect(updates().at(-1)).toMatchObject({ state: "idle", turns: 2 });
+  });
+
+  it("matches the turn end by its id again after a close ended a turn that was linked midway", async () => {
+    streaming = true;
+    await login();
+    const r = make();
+    await before(r, agent("a1", { plane: null }), "t1");
+    await emit(r, agent());
+    await closed(r);
+    expect(updates().at(-1)).toMatchObject({ state: "idle", turns: 1 });
+    await before(r, agent(), "t2");
+    expect(updates().at(-1)).toMatchObject({ state: "active", turns: 2 });
+    const sent = calls.length;
+    await after(r, agent(), "t1");
+    expect(calls).toHaveLength(sent);
+    await after(r, agent(), "t2");
+    expect(updates().at(-1)).toMatchObject({ state: "idle", turns: 2 });
+  });
+
   it("sends the session at the turn end with one turn when the host has no update stream", async () => {
     await login();
     const r = make();

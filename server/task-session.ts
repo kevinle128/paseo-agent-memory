@@ -367,6 +367,8 @@ export function createTaskSessionReporter(deps: TaskSessionDeps) {
     record.state = "active";
     record.endedAt = null;
     record.currentTurnId = payload.turnId;
+    // The turn start is known now: its end is matched by the turn id, not by an earlier link during a turn.
+    startedMidTurn.delete(agent.id);
     record.dirty = true;
     fromFile.delete(agent.id);
     await changed(record);
@@ -382,8 +384,28 @@ export function createTaskSessionReporter(deps: TaskSessionDeps) {
     if (!target) return;
     const { link, scope } = target;
     const existing = records.get(agent.id);
-    // A pane that has a record for this task and account is already followed by the turn hooks.
-    if (existing && existing.taskId === link.work_item_id && sameScope(existing.scope, scope)) return;
+    if (existing && existing.taskId === link.work_item_id && sameScope(existing.scope, scope)) {
+      // An active record for this task and account is already followed by the turn hooks.
+      if (existing.state === "active") return;
+      // The pane was relinked to the task of its idle or completed record: a new session counts the running turn.
+      if (existing.refused && existing.refusedCode === WORKSPACE_NOT_MAPPED) {
+        existing.refused = false;
+        existing.refusedCode = null;
+        existing.boundTaskId = null;
+        existing.rebinds = 0;
+      }
+      seen.add(agent.id);
+      existing.turns += 1;
+      existing.state = "active";
+      existing.endedAt = null;
+      existing.currentTurnId = null;
+      existing.dirty = true;
+      startedMidTurn.add(agent.id);
+      fromFile.delete(agent.id);
+      await changed(existing);
+      kick(agent.id);
+      return;
+    }
     seen.add(agent.id);
     const record = newRecord(agent, link, scope, existing, await repoOf(agent.cwd));
     const startedAt = turnStarts.get(agent.id);
@@ -417,6 +439,8 @@ export function createTaskSessionReporter(deps: TaskSessionDeps) {
     const { agent } = payload;
     const startedAt = turnStarts.get(agent.id);
     turnStarts.delete(agent.id);
+    // A link during a turn is matched only by the end of that turn.
+    const midTurn = startedMidTurn.delete(agent.id);
     const record = records.get(agent.id);
     if (!record) {
       if (startedAt !== undefined) turnStarts.set(agent.id, startedAt);
@@ -426,7 +450,6 @@ export function createTaskSessionReporter(deps: TaskSessionDeps) {
     }
     if (record.state !== "active") return;
     // The end of an older turn, or an end that cannot be matched to the running turn, changes nothing.
-    const midTurn = startedMidTurn.delete(agent.id);
     if (!midTurn && payload.turnId !== record.currentTurnId) return;
     record.state = "idle";
     record.dirty = true;
@@ -437,6 +460,7 @@ export function createTaskSessionReporter(deps: TaskSessionDeps) {
 
   async function handleClosed(payload: PluginHookPayload<"agent.close.after">): Promise<void> {
     // A close is a runtime release (daemon stop, idle collection), not the end of the pane: it never completes.
+    startedMidTurn.delete(payload.agent.id);
     const record = records.get(payload.agent.id);
     if (!record || record.state !== "active") return;
     record.state = "idle";
@@ -447,6 +471,7 @@ export function createTaskSessionReporter(deps: TaskSessionDeps) {
   }
 
   async function handleArchived(payload: PluginHookPayload<"agent.archive.after">): Promise<void> {
+    startedMidTurn.delete(payload.agent.id);
     const record = records.get(payload.agent.id);
     if (!record) return;
     const at = Date.parse(payload.archivedAt);

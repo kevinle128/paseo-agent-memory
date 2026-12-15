@@ -296,6 +296,63 @@ describe("a pane that is linked during a turn", () => {
   });
 });
 
+describe("a pane that is linked during a turn, on a host with the metadata hook", () => {
+  const metadata = async (r: Reporter, a = agent()) => {
+    await r.metadataAfter({ agent: a, patch: { plane: {} } } as never, context());
+    await r.idle();
+  };
+
+  it("sends the session when the link is written during a turn, without opening the update stream", async () => {
+    streaming = true;
+    await login();
+    const r = make();
+    r.useMetadataHook();
+    await before(r, agent("a1", { plane: null }));
+    expect(streamOpened).toBe(0);
+    expect(streamed).toEqual([]);
+    await metadata(r);
+    expect(names()).toEqual(["upsertTask", "bindSession", "updateSession"]);
+    expect(updates().at(-1)).toMatchObject({ state: "active", turns: 1 });
+    await metadata(r);
+    expect(calls).toHaveLength(3);
+    await after(r, agent(), "t1");
+    expect(updates().at(-1)).toMatchObject({ state: "idle", turns: 1 });
+  });
+
+  it("creates nothing for a link written while the pane is idle, and starts the session at the next turn", async () => {
+    await login();
+    const r = make();
+    r.useMetadataHook();
+    await metadata(r);
+    expect(calls).toEqual([]);
+    await before(r, agent(), "t1");
+    expect(updates().at(-1)).toMatchObject({ state: "active", turns: 1 });
+  });
+
+  it("creates nothing for a link written right after a turn end that is still queued", async () => {
+    await login();
+    const r = make();
+    r.useMetadataHook();
+    await before(r, agent("a1", { plane: null }));
+    await r.turnAfter({ agent: agent("a1", { plane: null }), turnId: "t1", outcome: { kind: "completed" } } as never, context());
+    await metadata(r);
+    expect(calls).toEqual([]);
+  });
+
+  it("ignores a background agent and an invalid or missing link", async () => {
+    await login();
+    const r = make();
+    r.useMetadataHook();
+    await before(r, agent("b1", { plane: null, background: true }));
+    await before(r, agent("c1", { plane: null }));
+    await before(r, agent("d1", { plane: null }));
+    await metadata(r, agent("b1", { background: true }));
+    await metadata(r, agent("c1", { plane: null }));
+    await metadata(r, agent("d1", { plane: { work_item_id: "" } }));
+    expect(calls).toEqual([]);
+  });
+});
+
 describe("which panes are reported", () => {
   it("ignores an unlinked agent", async () => {
     await login();

@@ -382,6 +382,13 @@ export default function contribute(server: PluginServerContext) {
   server.addHook("agent.turn.after", taskSessions.turnAfter);
   server.addHook("agent.close.after", taskSessions.closed);
   server.addHook("agent.archive.after", taskSessions.archived);
+  // Only a Paseo build with this hook knows it; an older daemon refuses the name and the reporter keeps the update stream.
+  try {
+    (server as unknown as { addHook(name: string, handler: unknown): unknown }).addHook("agent.metadata.after", taskSessions.metadataAfter);
+    taskSessions.useMetadataHook();
+  } catch {
+    console.error("this Paseo has no agent.metadata.after hook; task sessions follow the agent update stream");
+  }
   taskSessions.start().catch(() => console.error("task sessions start failed"));
   server.addHook(
     "agent.open.before",

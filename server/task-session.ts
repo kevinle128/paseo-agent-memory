@@ -70,6 +70,12 @@ function planeOrigin(host: string): string | null {
 
 type PluginAgent = PluginHookPayload<"agent.turn.before">["agent"];
 
+/** Payload of `agent.metadata.after`; the installed plugin types do not list this hook yet. */
+export interface MetadataAfterPayload {
+  agent: PluginAgent;
+  patch: Record<string, unknown>;
+}
+
 export interface TaskSessionDeps {
   store: Pick<Store, "readCredential" | "readTaskSessions" | "writeTaskSessions">;
   api: Pick<InventoryApi, "upsertTask" | "bindSession" | "updateSession">;
@@ -116,6 +122,8 @@ export function createTaskSessionReporter(deps: TaskSessionDeps) {
   const startedMidTurn = new Set<string>();
   let streamContext: PluginHookContext | null = null;
   let stopStream: (() => void) | null = null;
+  /** The host emits `agent.metadata.after`, so the update stream is not needed to see a link made during a turn. */
+  let metadataHook = false;
   let pausedKeyId: string | null = null;
   let outdatedLogged = false;
   let stopped = false;
@@ -255,10 +263,10 @@ export function createTaskSessionReporter(deps: TaskSessionDeps) {
 
   /**
    * Opens the agent update stream of the host once, from the first hook: the stream only delivers while a subscribed
-   * agent list is open. A host without it keeps the turn-end fallback.
+   * agent list is open. A host without it keeps the turn-end fallback. Not opened when the metadata hook is in use.
    */
   function watchLinks(context: PluginHookContext): void {
-    if (streamContext || stopped) return;
+    if (streamContext || stopped || metadataHook) return;
     const agents = context.paseo?.agents;
     if (typeof agents?.subscribe !== "function") return;
     streamContext = context;
@@ -461,6 +469,7 @@ export function createTaskSessionReporter(deps: TaskSessionDeps) {
   async function handleClosed(payload: PluginHookPayload<"agent.close.after">): Promise<void> {
     // A close is a runtime release (daemon stop, idle collection), not the end of the pane: it never completes.
     startedMidTurn.delete(payload.agent.id);
+    turnStarts.delete(payload.agent.id);
     const record = records.get(payload.agent.id);
     if (!record || record.state !== "active") return;
     record.state = "idle";
@@ -472,6 +481,7 @@ export function createTaskSessionReporter(deps: TaskSessionDeps) {
 
   async function handleArchived(payload: PluginHookPayload<"agent.archive.after">): Promise<void> {
     startedMidTurn.delete(payload.agent.id);
+    turnStarts.delete(payload.agent.id);
     const record = records.get(payload.agent.id);
     if (!record) return;
     const at = Date.parse(payload.archivedAt);
@@ -685,6 +695,21 @@ export function createTaskSessionReporter(deps: TaskSessionDeps) {
     },
     archived: async (payload: PluginHookPayload<"agent.archive.after">, context: PluginHookContext): Promise<void> => {
       enqueue(payload.agent.id, context, () => handleArchived(payload));
+    },
+    /** The host emits `agent.metadata.after`: link changes come from it, and the agent update stream stays closed. */
+    useMetadataHook(): void {
+      metadataHook = true;
+    },
+    metadataAfter: async (payload: MetadataAfterPayload, context: PluginHookContext): Promise<void> => {
+      const agent = payload.agent;
+      const running = () => turnStarts.has(agent.id);
+      // A link made while idle starts at the next turn start; only a running turn needs the session now.
+      if (agent.background || !running() || !PlaneLink.safeParse(agent.metadata?.plane).success) return;
+      if (records.get(agent.id)?.state === "active") return;
+      // Checked again in the queue: a turn end queued before this link clears the turn start only when it runs.
+      enqueue(agent.id, context, async () => {
+        if (running()) await handleLinkedWhileRunning(agent);
+      });
     },
     /** Loads the saved records and starts the sweep that sends what a failed request left behind. */
     async start(): Promise<void> {

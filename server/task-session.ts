@@ -702,9 +702,7 @@ export function createTaskSessionReporter(deps: TaskSessionDeps) {
     },
     metadataAfter: async (payload: MetadataAfterPayload, context: PluginHookContext): Promise<void> => {
       const agent = payload.agent;
-      // A turn that began before a plugin reload left no turn start here; the host status still says it runs.
-      const hostRunning = (agent as { status?: string }).status === "running";
-      const running = () => turnStarts.has(agent.id) || hostRunning;
+      const running = () => turnStarts.has(agent.id);
       // A link made while idle starts at the next turn start; only a running turn needs the session now.
       if (agent.background || !running() || !PlaneLink.safeParse(agent.metadata?.plane).success) return;
       if (records.get(agent.id)?.state === "active") return;

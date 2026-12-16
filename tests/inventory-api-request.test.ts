@@ -207,3 +207,38 @@ describe("getTeamCatalogVersion", () => {
     await expect(call(reply({ code: 0, data: { version: VERSION } }))).rejects.toMatchObject({ kind: "bad_response" });
   });
 });
+
+describe("getTeamCatalogRequest", () => {
+  it("asks for one request and returns it with its staged files", async () => {
+    const file = { path: "plugin.json", content: "e30=", encoding: "base64" as const, size_bytes: 2, is_executable: false };
+    const { api: client, calls } = api(reply({ code: 0, data: { request: summary(), files: [file] } }));
+    const got = await client.getTeamCatalogRequest(ORIGIN, "inst-1", SECRET, ID);
+    expect(got.files).toEqual([file]);
+    expect(got.request.request_id).toBe(ID);
+    expect(calls[0]!.url).toBe(`${ORIGIN}/api/v1/skill/team-catalog/request/get`);
+    expect(calls[0]!.body).toEqual({ user_key: SECRET, request_id: ID });
+  });
+
+  it("maps a request that is gone, an outage, and a body without files", async () => {
+    const call = (response: () => Response) => api(response).api.getTeamCatalogRequest(ORIGIN, "inst-1", SECRET, ID);
+    await expect(call(reply({ code: 40_401, data: { error_code: "TEAM_CATALOG_REQUEST_NOT_FOUND" } }, 404))).rejects.toMatchObject({ reason: "request_not_pending" });
+    await expect(call(reply({ code: 50_001 }, 503))).rejects.toMatchObject({ kind: "server_unavailable" });
+    await expect(call(reply({ code: 0, data: { request: summary() } }))).rejects.toMatchObject({ kind: "bad_response" });
+  });
+});
+
+describe("a request or version call", () => {
+  it("leaves the description out when none is given, so Core keeps the live one", async () => {
+    const { api: client, calls } = api(reply({ code: 0, data: { request: summary(), replaced_request_ids: [] } }));
+    await client.submitTeamCatalogRequest(ORIGIN, "inst-1", SECRET, { teamId: "team-a", name: "pack", files: FILES, baseVersion: 1, note: "n" });
+    expect(calls[0]!.body).not.toHaveProperty("description");
+    expect(calls[0]!.body).toMatchObject({ base_version: 1, note: "n" });
+  });
+
+  it("marks an unknown version, which Core answers with HTTP 404 and its envelope, as not found", async () => {
+    const call = api(reply({ code: 40_401, data: {} }, 404)).api.getTeamCatalogVersion(ORIGIN, "inst-1", SECRET, { teamId: "team-a", name: "pack", version: 9 });
+    await expect(call).rejects.toMatchObject({ kind: "bad_response", detail: "not_found" });
+    const garbage = api(reply({ nothing: true }, 200)).api.getTeamCatalogVersion(ORIGIN, "inst-1", SECRET, { teamId: "team-a", name: "pack", version: 9 });
+    await expect(garbage).rejects.toMatchObject({ kind: "bad_response", detail: undefined });
+  });
+});

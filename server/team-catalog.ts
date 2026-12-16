@@ -243,11 +243,11 @@ function slotKey(kind: "skill" | "plugin", name: string): string {
   return `${kind}\0${name.toLowerCase()}`;
 }
 
-function catalogRoot(paths: Paths, kind: "skill" | "plugin"): string {
+export function catalogRoot(paths: Paths, kind: "skill" | "plugin"): string {
   return kind === "skill" ? agentMemorySkillsDir(paths) : agentMemoryPluginsDir(paths);
 }
 
-function catalogDest(paths: Paths, kind: "skill" | "plugin", name: string): string | null {
+export function catalogDest(paths: Paths, kind: "skill" | "plugin", name: string): string | null {
   if (localSkillNameError(name)) return null;
   return join(catalogRoot(paths, kind), name);
 }
@@ -298,7 +298,7 @@ async function writeTree(temp: string, files: readonly PreparedCatalogFile[]): P
  * recorded install. `replaced_local`: it was a folder Agent-Memory did not install. `changed`: the recorded install
  * was edited meanwhile, so it stays. `kept`: it could not be removed and stays. `refused`: nothing changed.
  */
-type OldTree = "none" | "removed" | "replaced_local" | "changed" | "kept" | "refused";
+export type OldTree = "none" | "removed" | "replaced_local" | "changed" | "kept" | "refused";
 
 /**
  * Write the new tree next to `dest`, move whatever is at `dest` aside, and put the new tree in place.
@@ -309,7 +309,7 @@ type OldTree = "none" | "removed" | "replaced_local" | "changed" | "kept" | "ref
  * the staging and again right before the swap, because the download in between can take long enough for the
  * folder to be replaced by a link; when it fails nothing is changed and the result is `refused`.
  */
-async function installTree(
+export async function installTree(
   dest: string,
   files: readonly PreparedCatalogFile[],
   settleOld: (aside: string) => Promise<OldTree>,
@@ -362,7 +362,7 @@ async function installTree(
   return outcome;
 }
 
-function ownedRecord(
+export function ownedRecord(
   item: TeamCatalogItemSummary,
   diskHash: string,
   executables?: readonly string[],

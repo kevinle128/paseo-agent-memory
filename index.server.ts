@@ -22,7 +22,10 @@ import {
   statusRpc,
   teamInstallRpc,
   teamPullRpc,
+  teamChangesRpc,
+  teamDiscardRpc,
   teamRequestRpc,
+  teamSendRpc,
   teamUninstallRpc,
 } from "./shared/rpc";
 import { connection, mcp } from "./shared/settings";
@@ -35,6 +38,8 @@ import { localSkillNameError } from "./shared/inventory";
 import { createSkillUsageHook } from "./server/skill-usage";
 import { createTeamCatalogSync } from "./server/team-catalog";
 import { createTaskSessionReporter } from "./server/task-session";
+import { createTeamAgentTool, createTeamToolHook } from "./server/team-agent-tool";
+import { createTeamChanges } from "./server/team-changes";
 import { createTeamRequests } from "./server/team-requests";
 import { createLoginMachine, type MachineSettings } from "./server/login-machine";
 import { createHarnessSetup } from "./server/harness-setup";
@@ -168,6 +173,17 @@ export default function contribute(server: PluginServerContext) {
     }
   };
   const publishLocal = (options?: { force?: boolean }) => enqueue(() => syncPass(options));
+  // Looking at, sending and discarding the edits of a team plugin copy; the discard ends with the sync of `publishLocal`.
+  const teamChanges = createTeamChanges({
+    store,
+    readSettings,
+    api,
+    paths,
+    dataDir: dir,
+    findGit: () => findCliBinary("git", process.env, paths),
+    enqueue,
+    reconcile: () => publishLocal(),
+  });
   // The opt-in change and the sync that acts on it share one slot, so no other pass sees one without the other.
   const changePlugin = createPluginChange({ enqueue, teamCatalog, sync: ({ force }) => syncPass({ force }), store });
   const inventory = createInventorySync({
@@ -397,6 +413,8 @@ export default function contribute(server: PluginServerContext) {
       deviceAgent.stripHook,
     ),
   );
+  // Its own callback: the open chain above is not touched, and a failure here never stops a session from opening.
+  server.addHook("agent.open.before", createTeamToolHook(createTeamAgentTool({ store, send: (input) => teamChanges.send(input) })));
   // A closed or archived Paseo agent no longer counts as a running session of its Client Type.
   server.addHook("agent.close.after", async (payload) => deviceAgent.agentEnded(payload.agent.id));
   server.addHook("agent.archive.after", async (payload) => deviceAgent.agentEnded(payload.agent.id));
@@ -542,6 +560,18 @@ export default function contribute(server: PluginServerContext) {
   server.handle(teamRequestRpc, async (input) => {
     await ready();
     return teamRequests.act(input);
+  });
+  server.handle(teamChangesRpc, async (input) => {
+    await ready();
+    return teamChanges.changes(input);
+  });
+  server.handle(teamSendRpc, async (input) => {
+    await ready();
+    return teamChanges.send(input);
+  });
+  server.handle(teamDiscardRpc, async (input) => {
+    await ready();
+    return teamChanges.discard(input);
   });
   server.handle(skillPublishPreviewRpc, async (input, context) => {
     await ready();

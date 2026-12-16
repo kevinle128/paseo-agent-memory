@@ -19,9 +19,11 @@ import {
 import { INSTALLED_PLUGINS_QUERY_KEY, INVENTORY_HUB_QUERY_KEY, SKILL_HUB_QUERY_KEY, STATUS_QUERY_KEY } from "./query-keys";
 import { messages } from "./messages";
 import { PublishDialog, formatBytes } from "./publish-dialog";
+import { SendChangeDialog, changeErrorKey, type ChangeTarget } from "./send-change-dialog";
 import {
   HUB_TABS,
   buildHubScreen,
+  changeCardState,
   explanationFor,
   inboxMessages,
   skillHistory,
@@ -35,8 +37,9 @@ import {
 } from "./skill-hub-view";
 import { TEAM_REQUEST_REASON_MAX, type HubBranchCode, type HubRequest, type HubTab, type TeamRequestErrorCode } from "../shared/skill-hub";
 import type { InventoryHarnessId } from "../shared/inventory";
+import type { TeamChangeErrorCode, TeamChangesInput } from "../shared/team-changes";
 import type { AccountStatus } from "../shared/status";
-import { inventoryListRpc, inventoryRescanRpc, pluginsInstalledRpc, skillHubRpc, statusRpc, teamInstallRpc, teamPullRpc, teamRequestRpc, teamUninstallRpc, type TeamChangeResult } from "../shared/rpc";
+import { inventoryListRpc, inventoryRescanRpc, pluginsInstalledRpc, skillHubRpc, statusRpc, teamInstallRpc, teamChangesRpc, teamDiscardRpc, teamPullRpc, teamRequestRpc, teamUninstallRpc, type TeamChangeResult } from "../shared/rpc";
 import { mcp } from "../shared/settings";
 import { mcpEnabled } from "../shared/view";
 
@@ -219,6 +222,8 @@ export function SkillHubScreen({
   const installTeam = useRpc(teamInstallRpc);
   const uninstallTeam = useRpc(teamUninstallRpc);
   const decideRequest = useRpc(teamRequestRpc);
+  const readChanges = useRpc(teamChangesRpc);
+  const discardChanges = useRpc(teamDiscardRpc);
   const mcpState = useSettings(mcp);
   const [scope, setScope] = useState<ScopeFilter>("mine");
   const [periodDays, setPeriodDays] = useState<PeriodDays>(30);
@@ -250,6 +255,10 @@ export function SkillHubScreen({
   const [rejecting, setRejecting] = useState<string | null>(null);
   const [rejectReason, setRejectReason] = useState("");
   const [publishOpen, setPublishOpen] = useState(false);
+  // The send, update and view dialog of the edits of a team plugin copy.
+  const [changeTarget, setChangeTarget] = useState<ChangeTarget | null>(null);
+  const [discarding, setDiscarding] = useState<Readonly<Record<string, true>>>({});
+  const [discardFailed, setDiscardFailed] = useState<Readonly<Record<string, { code: TeamChangeErrorCode; paths?: string[] }>>>({});
   // Set when the dialog opens from an installed skill; null when the admin types a folder.
   const [publishSkill, setPublishSkill] = useState<string | null>(null);
   // Set when the dialog opens from a plugin Claude Code installed: its `<name>@<marketplace>` key.
@@ -270,6 +279,8 @@ export function SkillHubScreen({
     setPublishOpen(false);
     setPublishSkill(null);
     setPublishPlugin(null);
+    setChangeTarget(null);
+    setDiscardFailed({});
     setPullFailedKey((current) => (current === sessionKey ? current : null));
     setChangeFailed({});
     setActFailed({});
@@ -339,6 +350,31 @@ export function SkillHubScreen({
     sourceFilter,
     teamQuery,
   });
+  // The files and skills a changed copy or a pending request holds. One read for all cards; the key holds what the
+  // read depends on, so an unchanged plugin is not diffed again.
+  const countTargets = model.team.flatMap((card): { id: string; input: TeamChangesInput; stamp: string }[] => {
+    const state = changeCardState(card);
+    if (state?.kind === "local") {
+      return [{ id: card.itemId, input: { source: "local" as const, teamId: card.teamId, name: card.name }, stamp: `local:${card.localHash ?? ""}` }];
+    }
+    if (state?.kind === "pending") {
+      return [{ id: card.itemId, input: { source: "request" as const, requestId: state.request.requestId }, stamp: `request:${state.request.requestId}` }];
+    }
+    return [];
+  });
+  const countsQuery = useQuery({
+    queryKey: [...hubKey, "change-counts", countTargets.map((target) => `${target.id}:${target.stamp}`).join("|")],
+    queryFn: async () => {
+      const counts: Record<string, { files: number; skills: number }> = {};
+      for (const target of countTargets) {
+        const result = await readChanges(target.input);
+        if (result.state === "ok") counts[target.id] = { files: result.changes.totals.files, skills: result.changes.totals.skills };
+      }
+      return counts;
+    },
+    enabled: isConnected && countTargets.length > 0,
+  });
+  const changeCounts = countsQuery.data;
   const selected = model.cards.find((card) => card.key === skillKey) ?? null;
   const history = skillHistory(hubData, selected, now, periodDays);
   const selectedGroup = selected?.plugin ? (model.installed.all.find((group) => group.name === selected.plugin) ?? null) : null;
@@ -460,6 +496,35 @@ export function SkillHubScreen({
     [decideRequest, hubKey, isConnected, isSameActiveSession, queryClient],
   );
 
+  // The folder goes back to the server version. The daemon refuses when the copy changed after the member looked.
+  const onDiscard = useCallback(
+    async (item: Pick<TeamCard, "itemId" | "teamId" | "name" | "localHash">) => {
+      if (!isConnected || item.localHash === null) return;
+      const capturedSessionKey = sessionKeyRef.current;
+      if (capturedSessionKey === "signed_out") return;
+      const without = <T,>(current: Readonly<Record<string, T>>) => {
+        const { [item.itemId]: _gone, ...rest } = current;
+        return rest;
+      };
+      setDiscarding((current) => ({ ...current, [item.itemId]: true }));
+      setDiscardFailed(without);
+      try {
+        const result = await discardChanges({ teamId: item.teamId, name: item.name, treeHash: item.localHash });
+        if (!isSameActiveSession(capturedSessionKey)) return;
+        if (result.state === "error") setDiscardFailed((current) => ({ ...current, [item.itemId]: { code: result.code, ...(result.paths ? { paths: result.paths } : {}) } }));
+        await queryClient.invalidateQueries({ queryKey: hubKey });
+      } catch {
+        if (isSameActiveSession(capturedSessionKey)) setDiscardFailed((current) => ({ ...current, [item.itemId]: { code: "bad_response" } }));
+      } finally {
+        if (mountedRef.current) setDiscarding(without);
+      }
+    },
+    [discardChanges, hubKey, isConnected, isSameActiveSession, queryClient],
+  );
+  const onChangeSent = useCallback(() => {
+    void queryClient.invalidateQueries({ queryKey: hubKey });
+  }, [hubKey, queryClient]);
+
   // The sync runs even when the screen was left meanwhile.
   const onPublished = useCallback(
     () => {
@@ -535,6 +600,67 @@ export function SkillHubScreen({
     const tools = [...new Set(failed.problems.flatMap((problem) => (problem.targetId ? [harnessLabel(problem.targetId)] : [])))];
     const text = t(failed.action === "install" ? "hub.installFailed" : "hub.uninstallFailed");
     return <Text style={styles.error}>{tools.length > 0 ? `${text} ${t("hub.failedTools", { tools: tools.join(", ") })}` : text}</Text>;
+  };
+  // What the member's own edits of a plugin copy are doing: the line, and the buttons that go with it.
+  const changeBlock = (item: TeamCard) => {
+    const state = changeCardState(item);
+    if (!state) return null;
+    const counts = changeCounts?.[item.itemId];
+    const working = discarding[item.itemId] === true;
+    const failed = discardFailed[item.itemId];
+    const button = (testID: string, label: string, onPress: () => void, primary = false, disabled = !isConnected || working) => (
+      <Pressable testID={testID} accessibilityRole="button" accessibilityLabel={label} disabled={disabled} onPress={onPress} style={primary ? styles.primary : styles.ghost}>
+        <Text style={primary ? styles.primaryText : styles.text}>{label}</Text>
+      </Pressable>
+    );
+    const send = (mode: "send" | "update", note?: string) => setChangeTarget({ mode, teamId: item.teamId, name: item.name, version: item.localVersion ?? item.version, ...(note ? { note } : {}) });
+    const reviewButtons = (
+      <>
+        {button(`hub-change-review:${item.itemId}`, t("changes.review"), () => send("send"), true)}
+        {button(`hub-change-discard:${item.itemId}`, working ? t("changes.discarding") : t("changes.discard"), () => void onDiscard(item), false, !isConnected || working || item.localHash === null)}
+      </>
+    );
+    let line: string;
+    let tone: "muted" | "error" = "muted";
+    let buttons: React.ReactNode = null;
+    switch (state.kind) {
+      case "local":
+        line = counts ? t("changes.cardLocal", counts) : t("changes.cardLocalPlain");
+        tone = "error";
+        buttons = reviewButtons;
+        break;
+      case "pending": {
+        const time = new Date(state.request.submittedAtMs).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" });
+        line = counts ? t("changes.cardPending", { time, ...counts }) : t("changes.cardPendingPlain", { time });
+        buttons = (
+          <>
+            {button(`hub-change-view:${item.itemId}`, t("changes.viewChanges"), () => setChangeTarget({ mode: "view", requestId: state.request.requestId, name: item.name }))}
+            {state.canUpdate ? button(`hub-change-update:${item.itemId}`, t("changes.updateRequest"), () => send("update", state.request.note)) : null}
+            {button(`hub-change-withdraw:${item.itemId}`, t("hub.requests.withdraw"), () => void onRequest(state.request, "withdraw"), false, !isConnected || acting[state.request.requestId] === true)}
+          </>
+        );
+        break;
+      }
+      case "approved":
+        line = t("changes.cardApproved", { version: state.version });
+        break;
+      case "rejected":
+        line = state.reason ? t("changes.cardRejected", { by: state.by || t("hub.dash"), reason: state.reason }) : t("changes.cardRejectedNoReason", { by: state.by || t("hub.dash") });
+        tone = "error";
+        buttons = reviewButtons;
+        break;
+      case "stale":
+        line = t("changes.cardStale", { version: state.version });
+        tone = "error";
+        break;
+    }
+    return (
+      <View testID={`hub-change:${item.itemId}`} style={{ gap: 8 }}>
+        <Text style={tone === "error" ? styles.error : styles.muted}>{line}</Text>
+        {failed ? <Text style={styles.error}>{t(changeErrorKey(failed.code))}{failed.paths && failed.paths.length > 0 ? ` ${failed.paths.join(", ")}` : ""}</Text> : null}
+        {buttons ? <View style={styles.row}>{buttons}</View> : null}
+      </View>
+    );
   };
   const scoreLabel = (value: ScoreView) => {
     if (value.kind === "insufficient") return t("hub.notEnough", { uses: value.uses });
@@ -1033,6 +1159,7 @@ export function SkillHubScreen({
               {problems(item).length < item.issues.length ? <Text style={styles.muted}>{t("hub.issue.replaced_local_copy")}</Text> : null}
             </Pressable>
             {teamFailure(item)}
+            {changeBlock(item)}
             {teamAction(item, `hub-team-action:${item.itemId}`)}
           </View>
         ))}
@@ -1236,6 +1363,7 @@ export function SkillHubScreen({
           ) : null}
         </Modal.Content>
       </Modal>
+      <SendChangeDialog key={`change:${sessionKey}`} target={isConnected ? changeTarget : null} styles={styles} onClose={() => setChangeTarget(null)} onSent={onChangeSent} />
       <PublishDialog
         key={sessionKey}
         open={publishOpen && isConnected}

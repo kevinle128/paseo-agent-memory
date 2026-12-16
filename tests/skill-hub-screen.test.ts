@@ -64,6 +64,7 @@ vi.mock("@tanstack/react-query", () => ({
     if (root === "local-inventory" && queryKey[1] === "plugins") {
       return { data: installedData, isError: installedError, isFetching: false };
     }
+    if (root === "skill-hub" && queryKey[2] === "change-counts") return { data: { "item-1": { files: 7, skills: 4 } }, isError: false, isFetching: false };
     if (root === "skill-hub") {
       if (hub.state !== "connected") return { data: hub, isError: false, isFetching: false };
       const usage = hubPhase === "fresh"
@@ -1179,5 +1180,90 @@ describe("SkillHubScreen team requests", () => {
       } finally {
         (hub as { requestsError?: unknown }).requestsError = undefined;
       }
+    }));
+});
+
+describe("SkillHubScreen own changes on a team plugin card", () => {
+  const ID = "tcreq-AbCdEf123456";
+  const HASH_A = "a".repeat(64);
+  const HASH_B = "b".repeat(64);
+  const card = () => renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab: "team" } } as unknown as PluginScreenProps));
+  const request = (extra: Partial<HubRequest> = {}): HubRequest => ({
+    requestId: ID, teamId: "team-1", name: "alpha-plugin", description: "d", fileCount: 7, totalBytes: 1, submittedBy: "ada", submittedAtMs: NOW, status: "pending", baseVersion: 2, contentHash: HASH_A, ...extra,
+  });
+  const withState = async (
+    managed: Record<string, unknown> | null,
+    mine: HubRequest[],
+    run: (surface: ReturnType<typeof card>) => Promise<void> | void,
+  ) => {
+    const saved = { managed: hub.managed };
+    (hub as { managed: unknown }).managed = [{ kind: "plugin", name: "alpha-plugin", teamId: "team-1", version: 2, ...(managed ?? {}) }];
+    (hub as { requests?: unknown }).requests = { review: [], mine };
+    try {
+      await run(card());
+    } finally {
+      (hub as { managed: unknown }).managed = saved.managed;
+      (hub as { requests?: unknown }).requests = undefined;
+      rescanHandler = async () => ({ state: "signed_out" });
+    }
+  };
+  const ids = (surface: ReturnType<typeof card>) => surface.press.map((item) => item.testID).filter((id) => id?.startsWith("hub-change-"));
+
+  it("offers review and discard for a changed copy that was not sent", () =>
+    withState({ local: "changed", localHash: HASH_A }, [], (surface) => {
+      expect(surface.texts.join("\n")).toContain('changes.cardLocal {"files":7,"skills":4}');
+      expect(ids(surface)).toEqual(["hub-change-review:item-1", "hub-change-discard:item-1"]);
+    }));
+
+  it("shows a pending request with view, withdraw, and update only when the copy differs from what was sent", () =>
+    withState({ local: "changed", localHash: HASH_B }, [request()], (surface) => {
+      expect(surface.texts.join("\n")).toContain("changes.cardPending");
+      expect(ids(surface)).toEqual(["hub-change-view:item-1", "hub-change-update:item-1", "hub-change-withdraw:item-1"]);
+    }).then(() =>
+      withState({ local: "changed", localHash: HASH_A }, [request()], (surface) => {
+        expect(ids(surface)).toEqual(["hub-change-view:item-1", "hub-change-withdraw:item-1"]);
+      }),
+    ));
+
+  it("withdraws a pending request from the card by its id", () =>
+    withState({ local: "changed", localHash: HASH_A }, [request()], async (surface) => {
+      const spy = vi.fn(async (_input?: unknown, _name?: string) => ({ state: "ok" }));
+      rescanHandler = spy;
+      surface.press.find((item) => item.testID === "hub-change-withdraw:item-1")?.onPress?.();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(spy.mock.calls.map((call) => [(call as unknown[])[1], (call as unknown[])[0]])).toEqual([["team.request", { action: "withdraw", requestId: ID }]]);
+    }));
+
+  it("says an approved change was approved when the copy is that version", () =>
+    withState({ version: 3 }, [request({ status: "approved", resultVersion: 3 })], (surface) => {
+      expect(surface.texts.join("\n")).toContain('changes.cardApproved {"version":3}');
+      expect(ids(surface)).toEqual([]);
+    }));
+
+  it("keeps the changes after a rejection and offers review and discard", () =>
+    withState({ local: "changed", localHash: HASH_A }, [request({ status: "rejected", decidedBy: "usr-9x1a", rejectReason: "still used" })], (surface) => {
+      expect(surface.texts.join("\n")).toContain('changes.cardRejected {"by":"usr-9x1a","reason":"still used"}');
+      expect(ids(surface)).toEqual(["hub-change-review:item-1", "hub-change-discard:item-1"]);
+    }));
+
+  it("says a request is not used when a newer version came out", () =>
+    withState({ local: "changed", localHash: HASH_A }, [request({ status: "stale" })], (surface) => {
+      expect(surface.texts.join("\n")).toContain('changes.cardStale {"version":2}');
+      expect(ids(surface)).toEqual([]);
+    }));
+
+  it("discards with the hash of the copy it showed", () =>
+    withState({ local: "changed", localHash: HASH_A }, [], async (surface) => {
+      const spy = vi.fn(async (_input?: unknown, _name?: string) => ({ state: "ok" }));
+      rescanHandler = spy;
+      surface.press.find((item) => item.testID === "hub-change-discard:item-1")?.onPress?.();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(spy.mock.calls.map((call) => [(call as unknown[])[1], (call as unknown[])[0]])).toEqual([["team.discard", { teamId: "team-1", name: "alpha-plugin", treeHash: HASH_A }]]);
+    }));
+
+  it("shows nothing for an unchanged copy", () =>
+    withState(null, [], (surface) => {
+      expect(ids(surface)).toEqual([]);
+      expect(surface.texts.join("\n")).not.toContain("changes.card");
     }));
 });

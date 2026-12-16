@@ -46,6 +46,10 @@ export const HubCatalogItem = z
     version: z.number(),
     updatedBy: z.string(),
     updatedAtMs: z.number(),
+    /** The note of the request behind this version. */
+    note: z.string().optional(),
+    /** The admin who approved the request behind this version. */
+    approvedBy: z.string().optional(),
   })
   .strict();
 export type HubCatalogItem = z.infer<typeof HubCatalogItem>;
@@ -58,6 +62,12 @@ export const HubManagedItem = z
     itemId: z.string().optional(),
     version: z.number(),
     skills: z.array(z.string()).optional(),
+    /** The folder on this machine differs from the installed version. Sync leaves it alone. */
+    local: z.literal("changed").optional(),
+    /** Catalog hash of the files a request would send, set with `local`. */
+    localHash: z.string().optional(),
+    /** The version an unchanged copy was updated from. */
+    updatedFrom: z.number().optional(),
   })
   .strict();
 export type HubManagedItem = z.infer<typeof HubManagedItem>;
@@ -146,6 +156,12 @@ export const HubRequest = z
     resultVersion: z.number().optional(),
     /** The reason an admin gave when rejecting, shown to the member. */
     rejectReason: z.string().optional(),
+    /** The catalog version the package was built on. */
+    baseVersion: z.number().optional(),
+    contentHash: z.string().optional(),
+    /** The note the submitter wrote. */
+    note: z.string().optional(),
+    decidedBy: z.string().optional(),
   })
   .strict();
 export type HubRequest = z.infer<typeof HubRequest>;

@@ -23,6 +23,9 @@ const INSTALLED_NAME_ORDER = [
   ".cursor-plugin/plugin.json",
 ] as const;
 
+/** Entries a file manager adds to a folder: never part of a package, so they are not a change. */
+export const FILE_MANAGER_JUNK = /(^|\/)(\.ds_store|thumbs\.db)$/i;
+
 export function isStrictlyInside(parentReal: string, targetReal: string): boolean {
   const prefix = parentReal.endsWith(sep) ? parentReal : parentReal + sep;
   return targetReal.startsWith(prefix);

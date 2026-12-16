@@ -188,6 +188,14 @@ export interface TeamCard {
   tools: HubSyncTarget[];
   /** Why the item is missing, behind, or only partly set up, from the last pull. */
   issues: TeamIssue[];
+  /** `conflict`: the copy on this machine has changes and the catalog has a newer version. */
+  localChange: "none" | "changed" | "conflict";
+  /** The version an unchanged copy was updated from, or null. */
+  updatedFrom: number | null;
+  /** The note of the request behind the catalog version. */
+  note: string;
+  /** The newest request of this account for this plugin, in any status. */
+  myRequest: HubRequest | null;
 }
 
 /** `other_team`: another team's item with the same name is the copy on this machine. */
@@ -428,20 +436,27 @@ function visibleUsage(events: readonly HubUsageEvent[]): HubUsageEvent[] {
   return events.filter((event) => !event.relativePath || relativeSkillPathError(event.relativePath) === null);
 }
 
-function localTeamVersion(item: HubCatalogItem, managed: readonly HubManagedItem[]): number | null {
-  const entry = managed.find(
+function localTeamEntry(item: HubCatalogItem, managed: readonly HubManagedItem[]): HubManagedItem | undefined {
+  return managed.find(
     (row) =>
       row.kind === item.kind &&
       row.name === item.name &&
       row.teamId === item.teamId &&
       (row.itemId === undefined || row.itemId === item.itemId),
   );
-  return entry ? entry.version : null;
 }
 
 function teamSyncStatus(serverVersion: number, localVersion: number | null): TeamSyncStatus {
   if (localVersion === null) return "missing";
   return localVersion !== serverVersion ? "outdated" : "current";
+}
+
+function newestRequest(mine: readonly HubRequest[] | undefined, item: HubCatalogItem): HubRequest | null {
+  let newest: HubRequest | null = null;
+  for (const row of mine ?? []) {
+    if (row.teamId === item.teamId && row.name === item.name && (!newest || row.submittedAtMs > newest.submittedAtMs)) newest = row;
+  }
+  return newest;
 }
 
 function sameItem(row: { kind: string; name: string; teamId: string }, item: HubCatalogItem): boolean {
@@ -650,7 +665,8 @@ export function buildHubScreen(input: HubScreenInput): HubScreenModel {
       return item.name.toLowerCase().includes(needle) || item.description.toLowerCase().includes(needle);
     })
     .map((item) => {
-      const localVersion = localTeamVersion(item, managed);
+      const entry = localTeamEntry(item, managed);
+      const localVersion = entry ? entry.version : null;
       const status = teamSyncStatus(item.version, localVersion);
       const issues = teamIssues(item, status, managed, sync);
       const tools = teamTools(item, status, sync);
@@ -671,6 +687,10 @@ export function buildHubScreen(input: HubScreenInput): HubScreenModel {
         status,
         tools,
         issues,
+        localChange: entry?.local !== "changed" ? ("none" as const) : item.version > entry.version ? ("conflict" as const) : ("changed" as const),
+        updatedFrom: entry?.updatedFrom ?? null,
+        note: item.note ?? "",
+        myRequest: newestRequest(hub?.requests?.mine, item),
       };
     });
   // A managed plugin that Claude Code also installed is one group in the installed section, not two.

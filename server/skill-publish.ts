@@ -15,17 +15,7 @@ import {
   type PublishSource,
 } from "../shared/publish";
 import { credentialMatchesOrigin } from "../shared/view";
-import {
-  CatalogAdminRequired,
-  CatalogRequestRefused,
-  CatalogWriteForbidden,
-  CatalogWriteRejected,
-  CatalogWriteStale,
-  CatalogWriteTooLarge,
-  CatalogWriteUnsupported,
-  InventoryApiError,
-  type InventoryApi,
-} from "./inventory-api";
+import { CatalogRequestRefused, InventoryApiError, type InventoryApi } from "./inventory-api";
 import {
   PublishLocalError,
   collectPluginWithSkill,
@@ -51,7 +41,7 @@ import type { OptedInPlugin, PendingUpload, Store } from "./store";
 export interface SkillPublishDeps {
   store: Pick<Store, "readCredential" | "readManaged">;
   readSettings(): Promise<MachineSettings>;
-  api: Pick<InventoryApi, "listTeams" | "upsertTeamCatalog" | "listTeamCatalog" | "submitTeamCatalogRequest">;
+  api: Pick<InventoryApi, "listTeams" | "listTeamCatalog" | "submitTeamCatalogRequest">;
   paths: Paths;
   /** Every skill folder this machine can see, to find an installed skill by name. */
   locateSkills(): Promise<readonly LocatedSkill[]>;
@@ -96,8 +86,6 @@ interface Session {
   instanceId: string;
   key: string;
   userId: string;
-  /** The teams and roles the login recorded. A role is a hint: it can be a week old, and Core decides. */
-  teams: readonly { name: string; role?: string }[];
 }
 
 class Refused extends Error {
@@ -141,11 +129,6 @@ function formatDisplayFolder(dir: string, rawHome: string): string {
 
 function codeFor(error: unknown): PublishErrorCode {
   if (error instanceof Refused || error instanceof PublishLocalError) return error.code;
-  if (error instanceof CatalogWriteForbidden) return "forbidden";
-  if (error instanceof CatalogWriteRejected) return "rejected";
-  if (error instanceof CatalogWriteTooLarge) return "too_large";
-  if (error instanceof CatalogWriteStale) return "plugin_changed";
-  if (error instanceof CatalogWriteUnsupported) return "server_outdated";
   if (error instanceof CatalogRequestRefused) {
     switch (error.reason) {
       case "request_stale":
@@ -195,7 +178,6 @@ export function createSkillPublish(deps: SkillPublishDeps) {
       instanceId: settings.instanceId,
       key: credential.key,
       userId: credential.account.userId,
-      teams: credential.teams,
     };
   }
 
@@ -439,19 +421,11 @@ export function createSkillPublish(deps: SkillPublishDeps) {
     return found;
   }
 
-  /** Only one login entry of that name says what the role is: two teams with one name leave it unknown. */
-  function adminHint(s: Session, name: string): boolean | undefined {
-    const same = s.teams.filter((team) => team.name === name);
-    const role = same.length === 1 ? same[0]!.role : undefined;
-    return role === "admin" ? true : role === "member" ? false : undefined;
-  }
-
   async function listTeams(s: Session) {
     const raw = await deps.api.listTeams(s.origin, s.instanceId, s.key, s.userId);
     const teams = raw.flatMap((team) => {
       if (!safeTeamId(team.teamId, s.key)) return [];
-      const admin = adminHint(s, team.name);
-      return [{ teamId: team.teamId, name: cleanTeamName(team.name, s.key) || team.teamId, ...(admin !== undefined ? { admin } : {}) }];
+      return [{ teamId: team.teamId, name: cleanTeamName(team.name, s.key) || team.teamId }];
     });
     if (teams.length === 0) throw new Refused("no_team");
     return teams;
@@ -552,8 +526,7 @@ export function createSkillPublish(deps: SkillPublishDeps) {
       const s = await session();
       // The team must be one of the user's own teams; Core still decides whether the user may write to it.
       const teams = await listTeams(s);
-      const team = teams.find((row) => row.teamId === input.teamId);
-      if (!team) throw new Refused("team_unknown");
+      if (!teams.some((row) => row.teamId === input.teamId)) throw new Refused("team_unknown");
       // Resolving again checks the team copy is still current, so a version published meanwhile is not overwritten.
       const resolved = await resolveSource(input.source, s);
       const { add } = resolved;
@@ -586,32 +559,8 @@ export function createSkillPublish(deps: SkillPublishDeps) {
         description: input.description ?? "",
         files,
       };
-      // A member's role skips the publish that Core would refuse. Any other role is tried: the role is a hint, and
-      // Core answers "admin required" when it was wrong, which turns into a request instead of an error.
-      let result: Awaited<ReturnType<typeof deps.api.upsertTeamCatalog>> | null = null;
-      if (team.admin !== false) {
-        try {
-          result = await deps.api.upsertTeamCatalog(s.origin, s.instanceId, s.key, {
-            ...record,
-            kind: "plugin",
-            // Core refuses the write when another publish changed the plugin since this team copy was installed.
-            ...(add ? { expectedVersion: add.team.version } : {}),
-          });
-        } catch (error) {
-          if (!(error instanceof CatalogAdminRequired)) throw error;
-        }
-      }
-      if (!result) return await sendRequest(s, record, add);
-      try {
-        await deps.markInstalled?.({ teamId: input.teamId, name: input.name });
-      } catch {
-        console.error("skill publish could not record the install");
-      }
-      if (!add) return PublishResult.parse({ state: "ok", ...result });
-      // The skill now lives in the team plugin, so the user's own folder is deleted and the pull installs the team
-      // copy. A project skill belongs to its repository and stays. Nothing is deleted through a linked folder.
-      const personalCopy = add.project ? "kept_project" : (await deletePersonalCopy(add.moveDir, deps.paths)) ? "deleted" : "delete_failed";
-      return PublishResult.parse({ state: "ok", ...result, personalCopy });
+      // Every change, an admin's too, is a request: Core takes no direct write.
+      return await sendRequest(s, record, add);
     } catch (error) {
       return { state: "error", code: codeFor(error) };
     }

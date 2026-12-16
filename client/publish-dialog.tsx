@@ -46,7 +46,7 @@ export interface PublishDialogProps {
   catalogError?: HubBranchCode;
   styles: ReturnType<typeof useStyles>;
   /** Called after a package was accepted, so this machine pulls it and the hub reloads the team catalog. */
-  onPublished: (personalCopyDeleted?: boolean) => void;
+  onPublished: () => void;
 }
 
 const NO_PLUGINS: readonly TeamPluginChoice[] = [];
@@ -165,10 +165,8 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, teamPlugins
       result = { state: "error", code: "bad_response" };
     }
     if (activePublish.current === mine) activePublish.current = null;
-    // The package may be live even when the dialog was closed meanwhile, so the hub reloads either way.
-    // A request is not live yet, but the hub reloads: the request shows in the team tab, and a new plugin is asked for here.
-    if (result.state === "ok") onPublishedRef.current(result.personalCopy === "deleted");
-    else if (result.state === "requested") onPublishedRef.current(false);
+    // The request exists even when the dialog was closed meanwhile, so the hub reloads either way: it shows in the team tab, and a new plugin is asked for here.
+    if (result.state === "requested") onPublishedRef.current();
     if (mine !== round.current) return;
     setBusy(false);
     if (result.state === "error") {
@@ -205,8 +203,6 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, teamPlugins
   const reviewSource = phase.step === "review" ? phase.source : null;
   const sent = review ? review.files.filter((file) => !file.skipped && !unticked.includes(file.path)) : [];
   const sentBytes = sent.reduce((sum, file) => sum + file.bytes, 0);
-  // A member's package goes to the admins; an admin, or a role the login did not record, publishes.
-  const requesting = review?.teams.find((team) => team.teamId === teamId)?.admin === false;
   const canPublish =
     review !== null &&
     !busy &&
@@ -221,14 +217,8 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, teamPlugins
         <View style={{ gap: 12 }}>
           {phase.step === "done" ? (
             <View style={{ gap: 8 }}>
-              <Text style={styles.text}>{phase.result.state === "requested" ? t("publish.requestedTitle") : t("publish.doneTitle")}</Text>
-              <Text style={styles.muted}>
-                {phase.result.state === "requested"
-                  ? t("publish.requested", { name: phase.name })
-                  : phase.result.unchanged
-                    ? t("publish.doneSame", { name: phase.name, version: phase.result.version })
-                    : t("publish.done", { name: phase.name, version: phase.result.version })}
-              </Text>
+              <Text style={styles.text}>{t("publish.requestedTitle")}</Text>
+              <Text style={styles.muted}>{t("publish.requested", { name: phase.name })}</Text>
               {phase.result.personalCopy ? (
                 <Text style={styles.muted}>{t(`publish.personal.${phase.result.personalCopy}`, { name: skillName ?? "" })}</Text>
               ) : null}
@@ -415,24 +405,24 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, teamPlugins
                     )}
                   </View>
                   <Text style={styles.muted}>{t("publish.skipNote")}</Text>
-                  <Text style={styles.muted}>{requesting ? t("publish.memberNote") : t("publish.adminNote")}</Text>
+                  <Text style={styles.muted}>{t("publish.memberNote")}</Text>
                   {fixed ? (
                     <View style={{ gap: 4 }}>
-                      <Text style={styles.label}>{requesting ? t("publish.afterRequestTitle") : t("publish.afterTitle")}</Text>
-                      <Text style={styles.muted}>{requesting ? t("publish.afterRequestText") : t("publish.afterText")}</Text>
+                      <Text style={styles.label}>{t("publish.afterRequestTitle")}</Text>
+                      <Text style={styles.muted}>{t("publish.afterRequestText")}</Text>
                     </View>
                   ) : null}
                   <View style={styles.row}>
                     <Pressable
                       testID="publish-submit"
                       accessibilityRole="button"
-                      accessibilityLabel={requesting ? t("publish.request") : t("publish.publish")}
+                      accessibilityLabel={t("publish.request")}
                       disabled={!canPublish}
                       onPress={() => void publish()}
                       style={styles.primary}
                     >
                       <Text style={styles.primaryText}>
-                        {requesting ? (busy ? t("publish.requesting") : t("publish.request")) : busy ? t("publish.publishing") : t("publish.publish")}
+                        {busy ? t("publish.requesting") : t("publish.request")}
                       </Text>
                     </Pressable>
                     {fixed ? (

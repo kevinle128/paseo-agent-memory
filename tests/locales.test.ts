@@ -93,9 +93,8 @@ describe("locale files", () => {
       "publish.otherCopy",
       "publish.useCopy",
       "publish.otherCopyManaged",
-      "publish.personal.deleted",
+      "publish.personal.kept_pending",
       "publish.personal.kept_project",
-      "publish.personal.delete_failed",
     ]) {
       expect(english.has(key), key).toBe(true);
     }
@@ -103,7 +102,7 @@ describe("locale files", () => {
       expect(english.has(key), key).toBe(true);
     }
     // The global Pull button and the backups it talked about are gone.
-    for (const gone of ["hub.pull", "hub.pulling", "publish.personal.moved", "publish.personal.move_failed"]) expect(english.has(gone), gone).toBe(false);
+    for (const gone of ["hub.pull", "hub.pulling", "publish.personal.moved", "publish.personal.move_failed", "publish.personal.deleted", "publish.personal.delete_failed", "publish.adminNote", "publish.publish", "publish.doneTitle", "publish.afterTitle", "publishErrors.forbidden", "publishErrors.plugin_changed"]) expect(english.has(gone), gone).toBe(false);
     for (const [key, text] of english) expect(text, key).not.toMatch(/backups|Pull from server/);
     for (const [key, text] of vietnamese) expect(text, key).not.toMatch(/backups|Kéo từ server/);
     for (const gone of ["publish.kindLabel", "publish.kindSkill", "publish.publishToTeam"]) expect(english.has(gone), gone).toBe(false);

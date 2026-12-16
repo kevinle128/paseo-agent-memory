@@ -25,49 +25,6 @@ export class UsageListUnsupported extends Error {
   }
 }
 
-/** Core refuses a catalog write from a user who is not an admin of the team. */
-export class CatalogWriteForbidden extends Error {
-  constructor() {
-    super("catalog write forbidden");
-    this.name = "CatalogWriteForbidden";
-  }
-}
-
-/** Core says the caller is not an admin of the team (`TEAM_CATALOG_ADMIN_REQUIRED`): the package can be sent as a request. */
-export class CatalogAdminRequired extends CatalogWriteForbidden {}
-
-/** The request body was over the limit of Core (HTTP 413). */
-export class CatalogWriteTooLarge extends Error {
-  constructor() {
-    super("catalog write too large");
-    this.name = "CatalogWriteTooLarge";
-  }
-}
-
-/** Core refused the package itself (name, path or size). The message is fixed and carries no request data. */
-export class CatalogWriteRejected extends Error {
-  constructor() {
-    super("catalog write rejected");
-    this.name = "CatalogWriteRejected";
-  }
-}
-
-/** The catalog item is no longer at the version the write was based on. */
-export class CatalogWriteStale extends Error {
-  constructor() {
-    super("catalog write stale");
-    this.name = "CatalogWriteStale";
-  }
-}
-
-/** Core does not know `expected_version`, so it cannot refuse a stale write; the write is not made. */
-export class CatalogWriteUnsupported extends Error {
-  constructor() {
-    super("catalog write unsupported");
-    this.name = "CatalogWriteUnsupported";
-  }
-}
-
 export type CatalogRequestFailure =
   | "request_stale"
   | "request_limit"
@@ -111,6 +68,10 @@ export const TeamCatalogItemSummary = z.object({
   file_count: z.number(),
   total_bytes: z.number(),
   updated_by: z.string(),
+  /** The admin who approved the request behind this version; absent on a server without version history. */
+  approved_by: z.string().nullable().optional(),
+  /** The note of the request behind this version. */
+  note: z.string().optional(),
   created_at_ms: z.number(),
   updated_at_ms: z.number(),
 });
@@ -119,21 +80,6 @@ export type TeamCatalogItemSummary = z.infer<typeof TeamCatalogItemSummary>;
 const TeamListPage = z.object({
   items: z.array(z.object({ team_id: z.string().min(1), name: z.string(), status: z.string().optional() }).loose()),
 });
-
-const UpsertResult = z.object({
-  item: z.object({ version: z.number(), file_count: z.number() }).loose(),
-  unchanged: z.boolean().optional(),
-});
-
-export interface CatalogUpsertInput {
-  teamId: string;
-  kind: "skill" | "plugin";
-  name: string;
-  description: string;
-  files: readonly { path: string; content: string; encoding: "utf-8" | "base64"; is_executable: boolean }[];
-  /** The version the package was built on. Core refuses the write when the stored version differs. */
-  expectedVersion?: number;
-}
 
 /** A member's package in the request queue. Core also sends the staged file list on `get`, which is not read here. */
 export const TeamCatalogRequestSummary = z
@@ -149,13 +95,24 @@ export const TeamCatalogRequestSummary = z
     status: z.enum(["pending", "approved", "rejected", "withdrawn", "stale", "expired"]),
     reject_reason: z.string().nullable().optional(),
     result_version: z.number().nullable().optional(),
+    /** Absent on a server without version history. */
+    base_version: z.number().optional(),
+    content_hash: z.string().optional(),
+    note: z.string().optional(),
+    decided_by: z.string().nullable().optional(),
   })
   .loose();
 export type TeamCatalogRequestSummary = z.infer<typeof TeamCatalogRequestSummary>;
 
-export interface CatalogRequestInput extends Omit<CatalogUpsertInput, "expectedVersion" | "kind"> {
+export interface CatalogRequestInput {
+  teamId: string;
+  name: string;
+  description: string;
+  files: readonly { path: string; content: string; encoding: "utf-8" | "base64"; is_executable: boolean }[];
   /** The catalog version of the plugin the package was built on; 0 when it is new. */
   baseVersion: number;
+  /** Why the package changed. Shown in the version history. */
+  note?: string;
 }
 
 export const TeamCatalogFile = z.object({
@@ -172,6 +129,25 @@ export const TeamCatalogPackage = z.object({
   files: z.array(TeamCatalogFile),
 });
 export type TeamCatalogPackage = z.infer<typeof TeamCatalogPackage>;
+
+/** One version of a team plugin as Core kept it. `changes` is null when Core does not know what changed. */
+export const TeamCatalogVersion = z.object({
+  version: z.number(),
+  content_hash: z.string().regex(/^[0-9a-f]{64}$/i),
+  file_count: z.number(),
+  total_bytes: z.number(),
+  description: z.string(),
+  note: z.string(),
+  updated_by: z.string(),
+  approved_by: z.string().nullable(),
+  request_id: z.string().nullable(),
+  changes: z.array(z.object({ path: z.string(), change: z.enum(["added", "modified", "deleted"]) })).nullable(),
+  created_at_ms: z.number(),
+});
+export type TeamCatalogVersion = z.infer<typeof TeamCatalogVersion>;
+
+export const TeamCatalogVersionPackage = z.object({ version: TeamCatalogVersion, files: z.array(TeamCatalogFile) });
+export type TeamCatalogVersionPackage = z.infer<typeof TeamCatalogVersionPackage>;
 
 export const UsageEvent = z.object({
   event_id: z.string().optional(),
@@ -467,69 +443,6 @@ export function createInventoryApi(opts: InventoryApiOptions) {
         .map((item) => ({ teamId: item.team_id, name: item.name }));
     },
 
-    /** Publish a skill or plugin to the team catalog. Core accepts the write from a team admin only. */
-    async upsertTeamCatalog(
-      origin: string,
-      instanceId: string,
-      key: string,
-      input: CatalogUpsertInput,
-    ): Promise<{ version: number; fileCount: number; unchanged: boolean }> {
-      const { status, json } = await send(
-        "team-catalog/upsert",
-        `${origin}/api/v1/skill/team-catalog/upsert`,
-        instanceId,
-        key,
-        {
-          user_key: key,
-          team_id: input.teamId,
-          kind: input.kind,
-          name: input.name,
-          description: input.description,
-          files: input.files,
-          ...(input.expectedVersion !== undefined ? { expected_version: input.expectedVersion } : {}),
-        },
-        PUBLISH_UPSERT_TIMEOUT_MS,
-      );
-      const envelope = Envelope.safeParse(json);
-      const code = envelope.success ? envelope.data.code : undefined;
-      // 40901 is Core's stable code for a write based on an older version.
-      if (input.expectedVersion !== undefined && (status === 409 || code === 40_901)) {
-        console.error("team-catalog/upsert failed (stale)");
-        throw new CatalogWriteStale();
-      }
-      // An older Core validates the body strictly and names the unknown key; only the key name is read, never logged.
-      const message = json && typeof json === "object" && typeof (json as { message?: unknown }).message === "string" ? (json as { message: string }).message : "";
-      if (input.expectedVersion !== undefined && code === 40_001 && message.includes("expected_version")) {
-        console.error("team-catalog/upsert failed (unsupported)");
-        throw new CatalogWriteUnsupported();
-      }
-      if (status === 403 || code === 40_301) {
-        console.error("team-catalog/upsert failed (forbidden)");
-        const data = envelope.success ? envelope.data.data : undefined;
-        const errorCode = data && typeof data === "object" ? (data as { error_code?: unknown }).error_code : undefined;
-        throw errorCode === "TEAM_CATALOG_ADMIN_REQUIRED" ? new CatalogAdminRequired() : new CatalogWriteForbidden();
-      }
-      if (status === 413 || code === 41_301) {
-        console.error("team-catalog/upsert failed (too_large)");
-        throw new CatalogWriteTooLarge();
-      }
-      if (status !== 401 && code !== 401 && ((status >= 400 && status < 500) || (code !== undefined && code >= 40_000 && code < 50_000))) {
-        console.error("team-catalog/upsert failed (rejected)");
-        throw new CatalogWriteRejected();
-      }
-      const parsed = interpret("team-catalog/upsert", status, json);
-      const result = UpsertResult.safeParse(parsed.data);
-      if (!result.success) {
-        console.error("team-catalog/upsert failed (bad_response)");
-        throw new InventoryApiError("bad_response");
-      }
-      return {
-        version: result.data.item.version,
-        fileCount: result.data.item.file_count,
-        unchanged: result.data.unchanged === true,
-      };
-    },
-
     /**
      * A member sends a plugin package to the admins of the team. Core builds the request from the same package rules
      * as an upsert and refuses it as stale when `baseVersion` is not the catalog version of the plugin.
@@ -551,6 +464,7 @@ export function createInventoryApi(opts: InventoryApiOptions) {
           name: input.name,
           description: input.description,
           base_version: input.baseVersion,
+          ...(input.note ? { note: input.note } : {}),
           files: input.files,
         },
         PUBLISH_UPSERT_TIMEOUT_MS,
@@ -619,6 +533,53 @@ export function createInventoryApi(opts: InventoryApiOptions) {
       const parsed = TeamCatalogPackage.safeParse(envelope.data);
       if (!parsed.success) {
         console.error("team-catalog/get failed (bad_response)");
+        throw new InventoryApiError("bad_response");
+      }
+      return parsed.data;
+    },
+
+    /** The versions of one team plugin, newest first. Any active member of the team may read them. */
+    async listTeamCatalogVersions(
+      origin: string,
+      instanceId: string,
+      key: string,
+      input: { teamId: string; name: string },
+    ): Promise<TeamCatalogVersion[]> {
+      const { status, json } = await send(
+        "team-catalog/history/list",
+        `${origin}/api/v1/skill/team-catalog/history/list`,
+        instanceId,
+        key,
+        { user_key: key, team_id: input.teamId, kind: "plugin", name: input.name },
+      );
+      const envelope = interpret("team-catalog/history/list", status, json);
+      const parsed = z.object({ versions: z.array(TeamCatalogVersion) }).safeParse(envelope.data);
+      if (!parsed.success) {
+        console.error("team-catalog/history/list failed (bad_response)");
+        throw new InventoryApiError("bad_response");
+      }
+      return parsed.data.versions;
+    },
+
+    /** One version of a team plugin with its files. A version never changes once written. */
+    async getTeamCatalogVersion(
+      origin: string,
+      instanceId: string,
+      key: string,
+      input: { teamId: string; name: string; version: number },
+    ): Promise<TeamCatalogVersionPackage> {
+      const { status, json } = await send(
+        "team-catalog/history/get",
+        `${origin}/api/v1/skill/team-catalog/history/get`,
+        instanceId,
+        key,
+        { user_key: key, team_id: input.teamId, kind: "plugin", name: input.name, version: input.version },
+        PUBLISH_UPSERT_TIMEOUT_MS,
+      );
+      const envelope = interpret("team-catalog/history/get", status, json);
+      const parsed = TeamCatalogVersionPackage.safeParse(envelope.data);
+      if (!parsed.success) {
+        console.error("team-catalog/history/get failed (bad_response)");
         throw new InventoryApiError("bad_response");
       }
       return parsed.data;

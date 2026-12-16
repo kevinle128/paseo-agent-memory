@@ -6,6 +6,7 @@ import { resolvePaths } from "../server/harness-paths";
 import { createInventoryApi } from "../server/inventory-api";
 import { buildSyncReport, createSkillHub } from "../server/skill-hub";
 import { createStore, type CredentialFile } from "../server/store";
+import { hashTeamCatalogFiles } from "../server/team-catalog";
 
 const SECRET = "pam-test-key-9f3a/SECRET";
 const PATH = "/Users/secret/alpha-skill";
@@ -261,6 +262,8 @@ describe("skill.hub read", () => {
                 file_count: 1,
                 total_bytes: 10,
                 updated_by: "ada",
+                approved_by: "usr-bob",
+                note: "fix the build",
                 created_at_ms: NOW,
                 updated_at_ms: NOW,
               },
@@ -320,6 +323,7 @@ describe("skill.hub read", () => {
       if (snapshot.state !== "connected") return;
       expect(snapshot.catalog.map((item) => item.name)).toEqual(["alpha-skill"]);
       expect(snapshot.catalog[0]?.description).toBe("");
+      expect(snapshot.catalog[0]).toMatchObject({ note: "fix the build", approvedBy: "usr-bob" });
       expect(snapshot.usage).toEqual([
         expect.objectContaining({ skillName: "alpha-skill", outcome: "completed", relativePath: "alpha-skill/SKILL.md" }),
       ]);
@@ -483,7 +487,8 @@ describe("skill.hub read", () => {
     }
   });
 
-  it("lists managed plugin skills only inside the catalog root and keeps empty arrays for zero-skill plugins", async () => {
+  it("lists managed plugin skills only inside the catalog root, keeps empty arrays for zero-skill plugins, and marks only a copy that differs from the install", async () => {
+    const INSTALLED_HASH = hashTeamCatalogFiles([{ path: "skills/alpha/SKILL.md", bytes: Buffer.from("# alpha\n"), executable: false }]);
     const home = join(tmp, "home");
     const storeDir = join(tmp, "store-paths");
     await mkdir(storeDir, { recursive: true });
@@ -504,7 +509,7 @@ describe("skill.hub read", () => {
       agyPlugins: [],
       cursorPlugins: [],
       claudePlugins: [], codexPlugins: [], catalogItems: [
-        { kind: "plugin", name: "with-skill", teamId: "team-1", itemId: "i1", version: 1, contentHash: "a".repeat(64) },
+        { kind: "plugin", name: "with-skill", teamId: "team-1", itemId: "i1", version: 2, contentHash: INSTALLED_HASH, updatedFrom: 1 },
         { kind: "plugin", name: "empty-plugin", teamId: "team-1", itemId: "i2", version: 1, contentHash: "b".repeat(64) },
         { kind: "plugin", name: "escaped", teamId: "team-1", itemId: "i3", version: 1, contentHash: "c".repeat(64) },
       ],
@@ -523,8 +528,8 @@ describe("skill.hub read", () => {
       const snapshot = await hub.read();
       if (snapshot.state !== "connected") throw new Error("expected connected");
       expect(snapshot.managed).toEqual([
-        { kind: "plugin", name: "with-skill", teamId: "team-1", itemId: "i1", version: 1, skills: ["alpha"] },
-        { kind: "plugin", name: "empty-plugin", teamId: "team-1", itemId: "i2", version: 1, skills: [] },
+        { kind: "plugin", name: "with-skill", teamId: "team-1", itemId: "i1", version: 2, skills: ["alpha"], updatedFrom: 1 },
+        { kind: "plugin", name: "empty-plugin", teamId: "team-1", itemId: "i2", version: 1, skills: [], local: "changed", localHash: hashTeamCatalogFiles([]) },
         { kind: "plugin", name: "escaped", teamId: "team-1", itemId: "i3", version: 1 },
       ]);
     } finally {
@@ -577,13 +582,39 @@ describe("skill.hub requests", () => {
       if (snapshot.state !== "connected") throw new Error("expected connected");
       // Only a pending request is in the admin queue, whatever the list sent.
       expect(snapshot.requests?.review).toEqual([
-        { requestId: ID, teamId: "team-1", teamName: "studio", name: "pack", description: "d", fileCount: 2, totalBytes: 10, submittedBy: "usr-ann", submittedAtMs: 1000, status: "pending" },
+        { requestId: ID, teamId: "team-1", teamName: "studio", name: "pack", description: "d", fileCount: 2, totalBytes: 10, submittedBy: "usr-ann", submittedAtMs: 1000, status: "pending", baseVersion: 0 },
       ]);
       expect(snapshot.requests?.mine).toEqual([
         expect.objectContaining({ status: "rejected", rejectReason: "too big" }),
         expect.objectContaining({ status: "approved", resultVersion: 2 }),
       ]);
       expect(snapshot.requestsError).toBeUndefined();
+    } finally {
+      lifetime.abort();
+    }
+  });
+
+  it("carries the base version, the hash, the note and the decider of a request, and drops a note that holds the key", async () => {
+    const { hub, lifetime } = await fixture(
+      fetchWith(() =>
+        jsonResponse({
+          code: 0,
+          data: {
+            review: [],
+            mine: [
+              row({ base_version: 3, content_hash: "A".repeat(64), note: "fix the build", status: "approved", decided_by: "usr-bob", result_version: 4 }),
+              row({ request_id: "tcreq-ZzYyXx987654", note: `leak ${SECRET}` }),
+            ],
+          },
+        }),
+      ),
+    );
+    try {
+      const snapshot = await hub.read();
+      if (snapshot.state !== "connected") throw new Error("expected connected");
+      expect(snapshot.requests?.mine[0]).toMatchObject({ baseVersion: 3, contentHash: "a".repeat(64), note: "fix the build", decidedBy: "usr-bob" });
+      expect(snapshot.requests?.mine[1]).not.toHaveProperty("note");
+      expect(JSON.stringify(snapshot)).not.toContain(SECRET);
     } finally {
       lifetime.abort();
     }

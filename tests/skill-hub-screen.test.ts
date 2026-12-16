@@ -508,14 +508,14 @@ describe("SkillHubScreen", () => {
     }
   });
 
-  it("pulls on this machine after a publish, then reloads the hub", async () => {
+  it("pulls on this machine after a request is sent, then reloads the hub", async () => {
     const calls: string[] = [];
     rescanHandler = async (_input, name) => {
       calls.push(name ?? "");
       if (name === "skill.publish-preview") {
         return { state: "ok", folder: "~/p", files: [{ path: "plugin.json", bytes: 2 }], sentBytes: 2, defaultName: "p", teams: [{ teamId: "team-1", name: "t" }] };
       }
-      if (name === "skill.publish") return { state: "ok", version: 2, fileCount: 1, unchanged: false };
+      if (name === "skill.publish") return { state: "requested", fileCount: 1 };
       return { ok: true };
     };
     invalidateCalls.length = 0;

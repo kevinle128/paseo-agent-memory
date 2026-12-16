@@ -3,16 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolvePaths } from "../server/harness-paths";
-import {
-  CatalogAdminRequired,
-  CatalogRequestRefused,
-  CatalogWriteForbidden,
-  CatalogWriteRejected,
-  CatalogWriteStale,
-  CatalogWriteUnsupported,
-  InventoryApiError,
-  type TeamCatalogItemSummary,
-} from "../server/inventory-api";
+import { CatalogRequestRefused, InventoryApiError, type TeamCatalogItemSummary } from "../server/inventory-api";
 import { sealTree } from "./seal-tree";
 import { createSkillPublish, type SkillPublishDeps } from "../server/skill-publish";
 import type { LocatedSkill } from "../server/skill-scanner";
@@ -67,7 +58,6 @@ type SetupOverrides = Omit<Partial<SkillPublishDeps>, "api" | "store"> & {
 };
 
 function setup(overrides: SetupOverrides = {}) {
-  const upsert = vi.fn(async () => ({ version: 2, fileCount: 2, unchanged: false }));
   const submit = vi.fn(async () => ({ requestId: REQUEST_ID, fileCount: 2 }));
   const listTeams = vi.fn(async () => TEAMS);
   const { api, store, ...rest } = overrides;
@@ -78,10 +68,10 @@ function setup(overrides: SetupOverrides = {}) {
     now: () => NOW,
     home: () => root,
     ...rest,
-    api: { listTeams, upsertTeamCatalog: upsert, submitTeamCatalogRequest: submit, listTeamCatalog: async () => [], ...api },
+    api: { listTeams, submitTeamCatalogRequest: submit, listTeamCatalog: async () => [], ...api },
     store: { readCredential: async () => credential(), readManaged: async () => null, ...store },
   };
-  return { svc: createSkillPublish(deps), upsert, submit, listTeams };
+  return { svc: createSkillPublish(deps), submit, listTeams };
 }
 
 const source = () => ({ path: dir });
@@ -99,12 +89,12 @@ describe("preview", () => {
   });
 
   it("refuses kind skill: the team catalog holds plugins only", async () => {
-    const { svc, upsert } = setup();
+    const { svc, submit } = setup();
     expect(await svc.preview({ kind: "skill", source: source() })).toEqual({ state: "error", code: "plugins_only" });
     expect(
       await svc.publish({ kind: "skill", source: source(), name: "cocos-build-ios", teamId: "team-a", reviewedPaths: ["SKILL.md"], includePaths: ["SKILL.md"] }),
     ).toEqual({ state: "error", code: "plugins_only" });
-    expect(upsert).not.toHaveBeenCalled();
+    expect(submit).not.toHaveBeenCalled();
   });
 
   it("normalizes trailing slashes in home and filters unsafe team entries", async () => {
@@ -158,21 +148,21 @@ describe("publish", () => {
   });
 
   it("sends the plugin files to the chosen team without the secret file", async () => {
-    const { svc, upsert } = setup();
-    expect(await svc.publish(input())).toEqual({ state: "ok", version: 2, fileCount: 2, unchanged: false });
-    const [origin, instanceId, key, sent] = upsert.mock.calls[0] as unknown as [string, string, string, { teamId: string; kind: string; name: string; description: string; files: { path: string }[] }];
+    const { svc, submit } = setup();
+    expect(await svc.publish(input())).toEqual({ state: "requested", fileCount: 2 });
+    const [origin, instanceId, key, sent] = submit.mock.calls[0] as unknown as [string, string, string, { teamId: string; name: string; description: string; baseVersion: number; files: { path: string }[] }];
     expect([origin, instanceId, key]).toEqual(["https://panel.example", "inst-1", SECRET]);
-    expect(sent).toMatchObject({ teamId: "team-a", kind: "plugin", name: "cocos-build-ios", description: "Build and sign the iOS bundle" });
+    expect(sent).toMatchObject({ teamId: "team-a", name: "cocos-build-ios", description: "Build and sign the iOS bundle", baseVersion: 0 });
     expect(sent.files.map((file) => file.path).sort()).toEqual(["SKILL.md", "plugin.json", "scripts/build.sh"]);
     expect(JSON.stringify(sent)).not.toContain(SECRET);
   });
 
   it("sends only the files the admin left ticked, and refuses to drop the manifest", async () => {
-    const { svc, upsert } = setup();
+    const { svc, submit } = setup();
     await svc.publish(input({ includePaths: ["plugin.json"] }));
-    expect((upsert.mock.calls[0] as unknown as [string, string, string, { files: { path: string }[] }])[3].files.map((file) => file.path)).toEqual(["plugin.json"]);
+    expect((submit.mock.calls[0] as unknown as [string, string, string, { files: { path: string }[] }])[3].files.map((file) => file.path)).toEqual(["plugin.json"]);
     expect(await svc.publish(input({ includePaths: ["SKILL.md", "scripts/build.sh"] }))).toEqual({ state: "error", code: "not_a_plugin" });
-    expect(upsert).toHaveBeenCalledTimes(1);
+    expect(submit).toHaveBeenCalledTimes(1);
   });
 
   it("previews and publishes a plugin, and refuses when no valid manifest remains included", async () => {
@@ -181,7 +171,7 @@ describe("publish", () => {
     await writeFile(join(pluginDir, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "my-plugin" }));
     await writeFile(join(pluginDir, "plugin.json"), "{invalid");
     await writeFile(join(pluginDir, "README.md"), "# plugin\n");
-    const { svc, upsert } = setup();
+    const { svc, submit } = setup();
 
     const preview = await svc.preview({ kind: "plugin", source: { path: pluginDir } });
     expect(preview).toMatchObject({ state: "ok", defaultName: "my-plugin" });
@@ -197,8 +187,8 @@ describe("publish", () => {
         reviewedPaths: reviewed,
         includePaths: [".claude-plugin/plugin.json", "README.md"],
       }),
-    ).toMatchObject({ state: "ok" });
-    expect(upsert).toHaveBeenCalledTimes(1);
+    ).toMatchObject({ state: "requested" });
+    expect(submit).toHaveBeenCalledTimes(1);
 
     // Unticking the only valid manifest (even if an invalid plugin.json stays ticked) is refused.
     expect(
@@ -212,46 +202,42 @@ describe("publish", () => {
         includePaths: ["README.md", "plugin.json"],
       }),
     ).toEqual({ state: "error", code: "not_a_plugin" });
-    expect(upsert).toHaveBeenCalledTimes(1);
+    expect(submit).toHaveBeenCalledTimes(1);
   });
 
   it("never sends a file that appeared after the admin looked at the list", async () => {
-    const { svc, upsert } = setup();
+    const { svc, submit } = setup();
     await writeFile(join(dir, "token-cache.json"), JSON.stringify({ token: SECRET }));
     expect(await svc.publish(input())).toEqual({ state: "error", code: "changed" });
     // Not even when the client claims to include it: the list it reviewed is the limit.
     expect(await svc.publish(input({ includePaths: ["SKILL.md", "plugin.json", "scripts/build.sh", "token-cache.json"] }))).toEqual({ state: "error", code: "changed" });
-    expect(upsert).not.toHaveBeenCalled();
+    expect(submit).not.toHaveBeenCalled();
     // A file the admin listed and unticked stays out, and a file that left the folder is no problem.
-    expect(await svc.publish(input({ reviewedPaths: ["SKILL.md", "plugin.json", "scripts/build.sh", "token-cache.json", "gone.txt"], includePaths: ["plugin.json"] }))).toMatchObject({ state: "ok" });
-    expect((upsert.mock.calls[0] as unknown as [string, string, string, { files: { path: string }[] }])[3].files.map((file) => file.path)).toEqual(["plugin.json"]);
-  });
-
-  it("maps a body over the limit of Core to too_large", async () => {
-    const { CatalogWriteTooLarge } = await import("../server/inventory-api");
-    const big = setup({ api: { upsertTeamCatalog: async () => { throw new CatalogWriteTooLarge(); } } });
-    expect(await big.svc.publish(input())).toEqual({ state: "error", code: "too_large" });
+    expect(await svc.publish(input({ reviewedPaths: ["SKILL.md", "plugin.json", "scripts/build.sh", "token-cache.json", "gone.txt"], includePaths: ["plugin.json"] }))).toMatchObject({ state: "requested" });
+    expect((submit.mock.calls[0] as unknown as [string, string, string, { files: { path: string }[] }])[3].files.map((file) => file.path)).toEqual(["plugin.json"]);
   });
 
   it("refuses a team that is not one of the user's teams, and a bad name, before any upload", async () => {
-    const { svc, upsert } = setup();
+    const { svc, submit } = setup();
     expect(await svc.publish(input({ teamId: "team-x" }))).toEqual({ state: "error", code: "team_unknown" });
     expect(await svc.publish(input({ name: "../evil" }))).toEqual({ state: "error", code: "name_invalid" });
-    expect(upsert).not.toHaveBeenCalled();
+    expect(submit).not.toHaveBeenCalled();
   });
 
   it("maps a refusal by Core and a network failure to a short code", async () => {
-    const forbidden = setup({ api: { upsertTeamCatalog: async () => { throw new CatalogWriteForbidden(); } } });
-    expect(await forbidden.svc.publish(input())).toEqual({ state: "error", code: "forbidden" });
-    const rejected = setup({ api: { upsertTeamCatalog: async () => { throw new CatalogWriteRejected(); } } });
-    expect(await rejected.svc.publish(input())).toEqual({ state: "error", code: "rejected" });
-    const down = setup({ api: { upsertTeamCatalog: async () => { throw new InventoryApiError("network"); } } });
+    const refusal = (reason: ConstructorParameters<typeof CatalogRequestRefused>[0]) =>
+      setup({ api: { submitTeamCatalogRequest: async () => { throw new CatalogRequestRefused(reason); } } });
+    expect(await refusal("too_large").svc.publish(input())).toEqual({ state: "error", code: "too_large" });
+    expect(await refusal("rejected").svc.publish(input())).toEqual({ state: "error", code: "rejected" });
+    expect(await refusal("request_stale").svc.publish(input())).toEqual({ state: "error", code: "request_stale" });
+    const down = setup({ api: { submitTeamCatalogRequest: async () => { throw new InventoryApiError("network"); } } });
     expect(await down.svc.publish(input())).toEqual({ state: "error", code: "network" });
   });
 
-  it("reports an unchanged package", async () => {
-    const { svc } = setup({ api: { upsertTeamCatalog: async () => ({ version: 2, fileCount: 2, unchanged: true }) } });
-    expect(await svc.publish(input())).toMatchObject({ state: "ok", unchanged: true });
+  it("sends a request for an admin too, and never writes the catalog directly", async () => {
+    const admin = setup({ store: { readCredential: async () => ({ ...credential(), teams: [{ name: "game-studio", role: "admin" }] }) } });
+    expect(await admin.svc.publish(input())).toEqual({ state: "requested", fileCount: 2 });
+    expect(admin.submit).toHaveBeenCalledTimes(1);
   });
 
   it("rejects malformed input", async () => {
@@ -298,18 +284,18 @@ describe("a plugin Claude Code installed", () => {
   it("finds it only through the installed list: an unknown key or no list is not_found", async () => {
     expect(await withPlugin().svc.preview({ kind: "plugin", source: { claudePlugin: "other@market" } })).toEqual({ state: "error", code: "not_found" });
     expect(await setup().svc.preview({ kind: "plugin", source: claudeSource })).toEqual({ state: "error", code: "not_found" });
-    const { svc, upsert } = withPlugin();
+    const { svc, submit } = withPlugin();
     expect(await svc.publish(input({ source: { claudePlugin: "other@market" } }))).toEqual({ state: "error", code: "not_found" });
-    expect(upsert).not.toHaveBeenCalled();
+    expect(submit).not.toHaveBeenCalled();
   });
 
   it("refuses a Claude plugin source for a skill and a source that also names a path", async () => {
-    const { svc, upsert } = withPlugin();
+    const { svc, submit } = withPlugin();
     expect(await svc.preview({ kind: "skill", source: claudeSource })).toEqual({ state: "error", code: "plugins_only" });
     expect(await svc.publish(input({ kind: "skill" }))).toEqual({ state: "error", code: "plugins_only" });
     expect(await svc.preview({ kind: "plugin", source: { claudePlugin: "pengi@market", path: dir } } as never)).toEqual({ state: "error", code: "bad_response" });
     expect(await svc.preview({ kind: "plugin", source: { claudePlugin: "../../etc@x" } } as never)).toEqual({ state: "error", code: "bad_response" });
-    expect(upsert).not.toHaveBeenCalled();
+    expect(submit).not.toHaveBeenCalled();
   });
 
   it("says not_a_plugin when the install folder has no manifest", async () => {
@@ -322,26 +308,26 @@ describe("a plugin Claude Code installed", () => {
     expect(await withPlugin().svc.preview({ kind: "plugin", source: claudeSource })).toEqual({ state: "error", code: "too_large" });
   });
 
-  it("publishes the whole plugin as kind plugin, and still refuses a file that was not in the reviewed list", async () => {
-    const { svc, upsert } = withPlugin();
-    expect(await svc.publish(input())).toEqual({ state: "ok", version: 2, fileCount: 2, unchanged: false });
-    const sent = (upsert.mock.calls[0] as unknown as [string, string, string, { kind: string; name: string; files: { path: string }[] }])[3];
-    expect(sent).toMatchObject({ kind: "plugin", name: "pengi" });
+  it("sends the whole plugin, and still refuses a file that was not in the reviewed list", async () => {
+    const { svc, submit } = withPlugin();
+    expect(await svc.publish(input())).toEqual({ state: "requested", fileCount: 2 });
+    const sent = (submit.mock.calls[0] as unknown as [string, string, string, { name: string; files: { path: string }[] }])[3];
+    expect(sent).toMatchObject({ name: "pengi" });
     expect(sent.files.map((file) => file.path).sort()).toEqual([".claude-plugin/plugin.json", "skills/pengi/SKILL.md"]);
     await writeFile(join(installDir, "skills", "pengi", "extra.md"), "new");
     expect(await svc.publish(input())).toEqual({ state: "error", code: "changed" });
-    expect(upsert).toHaveBeenCalledTimes(1);
+    expect(submit).toHaveBeenCalledTimes(1);
   });
 
   it("does not send a link inside the plugin that points out of it", async () => {
     await writeFile(join(root, "outside.txt"), "outside-secret");
     await symlink(join(root, "outside.txt"), join(installDir, "skills", "pengi", "leak.md"));
-    const { svc, upsert } = withPlugin();
+    const { svc, submit } = withPlugin();
     const preview = await svc.preview({ kind: "plugin", source: claudeSource });
     if (preview.state !== "ok") throw new Error("expected ok");
     expect(preview.files.find((file) => file.path === "skills/pengi/leak.md")?.skipped).toBe("symlink");
     await svc.publish(input());
-    expect(JSON.stringify(upsert.mock.calls)).not.toContain("outside-secret");
+    expect(JSON.stringify(submit.mock.calls)).not.toContain("outside-secret");
   });
 
   it("finds a copy Agent-Memory installed in Antigravity under its recorded install name", async () => {
@@ -492,7 +478,7 @@ describe("adding a skill to a team plugin", () => {
     expect(await old.svc.preview({ kind: "plugin", source: addSource })).toEqual({ state: "error", code: "team_copy_outdated" });
     // A version published after the preview blocks the publish too.
     expect(await old.svc.publish(input())).toEqual({ state: "error", code: "team_copy_outdated" });
-    expect(old.upsert).not.toHaveBeenCalled();
+    expect(old.submit).not.toHaveBeenCalled();
     const gone = team({ api: { listTeamCatalog: async () => [] } });
     expect(await gone.svc.preview({ kind: "plugin", source: addSource })).toEqual({ state: "error", code: "not_found" });
     await rm(pluginDir, { recursive: true });
@@ -500,30 +486,31 @@ describe("adding a skill to a team plugin", () => {
   });
 
   it("refuses a team copy that was edited on this machine, at preview and again at publish", async () => {
-    const { svc, upsert } = team();
+    const { svc, submit } = team();
     expect(await svc.preview({ kind: "plugin", source: addSource })).toMatchObject({ state: "ok" });
     await writeFile(join(pluginDir, "skills", "keep", "SKILL.md"), "# edited here");
     expect(await svc.preview({ kind: "plugin", source: addSource })).toEqual({ state: "error", code: "team_copy_modified" });
     expect(await svc.publish(input())).toEqual({ state: "error", code: "team_copy_modified" });
-    expect(upsert).not.toHaveBeenCalled();
+    expect(submit).not.toHaveBeenCalled();
   });
 
-  it("sends the version of the team copy, and keeps the user's folder when Core says the plugin changed or cannot check", async () => {
-    const { svc, upsert } = team();
+  it("sends the version of the team copy as the base, and keeps the user's folder when Core refuses the request", async () => {
+    const { svc, submit } = team();
     await svc.publish(input());
-    expect((upsert.mock.calls[0] as unknown as [string, string, string, { expectedVersion?: number }])[3].expectedVersion).toBe(3);
+    expect((submit.mock.calls[0] as unknown as [string, string, string, { baseVersion: number }])[3].baseVersion).toBe(3);
     await mkdir(dir, { recursive: true });
     await writeFile(join(dir, "SKILL.md"), "# cocos build ios\n");
-    for (const [error, code] of [[new CatalogWriteStale(), "plugin_changed"], [new CatalogWriteUnsupported(), "server_outdated"]] as const) {
-      const failing = team({ api: { listTeamCatalog: async () => [TEAM_ITEM], upsertTeamCatalog: async () => { throw error; } } });
-      expect(await failing.svc.publish(input({ includePaths: merged.filter((path) => path !== "skills/cocos-build-ios/scripts/build.sh"), reviewedPaths: merged }))).toEqual({ state: "error", code });
+    for (const reason of ["request_stale", "server_outdated"] as const) {
+      const failing = team({ api: { listTeamCatalog: async () => [TEAM_ITEM], submitTeamCatalogRequest: async () => { throw new CatalogRequestRefused(reason); } } });
+      expect(await failing.svc.publish(input({ includePaths: merged.filter((path) => path !== "skills/cocos-build-ios/scripts/build.sh"), reviewedPaths: merged }))).toEqual({ state: "error", code: reason });
       expect(await readFile(join(dir, "SKILL.md"), "utf8")).toBe("# cocos build ios\n");
     }
-    // A plain upload has no team copy to compare, so it sends no expected version.
+    // A plain upload has no team copy: it is built on version 0 when the team has no plugin of that name.
     const plain = setup();
     await writeFile(join(dir, "plugin.json"), JSON.stringify({ name: "cocos-build-ios" }));
-    await plain.svc.publish({ kind: "plugin", source: { path: dir }, name: "cocos-build-ios", teamId: "team-a", reviewedPaths: ["SKILL.md", "plugin.json"], includePaths: ["SKILL.md", "plugin.json"] });
-    expect((plain.upsert.mock.calls[0] as unknown as [string, string, string, { expectedVersion?: number }])[3].expectedVersion).toBeUndefined();
+    const all = ["SKILL.md", "plugin.json", "scripts/build.sh"];
+    await plain.svc.publish({ kind: "plugin", source: { path: dir }, name: "cocos-build-ios", teamId: "team-a", reviewedPaths: all, includePaths: all });
+    expect((plain.submit.mock.calls[0] as unknown as [string, string, string, { baseVersion: number }])[3].baseVersion).toBe(0);
   });
 
   it("finds the skill by name, refuses two folders with that name, and skips plugin copies", async () => {
@@ -536,53 +523,53 @@ describe("adding a skill to a team plugin", () => {
     expect(await team({ locateSkills: async () => [at(dir), at(other, "third_party_plugin")] }).svc.preview({ kind: "plugin", source: addSource })).toMatchObject({ state: "ok" });
   });
 
-  it("publishes the merged plugin under its own name and team, then deletes the user's own copy and keeps no backup", async () => {
-    const { svc, upsert } = team();
+  it("sends the merged plugin under its own name and team, and keeps the user's own copy until it is approved", async () => {
+    const { svc, submit } = team();
     expect(await svc.publish(input({ name: "other" }))).toEqual({ state: "error", code: "name_invalid" });
     expect(await svc.publish(input({ teamId: "team-b" }))).toEqual({ state: "error", code: "team_unknown" });
-    expect(upsert).not.toHaveBeenCalled();
-    expect(await svc.publish(input())).toEqual({ state: "ok", version: 2, fileCount: 2, unchanged: false, personalCopy: "deleted" });
-    const sent = (upsert.mock.calls[0] as unknown as [string, string, string, { kind: string; name: string; teamId: string; files: { path: string; content: string }[] }])[3];
-    expect(sent).toMatchObject({ kind: "plugin", name: "pack", teamId: "team-a" });
+    expect(submit).not.toHaveBeenCalled();
+    expect(await svc.publish(input())).toEqual({ state: "requested", fileCount: 2, personalCopy: "kept_pending" });
+    const sent = (submit.mock.calls[0] as unknown as [string, string, string, { name: string; teamId: string; files: { path: string; content: string }[] }])[3];
+    expect(sent).toMatchObject({ name: "pack", teamId: "team-a" });
     expect(sent.files.map((file) => file.path)).toEqual(merged);
     expect(sent.files.find((file) => file.path === "skills/cocos-build-ios/SKILL.md")?.content).toBe("# cocos build ios\n");
     expect(JSON.stringify(sent)).not.toContain(SECRET);
-    expect(await stat(dir).then(() => true, () => false)).toBe(false);
+    expect(await stat(dir).then(() => true, () => false)).toBe(true);
     expect(await stat(join(root, ".agent-memory", "backups")).then(() => true, () => false)).toBe(false);
   });
 
-  it("tells the machine the plugin was published, so it is installed here, and does so only after the publish went through", async () => {
+  it("tells the machine the plugin was asked for, so it is installed here, and does so only after the request went through", async () => {
     const markInstalled = vi.fn(async () => undefined);
     const { svc } = team({ markInstalled });
     await svc.preview({ kind: "plugin", source: addSource });
     expect(markInstalled).not.toHaveBeenCalled();
     expect(await svc.publish(input({ name: "other" }))).toEqual({ state: "error", code: "name_invalid" });
     expect(markInstalled).not.toHaveBeenCalled();
-    const rejected = team({ markInstalled, api: { listTeamCatalog: async () => [TEAM_ITEM], upsertTeamCatalog: async () => { throw new CatalogWriteForbidden(); } } });
-    expect(await rejected.svc.publish(input())).toEqual({ state: "error", code: "forbidden" });
+    const rejected = team({ markInstalled, api: { listTeamCatalog: async () => [TEAM_ITEM], submitTeamCatalogRequest: async () => { throw new CatalogRequestRefused("rejected"); } } });
+    expect(await rejected.svc.publish(input())).toEqual({ state: "error", code: "rejected" });
     expect(markInstalled).not.toHaveBeenCalled();
-    // The personal folder stays when the publish fails.
+    // The personal folder stays when the request fails.
     expect(await readFile(join(dir, "SKILL.md"), "utf8")).toBe("# cocos build ios\n");
-    expect(await svc.publish(input())).toMatchObject({ state: "ok" });
+    expect(await svc.publish(input())).toMatchObject({ state: "requested" });
     expect(markInstalled).toHaveBeenCalledWith({ teamId: "team-a", name: "pack" });
   });
 
-  it("installs a plain upload too, and a failed record of the install does not undo the publish", async () => {
-    const markInstalled = vi.fn(async () => {
+  it("sends a plain upload too, and a failed record of the request does not undo it", async () => {
+    const trackUpload = vi.fn(async () => {
       throw new Error("disk full");
     });
-    const plain = setup({ markInstalled });
+    const plain = setup({ trackUpload });
     await writeFile(join(dir, "plugin.json"), JSON.stringify({ name: "cocos-build-ios" }));
     const result = await plain.svc.publish({ kind: "plugin", source: { path: dir }, name: "cocos-build-ios", teamId: "team-a", reviewedPaths: ["SKILL.md", "plugin.json", "scripts/build.sh"], includePaths: ["SKILL.md", "plugin.json", "scripts/build.sh"] });
-    expect(result).toMatchObject({ state: "ok" });
-    expect(markInstalled).toHaveBeenCalledWith({ teamId: "team-a", name: "cocos-build-ios" });
+    expect(result).toEqual({ state: "requested", fileCount: 2 });
+    expect(trackUpload).toHaveBeenCalledWith({ requestId: REQUEST_ID, userId: "u1", teamId: "team-a", name: "cocos-build-ios", optIn: true });
     // An upload from a folder deletes nothing.
     expect(await readFile(join(dir, "SKILL.md"), "utf8")).toBe("# cocos build ios\n");
   });
 
   it("keeps a project skill in its project", async () => {
     const { svc } = team({ locateSkills: async () => [at(dir, "project")] });
-    expect(await svc.publish(input())).toMatchObject({ state: "ok", personalCopy: "kept_project" });
+    expect(await svc.publish(input())).toMatchObject({ state: "requested", personalCopy: "kept_project" });
     expect(await readFile(join(dir, "SKILL.md"), "utf8")).toBe("# cocos build ios\n");
   });
 
@@ -593,9 +580,9 @@ describe("adding a skill to a team plugin", () => {
     it("sends a request on the version of the team copy, keeps the folder, and records what to do once it is approved", async () => {
       const trackUpload = vi.fn(async () => undefined);
       const markInstalled = vi.fn(async () => undefined);
-      const { svc, upsert, submit } = asMember({ trackUpload, markInstalled });
+      const { svc, submit } = asMember({ trackUpload, markInstalled });
       expect(await svc.publish(input())).toEqual({ state: "requested", fileCount: 2, personalCopy: "kept_pending" });
-      expect(upsert).not.toHaveBeenCalled();
+      expect(submit).toHaveBeenCalledTimes(1);
       const [origin, instanceId, key, sent] = submit.mock.calls[0] as unknown as [string, string, string, { teamId: string; name: string; baseVersion: number; files: { path: string }[] }];
       expect([origin, instanceId, key]).toEqual(["https://panel.example", "inst-1", SECRET]);
       expect(sent).toMatchObject({ teamId: "team-a", name: "pack", baseVersion: 3 });
@@ -610,13 +597,6 @@ describe("adding a skill to a team plugin", () => {
         name: "pack",
         personal: { skillName: "cocos-build-ios", dir },
       });
-    });
-
-    it("tries to publish first when the role is not known, and sends a request when Core says an admin is required", async () => {
-      const refused = team({ api: { listTeamCatalog: async () => [TEAM_ITEM], upsertTeamCatalog: async () => { throw new CatalogAdminRequired(); } } });
-      expect(await refused.svc.publish(input())).toMatchObject({ state: "requested", personalCopy: "kept_pending" });
-      expect(refused.submit).toHaveBeenCalledTimes(1);
-      expect(await readFile(join(dir, "SKILL.md"), "utf8")).toBe("# cocos build ios\n");
     });
 
     it("keeps a project skill in its project and records nothing to delete", async () => {
@@ -647,44 +627,11 @@ describe("adding a skill to a team plugin", () => {
       expect(await readFile(join(dir, "SKILL.md"), "utf8")).toBe("# cocos build ios\n");
     });
 
-    it("lets an admin publish at once and never sends a request", async () => {
-      const { svc, upsert, submit } = team({ store: { readManaged: async () => record(3), readCredential: async () => ({ ...credential(), teams: [{ name: "game-studio", role: "admin" }] }) } });
-      expect(await svc.publish(input())).toMatchObject({ state: "ok", personalCopy: "deleted" });
-      expect(upsert).toHaveBeenCalledTimes(1);
-      expect(submit).not.toHaveBeenCalled();
+    it("sends a request for an admin too", async () => {
+      const { svc, submit } = team({ store: { readManaged: async () => record(3), readCredential: async () => ({ ...credential(), teams: [{ name: "game-studio", role: "admin" }] }) } });
+      expect(await svc.publish(input())).toMatchObject({ state: "requested", personalCopy: "kept_pending" });
+      expect(submit).toHaveBeenCalledTimes(1);
     });
-  });
-
-  it("returns personalCopy: delete_failed and leaves the skill intact when the folder cannot be deleted", async () => {
-    // A folder cannot be deleted from a parent that cannot be written.
-    await chmod(root, 0o555);
-    try {
-      const { svc } = team();
-      expect(await svc.publish(input())).toMatchObject({ state: "ok", personalCopy: "delete_failed" });
-    } finally {
-      await chmod(root, 0o755);
-    }
-    expect(await readFile(join(dir, "SKILL.md"), "utf8")).toBe("# cocos build ios\n");
-  });
-
-  it("deletes the ~/.agent-memory/skills source folder rather than a tool symlink", async () => {
-    const amSkill = join(root, ".agent-memory", "skills", "cocos-build-ios");
-    await mkdir(join(amSkill, "scripts"), { recursive: true });
-    await writeFile(join(amSkill, "SKILL.md"), "# from agent-memory\n");
-    await writeFile(join(amSkill, "scripts", "build.sh"), "#!/bin/sh\n");
-    const claudeSkills = join(root, ".claude", "skills");
-    await mkdir(claudeSkills, { recursive: true });
-    const toolLink = join(claudeSkills, "cocos-build-ios");
-    await symlink(amSkill, toolLink);
-    const located = {
-      skill: { name: "cocos-build-ios", source: "user", harness: "claude" },
-      fileReal: join(amSkill, "SKILL.md"),
-      openedFile: join(toolLink, "SKILL.md"),
-    } as unknown as LocatedSkill;
-    const { svc } = team({ locateSkills: async () => [located] });
-    expect(await svc.publish(input())).toMatchObject({ state: "ok", personalCopy: "deleted" });
-    expect(await stat(amSkill).then(() => true, () => false)).toBe(false);
-    expect(await stat(join(root, ".agent-memory", "backups")).then(() => true, () => false)).toBe(false);
   });
 
   it("returns the plugin's full defaultDescription with line breaks and redacts secrets", async () => {
@@ -706,7 +653,7 @@ describe("adding a skill to a team plugin", () => {
     await writeFile(join(existing, "SKILL.md"), "# old body\n");
     await writeFile(join(existing, "old.md"), "old");
     await seal();
-    const { svc, upsert } = team();
+    const { svc, submit } = team();
     const result = await svc.preview({ kind: "plugin", source: addSource });
     if (result.state !== "ok" || !result.replacedSkill) throw new Error("expected a replacement");
     const { token, ...summary } = result.replacedSkill;
@@ -715,7 +662,7 @@ describe("adding a skill to a team plugin", () => {
     expect(result.files.map((file) => file.path)).not.toContain("skills/cocos-build-ios/old.md");
     expect(await svc.publish(input())).toEqual({ state: "error", code: "replace_not_confirmed" });
     expect(await svc.publish(input({ confirmReplace: "0".repeat(64) }))).toEqual({ state: "error", code: "replace_not_confirmed" });
-    expect(upsert).not.toHaveBeenCalled();
+    expect(submit).not.toHaveBeenCalled();
 
     // Unticking a file changes the summary and the token: the token for every file no longer fits.
     const fewer = merged.filter((path) => path !== "skills/cocos-build-ios/scripts/build.sh");
@@ -724,10 +671,10 @@ describe("adding a skill to a team plugin", () => {
     expect(narrowed.replacedSkill).toMatchObject({ added: [], changed: ["SKILL.md"], removed: ["old.md"] });
     expect(narrowed.replacedSkill.token).not.toBe(token);
     expect(await svc.publish(input({ includePaths: fewer, confirmReplace: token }))).toEqual({ state: "error", code: "replace_not_confirmed" });
-    expect(upsert).not.toHaveBeenCalled();
+    expect(submit).not.toHaveBeenCalled();
 
-    expect(await svc.publish(input({ confirmReplace: token }))).toMatchObject({ state: "ok" });
-    const sent = (upsert.mock.calls[0] as unknown as [string, string, string, { files: { path: string }[] }])[3];
+    expect(await svc.publish(input({ confirmReplace: token }))).toMatchObject({ state: "requested" });
+    const sent = (submit.mock.calls[0] as unknown as [string, string, string, { files: { path: string }[] }])[3];
     expect(sent.files.map((file) => file.path)).toEqual(merged);
   });
 
@@ -737,15 +684,15 @@ describe("adding a skill to a team plugin", () => {
     await writeFile(join(existing, "SKILL.md"), "# old body\n");
     await writeFile(join(existing, "old.md"), "old");
     await seal();
-    const { svc, upsert } = team();
+    const { svc, submit } = team();
     const result = await svc.preview({ kind: "plugin", source: addSource });
     if (result.state !== "ok" || !result.replacedSkill) throw new Error("expected a replacement");
     const { token, ...summary } = result.replacedSkill;
     expect(summary).toEqual({ added: ["scripts/build.sh"], changed: ["SKILL.md"], removed: ["old.md"] });
     expect(await svc.publish(input())).toEqual({ state: "error", code: "replace_not_confirmed" });
-    expect(upsert).not.toHaveBeenCalled();
-    expect(await svc.publish(input({ confirmReplace: token }))).toMatchObject({ state: "ok" });
-    const sent = (upsert.mock.calls[0] as unknown as [string, string, string, { files: { path: string }[] }])[3];
+    expect(submit).not.toHaveBeenCalled();
+    expect(await svc.publish(input({ confirmReplace: token }))).toMatchObject({ state: "requested" });
+    const sent = (submit.mock.calls[0] as unknown as [string, string, string, { files: { path: string }[] }])[3];
     expect(sent.files.map((file) => file.path)).toEqual(merged);
   });
 
@@ -754,24 +701,26 @@ describe("adding a skill to a team plugin", () => {
     await mkdir(join(pluginDir, "Skills", "keep"), { recursive: true });
     await writeFile(join(pluginDir, "Skills", "keep", "SKILL.md"), "# keep");
     await seal();
-    const { svc, upsert } = team();
+    const { svc, submit } = team();
     expect(await svc.preview({ kind: "plugin", source: addSource })).toEqual({ state: "error", code: "case_collision" });
     expect(await svc.publish(input())).toEqual({ state: "error", code: "case_collision" });
-    expect(upsert).not.toHaveBeenCalled();
+    expect(submit).not.toHaveBeenCalled();
     expect(await readFile(join(dir, "SKILL.md"), "utf8")).toBe("# cocos build ios\n");
     expect(await stat(join(root, ".agent-memory", "backups")).catch(() => null)).toBeNull();
   });
 
-  it("uses the folder where SKILL.md was found, deletes that entry, and refuses a SKILL.md that leads out of it", async () => {
+  it("uses the folder where SKILL.md was found, records that entry for deletion after approval, and refuses a SKILL.md that leads out of it", async () => {
     // ~/.claude/skills/cocos-build-ios is a link to the user's folder: the link is the skill entry.
     const entry = join(root, ".claude", "skills", "cocos-build-ios");
     await mkdir(join(root, ".claude", "skills"), { recursive: true });
     await symlink(dir, entry);
     const linked = { skill: { name: "cocos-build-ios", source: "user", harness: "claude" }, fileReal: join(dir, "SKILL.md"), openedFile: join(entry, "SKILL.md") } as unknown as LocatedSkill;
-    const { svc } = team({ locateSkills: async () => [linked] });
-    expect(await svc.publish(input())).toMatchObject({ state: "ok", personalCopy: "deleted" });
-    // Only the link was deleted; the folder it points to is untouched.
-    expect(await lstat(entry).catch(() => null)).toBeNull();
+    const trackUpload = vi.fn(async () => undefined);
+    const { svc } = team({ locateSkills: async () => [linked], trackUpload });
+    expect(await svc.publish(input())).toMatchObject({ state: "requested", personalCopy: "kept_pending" });
+    // The link is what is deleted once the request is approved; nothing is deleted now.
+    expect(trackUpload).toHaveBeenCalledWith(expect.objectContaining({ personal: { skillName: "cocos-build-ios", dir: entry } }));
+    expect((await lstat(entry)).isSymbolicLink()).toBe(true);
     expect(await readFile(join(dir, "SKILL.md"), "utf8")).toBe("# cocos build ios\n");
 
     const other = join(root, "other");
@@ -781,33 +730,33 @@ describe("adding a skill to a team plugin", () => {
     const refused = team({ locateSkills: async () => [escaping] });
     expect(await refused.svc.preview({ kind: "plugin", source: addSource })).toEqual({ state: "error", code: "not_a_skill" });
     expect(await refused.svc.publish(input())).toEqual({ state: "error", code: "not_a_skill" });
-    expect(refused.upsert).not.toHaveBeenCalled();
+    expect(refused.submit).not.toHaveBeenCalled();
     expect(await readFile(join(other, "SKILL.md"), "utf8")).toBe("# other");
   });
 
   it("sends the team files it checked, even when one changes after the check", async () => {
-    const { svc, upsert } = team({
+    const { svc, submit } = team({
       locateSkills: async () => {
         // Runs after the team copy was read and checked.
         await writeFile(join(pluginDir, "skills", "keep", "SKILL.md"), "# keep, changed after the check");
         return [at(dir)];
       },
     });
-    expect(await svc.publish(input())).toMatchObject({ state: "ok" });
-    const sent = (upsert.mock.calls[0] as unknown as [string, string, string, { files: { path: string; content: string }[] }])[3];
+    expect(await svc.publish(input())).toMatchObject({ state: "requested" });
+    const sent = (submit.mock.calls[0] as unknown as [string, string, string, { files: { path: string; content: string }[] }])[3];
     expect(sent.files.find((file) => file.path === "skills/keep/SKILL.md")?.content).toBe("# keep");
   });
 
   it("sends a verified team file that is gone from the folder by the time the package is built", async () => {
-    const { svc, upsert } = team({
+    const { svc, submit } = team({
       locateSkills: async () => {
         // Runs after the team copy was read and checked, before the package is listed.
         await rm(join(pluginDir, "skills", "keep", "SKILL.md"));
         return [at(dir)];
       },
     });
-    expect(await svc.publish(input())).toMatchObject({ state: "ok" });
-    const sent = (upsert.mock.calls[0] as unknown as [string, string, string, { files: { path: string; content: string }[] }])[3];
+    expect(await svc.publish(input())).toMatchObject({ state: "requested" });
+    const sent = (submit.mock.calls[0] as unknown as [string, string, string, { files: { path: string; content: string }[] }])[3];
     expect(sent.files.map((file) => file.path)).toEqual(merged);
     expect(sent.files.find((file) => file.path === "skills/keep/SKILL.md")?.content).toBe("# keep");
   });
@@ -819,9 +768,9 @@ describe("adding a skill to a team plugin", () => {
     await seal();
     executables = ["bin/run.sh"];
     const files = [...merged, "bin/run.sh"].sort();
-    const { svc, upsert } = team({ platform: "win32" });
-    expect(await svc.publish(input({ reviewedPaths: files, includePaths: files }))).toMatchObject({ state: "ok" });
-    const sent = (upsert.mock.calls[0] as unknown as [string, string, string, { files: { path: string; is_executable: boolean }[] }])[3];
+    const { svc, submit } = team({ platform: "win32" });
+    expect(await svc.publish(input({ reviewedPaths: files, includePaths: files }))).toMatchObject({ state: "requested" });
+    const sent = (submit.mock.calls[0] as unknown as [string, string, string, { files: { path: string; is_executable: boolean }[] }])[3];
     expect(sent.files.find((file) => file.path === "bin/run.sh")?.is_executable).toBe(true);
     expect(sent.files.find((file) => file.path === "skills/keep/SKILL.md")?.is_executable).toBe(false);
   });
@@ -836,8 +785,8 @@ describe("adding a skill to a team plugin", () => {
     if (process.platform !== "win32") {
       const files = [...merged, "bin/run.sh"].sort();
       const posix = team({ platform: "linux" });
-      expect(await posix.svc.publish(input({ reviewedPaths: files, includePaths: files }))).toMatchObject({ state: "ok" });
-      const sent = (posix.upsert.mock.calls[0] as unknown as [string, string, string, { files: { path: string; is_executable: boolean }[] }])[3];
+      expect(await posix.svc.publish(input({ reviewedPaths: files, includePaths: files }))).toMatchObject({ state: "requested" });
+      const sent = (posix.submit.mock.calls[0] as unknown as [string, string, string, { files: { path: string; is_executable: boolean }[] }])[3];
       expect(sent.files.find((file) => file.path === "bin/run.sh")?.is_executable).toBe(true);
     }
   });
@@ -855,10 +804,10 @@ describe("adding a skill to a team plugin", () => {
       store: { readManaged: async () => record(4) },
     });
     expect(await v4.svc.publish(input({ confirmReplace: preview.replacedSkill.token }))).toEqual({ state: "error", code: "replace_not_confirmed" });
-    expect(v4.upsert).not.toHaveBeenCalled();
+    expect(v4.submit).not.toHaveBeenCalled();
     const again = await v4.svc.preview({ kind: "plugin", source: addSource });
     if (again.state !== "ok" || !again.replacedSkill) throw new Error("expected a replacement");
-    expect(await v4.svc.publish(input({ confirmReplace: again.replacedSkill.token }))).toMatchObject({ state: "ok" });
+    expect(await v4.svc.publish(input({ confirmReplace: again.replacedSkill.token }))).toMatchObject({ state: "requested" });
   });
 
   it.skipIf(process.platform === "win32")("counts a changed executable bit in the replaced skill folder", async () => {
@@ -877,14 +826,14 @@ describe("adding a skill to a team plugin", () => {
   it("does not follow a link in the skill folder out of it", async () => {
     await writeFile(join(root, "outside.txt"), "outside-secret");
     await symlink(join(root, "outside.txt"), join(dir, "leak.md"));
-    const { svc, upsert } = team();
+    const { svc, submit } = team();
     const result = await svc.preview({ kind: "plugin", source: addSource });
     if (result.state !== "ok") throw new Error("expected ok");
     expect(result.files.find((file) => file.path === "skills/cocos-build-ios/leak.md")?.skipped).toBe("symlink");
     await svc.publish(input());
-    expect(JSON.stringify(upsert.mock.calls)).not.toContain("outside-secret");
-    // The folder is deleted with the link inside it: the file the link points to is not touched.
-    expect(await stat(dir).then(() => true, () => false)).toBe(false);
+    expect(JSON.stringify(submit.mock.calls)).not.toContain("outside-secret");
+    // Nothing is deleted before the request is approved, and the file the link points to is never touched.
+    expect(await stat(dir).then(() => true, () => false)).toBe(true);
     expect(await readFile(join(root, "outside.txt"), "utf8")).toBe("outside-secret");
   });
 
@@ -912,9 +861,11 @@ describe("adding a skill to a team plugin", () => {
     await symlink(realSkill, linkSkill);
     const realFile = await realpath(join(realSkill, "SKILL.md"));
 
+    const trackUpload = vi.fn(async () => undefined);
     const { svc } = team({
       paths: linkedPaths,
       home: () => linkedHome,
+      trackUpload,
       store: {
         readManaged: async () => ({
           version: 1,
@@ -929,8 +880,9 @@ describe("adding a skill to a team plugin", () => {
         { skill: { name: "cocos-build-ios", source: "user", harness: "cursor" }, fileReal: realFile, openedFile: join(realSkill, "SKILL.md") } as unknown as LocatedSkill,
       ],
     });
-    expect(await svc.publish(input())).toMatchObject({ state: "ok", personalCopy: "deleted" });
-    expect(await stat(realSkill).catch(() => null)).toBeNull();
+    expect(await svc.publish(input())).toMatchObject({ state: "requested", personalCopy: "kept_pending" });
+    // The real folder is the entry to delete after approval, not the link to it.
+    expect(trackUpload).toHaveBeenCalledWith(expect.objectContaining({ personal: { skillName: "cocos-build-ios", dir: realSkill } }));
     expect(await readlink(linkSkill)).toBe(realSkill);
     expect(await stat(join(linkedHome, ".agent-memory", "backups")).catch(() => null)).toBeNull();
   });
@@ -960,9 +912,11 @@ describe("adding a skill to a team plugin", () => {
     const viaLinkedParent = join(linkedHome, ".claude", "skills", "cocos-build-ios");
     const realFile = await realpath(join(realSkill, "SKILL.md"));
 
+    const trackUpload = vi.fn(async () => undefined);
     const { svc } = team({
       paths: linkedPaths,
       home: () => linkedHome,
+      trackUpload,
       store: {
         readManaged: async () => ({
           version: 1,
@@ -977,8 +931,8 @@ describe("adding a skill to a team plugin", () => {
         { skill: { name: "cocos-build-ios", source: "user", harness: "cursor" }, fileReal: realFile, openedFile: join(realSkill, "SKILL.md") } as unknown as LocatedSkill,
       ],
     });
-    expect(await svc.publish(input())).toMatchObject({ state: "ok", personalCopy: "deleted" });
-    expect(await stat(realSkill).catch(() => null)).toBeNull();
+    expect(await svc.publish(input())).toMatchObject({ state: "requested", personalCopy: "kept_pending" });
+    expect(trackUpload).toHaveBeenCalledWith(expect.objectContaining({ personal: { skillName: "cocos-build-ios", dir: realSkill } }));
     expect(await stat(join(linkedHome, ".agent-memory", "backups")).catch(() => null)).toBeNull();
   });
 });
@@ -998,13 +952,13 @@ describe("a member uploading a plugin", () => {
   });
   const ITEM = { item_id: "item-1", team_id: "team-a", kind: "plugin", name: "cocos-build-ios", description: "d", version: 4, content_hash: "a".repeat(64), file_count: 1, total_bytes: 1, updated_by: "ann", created_at_ms: 1, updated_at_ms: 2 } as TeamCatalogItemSummary;
 
-  it("sends a request instead of publishing, with version 0 for a plugin the team does not have, and installs nothing before it is approved", async () => {
+  it("sends a request on version 0 for a plugin the team does not have, and installs nothing before it is approved", async () => {
     const markInstalled = vi.fn(async () => undefined);
     const trackUpload = vi.fn(async () => undefined);
-    const { svc, upsert, submit } = member({ markInstalled, trackUpload });
+    const { svc, submit } = member({ markInstalled, trackUpload });
     expect(await svc.publish(input())).toEqual({ state: "requested", fileCount: 2 });
-    expect(upsert).not.toHaveBeenCalled();
-    const sent = (submit.mock.calls[0] as unknown as [string, string, string, { files: { path: string; content: string }[]; baseVersion: number; kind?: string }])[3];
+    expect(submit).toHaveBeenCalledTimes(1);
+    const sent = (submit.mock.calls[0] as unknown as [string, string, string, { files: { path: string; content: string }[]; baseVersion: number }])[3];
     expect(sent.baseVersion).toBe(0);
     // The same safety checks as a publish: the secret file is never in the package.
     expect(sent.files.map((file) => file.path)).toEqual(["SKILL.md", "plugin.json", "scripts/build.sh"]);
@@ -1028,21 +982,5 @@ describe("a member uploading a plugin", () => {
   it("does not let a failed record of the request undo it", async () => {
     const { svc } = member({ api: { listTeamCatalog: async () => [ITEM] }, trackUpload: async () => { throw new Error("disk full"); } });
     expect(await svc.publish(input())).toMatchObject({ state: "requested" });
-  });
-
-  it("offers the role of each team in the preview, and none when two entries share a name", async () => {
-    const roles = (teams: { name: string; role?: string }[]) =>
-      setup({ store: { readCredential: async () => ({ ...credential(), teams }) } });
-    const read = async ({ svc }: ReturnType<typeof setup>) => {
-      const preview = await svc.preview({ kind: "plugin", source: { path: dir } });
-      if (preview.state !== "ok") throw new Error("expected ok");
-      return preview.teams;
-    };
-    expect(await read(roles([{ name: "game-studio", role: "member" }, { name: "tools", role: "admin" }]))).toEqual([
-      { teamId: "team-a", name: "game-studio", admin: false },
-      { teamId: "team-b", name: "tools", admin: true },
-    ]);
-    expect(await read(roles([{ name: "game-studio" }]))).toEqual(TEAMS);
-    expect(await read(roles([{ name: "game-studio", role: "member" }, { name: "game-studio", role: "admin" }]))).toEqual(TEAMS);
   });
 });

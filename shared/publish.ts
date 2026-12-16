@@ -57,7 +57,6 @@ export const PublishErrorCode = z.enum([
   "team_copy_outdated",
   "replace_not_confirmed",
   "team_copy_modified",
-  "plugin_changed",
   "server_outdated",
   "request_stale",
   "request_limit",
@@ -66,7 +65,6 @@ export const PublishErrorCode = z.enum([
   "no_team",
   "team_unknown",
   "name_invalid",
-  "forbidden",
   "rejected",
   "auth_failed",
   "network",
@@ -84,8 +82,7 @@ export const PublishFile = z
   .strict();
 export type PublishFile = z.infer<typeof PublishFile>;
 
-/** `admin` is what the login recorded for this team: false sends a request to the admins, absent means unknown (publish is tried first). */
-export const PublishTeam = z.object({ teamId: z.string().min(1).max(128), name: z.string().max(128), admin: z.boolean().optional() }).strict();
+export const PublishTeam = z.object({ teamId: z.string().min(1).max(128), name: z.string().max(128) }).strict();
 export type PublishTeam = z.infer<typeof PublishTeam>;
 
 export const PublishPreviewInput = z
@@ -162,17 +159,7 @@ export const PublishInput = z
 export type PublishInput = z.infer<typeof PublishInput>;
 
 export const PublishResult = z.discriminatedUnion("state", [
-  z
-    .object({
-      state: z.literal("ok"),
-      version: z.number(),
-      fileCount: z.number(),
-      unchanged: z.boolean(),
-      /** After a skill was added to a team plugin: what happened to the user's own copy of it (deleted, or kept because it is a project skill). */
-      personalCopy: z.enum(["deleted", "kept_project", "delete_failed"]).optional(),
-    })
-    .strict(),
-  /** A member's package is waiting for a team admin. Nothing is live yet. */
+  /** The package is waiting for a team admin. Nothing is live yet. */
   z
     .object({
       state: z.literal("requested"),

@@ -22,6 +22,7 @@ import type { MachineSettings } from "./login-machine";
 import type { ManagedReport } from "./managed-home";
 import { optedInOf, type Store } from "./store";
 import type { CatalogSyncResult } from "./team-catalog";
+import { readLocalTeamTree } from "./team-local";
 
 export interface SkillHubDeps {
   store: Pick<Store, "readCredential" | "readManaged">;
@@ -85,6 +86,8 @@ function acceptRequest(row: TeamCatalogRequestSummary, secret: string, teamNames
   if (!count(row.file_count) || !count(row.total_bytes) || !Number.isFinite(row.submitted_at_ms)) return null;
   // The reason is the admin's own text for the member: control characters and the key are stripped like any label.
   const reason = row.status === "rejected" && row.reject_reason ? publicText(row.reject_reason, secret, 1000) : "";
+  const note = row.note ? publicText(row.note, secret, 1000) : "";
+  const decidedBy = row.decided_by ? publicText(row.decided_by, secret, 128) : "";
   return {
     requestId: row.request_id,
     teamId: row.team_id,
@@ -98,6 +101,10 @@ function acceptRequest(row: TeamCatalogRequestSummary, secret: string, teamNames
     status: row.status,
     ...(row.status === "approved" && typeof row.result_version === "number" && Number.isFinite(row.result_version) ? { resultVersion: row.result_version } : {}),
     ...(reason ? { rejectReason: reason } : {}),
+    ...(typeof row.base_version === "number" && Number.isFinite(row.base_version) ? { baseVersion: row.base_version } : {}),
+    ...(row.content_hash && /^[0-9a-f]{64}$/i.test(row.content_hash) ? { contentHash: row.content_hash.toLowerCase() } : {}),
+    ...(note ? { note } : {}),
+    ...(decidedBy ? { decidedBy } : {}),
   };
 }
 
@@ -149,6 +156,8 @@ function acceptCatalog(items: unknown, secret: string, teamNames: ReadonlyMap<st
     if (row.kind !== "plugin") continue;
     if (typeof row.version !== "number" || !Number.isFinite(row.version)) continue;
     const updatedAt = typeof row.updated_at_ms === "number" && Number.isFinite(row.updated_at_ms) ? row.updated_at_ms : 0;
+    const note = typeof row.note === "string" ? publicText(row.note, secret, 1000) : "";
+    const approvedBy = typeof row.approved_by === "string" ? publicText(row.approved_by, secret, 128) : "";
     out.push({
       itemId,
       teamId,
@@ -159,6 +168,8 @@ function acceptCatalog(items: unknown, secret: string, teamNames: ReadonlyMap<st
       version: row.version,
       updatedBy: publicText(typeof row.updated_by === "string" ? row.updated_by : "", secret, 128),
       updatedAtMs: updatedAt,
+      ...(note ? { note } : {}),
+      ...(approvedBy ? { approvedBy } : {}),
     });
   }
   return out;
@@ -175,12 +186,15 @@ async function acceptManaged(
   for (const item of file.catalogItems) {
     if (localSkillNameError(item.name) || !safeLabel(item.teamId, secret) || !safeLabel(item.itemId, secret) || hasSecret(item.name, secret)) continue;
     let skills: string[] | undefined;
+    let changed: { hash: string } | undefined;
     if (pluginsRoot && item.kind === "plugin") {
       try {
         const pluginReal = await realpath(join(pluginsRoot, item.name));
         if (isStrictlyInside(pluginsRoot, pluginReal) && basename(pluginReal) === item.name && (await stat(pluginReal)).isDirectory()) {
           const contained = await listContainedSkills(pluginReal, join(pluginReal, "skills"));
           skills = contained.map((skill) => skill.name).filter((name) => !localSkillNameError(name) && !hasSecret(name, secret));
+          const local = await readLocalTeamTree(pluginReal, item, process.platform);
+          if (local?.changed) changed = { hash: local.hash };
         }
       } catch {
         // Missing or unreadable plugin directory leaves skills unset.
@@ -193,6 +207,8 @@ async function acceptManaged(
       itemId: item.itemId,
       version: item.version,
       ...(skills !== undefined ? { skills } : {}),
+      ...(changed ? { local: "changed" as const, localHash: changed.hash } : {}),
+      ...(item.updatedFrom !== undefined ? { updatedFrom: item.updatedFrom } : {}),
     });
   }
   return out;

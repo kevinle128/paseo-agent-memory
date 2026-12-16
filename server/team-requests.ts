@@ -5,7 +5,7 @@ import { TeamRequestAct, type TeamRequestErrorCode, type TeamRequestResult } fro
 import { credentialMatchesOrigin } from "../shared/view";
 import { agentMemoryPluginsDir, type Paths } from "./harness-paths";
 import { CatalogRequestRefused, InventoryApiError, type InventoryApi, type TeamCatalogRequestSummary } from "./inventory-api";
-import { isStrictlyInside } from "./local-tree";
+import { FILE_MANAGER_JUNK, isStrictlyInside } from "./local-tree";
 import type { MachineSettings } from "./login-machine";
 import { diffFolders, resolveSourceDir, walkPublishFiles } from "./publish-local";
 import { deletePersonalCopy } from "./skill-publish";
@@ -47,8 +47,6 @@ function errorFor(error: unknown): TeamRequestErrorCode {
   console.error(`team request failed (${error instanceof Error ? error.name : "unknown"})`);
   return "bad_response";
 }
-
-const FILE_MANAGER_JUNK = /(^|\/)(\.ds_store|thumbs\.db)$/i;
 
 export function createTeamRequests(deps: TeamRequestsDeps) {
   const now = deps.now ?? Date.now;

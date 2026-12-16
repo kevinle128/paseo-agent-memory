@@ -313,6 +313,25 @@ describe("Skill Hub view", () => {
     expect(buildHubScreen({ ...homeInput(withSkillItem), tab: "team" }).team.map((item) => item.name)).toEqual(["alpha-plugin"]);
   });
 
+  it("reads the local change, the update line, the note and the newest own request of a team card", () => {
+    const item = { itemId: "item-1", teamId: "team-1", kind: "plugin" as const, name: "alpha-plugin", description: "d", version: 4, updatedBy: "ada", updatedAtMs: 1, note: "fix the build" };
+    const base = { kind: "plugin" as const, name: "alpha-plugin", teamId: "team-1", itemId: "item-1" };
+    const request = (requestId: string, submittedAtMs: number, name = "alpha-plugin") => ({
+      requestId, teamId: "team-1", name, description: "d", fileCount: 1, totalBytes: 1, submittedBy: "ada", submittedAtMs, status: "pending" as const,
+    });
+    const card = (managed: Extract<SkillHubSnapshot, { state: "connected" }>["managed"], mine: ReturnType<typeof request>[] = []) =>
+      buildHubScreen({ ...homeInput(hub({ catalog: [item], managed, requests: { review: [], mine } })), tab: "team" }).team[0]!;
+
+    expect(card([{ ...base, version: 4 }])).toMatchObject({ localChange: "none", updatedFrom: null, note: "fix the build", myRequest: null });
+    expect(card([{ ...base, version: 4, local: "changed", localHash: HASH }]).localChange).toBe("changed");
+    // The catalog moved on while the copy has changes: that is the conflict.
+    expect(card([{ ...base, version: 3, local: "changed", localHash: HASH }]).localChange).toBe("conflict");
+    expect(card([{ ...base, version: 4, updatedFrom: 3 }]).updatedFrom).toBe(3);
+    expect(card([], []).localChange).toBe("none");
+    const mine = [request("tcreq-AAAAAAAAAAAA", 10), request("tcreq-BBBBBBBBBBBB", 30), request("tcreq-CCCCCCCCCCCC", 20), request("tcreq-DDDDDDDDDDDD", 99, "other-plugin")];
+    expect(card([{ ...base, version: 4 }], mine).myRequest?.requestId).toBe("tcreq-BBBBBBBBBBBB");
+  });
+
   it("scores only judged uses and keeps unjudged uses in the count", () => {
     const day = 86_400_000;
     const mixed = hub({

@@ -138,6 +138,8 @@ const ManagedCatalogItem = z.object({
    * built from the team copy there takes it from this list. A record without it was written by an older build.
    */
   executables: z.array(z.string()).optional(),
+  /** The version this copy replaced, set when sync updated an unchanged copy to a newer version. */
+  updatedFrom: z.number().optional(),
 });
 export type ManagedCatalogItem = z.infer<typeof ManagedCatalogItem>;
 

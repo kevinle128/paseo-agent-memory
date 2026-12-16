@@ -1,8 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  CatalogAdminRequired,
   CatalogRequestRefused,
-  CatalogWriteForbidden,
   InventoryApiError,
   createInventoryApi,
 } from "../server/inventory-api";
@@ -63,6 +61,14 @@ describe("submitTeamCatalogRequest", () => {
     expect(calls[0]!.url).toBe(`${ORIGIN}/api/v1/skill/team-catalog/request/submit`);
     expect(calls[0]!.headers["x-tdai-user-key"]).toBe(SECRET);
     expect(calls[0]!.body).toEqual({ user_key: SECRET, team_id: "team-a", kind: "plugin", name: "pack", description: "d", base_version: 0, files: FILES });
+  });
+
+  it("sends the note when there is one, and leaves it out when there is none", async () => {
+    const { api: client, calls } = api(reply({ code: 0, data: { request: summary({ note: "why" }) } }));
+    await client.submitTeamCatalogRequest(ORIGIN, "inst-1", SECRET, { ...INPUT, note: "why" });
+    await client.submitTeamCatalogRequest(ORIGIN, "inst-1", SECRET, INPUT);
+    expect(calls[0]!.body).toMatchObject({ note: "why" });
+    expect(calls[1]!.body).not.toHaveProperty("note");
   });
 
   it("reads the code in the body of an HTTP 502, not the status", async () => {
@@ -153,16 +159,51 @@ describe("actOnTeamCatalogRequest", () => {
   });
 });
 
-describe("upsertTeamCatalog refusal for a member", () => {
-  const upsert = (response: () => Response) =>
-    api(response).api.upsertTeamCatalog(ORIGIN, "inst-1", SECRET, { teamId: "team-a", kind: "plugin", name: "pack", description: "", files: FILES }).catch((e: unknown) => e);
+const VERSION = {
+  version: 2,
+  content_hash: "b".repeat(64),
+  file_count: 2,
+  total_bytes: 10,
+  description: "d",
+  note: "fix the build",
+  updated_by: "usr-ann",
+  approved_by: "usr-bob",
+  request_id: ID,
+  changes: [{ path: "skills/a/SKILL.md", change: "modified" as const }],
+  created_at_ms: 2000,
+};
 
-  it("is an admin-required refusal only when Core says so, so a member's package can be sent as a request", async () => {
-    const admin = await upsert(refusal(40_301, "TEAM_CATALOG_ADMIN_REQUIRED"));
-    expect(admin).toBeInstanceOf(CatalogAdminRequired);
-    expect(admin).toBeInstanceOf(CatalogWriteForbidden);
-    const other = await upsert(reply({ code: 40_301, message: "no" }, 403));
-    expect(other).toBeInstanceOf(CatalogWriteForbidden);
-    expect(other).not.toBeInstanceOf(CatalogAdminRequired);
+describe("listTeamCatalogVersions", () => {
+  it("asks for the versions of one plugin and returns them newest first, with no list of changes for a version Core did not compare", async () => {
+    const first = { ...VERSION, version: 1, changes: null, approved_by: null, request_id: null };
+    const { api: client, calls } = api(reply({ code: 0, data: { versions: [VERSION, first] } }));
+    expect(await client.listTeamCatalogVersions(ORIGIN, "inst-1", SECRET, { teamId: "team-a", name: "pack" })).toEqual([VERSION, first]);
+    expect(calls[0]!.url).toBe(`${ORIGIN}/api/v1/skill/team-catalog/history/list`);
+    expect(calls[0]!.body).toEqual({ user_key: SECRET, team_id: "team-a", kind: "plugin", name: "pack" });
+  });
+
+  it("maps a sign-in problem and an outage, and fails on a body without versions", async () => {
+    const call = (response: () => Response) => api(response).api.listTeamCatalogVersions(ORIGIN, "inst-1", SECRET, { teamId: "team-a", name: "pack" });
+    await expect(call(reply({ code: 401 }, 401))).rejects.toMatchObject({ kind: "auth_failed" });
+    await expect(call(reply({ code: 50_001 }, 503))).rejects.toMatchObject({ kind: "server_unavailable" });
+    await expect(call(reply({ code: 0, data: { versions: [{ version: "x" }] } }))).rejects.toMatchObject({ kind: "bad_response" });
+    expect(logs.join("\n")).not.toContain(SECRET);
+  });
+});
+
+describe("getTeamCatalogVersion", () => {
+  it("asks for one version and returns its files", async () => {
+    const file = { path: "plugin.json", content: "e30=", encoding: "base64" as const, size_bytes: 2, is_executable: false };
+    const { api: client, calls } = api(reply({ code: 0, data: { version: VERSION, files: [file] } }));
+    expect(await client.getTeamCatalogVersion(ORIGIN, "inst-1", SECRET, { teamId: "team-a", name: "pack", version: 2 })).toEqual({ version: VERSION, files: [file] });
+    expect(calls[0]!.url).toBe(`${ORIGIN}/api/v1/skill/team-catalog/history/get`);
+    expect(calls[0]!.body).toEqual({ user_key: SECRET, team_id: "team-a", kind: "plugin", name: "pack", version: 2 });
+  });
+
+  it("maps an unknown version and an outage, and fails on a body without files", async () => {
+    const call = (response: () => Response) => api(response).api.getTeamCatalogVersion(ORIGIN, "inst-1", SECRET, { teamId: "team-a", name: "pack", version: 9 });
+    await expect(call(reply({ code: 40_401, message: "team catalog version not found" }, 404))).rejects.toMatchObject({ kind: "bad_response" });
+    await expect(call(reply({ code: 50_001 }, 503))).rejects.toMatchObject({ kind: "server_unavailable" });
+    await expect(call(reply({ code: 0, data: { version: VERSION } }))).rejects.toMatchObject({ kind: "bad_response" });
   });
 });

@@ -460,9 +460,9 @@ export function SkillHubScreen({
     [decideRequest, hubKey, isConnected, isSameActiveSession, queryClient],
   );
 
-  // The sync runs even when the screen was left meanwhile, so this machine gets the version it just published.
+  // The sync runs even when the screen was left meanwhile.
   const onPublished = useCallback(
-    (personalCopyDeleted?: boolean) => {
+    () => {
       const capturedSessionKey = publishSessionRef.current;
       void pullTeam({})
         .catch(() => undefined)
@@ -470,18 +470,9 @@ export function SkillHubScreen({
           if (!isSameActiveSession(capturedSessionKey)) return;
           setPullFailedKey(result?.ok ? null : capturedSessionKey);
           void queryClient.invalidateQueries({ queryKey: hubKey });
-          if (personalCopyDeleted) {
-            void rescanInventory({})
-              .then((next) => {
-                if (!isSameActiveSession(capturedSessionKey)) return;
-                queryClient.setQueryData(inventoryKey, next);
-                void queryClient.invalidateQueries({ queryKey: installedKey });
-              })
-              .catch(() => undefined);
-          }
         });
     },
-    [hubKey, installedKey, inventoryKey, isSameActiveSession, pullTeam, queryClient, rescanInventory],
+    [hubKey, isSameActiveSession, pullTeam, queryClient],
   );
   const teamPlugins = useMemo(
     () =>

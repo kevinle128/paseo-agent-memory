@@ -6,6 +6,7 @@ import { localSkillNameError } from "../shared/inventory";
 import { PUBLISH_MAX_FILES } from "../shared/publish";
 import { agentMemoryPluginsDir, agentMemorySkillsDir, type Paths } from "./harness-paths";
 import { isStrictlyInside, MANIFEST_FILES } from "./local-tree";
+import { readLocalTeamTree } from "./team-local";
 import { ownParentInside } from "./own-parent";
 import type { MachineSettings } from "./login-machine";
 import {
@@ -294,10 +295,10 @@ async function writeTree(temp: string, files: readonly PreparedCatalogFile[]): P
 
 /**
  * What happened to the tree that was at the destination when the new one took its place. `removed`: it was the
- * recorded install. `replaced_local`: it was a folder Agent-Memory did not install, or an edited install.
- * `kept`: it could not be removed and stays. `refused`: nothing changed.
+ * recorded install. `replaced_local`: it was a folder Agent-Memory did not install. `changed`: the recorded install
+ * was edited meanwhile, so it stays. `kept`: it could not be removed and stays. `refused`: nothing changed.
  */
-type OldTree = "none" | "removed" | "replaced_local" | "kept" | "refused";
+type OldTree = "none" | "removed" | "replaced_local" | "changed" | "kept" | "refused";
 
 /**
  * Write the new tree next to `dest`, move whatever is at `dest` aside, and put the new tree in place.
@@ -348,8 +349,8 @@ async function installTree(
   }
   if (!hadOld) return "none";
   const outcome = await settleOld(aside);
-  if (outcome === "kept") {
-    // The old tree could not be removed, so it goes back and the new one is dropped.
+  if (outcome === "kept" || outcome === "changed") {
+    // The old tree could not be removed, or was edited meanwhile, so it goes back and the new one is dropped.
     try {
       await rename(dest, `${temp}.new`);
       await rename(aside, dest);
@@ -361,7 +362,12 @@ async function installTree(
   return outcome;
 }
 
-function ownedRecord(item: TeamCatalogItemSummary, diskHash: string, executables?: readonly string[]): ManagedCatalogItem {
+function ownedRecord(
+  item: TeamCatalogItemSummary,
+  diskHash: string,
+  executables?: readonly string[],
+  updatedFrom?: number,
+): ManagedCatalogItem {
   return {
     kind: item.kind,
     name: item.name,
@@ -371,6 +377,7 @@ function ownedRecord(item: TeamCatalogItemSummary, diskHash: string, executables
     contentHash: item.content_hash.toLowerCase(),
     diskHash,
     ...(executables ? { executables: [...executables] } : {}),
+    ...(updatedFrom !== undefined ? { updatedFrom } : {}),
   };
 }
 
@@ -388,7 +395,7 @@ export async function sameFolder(left: string, right: string): Promise<boolean> 
   }
 }
 
-async function collectInstalledTree(dest: string, platform: NodeJS.Platform): Promise<PreparedCatalogFile[] | null> {
+export async function collectInstalledTree(dest: string, platform: NodeJS.Platform): Promise<PreparedCatalogFile[] | null> {
   let destReal: string;
   try {
     const info = await lstat(dest);
@@ -514,23 +521,25 @@ export function createTeamCatalogSync(deps: TeamCatalogDeps) {
     // Records a winner took over; the cleanup below does not treat them as removed items.
     const consumed = new Set<ManagedCatalogItem>();
     const winnerDests = winners.flatMap((item) => catalogDest(deps.paths, item.kind, item.name) ?? []);
-    // Only the tree this sync installed, unchanged since, counts as ours.
-    const intactCopy = async (dest: string, kind: "skill" | "plugin", record: ManagedCatalogItem | undefined) =>
-      !!record?.diskHash &&
-      (await strictlyInside(catalogRoot(deps.paths, kind), dest)) &&
-      (await installedTreeMatches(dest, kind, { diskHash: record.diskHash, contentHash: record.contentHash }, platform));
-    /** A tree moved aside is deleted. It is checked first, so a folder Agent-Memory did not install is reported. */
+    /**
+     * A tree moved aside is deleted, unless it is the recorded install with an edit that was made while the new
+     * version was downloaded. It is checked first, so a folder Agent-Memory did not install is reported.
+     */
     const settle =
-      (kind: "skill" | "plugin", record: ManagedCatalogItem | undefined) =>
+      (record: ManagedCatalogItem | undefined) =>
       async (aside: string): Promise<OldTree> => {
-        const ours = !!record?.diskHash && (await installedTreeMatches(aside, kind, { diskHash: record.diskHash, contentHash: record.contentHash }, platform));
+        if (record) {
+          const local = await readLocalTeamTree(aside, record, platform);
+          if (!local || local.changed) return "changed";
+        }
         try {
           await rm(aside, { recursive: true, force: true });
         } catch {
           console.error("team catalog kept a replaced folder in place");
           return "kept";
         }
-        return ours ? "removed" : "replaced_local";
+        // A recorded tree that is still unchanged (file-manager junk aside) is the install, not a foreign folder.
+        return record ? "removed" : "replaced_local";
       };
 
     /**
@@ -578,25 +587,45 @@ export function createTeamCatalogSync(deps: TeamCatalogDeps) {
       }
       const exists = await pathExists(dest);
       const hash = item.content_hash.toLowerCase();
-      if (
-        prior?.diskHash &&
-        prior.contentHash === hash &&
-        exists &&
-        (await strictlyInside(catalogRoot(deps.paths, item.kind), dest)) &&
-        // A new spelling of the name reinstalls, so the folder takes it and the record keeps matching it.
-        prior.name === item.name &&
-        // A record without the executable paths is renewed by a download, so win32 gets them recorded.
-        (prior.executables !== undefined || platform !== "win32") &&
-        (await installedTreeMatches(dest, item.kind, { diskHash: prior.diskHash, contentHash: prior.contentHash }, platform))
-      ) {
-        next.push(ownedRecord(item, prior.diskHash, prior.executables));
-        continue;
+      // The version that an unchanged copy had before this sync replaces it, for the "updated" line of the hub.
+      let updatedFrom: number | undefined;
+      if (prior && exists) {
+        const local = await readLocalTeamTree(dest, prior, platform);
+        if (!local) {
+          // A folder that cannot be read is left as it is: it may hold work that sync would delete.
+          next.push(prior);
+          issue("folder_taken");
+          continue;
+        }
+        if (local.changed) {
+          // A copy that equals the server version is taken over without a write; any other edit stays, whatever the server has.
+          next.push(
+            local.unsendable.length === 0 && local.hash === hash
+              ? ownedRecord(item, hashDiskTree(local.files), local.files.filter((file) => file.executable).map((file) => file.path).sort())
+              : prior,
+          );
+          continue;
+        }
+        if (
+          prior.diskHash &&
+          prior.contentHash === hash &&
+          (await strictlyInside(catalogRoot(deps.paths, item.kind), dest)) &&
+          // A new spelling of the name reinstalls, so the folder takes it and the record keeps matching it.
+          prior.name === item.name &&
+          // A record without the executable paths is renewed by a download, so win32 gets them recorded.
+          (prior.executables !== undefined || platform !== "win32") &&
+          (await installedTreeMatches(dest, item.kind, { diskHash: prior.diskHash, contentHash: prior.contentHash }, platform))
+        ) {
+          next.push(ownedRecord(item, prior.diskHash, prior.executables, prior.updatedFrom));
+          continue;
+        }
+        updatedFrom = item.version > prior.version ? prior.version : item.version === prior.version ? prior.updatedFrom : undefined;
       }
-      // The record stays only while its folder is still that install. A record for an edited or missing folder
-      // would claim a version that is not on disk, and would let a tool copy be replaced by it.
+      // The record stays while its folder is there, edited or not: sync must never take an edited folder for one it did
+      // not install, and a record gives no team rights to a folder that differs from it (managed-home checks the folder).
       const keepPrior = async () => {
         const priorDest = prior && catalogDest(deps.paths, prior.kind, prior.name);
-        if (prior && priorDest && (await intactCopy(priorDest, item.kind, prior))) next.push(prior);
+        if (prior && priorDest && (await pathExists(priorDest))) next.push(prior);
       };
       let pack: TeamCatalogPackage;
       try {
@@ -620,7 +649,11 @@ export function createTeamCatalogSync(deps: TeamCatalogDeps) {
         continue;
       }
       try {
-        const old = await installTree(dest, files, settle(item.kind, prior), () => ownParentInside(dest, root, false, deps.paths));
+        const old = await installTree(dest, files, settle(prior), () => ownParentInside(dest, root, false, deps.paths));
+        if (old === "changed") {
+          await keepPrior();
+          continue;
+        }
         if (old === "kept" || old === "refused") {
           await keepPrior();
           issue("folder_taken");
@@ -631,6 +664,7 @@ export function createTeamCatalogSync(deps: TeamCatalogDeps) {
             item,
             hashDiskTree(files),
             files.filter((file) => file.executable).map((file) => file.path).sort(),
+            updatedFrom,
           ),
         );
         if (old === "replaced_local") issue("replaced_local_copy");

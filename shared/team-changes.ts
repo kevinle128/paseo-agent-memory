@@ -88,6 +88,8 @@ const TeamPluginRef = { teamId: z.string().min(1).max(128), name: z.string().min
 export const TeamChangesInput = z.discriminatedUnion("source", [
   z.object({ source: z.literal("local"), ...TeamPluginRef }).strict(),
   z.object({ source: z.literal("request"), requestId: z.string().min(1).max(64) }).strict(),
+  /** One kept version of the plugin against the version before it. */
+  z.object({ source: z.literal("version"), ...TeamPluginRef, version: z.number().int().positive() }).strict(),
 ]);
 export type TeamChangesInput = z.infer<typeof TeamChangesInput>;
 
@@ -124,3 +126,33 @@ export const TeamDiscardResult = z.discriminatedUnion("state", [
   z.object({ state: z.literal("error"), code: TeamChangeErrorCode, paths: z.array(z.string()).optional() }).strict(),
 ]);
 export type TeamDiscardResult = z.infer<typeof TeamDiscardResult>;
+
+export const TeamHistoryInput = z.object(TeamPluginRef).strict();
+export type TeamHistoryInput = z.infer<typeof TeamHistoryInput>;
+
+export const TeamHistoryVersion = z
+  .object({
+    version: z.number(),
+    updatedBy: z.string(),
+    /** Empty when the server did not record an approver. */
+    approvedBy: z.string(),
+    atMs: z.number(),
+    note: z.string(),
+    /** Files this version changed; for the baseline row, the files it holds. */
+    fileCount: z.number(),
+    /** Names of the skills whose files this version changed. */
+    skills: z.array(z.string()),
+    /** The server does not know what this version changed: the oldest version it kept. */
+    baseline: z.boolean(),
+    /** Version 1, every file of it new. */
+    first: z.boolean(),
+  })
+  .strict();
+export type TeamHistoryVersion = z.infer<typeof TeamHistoryVersion>;
+
+export const TeamHistoryResult = z.discriminatedUnion("state", [
+  /** Newest version first. */
+  z.object({ state: z.literal("ok"), versions: z.array(TeamHistoryVersion) }).strict(),
+  z.object({ state: z.literal("error"), code: TeamChangeErrorCode }).strict(),
+]);
+export type TeamHistoryResult = z.infer<typeof TeamHistoryResult>;

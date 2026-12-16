@@ -25,6 +25,7 @@ import {
   type HubUsageOutcome,
   type SkillHubSnapshot,
 } from "../shared/skill-hub";
+import type { TeamHistoryVersion } from "../shared/team-changes";
 
 export { SKILL_HUB_SCREEN_ID };
 export const HUB_TABS: readonly HubTab[] = ["home", "skills", "team", "health"];
@@ -176,6 +177,7 @@ export interface TeamCard {
   description: string;
   version: number;
   updatedBy: string;
+  updatedAtMs: number;
   /** Version of the copy Agent-Memory installed on this machine, or null when there is none. */
   localVersion: number | null;
   /** Installed on this machine: the card offers Uninstall. Otherwise it offers Install. */
@@ -221,6 +223,36 @@ export function changeCardState(card: Pick<TeamCard, "localChange" | "localVersi
   if (request?.status === "rejected" && changed) return { kind: "rejected", by: request.decidedBy ?? "", reason: request.rejectReason ?? "" };
   if (request?.status === "stale" && changed) return { kind: "stale", version: card.version };
   return card.localChange === "changed" ? { kind: "local" } : null;
+}
+
+/** The line on a card whose unchanged copy was updated to the catalog version; it stays until the next version replaces it. */
+export function updateNotice(card: Pick<TeamCard, "updatedFrom" | "localVersion" | "version" | "updatedBy" | "updatedAtMs" | "note">) {
+  if (card.updatedFrom === null || card.localVersion !== card.version) return null;
+  return { version: card.version, by: card.updatedBy, atMs: card.updatedAtMs, note: card.note };
+}
+
+/** What an admin reads about the base of a request. `current` is true when no newer version came out since. */
+export function reviewBase(request: Pick<HubRequest, "baseVersion">, catalogVersion: number | null) {
+  return {
+    baseVersion: request.baseVersion ?? null,
+    current: request.baseVersion !== undefined && request.baseVersion === catalogVersion,
+    nextVersion: (catalogVersion ?? request.baseVersion ?? 0) + 1,
+  };
+}
+
+/** The skill names in the listed versions, for the history filter. */
+export function historySkills(versions: readonly TeamHistoryVersion[]): string[] {
+  return [...new Set(versions.flatMap((row) => row.skills))].sort();
+}
+
+/** The versions that touch the skill, or all of them with no skill; the order is kept (newest first). */
+export function historyRows(versions: readonly TeamHistoryVersion[], skill: string | null): TeamHistoryVersion[] {
+  return skill ? versions.filter((row) => row.skills.includes(skill)) : [...versions];
+}
+
+/** How a history row counts its files: the first upload, the baseline (no count), or the files that changed. */
+export function historyKind(row: Pick<TeamHistoryVersion, "baseline" | "first">): "first" | "baseline" | "files" {
+  return row.first ? "first" : row.baseline ? "baseline" : "files";
 }
 
 /** `other_team`: another team's item with the same name is the copy on this machine. */
@@ -706,6 +738,7 @@ export function buildHubScreen(input: HubScreenInput): HubScreenModel {
         description: item.description,
         version: item.version,
         updatedBy: item.updatedBy,
+        updatedAtMs: item.updatedAtMs,
         localVersion,
         installed: localVersion !== null && !failedInTools,
         requested,

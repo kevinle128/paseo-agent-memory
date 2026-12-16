@@ -15,6 +15,11 @@ import {
   scoreFromCounts,
   skillHistory,
   skillHubLocation,
+  historyKind,
+  historyRows,
+  historySkills,
+  reviewBase,
+  updateNotice,
 } from "../client/skill-hub-view";
 
 const HASH = "a".repeat(64);
@@ -757,3 +762,34 @@ describe("installed Claude Code plugins in the hub", () => {
   });
 });
 
+
+describe("team update notice, review base and history rows", () => {
+  const card = { updatedFrom: 1, localVersion: 2, version: 2, updatedBy: "usr-3", updatedAtMs: 5, note: "why" };
+
+  it("shows the notice only for an updated copy that is at the catalog version", () => {
+    expect(updateNotice(card)).toEqual({ version: 2, by: "usr-3", atMs: 5, note: "why" });
+    expect(updateNotice({ ...card, updatedFrom: null })).toBeNull();
+    expect(updateNotice({ ...card, localVersion: 1 })).toBeNull();
+    expect(updateNotice({ ...card, localVersion: null })).toBeNull();
+  });
+
+  it("marks the base current only when it equals the catalog version, and counts the next version from the catalog", () => {
+    expect(reviewBase({ baseVersion: 2 }, 2)).toEqual({ baseVersion: 2, current: true, nextVersion: 3 });
+    expect(reviewBase({ baseVersion: 1 }, 2)).toEqual({ baseVersion: 1, current: false, nextVersion: 3 });
+    expect(reviewBase({}, null)).toEqual({ baseVersion: null, current: false, nextVersion: 1 });
+    expect(reviewBase({ baseVersion: 4 }, null)).toEqual({ baseVersion: 4, current: false, nextVersion: 5 });
+  });
+
+  const row = (version: number, skills: string[], extra = {}) => ({
+    version, updatedBy: "u", approvedBy: "", atMs: 0, note: "", fileCount: 1, skills, baseline: false, first: false, ...extra,
+  });
+  const versions = [row(3, ["b"]), row(2, [], { baseline: true }), row(1, ["a", "b"], { first: true })];
+
+  it("lists every skill once, filters versions by skill, and tells the kind of each row", () => {
+    expect(historySkills(versions)).toEqual(["a", "b"]);
+    expect(historyRows(versions, null).map((item) => item.version)).toEqual([3, 2, 1]);
+    expect(historyRows(versions, "a").map((item) => item.version)).toEqual([1]);
+    expect(historyRows(versions, "b").map((item) => item.version)).toEqual([3, 1]);
+    expect(versions.map(historyKind)).toEqual(["files", "baseline", "first"]);
+  });
+});

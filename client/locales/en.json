@@ -482,5 +482,32 @@
     "diff_failed": "The changes could not be read.",
     "write_failed": "The folder could not be written. Nothing was lost."
   },
+  "review": {
+    "title": "{{plugin}} · change request from {{by}}",
+    "basedOnCurrent": "Based on version {{version}} (current) · sent {{time}}",
+    "basedOn": "Based on version {{version}} · sent {{time}}",
+    "sentAt": "Sent {{time}}",
+    "note": "\"{{note}}\"",
+    "reject": "Reject…",
+    "approve": "Approve · makes version {{version}}"
+  },
+  "history": {
+    "button": "History",
+    "title": "{{plugin}} · History",
+    "loading": "Reading the versions...",
+    "empty": "No versions are kept.",
+    "skillLabel": "Skill",
+    "allSkills": "All skills",
+    "version": "Version {{version}}",
+    "rowHead": "Version {{version}} · {{time}}",
+    "rowFiles": "{{by}} · {{count}} files",
+    "rowFirst": "{{by}} · first upload",
+    "noneForSkill": "No version changed this skill.",
+    "selected": "Version {{version}} · by {{by}} · approved by {{approver}}",
+    "selectedNoApprover": "Version {{version}} · by {{by}}",
+    "baseline": "Earlier versions are not kept.",
+    "notice": "Updated to version {{version}} · by {{by}} · {{time}} · \"{{note}}\"",
+    "noticeNoNote": "Updated to version {{version}} · by {{by}} · {{time}}"
+  },
   "watchdogGaveUp": "The Agent-Memory plugin crashed and could not be restarted automatically. Reload it in Paseo settings, then check the plugin log."
 }

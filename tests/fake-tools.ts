@@ -63,7 +63,7 @@ export function fakeClaude(seed: Other[] = []) {
 }
 
 /** A stand-in for `codex plugin`. Whether another plugin is enabled is read from the config file, like Codex does. */
-export function fakeCodex(configFile?: string, seed: { id: string; name: string; marketplace: string }[] = []) {
+export function fakeCodex(configFile?: string, seed: { id: string; name: string; marketplace: string; remote?: boolean }[] = []) {
   const others = [...seed];
   const marketplaces = new Map<string, string>();
   const installed = new Set<string>();
@@ -76,7 +76,9 @@ export function fakeCodex(configFile?: string, seed: { id: string; name: string;
     if (fail.when?.(argv)) throw new Error("codex failed");
     const [, command, sub] = argv;
     if (command === "marketplace" && sub === "list") {
-      return JSON.stringify({ marketplaces: [...marketplaces].map(([name, root]) => ({ name, root })) });
+      // A seeded plugin's marketplace is configured too, unless it is the remote one, which Codex does not list here.
+      const seeded = others.filter((row) => !row.remote && !marketplaces.has(row.marketplace)).map((row) => ({ name: row.marketplace }));
+      return JSON.stringify({ marketplaces: [...[...marketplaces].map(([name, root]) => ({ name, root })), ...new Map(seeded.map((row) => [row.name, row])).values()] });
     }
     if (command === "marketplace" && sub === "add") {
       const manifest = JSON.parse(await readFile(join(argv[4]!, ".agents", "plugins", "marketplace.json"), "utf8")) as { name: string };
@@ -89,11 +91,14 @@ export function fakeCodex(configFile?: string, seed: { id: string; name: string;
       return "{}";
     }
     if (command === "list") {
+      // Without a marketplace, the real command also asks OpenAI for its remote marketplace and can wait without end.
+      const only = argv[argv.indexOf("-m") + 1];
+      if (!argv.includes("-m") || !only) throw new Error("unfiltered codex plugin list");
       const config = configFile ? await readFile(configFile, "utf8").catch(() => "") : "";
       const enabled = (id: string) => !new RegExp(`\\[plugins\\."${id}"\\]\\nenabled = false`).test(config);
       const ours = [...installed].map((id) => ({ pluginId: id, name: id.split("@")[0], marketplaceName: id.split("@")[1], version: versions.get(id) ?? "1.0.0", enabled: enabled(id) }));
       const theirs = others.map((row) => ({ pluginId: row.id, name: row.name, marketplaceName: row.marketplace, enabled: enabled(row.id) }));
-      return JSON.stringify({ installed: [...ours, ...theirs], available: [] });
+      return JSON.stringify({ installed: [...ours, ...theirs].filter((row) => row.marketplaceName === only), available: [] });
     }
     const id = argv[argv.length - 1]!;
     if (command === "add") {

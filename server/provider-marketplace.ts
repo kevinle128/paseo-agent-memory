@@ -186,11 +186,20 @@ async function register(input: Pick<MarketplaceInput, "tool" | "root">, run: Pro
 }
 
 async function listInstalled(tool: ProviderTool, run: ProviderRun): Promise<Installed[]> {
-  const out = JSON.parse(await run(["plugin", "list", "--json"])) as unknown;
   if (tool === "claude") {
+    const out = JSON.parse(await run(["plugin", "list", "--json"])) as unknown;
     return rows(ClaudePlugin, out).map((row) => ({ id: row.id, ...splitId(row.id), enabled: row.enabled, scope: row.scope, ...(row.version ? { version: row.version } : {}) }));
   }
-  return rows(CodexPlugin, field(out, "installed")).map((row) => ({
+  // An unfiltered `codex plugin list` also asks OpenAI for its remote marketplace and can wait without end.
+  // Each configured marketplace is listed from disk, so a plugin of the remote marketplace is not seen.
+  const marketplaces = rows(CodexMarketplace, field(JSON.parse(await run(["plugin", "marketplace", "list", "--json"])), "marketplaces"));
+  const installed: unknown[] = [];
+  for (const { name } of marketplaces) {
+    const listed = field(JSON.parse(await run(["plugin", "list", "--json", "-m", name])), "installed");
+    if (!Array.isArray(listed)) throw new Error("not a list");
+    installed.push(...listed);
+  }
+  return rows(CodexPlugin, installed).map((row) => ({
     id: row.pluginId,
     name: row.name,
     marketplace: row.marketplaceName,

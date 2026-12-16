@@ -136,7 +136,8 @@ describe("provider marketplaces", () => {
     codex.calls.length = 0;
     await f.homeApi().reconcileOnce({ force: true });
     expect(claude.calls.map((argv) => argv.slice(1, 3).join(" "))).toEqual(["marketplace list", "list --json"]);
-    expect(codex.calls.map((argv) => argv.slice(1, 3).join(" "))).toEqual(["marketplace list", "list --json"]);
+    // Codex lists each configured marketplace on its own: an unfiltered list also waits on the remote one.
+    expect(codex.calls.map((argv) => argv.slice(1).join(" "))).toEqual(["marketplace list --json", "marketplace list --json", `list --json -m ${MARKETPLACE_NAME}`]);
   });
 
   it("runs no command when nothing changed, and runs the sync when something did or a pull asks", async () => {
@@ -365,6 +366,20 @@ describe("provider marketplaces", () => {
     const after = await f.store.readManaged();
     expect(after?.claudePlugins).toEqual([]);
     expect(after?.codexPlugins).toEqual([]);
+  });
+
+    it("installs into Codex without the remote marketplace, and leaves a same-name plugin of it alone", async () => {
+    const f = await fixture();
+    const codex = fakeCodex(f.configFile, [{ id: "pengi@openai-curated-remote", name: "pengi", marketplace: "openai-curated-remote", remote: true }]);
+    await teamPlugin(f, "pengi");
+    await ownByTeam(f, "pengi");
+
+    const report = await f.homeApi({ runCodex: codex.run }).reconcile();
+
+    expect(report.limitations.filter((row) => row.targetId === "codex")).toEqual([]);
+    expect([...codex.installed]).toEqual([ID]);
+    expect(codex.others.map((row) => row.id)).toEqual(["pengi@openai-curated-remote"]);
+    expect(codex.calls.some((argv) => argv[1] === "list" && !argv.includes("-m"))).toBe(false);
   });
 
     it("does not install on top of a same-name plugin it could not remove, and reports the tool", async () => {
@@ -709,7 +724,7 @@ describe.skipIf(process.platform === "win32")("the claude and codex processes", 
     expect(codexLines.map((line) => line.split("|")[4])).toEqual([
       "plugin marketplace list --json",
       `plugin marketplace add --json ${join(f.home, ".agent-memory", "marketplaces", "codex")}`,
-      "plugin list --json",
+      "plugin marketplace list --json",
       `plugin add --json ${ID}`,
     ]);
   });

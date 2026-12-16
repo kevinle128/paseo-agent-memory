@@ -6,7 +6,7 @@ import { InstalledPlugins } from "./plugins";
 import { PublishInput, PublishPreview, PublishPreviewInput, PublishResult } from "./publish";
 import { SkillHubSnapshot, TeamRequestAct, TeamRequestResult } from "./skill-hub";
 import { AccountStatus } from "./status";
-import { TeamChangesInput, TeamChangesResult, TeamDiscardInput, TeamDiscardResult, TeamSendInput, TeamSendResult } from "./team-changes";
+import { TeamChangesInput, TeamChangesResult, TeamDiscardInput, TeamDiscardResult, TeamHistoryInput, TeamHistoryResult, TeamSendInput, TeamSendResult } from "./team-changes";
 
 const empty = z.object({});
 
@@ -104,6 +104,8 @@ export const teamChangesRpc = defineRpc({ name: "team.changes", input: TeamChang
 export const teamSendRpc = defineRpc({ name: "team.send", input: TeamSendInput, output: TeamSendResult });
 /** The copy on this machine goes back to the version on the server. */
 export const teamDiscardRpc = defineRpc({ name: "team.discard", input: TeamDiscardInput, output: TeamDiscardResult });
+/** The kept versions of a team plugin, newest first, with who changed what. */
+export const teamHistoryRpc = defineRpc({ name: "team.history", input: TeamHistoryInput, output: TeamHistoryResult });
 export const pluginsInstalledRpc = defineRpc({
   name: "plugins.installed",
   input: empty,

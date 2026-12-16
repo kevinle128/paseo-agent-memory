@@ -19,6 +19,8 @@ import {
 import { INSTALLED_PLUGINS_QUERY_KEY, INVENTORY_HUB_QUERY_KEY, SKILL_HUB_QUERY_KEY, STATUS_QUERY_KEY } from "./query-keys";
 import { messages } from "./messages";
 import { PublishDialog, formatBytes } from "./publish-dialog";
+import { HistoryDialog } from "./history-dialog";
+import { ReviewRequestDialog } from "./review-request-dialog";
 import { SendChangeDialog, changeErrorKey, type ChangeTarget } from "./send-change-dialog";
 import {
   HUB_TABS,
@@ -34,6 +36,7 @@ import {
   type ScoreView,
   type SourceFilter,
   type TeamCard,
+  updateNotice,
 } from "./skill-hub-view";
 import { TEAM_REQUEST_REASON_MAX, type HubBranchCode, type HubRequest, type HubTab, type TeamRequestErrorCode } from "../shared/skill-hub";
 import type { InventoryHarnessId } from "../shared/inventory";
@@ -255,6 +258,9 @@ export function SkillHubScreen({
   const [rejecting, setRejecting] = useState<string | null>(null);
   const [rejectReason, setRejectReason] = useState("");
   const [publishOpen, setPublishOpen] = useState(false);
+  // The request an admin reads in the review dialog, and the plugin whose history is open.
+  const [reviewId, setReviewId] = useState<string | null>(null);
+  const [historyTarget, setHistoryTarget] = useState<{ teamId: string; name: string } | null>(null);
   // The send, update and view dialog of the edits of a team plugin copy.
   const [changeTarget, setChangeTarget] = useState<ChangeTarget | null>(null);
   const [discarding, setDiscarding] = useState<Readonly<Record<string, true>>>({});
@@ -280,6 +286,8 @@ export function SkillHubScreen({
     setPublishSkill(null);
     setPublishPlugin(null);
     setChangeTarget(null);
+    setReviewId(null);
+    setHistoryTarget(null);
     setDiscardFailed({});
     setPullFailedKey((current) => (current === sessionKey ? current : null));
     setChangeFailed({});
@@ -380,6 +388,11 @@ export function SkillHubScreen({
   const selectedGroup = selected?.plugin ? (model.installed.all.find((group) => group.name === selected.plugin) ?? null) : null;
   const selectedTeam = model.team.find((item) => item.itemId === teamId) ?? null;
   const inbox = inboxMessages(inboxFilter);
+  const reviewRequest = isConnected ? (model.requests.review.find((row) => row.requestId === reviewId) ?? null) : null;
+  const reviewCatalogVersion =
+    reviewRequest && hubData?.state === "connected"
+      ? (hubData.catalog.find((item) => item.kind === "plugin" && item.teamId === reviewRequest.teamId && item.name === reviewRequest.name)?.version ?? null)
+      : null;
 
   const selectTab = useCallback(
     (tab: HubTab) => {
@@ -467,10 +480,10 @@ export function SkillHubScreen({
 
   // Core decides who may approve, reject or withdraw. The hub reloads either way: a refused request is usually one that changed.
   const onRequest = useCallback(
-    async (row: Pick<HubRequest, "requestId">, action: "approve" | "reject" | "withdraw", reason?: string) => {
-      if (!isConnected) return;
+    async (row: Pick<HubRequest, "requestId">, action: "approve" | "reject" | "withdraw", reason?: string): Promise<boolean> => {
+      if (!isConnected) return false;
       const capturedSessionKey = sessionKeyRef.current;
-      if (capturedSessionKey === "signed_out") return;
+      if (capturedSessionKey === "signed_out") return false;
       const without = <T,>(current: Readonly<Record<string, T>>) => {
         const { [row.requestId]: _gone, ...rest } = current;
         return rest;
@@ -480,15 +493,17 @@ export function SkillHubScreen({
       try {
         const trimmed = reason?.trim().slice(0, TEAM_REQUEST_REASON_MAX);
         const result = await decideRequest({ action, requestId: row.requestId, ...(action === "reject" && trimmed ? { reason: trimmed } : {}) });
-        if (!isSameActiveSession(capturedSessionKey)) return;
+        if (!isSameActiveSession(capturedSessionKey)) return false;
         if (result.state === "error") setActFailed((current) => ({ ...current, [row.requestId]: result.code }));
         else if (action === "reject") {
           setRejecting(null);
           setRejectReason("");
         }
         await queryClient.invalidateQueries({ queryKey: hubKey });
+        return result.state !== "error";
       } catch {
         if (isSameActiveSession(capturedSessionKey)) setActFailed((current) => ({ ...current, [row.requestId]: "bad_response" }));
+        return false;
       } finally {
         if (mountedRef.current) setActing(without);
       }
@@ -662,6 +677,18 @@ export function SkillHubScreen({
       </View>
     );
   };
+  // The line that tells a member their unchanged copy moved to a newer team version.
+  const updateLine = (item: TeamCard) => {
+    const notice = updateNotice(item);
+    if (!notice) return null;
+    const by = notice.by || t("hub.dash");
+    const time = new Date(notice.atMs).toLocaleString(locale);
+    return (
+      <Text testID={`hub-update-notice:${item.itemId}`} style={styles.tagGood}>
+        {notice.note ? t("history.notice", { version: notice.version, by, time, note: notice.note }) : t("history.noticeNoNote", { version: notice.version, by, time })}
+      </Text>
+    );
+  };
   const scoreLabel = (value: ScoreView) => {
     if (value.kind === "insufficient") return t("hub.notEnough", { uses: value.uses });
     if (value.kind === "unscored") return t("hub.noScore");
@@ -715,10 +742,12 @@ export function SkillHubScreen({
             const open = rejecting === row.requestId;
             return (
               <View key={row.requestId} testID={`hub-request-${row.requestId}`} style={[styles.press, { paddingHorizontal: 12 }]}>
-                {requestHead(row)}
-                <Text style={styles.muted}>{t("hub.requests.by", { name: row.submittedBy || t("hub.dash") })}</Text>
-                <Text style={styles.muted}>{t("hub.requests.files", { count: row.fileCount, size: formatBytes(row.totalBytes) })}</Text>
-                <Text style={styles.muted}>{t("hub.requests.sentAt", { time: new Date(row.submittedAtMs).toLocaleString(locale) })}</Text>
+                <Pressable testID={`hub-request-open:${row.requestId}`} accessibilityRole="button" accessibilityLabel={row.name} onPress={() => setReviewId(row.requestId)} style={{ gap: 4 }}>
+                  {requestHead(row)}
+                  <Text style={styles.muted}>{t("hub.requests.by", { name: row.submittedBy || t("hub.dash") })}</Text>
+                  <Text style={styles.muted}>{t("hub.requests.files", { count: row.fileCount, size: formatBytes(row.totalBytes) })}</Text>
+                  <Text style={styles.muted}>{t("hub.requests.sentAt", { time: new Date(row.submittedAtMs).toLocaleString(locale) })}</Text>
+                </Pressable>
                 {requestFailure(row)}
                 {open ? (
                   <View style={{ gap: 8 }}>
@@ -1154,13 +1183,21 @@ export function SkillHubScreen({
               <Text style={styles.muted}>{t("hub.version", { version: item.version })}</Text>
               <Text style={styles.muted}>{t("hub.updatedBy", { name: item.updatedBy || t("hub.dash") })}</Text>
               <Text style={item.status === "outdated" ? styles.error : styles.muted}>{teamStateText(item)}</Text>
+              {updateLine(item)}
               {item.tools.length > 0 ? <Text style={styles.muted}>{t("hub.tools", { tools: item.tools.map(harnessLabel).join(", ") })}</Text> : null}
               {problems(item).length > 0 ? <Text style={styles.error}>{t("hub.issueCount", { count: problems(item).length })}</Text> : null}
               {problems(item).length < item.issues.length ? <Text style={styles.muted}>{t("hub.issue.replaced_local_copy")}</Text> : null}
             </Pressable>
             {teamFailure(item)}
             {changeBlock(item)}
-            {teamAction(item, `hub-team-action:${item.itemId}`)}
+            <View style={styles.row}>
+              {item.kind === "plugin" ? (
+                <Pressable testID={`hub-history:${item.itemId}`} accessibilityRole="button" accessibilityLabel={t("history.button")} disabled={!isConnected} onPress={() => setHistoryTarget({ teamId: item.teamId, name: item.name })} style={styles.ghost}>
+                  <Text style={styles.text}>{t("history.button")}</Text>
+                </Pressable>
+              ) : null}
+              {teamAction(item, `hub-team-action:${item.itemId}`)}
+            </View>
           </View>
         ))}
         </View>
@@ -1363,6 +1400,17 @@ export function SkillHubScreen({
           ) : null}
         </Modal.Content>
       </Modal>
+      <ReviewRequestDialog
+        key={`review:${sessionKey}`}
+        request={reviewRequest}
+        catalogVersion={reviewCatalogVersion}
+        busy={reviewId !== null && acting[reviewId] === true}
+        failure={reviewId !== null ? (actFailed[reviewId] ?? null) : null}
+        styles={styles}
+        onDecide={(action, reason) => (reviewId === null ? Promise.resolve(false) : onRequest({ requestId: reviewId }, action, reason))}
+        onClose={() => setReviewId(null)}
+      />
+      <HistoryDialog key={`history:${sessionKey}`} target={isConnected ? historyTarget : null} styles={styles} onClose={() => setHistoryTarget(null)} />
       <SendChangeDialog key={`change:${sessionKey}`} target={isConnected ? changeTarget : null} styles={styles} onClose={() => setChangeTarget(null)} onSent={onChangeSent} />
       <PublishDialog
         key={sessionKey}

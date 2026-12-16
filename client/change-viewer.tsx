@@ -1,16 +1,42 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { useTranslation } from "@getpaseo/plugin/client";
+import { useRpc, useTranslation } from "@getpaseo/plugin/client";
 import { ScrollView } from "@getpaseo/plugin/client/ui";
 import { buildViewerModel } from "./change-viewer-model";
 import { messages } from "./messages";
 import type { useStyles } from "./skill-hub-screen";
-import type { ChangeSet } from "../shared/team-changes";
+import { teamChangesRpc } from "../shared/rpc";
+import type { ChangeSet, TeamChangeErrorCode, TeamChangesInput } from "../shared/team-changes";
 
 const ADD_BACKGROUND = "rgba(46, 160, 67, 0.18)";
 const DEL_BACKGROUND = "rgba(248, 81, 73, 0.18)";
 const HUNK_BACKGROUND = "rgba(110, 118, 129, 0.18)";
 const MONO = { fontFamily: "Menlo", fontSize: 12.5 } as const;
+
+export type LoadedChanges = { state: "loading" } | { state: "ok"; changes: ChangeSet } | { state: "error"; code: TeamChangeErrorCode };
+
+/** Reads the change set of `input` again whenever it changes; null reads nothing. A late answer for an earlier input is dropped. */
+export function useLoadedChanges(input: TeamChangesInput | null): LoadedChanges {
+  const readChanges = useRpc(teamChangesRpc);
+  const [loaded, setLoaded] = useState<LoadedChanges>({ state: "loading" });
+  const round = useRef(0);
+  const key = input === null ? "" : JSON.stringify(input);
+  useEffect(() => {
+    const mine = ++round.current;
+    setLoaded({ state: "loading" });
+    if (input === null) return;
+    void readChanges(input)
+      .then((result) => {
+        if (round.current === mine) setLoaded(result.state === "ok" ? { state: "ok", changes: result.changes } : { state: "error", code: result.code });
+      })
+      .catch(() => {
+        if (round.current === mine) setLoaded({ state: "error", code: "bad_response" });
+      });
+    // The key names the input; the input object itself changes on every render of the caller.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key]);
+  return loaded;
+}
 
 export interface ChangeViewerProps {
   changes: ChangeSet;

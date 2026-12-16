@@ -73,7 +73,7 @@ function safeLabel(value: string, secret: string): boolean {
   return true;
 }
 
-function publicText(value: string, secret: string, max: number): string {
+export function publicText(value: string, secret: string, max: number): string {
   if (hasSecret(value, secret)) return "";
   const cleaned = value.replace(/[\p{C}]/gu, "").slice(0, max);
   return hasSecret(cleaned, secret) ? "" : cleaned;

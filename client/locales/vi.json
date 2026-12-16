@@ -482,5 +482,32 @@
     "diff_failed": "Không đọc được các thay đổi.",
     "write_failed": "Không ghi được thư mục. Không mất gì."
   },
+  "review": {
+    "title": "{{plugin}} · yêu cầu thay đổi từ {{by}}",
+    "basedOnCurrent": "Dựa trên version {{version}} (hiện tại) · gửi lúc {{time}}",
+    "basedOn": "Dựa trên version {{version}} · gửi lúc {{time}}",
+    "sentAt": "Gửi lúc {{time}}",
+    "note": "\"{{note}}\"",
+    "reject": "Từ chối…",
+    "approve": "Duyệt · tạo version {{version}}"
+  },
+  "history": {
+    "button": "Lịch sử",
+    "title": "{{plugin}} · Lịch sử",
+    "loading": "Đang đọc các version...",
+    "empty": "Không có version nào được giữ lại.",
+    "skillLabel": "Skill",
+    "allSkills": "Tất cả skill",
+    "version": "Version {{version}}",
+    "rowHead": "Version {{version}} · {{time}}",
+    "rowFiles": "{{by}} · {{count}} file",
+    "rowFirst": "{{by}} · tải lên lần đầu",
+    "noneForSkill": "Không có version nào đổi skill này.",
+    "selected": "Version {{version}} · bởi {{by}} · {{approver}} duyệt",
+    "selectedNoApprover": "Version {{version}} · bởi {{by}}",
+    "baseline": "Các version cũ hơn không được giữ lại.",
+    "notice": "Đã cập nhật lên version {{version}} · bởi {{by}} · {{time}} · \"{{note}}\"",
+    "noticeNoNote": "Đã cập nhật lên version {{version}} · bởi {{by}} · {{time}}"
+  },
   "watchdogGaveUp": "Plugin Agent-Memory bị dừng và không tự khởi động lại được. Hãy tải lại plugin trong cài đặt Paseo, rồi xem nhật ký plugin."
 }

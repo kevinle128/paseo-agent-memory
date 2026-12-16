@@ -1267,3 +1267,216 @@ describe("SkillHubScreen own changes on a team plugin card", () => {
       expect(surface.texts.join("\n")).not.toContain("changes.card");
     }));
 });
+
+const changeFile = (path: string, skill: string) => ({ path, skill, status: "M" as const, added: 1, removed: 0, binary: false, hunks: [] });
+const CHANGE_SET = {
+  baseVersion: 1,
+  files: [changeFile("skills/watch-pr/SKILL.md", "watch-pr"), changeFile("skills/release-notes/SKILL.md", "release-notes")],
+  totals: { files: 2, skills: 2, added: 2, removed: 0 },
+};
+
+describe("SkillHubScreen admin review of a change request", () => {
+  const ID = "tcreq-AbCdEf123456";
+  const request = (extra: Partial<HubRequest> = {}): HubRequest => ({
+    requestId: ID, teamId: "team-1", name: "alpha-plugin", description: "d", fileCount: 2, totalBytes: 1, submittedBy: "usr-ann", submittedAtMs: NOW, status: "pending", baseVersion: 2, note: "watch-pr waits longer", ...extra,
+  });
+  const teamTab = () => renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab: "team" } } as unknown as PluginScreenProps));
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+  const calls: Array<[string | undefined, unknown]> = [];
+  const open = async (row: HubRequest, answer: unknown = { state: "ok" }) => {
+    (hub as { requests?: unknown }).requests = { review: [row], mine: [] };
+    rescanHandler = async (input, name) => {
+      calls.push([name, input]);
+      return name === "team.changes" ? { state: "ok", changes: CHANGE_SET } : answer;
+    };
+    const team = teamTab();
+    team.press.find((item) => item.testID === `hub-request-open:${ID}`)?.onPress?.();
+    team.rerender();
+    await settle();
+    team.rerender();
+    return team;
+  };
+  const finish = () => {
+    (hub as { requests?: unknown }).requests = undefined;
+    rescanHandler = async () => ({ state: "signed_out" });
+    calls.length = 0;
+    queryCalls.length = 0;
+  };
+
+  it("opens from a queue row with the note, the base version marked current, the files and the next version", async () => {
+    try {
+      const team = await open(request());
+      const text = team.texts.join("\n");
+      expect(text).toContain('review.basedOnCurrent {"version":2,"time":');
+      expect(text).toContain('review.note {"note":"watch-pr waits longer"}');
+      expect(text).toContain('review.approve {"version":3}');
+      expect(team.press.some((item) => item.testID === "review-reject")).toBe(true);
+      expect(team.press.map((item) => item.testID)).toContain("change-file:skills/watch-pr/SKILL.md");
+      expect(calls.filter(([name]) => name === "team.changes")).toEqual([["team.changes", { source: "request", requestId: ID }]]);
+      // The row buttons stay as they were.
+      expect(team.press.some((item) => item.testID === `hub-request-approve:${ID}`)).toBe(true);
+    } finally {
+      finish();
+    }
+  });
+
+  it("leaves out current when a newer version came out since the request was built", async () => {
+    try {
+      const text = (await open(request({ baseVersion: 1 }))).texts.join("\n");
+      expect(text).toContain('review.basedOn {"version":1,"time":');
+      expect(text).not.toContain("review.basedOnCurrent");
+      expect(text).toContain('review.approve {"version":3}');
+    } finally {
+      finish();
+    }
+  });
+
+  it("approves with the request id, closes, and reloads the hub, also for the admin's own request", async () => {
+    try {
+      const team = await open(request({ submittedBy: "ada" }));
+      team.press.find((item) => item.testID === "review-approve")?.onPress?.();
+      await settle();
+      team.rerender();
+      expect(calls.filter(([name]) => name === "team.request")).toEqual([["team.request", { action: "approve", requestId: ID }]]);
+      expect(queryCalls).toContain("invalidate:skill-hub");
+      expect(team.press.some((item) => item.testID === "review-approve")).toBe(false);
+    } finally {
+      finish();
+    }
+  });
+
+  it("rejects with the typed reason after a confirmation, and sends nothing before it", async () => {
+    try {
+      const team = await open(request());
+      team.press.find((item) => item.testID === "review-reject")?.onPress?.();
+      team.rerender();
+      expect(calls.some(([name]) => name === "team.request")).toBe(false);
+      team.inputs.find((input) => input.placeholder === "hub.requests.reasonPlaceholder")?.onChangeText("still used");
+      team.rerender();
+      team.press.find((item) => item.testID === "review-reject-confirm")?.onPress?.();
+      await settle();
+      team.rerender();
+      expect(calls.filter(([name]) => name === "team.request")).toEqual([["team.request", { action: "reject", requestId: ID, reason: "still used" }]]);
+      expect(team.press.some((item) => item.testID === "review-reject-confirm")).toBe(false);
+    } finally {
+      finish();
+    }
+  });
+
+  it("keeps the dialog open and says why when Core refuses", async () => {
+    try {
+      const team = await open(request(), { state: "error", code: "request_stale" });
+      team.press.find((item) => item.testID === "review-approve")?.onPress?.();
+      await settle();
+      team.rerender();
+      expect(team.texts).toContain("requestErrors.request_stale");
+      expect(team.press.some((item) => item.testID === "review-approve")).toBe(true);
+    } finally {
+      finish();
+    }
+  });
+});
+
+describe("SkillHubScreen update notice and version history", () => {
+  const teamTab = () => renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab: "team" } } as unknown as PluginScreenProps));
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+  const item = hub.catalog[0] as { note?: string };
+  const withManaged = (managed: Record<string, unknown>, note: string | undefined, run: () => void) => {
+    const saved = hub.managed;
+    (hub as { managed: unknown }).managed = [{ kind: "plugin", name: "alpha-plugin", teamId: "team-1", version: 2, ...managed }];
+    item.note = note;
+    try {
+      run();
+    } finally {
+      (hub as { managed: unknown }).managed = saved;
+      delete item.note;
+    }
+  };
+
+  it("shows the notice with the note for an unchanged copy that was updated, until a newer version replaces it", () => {
+    withManaged({ updatedFrom: 1 }, "why it changed", () => {
+      const text = teamTab().texts.join("\n");
+      expect(text).toContain('history.notice {"version":2,"by":"ada","time":');
+      expect(text).toContain('"note":"why it changed"');
+    });
+    withManaged({ updatedFrom: 1 }, undefined, () => expect(teamTab().texts.join("\n")).toContain("history.noticeNoNote"));
+  });
+
+  it("shows no notice without updatedFrom, or when the copy is older than the catalog", () => {
+    withManaged({}, "why", () => expect(teamTab().texts.join("\n")).not.toContain("history.notice"));
+    withManaged({ version: 1, updatedFrom: 0 }, "why", () => expect(teamTab().texts.join("\n")).not.toContain("history.notice"));
+  });
+
+  const version = (n: number, extra: Record<string, unknown> = {}) => ({
+    version: n, updatedBy: `usr-${n}`, approvedBy: "usr-9x1a", atMs: n * 1000, note: `note ${n}`, fileCount: n, skills: ["watch-pr"], baseline: false, first: false, ...extra,
+  });
+  const calls: Array<[string | undefined, unknown]> = [];
+  const openHistory = async (versions: unknown[]) => {
+    rescanHandler = async (input, name) => {
+      calls.push([name, input]);
+      if (name === "team.history") return { state: "ok", versions };
+      return name === "team.changes" ? { state: "ok", changes: CHANGE_SET } : { state: "signed_out" };
+    };
+    const team = teamTab();
+    team.press.find((hit) => hit.testID === "hub-history:item-1")?.onPress?.();
+    team.rerender();
+    await settle();
+    team.rerender();
+    await settle();
+    team.rerender();
+    return team;
+  };
+  const finish = () => {
+    rescanHandler = async () => ({ state: "signed_out" });
+    calls.length = 0;
+  };
+  const listed = (team: ReturnType<typeof teamTab>) => team.press.map((hit) => hit.testID).filter((id) => id?.startsWith("history-version:"));
+
+  it("gives a member the History button, lists versions newest first, and opens the newest", async () => {
+    try {
+      const team = await openHistory([version(3), version(2, { skills: ["watch-pr", "release-notes"] }), version(1, { first: true })]);
+      expect(listed(team)).toEqual(["history-version:3", "history-version:2", "history-version:1"]);
+      const text = team.texts.join("\n");
+      expect(text).toContain('history.rowFiles {"by":"usr-2","count":2}');
+      expect(text).toContain('history.rowFirst {"by":"usr-1"}');
+      expect(text).toContain('history.selected {"version":3,"by":"usr-3","approver":"usr-9x1a"}');
+      expect(calls.filter(([name]) => name === "team.history")).toEqual([["team.history", { teamId: "team-1", name: "alpha-plugin" }]]);
+      expect(calls.filter(([name]) => name === "team.changes")).toEqual([["team.changes", { source: "version", teamId: "team-1", name: "alpha-plugin", version: 3 }]]);
+    } finally {
+      finish();
+    }
+  });
+
+  it("opens the version that was picked, and says earlier versions are not kept for the baseline row", async () => {
+    try {
+      const team = await openHistory([version(3), version(2, { baseline: true, approvedBy: "", skills: [], fileCount: 9 })]);
+      team.press.find((hit) => hit.testID === "history-version:2")?.onPress?.();
+      team.rerender();
+      await settle();
+      team.rerender();
+      const text = team.texts.join("\n");
+      expect(text).toContain('history.selectedNoApprover {"version":2,"by":"usr-2"}');
+      expect(text).toContain("history.baseline");
+      expect(calls.filter(([name]) => name === "team.changes").map(([, input]) => (input as { version: number }).version)).toEqual([3]);
+    } finally {
+      finish();
+    }
+  });
+
+  it("lists only the versions that touch the chosen skill and passes the skill to the viewer", async () => {
+    try {
+      const team = await openHistory([version(3), version(2, { skills: ["watch-pr", "release-notes"] }), version(1, { first: true })]);
+      const select = team.selects.find((hit) => hit.label === "history.skillLabel");
+      expect(team.texts).toContain("release-notes");
+      select?.onValueChange?.("release-notes");
+      team.rerender();
+      await settle();
+      team.rerender();
+      expect(listed(team)).toEqual(["history-version:2"]);
+      const files = team.press.map((hit) => hit.testID).filter((id) => id?.startsWith("change-file:"));
+      expect(files).toEqual(["change-file:skills/release-notes/SKILL.md"]);
+    } finally {
+      finish();
+    }
+  });
+});

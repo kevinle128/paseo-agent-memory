@@ -1,10 +1,11 @@
 import { mkdir, rm } from "node:fs/promises";
-import { summarizeChanges, TeamChangesInput, TeamDiscardInput, TeamSendInput, type TeamChangeErrorCode, type TeamChangesResult, type TeamDiscardResult, type TeamSendResult } from "../shared/team-changes";
+import { skillOfPath, summarizeChanges, TeamChangesInput, TeamDiscardInput, TeamHistoryInput, TeamSendInput, type TeamChangeErrorCode, type TeamChangesResult, type TeamDiscardResult, type TeamHistoryResult, type TeamSendResult } from "../shared/team-changes";
 import { credentialMatchesOrigin } from "../shared/view";
 import type { Paths } from "./harness-paths";
 import { CatalogRequestRefused, InventoryApiError, type InventoryApi, type TeamCatalogFile } from "./inventory-api";
 import type { MachineSettings } from "./login-machine";
 import { ownParentInside } from "./own-parent";
+import { publicText } from "./skill-hub";
 import type { ManagedCatalogItem, Store } from "./store";
 import { catalogDest, catalogRoot, hashDiskTree, installTree, ownedRecord, verifyTeamPackage, type OldTree } from "./team-catalog";
 import { errorFor } from "./team-requests";
@@ -17,7 +18,7 @@ export interface TeamChangesDeps {
   readSettings(): Promise<MachineSettings>;
   api: Pick<
     InventoryApi,
-    "listTeamCatalog" | "getTeamCatalogItem" | "getTeamCatalogVersion" | "getTeamCatalogRequest" | "submitTeamCatalogRequest"
+    "listTeamCatalog" | "getTeamCatalogItem" | "getTeamCatalogVersion" | "listTeamCatalogVersions" | "getTeamCatalogRequest" | "submitTeamCatalogRequest"
   >;
   paths: Paths;
   /** Where the diff may keep its temporary folder. */
@@ -151,10 +152,52 @@ export function createTeamChanges(deps: TeamChangesDeps) {
     }
   }
 
+  /** One kept version against the version before it. Nothing before it (the first version, or the oldest kept) is an empty old side. */
+  async function versionChanges(teamId: string, name: string, version: number): Promise<TeamChangesResult> {
+    try {
+      const s = await signedIn();
+      const tree = await basePackage(s, teamId, name, version);
+      if (!tree) throw new Refused("bad_response");
+      return { state: "ok", changes: await diffAgainst(await basePackage(s, teamId, name, version - 1), tree, version - 1) };
+    } catch (error) {
+      return { state: "error", code: codeOf(error) };
+    }
+  }
+
   async function changes(raw: unknown): Promise<TeamChangesResult> {
     const parsed = TeamChangesInput.safeParse(raw);
     if (!parsed.success) return { state: "error", code: "bad_response" };
-    return parsed.data.source === "local" ? localChanges(parsed.data.teamId, parsed.data.name) : requestChanges(parsed.data.requestId);
+    const input = parsed.data;
+    if (input.source === "local") return localChanges(input.teamId, input.name);
+    if (input.source === "request") return requestChanges(input.requestId);
+    return versionChanges(input.teamId, input.name, input.version);
+  }
+
+  /** The kept versions of a plugin, newest first, in the form the history list shows. */
+  async function history(raw: unknown): Promise<TeamHistoryResult> {
+    const parsed = TeamHistoryInput.safeParse(raw);
+    if (!parsed.success) return { state: "error", code: "bad_response" };
+    try {
+      const s = await signedIn();
+      const rows = await deps.api.listTeamCatalogVersions(s.origin, s.instanceId, s.key, parsed.data);
+      const versions = rows
+        .filter((row) => Number.isInteger(row.version) && row.version > 0)
+        .sort((a, b) => b.version - a.version)
+        .map((row) => ({
+          version: row.version,
+          updatedBy: publicText(row.updated_by, s.key, 128),
+          approvedBy: row.approved_by ? publicText(row.approved_by, s.key, 128) : "",
+          atMs: Number.isFinite(row.created_at_ms) ? row.created_at_ms : 0,
+          note: publicText(row.note, s.key, 1000),
+          fileCount: row.changes ? row.changes.length : row.file_count,
+          skills: [...new Set((row.changes ?? []).flatMap((change) => skillOfPath(change.path) ?? []))].sort(),
+          baseline: row.changes === null,
+          first: row.version === 1 && row.changes !== null && row.changes.length > 0 && row.changes.every((change) => change.change === "added"),
+        }));
+      return { state: "ok", versions };
+    } catch (error) {
+      return { state: "error", code: codeOf(error) };
+    }
   }
 
   /** The copy on this machine goes to the admins as a request built on the version it started from. */
@@ -256,7 +299,7 @@ export function createTeamChanges(deps: TeamChangesDeps) {
     return result;
   }
 
-  return { changes, send, discard };
+  return { changes, history, send, discard };
 }
 
 export type TeamChanges = ReturnType<typeof createTeamChanges>;

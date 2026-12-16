@@ -10,6 +10,7 @@ import {
   type CatalogRequestInput,
   type TeamCatalogFile,
   type TeamCatalogItemSummary,
+  type TeamCatalogVersion,
 } from "../server/inventory-api";
 import { createStore, type CredentialFile, type ManagedFile } from "../server/store";
 import { hashDiskTree, hashTeamCatalogFiles, type PreparedCatalogFile } from "../server/team-catalog";
@@ -78,6 +79,7 @@ afterEach(async () => {
 interface Options {
   catalog?: { files: PreparedCatalogFile[]; version: number } | null;
   versions?: Record<number, PreparedCatalogFile[]>;
+  history?: TeamCatalogVersion[];
   submit?: (input: CatalogRequestInput) => Promise<{ requestId: string; fileCount: number }>;
   signedIn?: boolean;
 }
@@ -120,6 +122,7 @@ async function fixture(options: Options = {}) {
       if (!files) throw new InventoryApiError("bad_response", "not_found");
       return { version: {} as never, files: wire(files) };
     }),
+    listTeamCatalogVersions: vi.fn(async () => options.history ?? []),
     getTeamCatalogRequest: vi.fn(async (): Promise<{ request: never; files: TeamCatalogFile[] }> => ({ request: {} as never, files: [] })),
     submitTeamCatalogRequest: vi.fn((_origin: string, _instance: string, _key: string, input: CatalogRequestInput) => submit(input)),
   };
@@ -182,6 +185,87 @@ describe("team changes: look", () => {
     expect(open).toMatchObject({ state: "ok", changes: { baseVersion: 1, files: [{ path: "skills/a/SKILL.md", status: "M", added: 1, removed: 0 }] } });
     api.getTeamCatalogRequest.mockResolvedValueOnce({ request: { team_id: "team-a", name: "pack", base_version: 1, status: "approved" } as never, files: [] });
     expect(await svc.changes({ source: "request", requestId: "tcreq-000000000001" })).toEqual({ state: "error", code: "request_not_pending" });
+  });
+});
+
+const V3 = [file("plugin.json", "{}"), file("skills/a/SKILL.md", "one\nTWO\nthree\n"), file("skills/b/SKILL.md", "b\n")];
+
+describe("team changes: version", () => {
+  it("compares version 3 with version 2, each package read once", async () => {
+    const { svc, api } = await fixture({ versions: { 1: V1, 2: V2, 3: V3 } });
+    const result = await svc.changes({ source: "version", teamId: "team-a", name: "pack", version: 3 });
+    if (result.state !== "ok") throw new Error(result.code);
+    expect(result.changes.baseVersion).toBe(2);
+    expect(result.changes.files.map((item) => [item.path, item.status])).toEqual([
+      ["skills/a/SKILL.md", "M"],
+      ["skills/b/SKILL.md", "A"],
+    ]);
+    await svc.changes({ source: "version", teamId: "team-a", name: "pack", version: 3 });
+    expect(api.getTeamCatalogVersion).toHaveBeenCalledTimes(2);
+    expect(calls).toEqual(["version:3", "version:2"]);
+  });
+
+  it("shows version 1 against an empty old side, and the oldest kept version the same way", async () => {
+    const first = await (await fixture({ versions: { 1: V1 } })).svc.changes({ source: "version", teamId: "team-a", name: "pack", version: 1 });
+    expect(first).toMatchObject({ state: "ok", changes: { baseVersion: null } });
+    if (first.state === "ok") expect(first.changes.files.every((item) => item.status === "A")).toBe(true);
+    const oldest = await (await fixture({ versions: { 2: V2, 3: V3 }, catalog: { files: V3, version: 3 } })).svc.changes({ source: "version", teamId: "team-a", name: "pack", version: 2 });
+    expect(oldest).toMatchObject({ state: "ok", changes: { baseVersion: null } });
+  });
+
+  it("answers an error for a version that is not kept, and for a signed-out account", async () => {
+    expect(await (await fixture({ signedIn: false })).svc.changes({ source: "version", teamId: "team-a", name: "pack", version: 1 })).toEqual({ state: "error", code: "signed_out" });
+    expect(await (await fixture({ versions: { 1: V1 } })).svc.changes({ source: "version", teamId: "team-a", name: "pack", version: 7 })).toEqual({ state: "error", code: "bad_response" });
+  });
+});
+
+const row = (version: number, patch: Partial<TeamCatalogVersion> = {}): TeamCatalogVersion => ({
+  version,
+  content_hash: "a".repeat(64),
+  file_count: 5,
+  total_bytes: 10,
+  description: "d",
+  note: `note ${version}`,
+  updated_by: "ann",
+  approved_by: "bob",
+  request_id: null,
+  changes: [{ path: "skills/a/SKILL.md", change: "modified" }],
+  created_at_ms: version * 1000,
+  ...patch,
+});
+
+describe("team changes: history", () => {
+  const input = { teamId: "team-a", name: "pack" };
+
+  it("lists the versions newest first with the files, skills, first upload and baseline marked", async () => {
+    const { svc } = await fixture({
+      history: [
+        row(1, { changes: [{ path: "plugin.json", change: "added" }, { path: "skills/a/SKILL.md", change: "added" }] }),
+        row(3, { changes: [{ path: "skills/b/x.md", change: "added" }, { path: "skills/a/SKILL.md", change: "deleted" }, { path: "README.md", change: "modified" }] }),
+        row(2, { changes: null, approved_by: null, file_count: 9 }),
+      ],
+    });
+    const result = await svc.history(input);
+    if (result.state !== "ok") throw new Error(result.code);
+    expect(result.versions.map((item) => item.version)).toEqual([3, 2, 1]);
+    expect(result.versions[0]).toMatchObject({ fileCount: 3, skills: ["a", "b"], baseline: false, first: false, approvedBy: "bob", note: "note 3", atMs: 3000, updatedBy: "ann" });
+    expect(result.versions[1]).toMatchObject({ fileCount: 9, skills: [], baseline: true, first: false, approvedBy: "" });
+    expect(result.versions[2]).toMatchObject({ fileCount: 2, skills: ["a"], baseline: false, first: true });
+  });
+
+  it("drops text that holds the key and strips control characters", async () => {
+    const { svc } = await fixture({ history: [row(2, { note: "use pam-test-key-9f3a/SECRET here", updated_by: "a\u0007nn" })] });
+    const result = await svc.history(input);
+    if (result.state !== "ok") throw new Error(result.code);
+    expect(result.versions[0]).toMatchObject({ note: "", updatedBy: "ann" });
+  });
+
+  it("answers an error code when the server refuses, and for a signed-out account", async () => {
+    expect(await (await fixture({ signedIn: false })).svc.history(input)).toEqual({ state: "error", code: "signed_out" });
+    const { svc, api } = await fixture();
+    api.listTeamCatalogVersions.mockRejectedValueOnce(new InventoryApiError("server_unavailable"));
+    expect(await svc.history(input)).toEqual({ state: "error", code: "server_unavailable" });
+    expect(await svc.history({ teamId: "" })).toEqual({ state: "error", code: "bad_response" });
   });
 });
 

@@ -23,6 +23,7 @@ import {
   teamInstallRpc,
   teamPullRpc,
   teamChangesRpc,
+  teamHistoryRpc,
   teamDiscardRpc,
   teamRequestRpc,
   teamSendRpc,
@@ -564,6 +565,10 @@ export default function contribute(server: PluginServerContext) {
   server.handle(teamChangesRpc, async (input) => {
     await ready();
     return teamChanges.changes(input);
+  });
+  server.handle(teamHistoryRpc, async (input) => {
+    await ready();
+    return teamChanges.history(input);
   });
   server.handle(teamSendRpc, async (input) => {
     await ready();

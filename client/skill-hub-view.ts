@@ -208,20 +208,24 @@ export type ChangeCardState =
   | { kind: "pending"; request: HubRequest; canUpdate: boolean }
   | { kind: "approved"; version: number }
   | { kind: "rejected"; by: string; reason: string }
-  | { kind: "stale"; version: number };
+  | { kind: "stale"; version: number }
+  | { kind: "conflict"; version: number };
 
 export function changeCardState(card: Pick<TeamCard, "localChange" | "localVersion" | "version" | "myRequest" | "localHash">): ChangeCardState | null {
   const request = card.myRequest;
   const changed = card.localChange !== "none";
+  // The server is ahead of a changed copy. After a merge the copy is based on the server version, so this ends.
+  const behind = card.localChange === "conflict";
   if (request?.status === "pending") {
-    if (changed && request.baseVersion !== undefined && request.baseVersion < card.version) return { kind: "stale", version: card.version };
+    if (behind && request.baseVersion !== undefined && request.baseVersion < card.version) return { kind: "stale", version: card.version };
     return { kind: "pending", request, canUpdate: changed && card.localHash !== null && card.localHash !== request.contentHash };
   }
+  if (request?.status === "stale" && behind) return { kind: "stale", version: card.version };
+  if (behind) return { kind: "conflict", version: card.version };
   if (request?.status === "approved" && !changed && request.resultVersion !== undefined && card.localVersion === request.resultVersion) {
     return { kind: "approved", version: request.resultVersion };
   }
   if (request?.status === "rejected" && changed) return { kind: "rejected", by: request.decidedBy ?? "", reason: request.rejectReason ?? "" };
-  if (request?.status === "stale" && changed) return { kind: "stale", version: card.version };
   return card.localChange === "changed" ? { kind: "local" } : null;
 }
 

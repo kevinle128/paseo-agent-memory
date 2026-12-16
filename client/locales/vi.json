@@ -470,7 +470,9 @@
     "cardApproved": "Thay đổi của bạn đã được duyệt · version {{version}}",
     "cardRejected": "{{by}} đã từ chối: \"{{reason}}\". Thay đổi của bạn vẫn còn trên máy này.",
     "cardRejectedNoReason": "{{by}} đã từ chối. Thay đổi của bạn vẫn còn trên máy này.",
-    "cardStale": "Không dùng được: version {{version}} ra sau khi bạn gửi. Hãy so sánh và gộp, rồi gửi lại."
+    "cardStale": "Không dùng được: version {{version}} ra sau khi bạn gửi. Hãy so sánh và gộp, rồi gửi lại.",
+    "cardConflict": "Server đã có version {{version}}, còn bạn có thay đổi chưa nằm trong đó. Chưa có gì bị ghi đè.",
+    "compareWith": "So sánh với version {{version}}"
   },
   "changeErrors": {
     "not_installed": "Plugin này không được cài từ team trên máy này.",
@@ -480,7 +482,11 @@
     "changed_again": "Thư mục đã đổi sau khi bạn xem. Hãy xem lại các thay đổi.",
     "git_missing": "Chưa cài Git nên không hiện được các thay đổi. Hãy cài Git rồi thử lại.",
     "diff_failed": "Không đọc được các thay đổi.",
-    "write_failed": "Không ghi được thư mục. Không mất gì."
+    "write_failed": "Không ghi được thư mục. Không mất gì.",
+    "unresolved": "Còn xung đột chưa chọn. Hãy xử lý hết các xung đột rồi chấp nhận.",
+    "not_a_plugin": "Các file sau khi gộp không còn là plugin: thiếu hoặc hỏng file manifest của plugin.",
+    "merge_failed": "Không gộp được các file. Không có gì bị đổi.",
+    "too_large": "Các file sau khi gộp quá lớn để gửi thành yêu cầu thay đổi: một file, cả plugin hoặc số file vượt giới hạn. Hãy giảm bớt rồi gộp lại."
   },
   "review": {
     "title": "{{plugin}} · yêu cầu thay đổi từ {{by}}",
@@ -509,5 +515,33 @@
     "notice": "Đã cập nhật lên version {{version}} · bởi {{by}} · {{time}} · \"{{note}}\"",
     "noticeNoNote": "Đã cập nhật lên version {{version}} · bởi {{by}} · {{time}}"
   },
-  "watchdogGaveUp": "Plugin Agent-Memory bị dừng và không tự khởi động lại được. Hãy tải lại plugin trong cài đặt Paseo, rồi xem nhật ký plugin."
+  "watchdogGaveUp": "Plugin Agent-Memory bị dừng và không tự khởi động lại được. Hãy tải lại plugin trong cài đặt Paseo, rồi xem nhật ký plugin.",
+  "compare": {
+    "title": "{{plugin}} · bản của tôi so với version {{version}}",
+    "mine": "mine",
+    "server": "server",
+    "both": "both",
+    "useServer": "Dùng version {{version}}, bỏ thay đổi của tôi",
+    "working": "Đang xử lý...",
+    "merge": "Gộp"
+  },
+  "merge": {
+    "title": "{{plugin}} · gộp thay đổi của tôi vào version {{version}}",
+    "conflictTitle": "{{path}} · dòng {{line}} · xung đột {{index}} trên {{count}}",
+    "wholeTitle": "{{path}} · cả hai bên đều đã sửa",
+    "mine": "Của tôi",
+    "server": "Version {{version}}",
+    "takeMine": "Lấy của tôi",
+    "takeServer": "Lấy version {{version}}",
+    "takeBoth": "Lấy cả hai",
+    "result": "Kết quả (bạn có thể sửa)",
+    "cancel": "Hủy, giữ bản của tôi",
+    "accept": "Chấp nhận bản gộp",
+    "accepting": "Đang xử lý...",
+    "loading": "Đang gộp các file...",
+    "autoOne": "1 file tự gộp được",
+    "autoMany": "{{count}} file tự gộp được",
+    "needOne": "1 file cần bạn xử lý",
+    "needMany": "{{count}} file cần bạn xử lý"
+  }
 }

@@ -1,15 +1,35 @@
+import { createHash } from "node:crypto";
 import { mkdir, rm } from "node:fs/promises";
-import { skillOfPath, summarizeChanges, TeamChangesInput, TeamDiscardInput, TeamHistoryInput, TeamSendInput, type TeamChangeErrorCode, type TeamChangesResult, type TeamDiscardResult, type TeamHistoryResult, type TeamSendResult } from "../shared/team-changes";
+import { localSkillNameError } from "../shared/inventory";
+import {
+  skillOfPath,
+  summarizeChanges,
+  TeamChangesInput,
+  TeamDiscardInput,
+  TeamHistoryInput,
+  TeamMergeAcceptInput,
+  TeamMergePrepareInput,
+  TeamSendInput,
+  type TeamChangeErrorCode,
+  type TeamChangesResult,
+  type TeamDiscardResult,
+  type TeamHistoryResult,
+  type TeamMergeAcceptResult,
+  type TeamMergePrepareResult,
+  type TeamSendResult,
+} from "../shared/team-changes";
 import { credentialMatchesOrigin } from "../shared/view";
 import type { Paths } from "./harness-paths";
-import { CatalogRequestRefused, InventoryApiError, type InventoryApi, type TeamCatalogFile } from "./inventory-api";
+import { CatalogRequestRefused, InventoryApiError, type InventoryApi, type TeamCatalogFile, type TeamCatalogItemSummary } from "./inventory-api";
 import type { MachineSettings } from "./login-machine";
 import { ownParentInside } from "./own-parent";
-import { publicText } from "./skill-hub";
+import { checkSendableTree } from "./publish-local";
+import { hasSecret, publicText } from "./skill-hub";
 import type { ManagedCatalogItem, Store } from "./store";
-import { catalogDest, catalogRoot, hashDiskTree, installTree, ownedRecord, verifyTeamPackage, type OldTree } from "./team-catalog";
+import { catalogDest, catalogRoot, hashDiskTree, installTree, ownedRecord, verifyTeamPackage, type OldTree, type PreparedCatalogFile } from "./team-catalog";
 import { errorFor } from "./team-requests";
 import { readLocalTeamTree } from "./team-local";
+import { applyMerge, classify, hasManifest, MergeFailedError, MergeUnresolvedError, planMerge, summarizePlan } from "./team-merge";
 import { DiffFailedError, diffTrees, GitMissingError, type TreeMap } from "./tree-diff";
 import type { WorkQueue } from "./work-queue";
 
@@ -48,11 +68,16 @@ class Refused extends Error {
 function codeOf(error: unknown): TeamChangeErrorCode {
   if (error instanceof Refused) return error.code;
   if (error instanceof GitMissingError) return "git_missing";
+  if (error instanceof MergeFailedError) return "merge_failed";
   if (error instanceof DiffFailedError) return "diff_failed";
   if (error instanceof CatalogRequestRefused && error.reason === "request_stale") return "server_moved";
   if (error instanceof CatalogRequestRefused || error instanceof InventoryApiError) return errorFor(error);
   console.error(`team change failed (${error instanceof Error ? error.name : "unknown"})`);
   return "bad_response";
+}
+
+function treeOfFiles(files: readonly PreparedCatalogFile[]): TreeMap {
+  return new Map(files.map((file) => [file.path, file]));
 }
 
 function treeOf(files: readonly TeamCatalogFile[]): TreeMap {
@@ -93,7 +118,8 @@ export function createTeamChanges(deps: TeamChangesDeps) {
   /** The files of one version of a plugin. `null` when the catalog has no such version to compare with. */
   async function basePackage(s: Session, teamId: string, name: string, version: number): Promise<TreeMap | null> {
     if (version <= 0) return null;
-    const key = `${teamId}\0${name}\0${version}`;
+    // The cache is bound to the account: another key, or a signed-out session, never reads a package an earlier account fetched.
+    const key = `${createHash("sha256").update(s.key).digest("hex")}\0${teamId}\0${name}\0${version}`;
     const cached = baseCache.get(key);
     if (cached) return cached;
     let tree: TreeMap | null;
@@ -113,10 +139,75 @@ export function createTeamChanges(deps: TeamChangesDeps) {
     return tree;
   }
 
-  async function diffAgainst(base: TreeMap | null, tree: TreeMap, baseVersion: number) {
+  async function gitOptions() {
     await mkdir(deps.dataDir, { recursive: true });
-    const files = await diffTrees(base ?? new Map(), tree, { git: await deps.findGit(), workDir: deps.dataDir, platform });
-    return summarizeChanges(files, base ? baseVersion : null);
+    return { git: await deps.findGit(), workDir: deps.dataDir, platform };
+  }
+
+  async function diffAgainst(base: TreeMap | null, tree: TreeMap, baseVersion: number) {
+    return summarizeChanges(await diffTrees(base ?? new Map(), tree, await gitOptions()), base ? baseVersion : null);
+  }
+
+  /** The plugin on the server now. */
+  async function liveItem(s: Session, teamId: string, name: string): Promise<TeamCatalogItemSummary> {
+    const live = (await deps.api.listTeamCatalog(s.origin, s.instanceId, s.key)).find((row) => row.kind === "plugin" && row.team_id === teamId && row.name === name);
+    if (!live) throw new Refused("not_installed");
+    return live;
+  }
+
+  async function liveFiles(s: Session, live: TeamCatalogItemSummary): Promise<PreparedCatalogFile[]> {
+    const pack = await deps.api.getTeamCatalogItem(s.origin, s.instanceId, s.key, { teamId: live.team_id, kind: "plugin", name: live.name });
+    const files = verifyTeamPackage(live, pack);
+    if (!files) throw new Refused("bad_response");
+    return files;
+  }
+
+  /** The copy on this machine, read for an operation that may replace the folder: it must be what the member looked at. */
+  async function lookedAt(teamId: string, name: string, treeHash: string) {
+    const record = await installedRecord(teamId, name);
+    const dest = catalogDest(deps.paths, "plugin", name)!;
+    const local = await readLocalTeamTree(dest, record, platform);
+    if (!local) throw new Refused("not_installed");
+    if (local.hash !== treeHash) throw new Refused("changed_again");
+    // The hash covers only the files a request can carry: a folder that holds others is not replaced, so they are never deleted.
+    if (local.unsendable.length > 0) throw new Refused("unsendable_files", local.unsendable);
+    return { record, dest, local };
+  }
+
+  /**
+   * Puts `files` in the folder and records the server version as its base. The folder is read again after it was
+   * moved aside: an edit made during the download keeps the folder as it was.
+   */
+  async function replaceFolder(
+    teamId: string,
+    name: string,
+    held: Awaited<ReturnType<typeof lookedAt>>,
+    treeHash: string,
+    files: readonly PreparedCatalogFile[],
+    live: TeamCatalogItemSummary,
+    serverFiles: readonly PreparedCatalogFile[],
+  ) {
+    const settle = async (aside: string): Promise<OldTree> => {
+      const again = await readLocalTeamTree(aside, held.record, platform);
+      if (!again || again.hash !== treeHash || again.unsendable.length > 0) return "changed";
+      try {
+        await rm(aside, { recursive: true, force: true });
+      } catch {
+        return "kept";
+      }
+      return "removed";
+    };
+    const root = catalogRoot(deps.paths, "plugin");
+    const old = await installTree(held.dest, files, settle, () => ownParentInside(held.dest, root, false, deps.paths));
+    if (old === "changed") throw new Refused("changed_again");
+    if (old === "kept" || old === "refused") throw new Refused("write_failed");
+    const latest = await deps.store.readManaged();
+    if (!latest) throw new Refused("write_failed");
+    const renewed = ownedRecord(live, hashDiskTree(serverFiles), serverFiles.filter((file) => file.executable).map((file) => file.path).sort());
+    await deps.store.writeManaged({
+      ...latest,
+      catalogItems: latest.catalogItems.map((row) => (row.kind === "plugin" && row.teamId === teamId && row.name === name ? renewed : row)),
+    });
   }
 
   async function localChanges(teamId: string, name: string): Promise<TeamChangesResult> {
@@ -152,6 +243,24 @@ export function createTeamChanges(deps: TeamChangesDeps) {
     }
   }
 
+  /** My copy against the server version, each file marked with who changed it since the version my copy started from. */
+  async function compareChanges(teamId: string, name: string): Promise<TeamChangesResult> {
+    try {
+      const s = await signedIn();
+      const record = await installedRecord(teamId, name);
+      const local = await readLocalTeamTree(catalogDest(deps.paths, "plugin", name)!, record, platform);
+      if (!local) throw new Refused("not_installed");
+      const live = await liveItem(s, teamId, name);
+      const server = treeOfFiles(await liveFiles(s, live));
+      const mine = treeOfFiles(local.files);
+      const sides = classify((await basePackage(s, teamId, name, record.version)) ?? new Map(), mine, server);
+      const files = (await diffTrees(mine, server, await gitOptions())).map((file) => ({ ...file, side: sides.get(file.path) }));
+      return { state: "ok", changes: summarizeChanges(files, live.version), treeHash: local.hash };
+    } catch (error) {
+      return { state: "error", code: codeOf(error) };
+    }
+  }
+
   /** One kept version against the version before it. Nothing before it (the first version, or the oldest kept) is an empty old side. */
   async function versionChanges(teamId: string, name: string, version: number): Promise<TeamChangesResult> {
     try {
@@ -170,6 +279,7 @@ export function createTeamChanges(deps: TeamChangesDeps) {
     const input = parsed.data;
     if (input.source === "local") return localChanges(input.teamId, input.name);
     if (input.source === "request") return requestChanges(input.requestId);
+    if (input.source === "compare") return compareChanges(input.teamId, input.name);
     return versionChanges(input.teamId, input.name, input.version);
   }
 
@@ -190,7 +300,9 @@ export function createTeamChanges(deps: TeamChangesDeps) {
           atMs: Number.isFinite(row.created_at_ms) ? row.created_at_ms : 0,
           note: publicText(row.note, s.key, 1000),
           fileCount: row.changes ? row.changes.length : row.file_count,
-          skills: [...new Set((row.changes ?? []).flatMap((change) => skillOfPath(change.path) ?? []))].sort(),
+          skills: [...new Set((row.changes ?? []).flatMap((change) => skillOfPath(change.path) ?? []))]
+            .filter((skill) => !hasSecret(skill, s.key) && localSkillNameError(skill) === null)
+            .sort(),
           baseline: row.changes === null,
           first: row.version === 1 && row.changes !== null && row.changes.length > 0 && row.changes.every((change) => change.change === "added"),
         }));
@@ -253,42 +365,10 @@ export function createTeamChanges(deps: TeamChangesDeps) {
     const result = await deps.enqueue(async (): Promise<TeamDiscardResult> => {
       try {
         const s = await signedIn();
-        const record = await installedRecord(teamId, name);
-        const dest = catalogDest(deps.paths, "plugin", name)!;
-        const local = await readLocalTeamTree(dest, record, platform);
-        if (!local) throw new Refused("not_installed");
-        if (local.hash !== treeHash) throw new Refused("changed_again");
-        // The hash covers only the files a request can carry: a folder that holds others is not replaced, so they are never deleted.
-        if (local.unsendable.length > 0) throw new Refused("unsendable_files", local.unsendable);
-        const live = (await deps.api.listTeamCatalog(s.origin, s.instanceId, s.key)).find(
-          (row) => row.kind === "plugin" && row.team_id === teamId && row.name === name,
-        );
-        if (!live) throw new Refused("not_installed");
-        const pack = await deps.api.getTeamCatalogItem(s.origin, s.instanceId, s.key, { teamId, kind: "plugin", name });
-        const files = verifyTeamPackage(live, pack);
-        if (!files) throw new Refused("bad_response");
-        // The folder is read again after it was moved aside: an edit made during the download keeps the folder.
-        const settle = async (aside: string): Promise<OldTree> => {
-          const again = await readLocalTeamTree(aside, record, platform);
-          if (!again || again.hash !== treeHash || again.unsendable.length > 0) return "changed";
-          try {
-            await rm(aside, { recursive: true, force: true });
-          } catch {
-            return "kept";
-          }
-          return "removed";
-        };
-        const root = catalogRoot(deps.paths, "plugin");
-        const old = await installTree(dest, files, settle, () => ownParentInside(dest, root, false, deps.paths));
-        if (old === "changed") throw new Refused("changed_again");
-        if (old === "kept" || old === "refused") throw new Refused("write_failed");
-        const latest = await deps.store.readManaged();
-        if (!latest) throw new Refused("write_failed");
-        const renewed = ownedRecord(live, hashDiskTree(files), files.filter((file) => file.executable).map((file) => file.path).sort());
-        await deps.store.writeManaged({
-          ...latest,
-          catalogItems: latest.catalogItems.map((row) => (row.kind === "plugin" && row.teamId === teamId && row.name === name ? renewed : row)),
-        });
+        const held = await lookedAt(teamId, name, treeHash);
+        const live = await liveItem(s, teamId, name);
+        const files = await liveFiles(s, live);
+        await replaceFolder(teamId, name, held, treeHash, files, live, files);
         return { state: "ok" };
       } catch (error) {
         return { state: "error", code: codeOf(error), ...(error instanceof Refused && error.paths ? { paths: error.paths } : {}) };
@@ -299,7 +379,65 @@ export function createTeamChanges(deps: TeamChangesDeps) {
     return result;
   }
 
-  return { changes, history, send, discard };
+  /** What merging the copy into the server version gives: the files that merge on their own, and the conflicts the member settles. */
+  async function mergePrepare(raw: unknown): Promise<TeamMergePrepareResult> {
+    const parsed = TeamMergePrepareInput.safeParse(raw);
+    if (!parsed.success) return { state: "error", code: "bad_response" };
+    const { teamId, name } = parsed.data;
+    try {
+      const s = await signedIn();
+      const record = await installedRecord(teamId, name);
+      const local = await readLocalTeamTree(catalogDest(deps.paths, "plugin", name)!, record, platform);
+      if (!local) throw new Refused("not_installed");
+      if (local.unsendable.length > 0) throw new Refused("unsendable_files", local.unsendable);
+      const live = await liveItem(s, teamId, name);
+      const base = await basePackage(s, teamId, name, record.version);
+      const plan = await planMerge(base, treeOfFiles(local.files), treeOfFiles(await liveFiles(s, live)), await gitOptions());
+      return { state: "ok", treeHash: local.hash, baseVersion: base ? record.version : null, serverVersion: live.version, files: summarizePlan(plan) };
+    } catch (error) {
+      return { state: "error", code: codeOf(error), ...(error instanceof Refused && error.paths ? { paths: error.paths } : {}) };
+    }
+  }
+
+  /** Writes the merge the member settled. The copy is then based on the server version and counts as changed. */
+  async function mergeAccept(raw: unknown): Promise<TeamMergeAcceptResult> {
+    const parsed = TeamMergeAcceptInput.safeParse(raw);
+    if (!parsed.success) return { state: "error", code: "bad_response" };
+    const { teamId, name, treeHash, serverVersion, results, takes } = parsed.data;
+    const result = await deps.enqueue(async (): Promise<TeamMergeAcceptResult> => {
+      try {
+        const s = await signedIn();
+        const held = await lookedAt(teamId, name, treeHash);
+        const live = await liveItem(s, teamId, name);
+        if (live.version !== serverVersion) throw new Refused("server_moved");
+        const serverFiles = await liveFiles(s, live);
+        const base = await basePackage(s, teamId, name, held.record.version);
+        const mine = treeOfFiles(held.local.files);
+        const plan = await planMerge(base, mine, treeOfFiles(serverFiles), await gitOptions());
+        let merged: PreparedCatalogFile[];
+        try {
+          merged = applyMerge(plan, mine, results, takes);
+        } catch (error) {
+          if (error instanceof MergeUnresolvedError) throw new Refused(error.known ? "bad_response" : "unresolved");
+          throw error;
+        }
+        if (!hasManifest(merged)) throw new Refused("not_a_plugin");
+        // The folder must stay sendable: a request reads it by the same name and size rules.
+        const sendable = checkSendableTree(merged);
+        if (sendable.unsendable.length > 0) throw new Refused("unsendable_files", sendable.unsendable);
+        if (sendable.tooLarge) throw new Refused("too_large", sendable.oversize.length > 0 ? sendable.oversize : undefined);
+        await replaceFolder(teamId, name, held, treeHash, merged, live, serverFiles);
+        return { state: "ok" };
+      } catch (error) {
+        return { state: "error", code: codeOf(error), ...(error instanceof Refused && error.paths ? { paths: error.paths } : {}) };
+      }
+    });
+    // Outside the queued part: the reconcile takes the same queue, so inside it would wait for itself.
+    if (result.state === "ok") await deps.reconcile().catch(() => console.error("team merge reconcile failed"));
+    return result;
+  }
+
+  return { changes, history, send, discard, mergePrepare, mergeAccept };
 }
 
 export type TeamChanges = ReturnType<typeof createTeamChanges>;

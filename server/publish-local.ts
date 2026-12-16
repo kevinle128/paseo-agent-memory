@@ -66,6 +66,26 @@ function skipReasonForFile(name: string): PublishSkipReason | null {
   return null;
 }
 
+/**
+ * Checks a tree the way a request walk would read it. `unsendable` lists the paths the walk skips (name rules, a
+ * `.git` or `node_modules` folder, a secret name); `tooLarge` is set when a file, the total or the file count is over a limit.
+ */
+export function checkSendableTree(files: readonly { path: string; bytes: Buffer }[]): { unsendable: string[]; oversize: string[]; tooLarge: boolean } {
+  const unsendable: string[] = [];
+  const oversize: string[] = [];
+  for (const file of files) {
+    const parts = file.path.split("/");
+    const skipped =
+      catalogPathError(file.path) !== null ||
+      parts.slice(0, -1).some((part) => SKIP_NAMES.has(part.toLowerCase())) ||
+      skipReasonForFile(parts[parts.length - 1]!) !== null;
+    if (skipped) unsendable.push(file.path);
+    else if (file.bytes.length > PUBLISH_MAX_FILE_BYTES) oversize.push(file.path);
+  }
+  const total = files.reduce((sum, file) => sum + file.bytes.length, 0);
+  return { unsendable, oversize, tooLarge: oversize.length > 0 || files.length > PUBLISH_MAX_FILES || total > PUBLISH_MAX_TOTAL_BYTES };
+}
+
 /** An absolute path, or `~/...` from the home directory. A relative path has no base and is refused. */
 export async function resolveSourceDir(input: string, home: string = homedir()): Promise<string> {
   if (/\.zip$/i.test(input.trim())) throw new PublishLocalError("zip_unsupported");

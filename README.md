@@ -98,6 +98,14 @@ A team plugin copy that you or an agent edited in `~/.agent-memory/plugins/<plug
 
 Agents can do the same with the tool `send_team_plugin_change` (`plugin`, `note`), offered to every interactive Paseo agent. It was checked with Claude Code (the agent sees it as `mcp__paseo__send_team_plugin_change`). It could not be checked with Codex yet, so use the Skill Hub button there until it is.
 
+### When the server has a newer version
+
+Sync never replaces a copy that has changes, so when you edited a team plugin and a newer version came out, your files stay as they are and the card says that version N is on the server and nothing was overwritten. **Compare with version N** opens your copy against version N; each file is labelled `mine` (only you changed it), `server` (only the new version changed it) or `both`. Two buttons follow: **Use version N, drop my changes** puts the server version back (it refuses when the folder changed after you looked, or holds a file that a request cannot carry), and **Merge**.
+
+**Merge** works like `git merge` with three sides: the version your copy started from, your copy, and version N. A file that only one side changed merges on its own. For a file both sides changed, git merges the lines that do not overlap; each overlap is a conflict that shows your text, the text of version N and an editable result that starts as both texts. **Take mine**, **Take version N** and **Take both** fill the result; you can also edit it. A binary file, and a file that one side deleted and the other changed, are conflicts of the whole file: you take one side. When the server no longer keeps the version your copy started from, a file both sides changed is merged against an empty base, so it is one conflict with both texts. **Accept merge** writes the result and bases the copy on version N, so it shows as changed on this machine and you can send it again. **Cancel, keep my copy** changes nothing. Accept refuses when the folder changed after you looked, when a newer version came out meanwhile, when a conflict has no answer, or when the result has no valid plugin manifest. The compare and the merge need `git` on the daemon search path.
+
+The same card for a request that version N made stale (the server version came out after you sent it) has the same **Compare** button. **History** on a card lists the kept versions of the plugin and the files each version changed.
+
 ## Plane task sessions
 
 A Paseo pane that is linked to a Plane work item (`metadata.plane`, written by the Plane plugin) is reported to Agent-Memory as a task session. The first turn after the link sends the task (Plane host and workspace, work item key, title, URL) and binds the pane to it once. After that every change sends the session state:
@@ -164,6 +172,8 @@ npm run test:e2e    # opt-in, needs the local Agent-Memory stack (see below)
 The e2e test is skipped unless `PAM_E2E=1`. It also needs `PAM_E2E_PANEL`,
 `PAM_E2E_CORE`, `PAM_E2E_SSO` and `PAM_E2E_ADMIN_KEY`. Status: it passes against the local stack of the Agent-Memory repo (fake SSO, Core, Panel and Proxy).
 in every normal run.
+
+`tests/e2e/team-plugin-change.e2e.test.ts` runs a team plugin change on two machines (edit, send, approve, update, conflict, merge) against a throwaway Core on its own port. Run it with `PAM_E2E=1 PAM_E2E_CORE_DIR=<MemoryCore folder of Agent-Memory master, dependencies installed> npx vitest run tests/e2e/team-plugin-change.e2e.test.ts`.
 
 ## Install into a local daemon (isolated, never your live `~/.paseo`)
 

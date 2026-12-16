@@ -1247,9 +1247,33 @@ describe("SkillHubScreen own changes on a team plugin card", () => {
     }));
 
   it("says a request is not used when a newer version came out", () =>
-    withState({ local: "changed", localHash: HASH_A }, [request({ status: "stale" })], (surface) => {
+    withState({ version: 1, local: "changed", localHash: HASH_A }, [request({ status: "stale" })], (surface) => {
       expect(surface.texts.join("\n")).toContain('changes.cardStale {"version":2}');
-      expect(ids(surface)).toEqual([]);
+      expect(ids(surface)).toEqual(["hub-change-compare:item-1"]);
+      expect(surface.texts).toContain('changes.compareWith {"version":2}');
+    }));
+
+  it("says the server is ahead of a changed copy, and offers the comparison only", () =>
+    withState({ version: 1, local: "changed", localHash: HASH_A }, [], (surface) => {
+      expect(surface.texts.join("\n")).toContain('changes.cardConflict {"version":2}');
+      expect(ids(surface)).toEqual(["hub-change-compare:item-1"]);
+    }));
+
+  it("returns to the changed state once a merge based the copy on the server version, whatever the old request says", () =>
+    withState({ version: 2, local: "changed", localHash: HASH_B }, [request({ status: "stale" })], (surface) => {
+      expect(surface.texts.join("\n")).toContain("changes.cardLocal");
+      expect(ids(surface)).toEqual(["hub-change-review:item-1", "hub-change-discard:item-1"]);
+    }).then(() =>
+      withState({ version: 2, local: "changed", localHash: HASH_B }, [request({ baseVersion: 1 })], (surface) => {
+        expect(surface.texts.join("\n")).toContain("changes.cardPending");
+      }),
+    ));
+
+  it("opens the comparison from the card", () =>
+    withState({ version: 1, local: "changed", localHash: HASH_A }, [], (surface) => {
+      surface.press.find((item) => item.testID === "hub-change-compare:item-1")?.onPress?.();
+      surface.rerender();
+      expect(surface.press.map((item) => item.testID)).toContain("compare-merge");
     }));
 
   it("discards with the hash of the copy it showed", () =>
@@ -1266,6 +1290,231 @@ describe("SkillHubScreen own changes on a team plugin card", () => {
       expect(ids(surface)).toEqual([]);
       expect(surface.texts.join("\n")).not.toContain("changes.card");
     }));
+});
+
+describe("SkillHubScreen compare and merge of a changed copy", () => {
+  const HASH_A = "a".repeat(64);
+  const sided = (path: string, skill: string, side: "mine" | "server" | "both") => ({ path, skill, status: "M" as const, added: 1, removed: 1, binary: false, side, hunks: [] });
+  const COMPARE = {
+    state: "ok",
+    treeHash: HASH_A,
+    changes: {
+      baseVersion: 2,
+      files: [sided("skills/watch-pr/SKILL.md", "watch-pr", "both"), sided("skills/release-notes/SKILL.md", "release-notes", "server")],
+      totals: { files: 2, skills: 2, added: 2, removed: 2 },
+    },
+  };
+  const PREPARED = {
+    state: "ok",
+    treeHash: HASH_A,
+    baseVersion: 1,
+    serverVersion: 2,
+    files: [
+      { path: "skills/watch-pr/SKILL.md", skill: "watch-pr", side: "both", state: "conflict", binary: false, conflicts: [{ index: 0, line: 19, mine: "mine text\n", server: "server text\n" }] },
+      { path: "skills/logo/icon.png", skill: "logo", side: "both", state: "conflict", binary: true, conflicts: [] },
+      { path: "skills/release-notes/SKILL.md", skill: "release-notes", side: "server", state: "auto", binary: false, conflicts: [] },
+    ],
+  };
+  const calls: Array<[string | undefined, unknown]> = [];
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+  const open = async (answers: Record<string, unknown> = {}) => {
+    (hub as { managed: unknown }).managed = [{ kind: "plugin", name: "alpha-plugin", teamId: "team-1", version: 1, local: "changed", localHash: HASH_A }];
+    (hub as { requests?: unknown }).requests = { review: [], mine: [] };
+    rescanHandler = async (input, name) => {
+      calls.push([name, input]);
+      return name && name in answers ? answers[name] : name === "team.changes" ? COMPARE : name === "team.merge.prepare" ? PREPARED : { state: "ok" };
+    };
+    const team = renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab: "team" } } as unknown as PluginScreenProps));
+    team.press.find((item) => item.testID === "hub-change-compare:item-1")?.onPress?.();
+    team.rerender();
+    await settle();
+    team.rerender();
+    return team;
+  };
+  const finish = () => {
+    (hub as { requests?: unknown }).requests = undefined;
+    rescanHandler = async () => ({ state: "signed_out" });
+    calls.length = 0;
+  };
+  const press = (team: Awaited<ReturnType<typeof open>>, id: string) => team.press.find((item) => item.testID === id)?.onPress?.();
+
+  it("compares the copy with the server version, labels each file, and offers both ways on", async () => {
+    try {
+      const team = await open();
+      expect(calls.filter(([name]) => name === "team.changes")).toEqual([["team.changes", { source: "compare", teamId: "team-1", name: "alpha-plugin" }]]);
+      const text = team.texts.join("\n");
+      expect(text).toContain("compare.both");
+      expect(text).toContain("compare.server");
+      expect(text).toContain('compare.useServer {"version":2}');
+      expect(team.press.map((item) => item.testID)).toEqual(expect.arrayContaining(["compare-use-server", "compare-merge"]));
+    } finally {
+      finish();
+    }
+  });
+
+  it("goes back to the server version with the hash of the view it showed", async () => {
+    try {
+      const team = await open();
+      press(team, "compare-use-server");
+      await settle();
+      team.rerender();
+      expect(calls.filter(([name]) => name === "team.discard")).toEqual([["team.discard", { teamId: "team-1", name: "alpha-plugin", treeHash: HASH_A }]]);
+      expect(queryCalls).toContain("invalidate:skill-hub");
+      expect(team.press.some((item) => item.testID === "compare-merge")).toBe(false);
+    } finally {
+      finish();
+    }
+  });
+
+  it("keeps the view open and says why when the server version cannot be used", async () => {
+    try {
+      const team = await open({ "team.discard": { state: "error", code: "unsendable_files", paths: ["x.env"] } });
+      press(team, "compare-use-server");
+      await settle();
+      team.rerender();
+      expect(team.texts.join("\n")).toContain("changeErrors.unsendable_files");
+      expect(team.press.some((item) => item.testID === "compare-merge")).toBe(true);
+    } finally {
+      finish();
+    }
+  });
+
+  it("opens the merge with its counts, the conflict, and the take buttons; the result starts as both texts", async () => {
+    try {
+      const team = await open();
+      press(team, "compare-merge");
+      team.rerender();
+      await settle();
+      team.rerender();
+      expect(calls.filter(([name]) => name === "team.merge.prepare")).toEqual([["team.merge.prepare", { teamId: "team-1", name: "alpha-plugin" }]]);
+      const text = team.texts.join("\n");
+      expect(text).toContain("merge.autoOne");
+      expect(text).toContain('merge.needMany {"count":2}');
+      // The first file that needs the member is open: the one with no text.
+      expect(text).toContain("merge.wholeTitle");
+      press(team, "merge-file:skills/watch-pr/SKILL.md");
+      team.rerender();
+      const shownNow = team.texts.join("\n");
+      expect(shownNow).toContain('merge.conflictTitle {"path":"skills/watch-pr/SKILL.md","line":19,"index":1,"count":1}');
+      const result = () => team.inputs[team.inputs.length - 1]!;
+      expect(result().value).toBe("mine text\nserver text\n");
+      const ids = team.press.map((item) => item.testID);
+      expect(ids).toEqual(expect.arrayContaining(["merge-take-mine:skills/watch-pr/SKILL.md\u00000", "merge-take-server:skills/watch-pr/SKILL.md\u00000", "merge-take-both:skills/watch-pr/SKILL.md\u00000", "merge-cancel", "merge-accept"]));
+      press(team, "merge-take-server:skills/watch-pr/SKILL.md\u00000");
+      team.rerender();
+      expect(result().value).toBe("server text\n");
+      press(team, "merge-take-mine:skills/watch-pr/SKILL.md\u00000");
+      team.rerender();
+      expect(result().value).toBe("mine text\n");
+      press(team, "merge-take-both:skills/watch-pr/SKILL.md\u00000");
+      team.rerender();
+      result().onChangeText("edited");
+      team.rerender();
+      expect(result().value).toBe("edited");
+    } finally {
+      finish();
+    }
+  });
+
+  it("accepts only after the file that has no text got a side, and sends the answers", async () => {
+    try {
+      const team = await open();
+      press(team, "compare-merge");
+      team.rerender();
+      await settle();
+      team.rerender();
+      expect(team.press.find((item) => item.testID === "merge-accept")?.disabled).toBe(true);
+      press(team, "merge-file:skills/logo/icon.png");
+      team.rerender();
+      press(team, "merge-take-server:skills/logo/icon.png");
+      team.rerender();
+      expect(team.press.find((item) => item.testID === "merge-accept")?.disabled).toBe(false);
+      press(team, "merge-accept");
+      await settle();
+      team.rerender();
+      expect(calls.filter(([name]) => name === "team.merge.accept")).toEqual([
+        [
+          "team.merge.accept",
+          {
+            teamId: "team-1",
+            name: "alpha-plugin",
+            treeHash: HASH_A,
+            serverVersion: 2,
+            results: [{ path: "skills/watch-pr/SKILL.md", index: 0, text: "mine text\nserver text\n" }],
+            takes: [{ path: "skills/logo/icon.png", side: "server" }],
+          },
+        ],
+      ]);
+      expect(queryCalls).toContain("invalidate:skill-hub");
+      expect(team.press.some((item) => item.testID === "merge-accept")).toBe(false);
+    } finally {
+      finish();
+    }
+  });
+
+  it("says 1 file for one, and the count for more", async () => {
+    try {
+      const one = { ...PREPARED, files: [PREPARED.files[0]!, PREPARED.files[2]!] };
+      const team = await open({ "team.merge.prepare": one });
+      press(team, "compare-merge");
+      team.rerender();
+      await settle();
+      team.rerender();
+      expect(team.texts.join("\n")).toContain("merge.autoOne");
+      expect(team.texts.join("\n")).toContain("merge.needOne");
+      expect(team.texts.join("\n")).not.toContain("merge.needMany");
+    } finally {
+      finish();
+    }
+  });
+
+  it("cannot be cancelled while the merge is being written", async () => {
+    try {
+      let release: (value: unknown) => void = () => undefined;
+      const team = await open({ "team.merge.accept": new Promise((resolve) => (release = resolve)) });
+      press(team, "compare-merge");
+      team.rerender();
+      await settle();
+      team.rerender();
+      press(team, "merge-file:skills/logo/icon.png");
+      team.rerender();
+      press(team, "merge-take-mine:skills/logo/icon.png");
+      team.rerender();
+      press(team, "merge-accept");
+      team.rerender();
+      expect(team.press.find((item) => item.testID === "merge-cancel")?.disabled).toBe(true);
+      release({ state: "ok" });
+      await settle();
+      team.rerender();
+    } finally {
+      finish();
+    }
+  });
+
+  it("keeps the merge open and says why when the daemon refuses, and Cancel closes it without a call", async () => {
+    try {
+      const team = await open({ "team.merge.accept": { state: "error", code: "changed_again" } });
+      press(team, "compare-merge");
+      team.rerender();
+      await settle();
+      team.rerender();
+      press(team, "merge-file:skills/logo/icon.png");
+      team.rerender();
+      press(team, "merge-take-mine:skills/logo/icon.png");
+      team.rerender();
+      press(team, "merge-accept");
+      await settle();
+      team.rerender();
+      expect(team.texts).toContain("changeErrors.changed_again");
+      expect(team.press.some((item) => item.testID === "merge-accept")).toBe(true);
+      press(team, "merge-cancel");
+      team.rerender();
+      expect(team.press.some((item) => item.testID === "merge-accept")).toBe(false);
+      expect(calls.filter(([name]) => name === "team.merge.accept")).toHaveLength(1);
+    } finally {
+      finish();
+    }
+  });
 });
 
 const changeFile = (path: string, skill: string) => ({ path, skill, status: "M" as const, added: 1, removed: 0, binary: false, hunks: [] });
@@ -1358,6 +1607,27 @@ describe("SkillHubScreen admin review of a change request", () => {
       team.rerender();
       expect(calls.filter(([name]) => name === "team.request")).toEqual([["team.request", { action: "reject", requestId: ID, reason: "still used" }]]);
       expect(team.press.some((item) => item.testID === "review-reject-confirm")).toBe(false);
+    } finally {
+      finish();
+    }
+  });
+
+  it("keeps a reason typed in another row when the dialog rejects its own request", async () => {
+    try {
+      const other = request({ requestId: "tcreq-ZzYyXx987654", name: "beta-plugin" });
+      const team = await open(request());
+      (hub as { requests?: unknown }).requests = { review: [request(), other], mine: [] };
+      team.rerender();
+      team.press.find((item) => item.testID === `hub-request-reject:${other.requestId}`)?.onPress?.();
+      team.rerender();
+      team.inputs.find((input) => input.placeholder === "hub.requests.reasonPlaceholder")?.onChangeText("typed elsewhere");
+      team.rerender();
+      team.press.find((item) => item.testID === "review-reject")?.onPress?.();
+      team.rerender();
+      team.press.find((item) => item.testID === "review-reject-confirm")?.onPress?.();
+      await settle();
+      team.rerender();
+      expect(team.inputs.find((input) => input.placeholder === "hub.requests.reasonPlaceholder")?.value).toBe("typed elsewhere");
     } finally {
       finish();
     }

@@ -82,6 +82,8 @@ interface Options {
   history?: TeamCatalogVersion[];
   submit?: (input: CatalogRequestInput) => Promise<{ requestId: string; fileCount: number }>;
   signedIn?: boolean;
+  /** The files the copy on disk and its install record start as; V1 when left out. */
+  installed?: PreparedCatalogFile[];
 }
 
 async function fixture(options: Options = {}) {
@@ -90,7 +92,8 @@ async function fixture(options: Options = {}) {
   if (options.signedIn !== false) await store.writeCredential(credential());
   const paths = resolvePaths({ SHELL: "/bin/zsh" }, root);
   const dest = join(root, ".agent-memory", "plugins", "pack");
-  await writeTree(dest, V1);
+  const installed = options.installed ?? V1;
+  await writeTree(dest, installed);
   const managed: ManagedFile = {
     version: 1,
     symlinks: [],
@@ -99,13 +102,13 @@ async function fixture(options: Options = {}) {
     claudePlugins: [],
     codexPlugins: [],
     catalogItems: [
-      { kind: "plugin", name: "pack", teamId: "team-a", itemId: "item-pack", version: 1, contentHash: hashTeamCatalogFiles(V1), diskHash: hashDiskTree(V1), executables: [] },
+      { kind: "plugin", name: "pack", teamId: "team-a", itemId: "item-pack", version: 1, contentHash: hashTeamCatalogFiles(installed), diskHash: hashDiskTree(installed), executables: [] },
     ],
     optedIn: [{ teamId: "team-a", name: "pack", userId: "u1" }],
   };
   await store.writeManaged(managed);
   const catalog = options.catalog === undefined ? { files: V1, version: 1 } : options.catalog;
-  const versions = options.versions ?? { 1: V1 };
+  const versions = options.versions ?? { 1: installed };
   let seq = 0;
   const submit =
     options.submit ??
@@ -159,6 +162,14 @@ describe("team changes: look", () => {
     expect(first.treeHash).toMatch(/^[0-9a-f]{64}$/);
     await svc.changes({ source: "local", teamId: "team-a", name: "pack" });
     expect(api.getTeamCatalogVersion).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not give a package fetched for one account to another account", async () => {
+    const { svc, api, store } = await fixture();
+    await svc.changes({ source: "local", teamId: "team-a", name: "pack" });
+    await store.writeCredential({ ...credential(), key: "pam-other-key-0000/OTHER" });
+    await svc.changes({ source: "local", teamId: "team-a", name: "pack" });
+    expect(api.getTeamCatalogVersion).toHaveBeenCalledTimes(2);
   });
 
   it("falls back to the live copy when the history starts later, and to nothing when that is another version", async () => {
@@ -251,6 +262,24 @@ describe("team changes: history", () => {
     expect(result.versions[0]).toMatchObject({ fileCount: 3, skills: ["a", "b"], baseline: false, first: false, approvedBy: "bob", note: "note 3", atMs: 3000, updatedBy: "ann" });
     expect(result.versions[1]).toMatchObject({ fileCount: 9, skills: [], baseline: true, first: false, approvedBy: "" });
     expect(result.versions[2]).toMatchObject({ fileCount: 2, skills: ["a"], baseline: false, first: true });
+  });
+
+  it("drops skill names that hold the key or are not valid skill names", async () => {
+    const { svc, store } = await fixture({
+      history: [
+        row(2, {
+          changes: [
+            { path: "skills/keykey1234/x.md", change: "added" },
+            { path: "skills/bad name!/x.md", change: "added" },
+            { path: "skills/good/x.md", change: "added" },
+          ],
+        }),
+      ],
+    });
+    await store.writeCredential({ ...credential(), key: "keykey1234" });
+    const result = await svc.history(input);
+    if (result.state !== "ok") throw new Error(result.code);
+    expect(result.versions[0]!.skills).toEqual(["good"]);
   });
 
   it("drops text that holds the key and strips control characters", async () => {
@@ -372,5 +401,210 @@ describe("team changes: discard", () => {
     expect(await svc.discard({ teamId: "team-a", name: "pack", treeHash: looked.treeHash })).toEqual({ state: "error", code: "bad_response" });
     expect(await readFile(join(dest, "skills", "a", "SKILL.md"), "utf8")).toBe("mine\n");
     expect(reconcile).not.toHaveBeenCalled();
+  });
+});
+
+const lines = (...texts: string[]) => `${texts.join("\n")}\n`;
+const BASE_FILES = [
+  file("plugin.json", "{}"),
+  file("skills/a/SKILL.md", lines("a1", "a2", "a3", "a4", "a5")),
+  file("skills/b/SKILL.md", lines("b1", "b2")),
+  file("skills/c/SKILL.md", lines("c1", "c2")),
+];
+const SERVER_FILES = [
+  file("plugin.json", "{}"),
+  file("skills/a/SKILL.md", lines("a1", "S2", "a3", "a4", "a5")),
+  file("skills/b/SKILL.md", lines("b1", "b2")),
+  file("skills/c/SKILL.md", lines("c1", "c2")),
+  file("skills/d/SKILL.md", lines("d1")),
+];
+const mergeFixture = (extra: Options = {}) =>
+  fixture({ installed: BASE_FILES, versions: { 1: BASE_FILES, 2: SERVER_FILES }, catalog: { files: SERVER_FILES, version: 2 }, ...extra });
+const edit = (dest: string, path: string, content: string) => writeFile(join(dest, path), content);
+
+async function prepared(svc: Awaited<ReturnType<typeof fixture>>["svc"]) {
+  const result = await svc.mergePrepare({ teamId: "team-a", name: "pack" });
+  if (result.state !== "ok") throw new Error(result.code);
+  return result;
+}
+
+describe("team changes: compare", () => {
+  it("shows my copy against the server version with who changed each file", async () => {
+    const { svc, dest } = await mergeFixture();
+    await edit(dest, "skills/a/SKILL.md", lines("a1", "M2", "a3", "a4", "a5"));
+    await edit(dest, "skills/b/SKILL.md", lines("b1", "mine"));
+    const result = await svc.changes({ source: "compare", teamId: "team-a", name: "pack" });
+    if (result.state !== "ok") throw new Error(result.code);
+    expect(result.changes.baseVersion).toBe(2);
+    expect(result.treeHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(result.changes.files.map((item) => [item.path, item.status, item.side])).toEqual([
+      ["skills/a/SKILL.md", "M", "both"],
+      ["skills/b/SKILL.md", "M", "mine"],
+      ["skills/d/SKILL.md", "A", "server"],
+    ]);
+  });
+});
+
+describe("team changes: merge", () => {
+  const mine = lines("a1", "M2", "a3", "a4", "a5");
+
+  it("lists the files that merge on their own and the conflict with both texts", async () => {
+    const { svc, dest } = await mergeFixture();
+    await edit(dest, "skills/a/SKILL.md", mine);
+    await edit(dest, "skills/b/SKILL.md", lines("b1", "mine"));
+    const result = await prepared(svc);
+    expect(result).toMatchObject({ baseVersion: 1, serverVersion: 2 });
+    expect(result.files.map((item) => [item.path, item.side, item.state])).toEqual([
+      ["skills/a/SKILL.md", "both", "conflict"],
+      ["skills/b/SKILL.md", "mine", "auto"],
+      ["skills/d/SKILL.md", "server", "auto"],
+    ]);
+    expect(result.files[0]!.conflicts).toEqual([{ index: 0, line: 2, mine: "M2\n", server: "S2\n" }]);
+  });
+
+  it("merges against an empty base when the version the copy started from is not kept", async () => {
+    const { svc, dest } = await mergeFixture({ versions: {} });
+    await edit(dest, "skills/a/SKILL.md", mine);
+    const result = await prepared(svc);
+    expect(result.baseVersion).toBeNull();
+    expect(result.files[0]).toMatchObject({ path: "skills/a/SKILL.md", state: "conflict" });
+    expect(result.files[0]!.conflicts).toHaveLength(1);
+  });
+
+  it("refuses to merge a folder that holds files a request cannot carry", async () => {
+    const { svc, dest } = await mergeFixture();
+    await edit(dest, "skills/a/SKILL.md", mine);
+    await edit(dest, [".", "env"].join(""), "KEY=1");
+    expect(await svc.mergePrepare({ teamId: "team-a", name: "pack" })).toEqual({ state: "error", code: "unsendable_files", paths: [[".", "env"].join("")] });
+  });
+
+  const accept = async (ctx: Awaited<ReturnType<typeof fixture>>, patch: Record<string, unknown> = {}) => {
+    const result = await prepared(ctx.svc);
+    return ctx.svc.mergeAccept({
+      teamId: "team-a",
+      name: "pack",
+      treeHash: result.treeHash,
+      serverVersion: result.serverVersion,
+      results: [{ path: "skills/a/SKILL.md", index: 0, text: "M2\nS2" }],
+      takes: [],
+      ...patch,
+    });
+  };
+
+  it("writes the merge, records the server version as the base, and reconciles after the queued part", async () => {
+    const ctx = await mergeFixture();
+    await edit(ctx.dest, "skills/a/SKILL.md", mine);
+    await edit(ctx.dest, "skills/b/SKILL.md", lines("b1", "mine"));
+    expect(await accept(ctx)).toEqual({ state: "ok" });
+    expect(await readFile(join(ctx.dest, "skills/a/SKILL.md"), "utf8")).toBe(lines("a1", "M2", "S2", "a3", "a4", "a5"));
+    expect(await readFile(join(ctx.dest, "skills/b/SKILL.md"), "utf8")).toBe(lines("b1", "mine"));
+    expect(await readFile(join(ctx.dest, "skills/d/SKILL.md"), "utf8")).toBe(lines("d1"));
+    const record = (await ctx.store.readManaged())!.catalogItems[0]!;
+    expect(record).toMatchObject({ version: 2, contentHash: hashTeamCatalogFiles(SERVER_FILES) });
+    expect(record.updatedFrom).toBeUndefined();
+    expect(ctx.reconcile).toHaveBeenCalledTimes(1);
+    // The copy is changed against version 2, so a new request can be built on it.
+    const sent = await ctx.svc.send({ teamId: "team-a", name: "pack", note: "" });
+    expect(sent).toMatchObject({ state: "ok", baseVersion: 2 });
+  });
+
+  it("leaves the copy equal to the server version when the answer takes the server text", async () => {
+    const ctx = await mergeFixture();
+    await edit(ctx.dest, "skills/a/SKILL.md", mine);
+    expect(await accept(ctx, { results: [{ path: "skills/a/SKILL.md", index: 0, text: "S2\n" }] })).toEqual({ state: "ok" });
+    expect(await ctx.svc.send({ teamId: "team-a", name: "pack", note: "" })).toEqual({ state: "error", code: "no_changes" });
+  });
+
+  it("refuses when the folder changed after the member looked, and when the server moved on", async () => {
+    const ctx = await mergeFixture();
+    await edit(ctx.dest, "skills/a/SKILL.md", mine);
+    const looked = await prepared(ctx.svc);
+    await edit(ctx.dest, "skills/b/SKILL.md", "later\n");
+    const input = { teamId: "team-a", name: "pack", treeHash: looked.treeHash, serverVersion: 2, results: [{ path: "skills/a/SKILL.md", index: 0, text: "x" }], takes: [] };
+    expect(await ctx.svc.mergeAccept(input)).toEqual({ state: "error", code: "changed_again" });
+    const fresh = await prepared(ctx.svc);
+    expect(await ctx.svc.mergeAccept({ ...input, treeHash: fresh.treeHash, serverVersion: 1 })).toEqual({ state: "error", code: "server_moved" });
+    expect(await readFile(join(ctx.dest, "skills/b/SKILL.md"), "utf8")).toBe("later\n");
+    expect(ctx.reconcile).not.toHaveBeenCalled();
+  });
+
+  it("refuses an answer that is missing, and one for a conflict that does not exist", async () => {
+    const ctx = await mergeFixture();
+    await edit(ctx.dest, "skills/a/SKILL.md", mine);
+    expect(await accept(ctx, { results: [] })).toEqual({ state: "error", code: "unresolved" });
+    expect(await accept(ctx, { results: [{ path: "skills/a/SKILL.md", index: 4, text: "x" }] })).toEqual({ state: "error", code: "bad_response" });
+    expect(await readFile(join(ctx.dest, "skills/a/SKILL.md"), "utf8")).toBe(mine);
+  });
+
+  it("refuses a result that is not a plugin any more", async () => {
+    const json = (first: string) => file("plugin.json", `{\n"a": "${first}",\n"b": 2,\n"c": 3,\n"d": 4\n}\n`);
+    const ctx = await fixture({ installed: [json("base")], versions: { 1: [json("base")], 2: [json("server")] }, catalog: { files: [json("server")], version: 2 } });
+    await edit(ctx.dest, "plugin.json", json("mine").bytes.toString());
+    expect(await accept(ctx, { results: [{ path: "plugin.json", index: 0, text: "not json" }] })).toEqual({ state: "error", code: "not_a_plugin" });
+    expect(await readFile(join(ctx.dest, "plugin.json"), "utf8")).toBe(json("mine").bytes.toString());
+  });
+
+  it("refuses a result the folder could not send, and keeps the folder", async () => {
+    const ctx = await mergeFixture();
+    await edit(ctx.dest, "skills/a/SKILL.md", mine);
+    const result = await accept(ctx, { results: [{ path: "skills/a/SKILL.md", index: 0, text: "x".repeat(500_001) }] });
+    expect(result).toEqual({ state: "error", code: "too_large", paths: ["skills/a/SKILL.md"] });
+    expect(await readFile(join(ctx.dest, "skills/a/SKILL.md"), "utf8")).toBe(mine);
+    expect(ctx.reconcile).not.toHaveBeenCalled();
+  });
+
+  it("keeps the folder and the files it holds that a request cannot carry", async () => {
+    const ctx = await mergeFixture();
+    await edit(ctx.dest, "skills/a/SKILL.md", mine);
+    const looked = await prepared(ctx.svc);
+    const secret = [".", "env"].join("");
+    await edit(ctx.dest, secret, "KEY=1");
+    expect(await ctx.svc.mergeAccept({ teamId: "team-a", name: "pack", treeHash: looked.treeHash, serverVersion: 2, results: [{ path: "skills/a/SKILL.md", index: 0, text: "x" }], takes: [] })).toEqual({
+      state: "error",
+      code: "unsendable_files",
+      paths: [secret],
+    });
+    expect(await readFile(join(ctx.dest, secret), "utf8")).toBe("KEY=1");
+  });
+
+  it("keeps an edit made while the merge was written", async () => {
+    const ctx = await mergeFixture();
+    await edit(ctx.dest, "skills/a/SKILL.md", mine);
+    const looked = await prepared(ctx.svc);
+    ctx.api.getTeamCatalogItem.mockImplementationOnce(async () => {
+      await edit(ctx.dest, "skills/b/SKILL.md", "agent edit\n");
+      return { item: summary(SERVER_FILES, 2), files: wire(SERVER_FILES) };
+    });
+    const result = await ctx.svc.mergeAccept({ teamId: "team-a", name: "pack", treeHash: looked.treeHash, serverVersion: 2, results: [{ path: "skills/a/SKILL.md", index: 0, text: "x" }], takes: [] });
+    expect(result).toEqual({ state: "error", code: "changed_again" });
+    expect(await readFile(join(ctx.dest, "skills/b/SKILL.md"), "utf8")).toBe("agent edit\n");
+    expect(await readFile(join(ctx.dest, "skills/a/SKILL.md"), "utf8")).toBe(mine);
+    expect((await ctx.store.readManaged())!.catalogItems[0]!.version).toBe(1);
+  });
+});
+
+describe("team changes: use the server version", () => {
+  it("keeps an edit made while the folder was being replaced", async () => {
+    const ctx = await mergeFixture();
+    await edit(ctx.dest, "skills/a/SKILL.md", lines("a1", "M2", "a3", "a4", "a5"));
+    const looked = await ctx.svc.changes({ source: "compare", teamId: "team-a", name: "pack" });
+    if (looked.state !== "ok") throw new Error(looked.code);
+    ctx.api.getTeamCatalogItem.mockImplementationOnce(async () => {
+      await edit(ctx.dest, "skills/b/SKILL.md", "agent edit\n");
+      return { item: summary(SERVER_FILES, 2), files: wire(SERVER_FILES) };
+    });
+    expect(await ctx.svc.discard({ teamId: "team-a", name: "pack", treeHash: looked.treeHash })).toEqual({ state: "error", code: "changed_again" });
+    expect(await readFile(join(ctx.dest, "skills/b/SKILL.md"), "utf8")).toBe("agent edit\n");
+    expect(ctx.reconcile).not.toHaveBeenCalled();
+  });
+
+  it("writes version 2 with the hash of the compare view", async () => {
+    const ctx = await mergeFixture();
+    await edit(ctx.dest, "skills/a/SKILL.md", lines("a1", "M2", "a3", "a4", "a5"));
+    const looked = await ctx.svc.changes({ source: "compare", teamId: "team-a", name: "pack" });
+    if (looked.state !== "ok") throw new Error(looked.code);
+    expect(await ctx.svc.discard({ teamId: "team-a", name: "pack", treeHash: looked.treeHash })).toEqual({ state: "ok" });
+    expect(await readFile(join(ctx.dest, "skills/a/SKILL.md"), "utf8")).toBe(lines("a1", "S2", "a3", "a4", "a5"));
+    expect((await ctx.store.readManaged())!.catalogItems[0]!.version).toBe(2);
   });
 });

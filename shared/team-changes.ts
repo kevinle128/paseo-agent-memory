@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { PUBLISH_MAX_FILE_BYTES, PUBLISH_MAX_FILES } from "./publish";
 import { TeamRequestErrorCode } from "./skill-hub";
 
 export const ChangeStatus = z.enum(["A", "M", "D"]);
@@ -80,6 +81,10 @@ export const TeamChangeErrorCode = z.enum([
   "git_missing",
   "diff_failed",
   "write_failed",
+  "unresolved",
+  "not_a_plugin",
+  "merge_failed",
+  "too_large",
 ]);
 export type TeamChangeErrorCode = z.infer<typeof TeamChangeErrorCode>;
 
@@ -90,6 +95,8 @@ export const TeamChangesInput = z.discriminatedUnion("source", [
   z.object({ source: z.literal("request"), requestId: z.string().min(1).max(64) }).strict(),
   /** One kept version of the plugin against the version before it. */
   z.object({ source: z.literal("version"), ...TeamPluginRef, version: z.number().int().positive() }).strict(),
+  /** The copy on this machine against the version on the server; each file says who changed it. */
+  z.object({ source: z.literal("compare"), ...TeamPluginRef }).strict(),
 ]);
 export type TeamChangesInput = z.infer<typeof TeamChangesInput>;
 
@@ -156,3 +163,64 @@ export const TeamHistoryResult = z.discriminatedUnion("state", [
   z.object({ state: z.literal("error"), code: TeamChangeErrorCode }).strict(),
 ]);
 export type TeamHistoryResult = z.infer<typeof TeamHistoryResult>;
+
+export const MergeSide = z.enum(["mine", "server"]);
+export type MergeSide = z.infer<typeof MergeSide>;
+
+export const TeamMergePrepareInput = z.object(TeamPluginRef).strict();
+export type TeamMergePrepareInput = z.infer<typeof TeamMergePrepareInput>;
+
+export const MergeConflict = z
+  .object({
+    index: z.number(),
+    /** The first line of the conflict in the merged text, 1-based. */
+    line: z.number(),
+    /** The lines of each side, each with its line ending. */
+    mine: z.string(),
+    server: z.string(),
+  })
+  .strict();
+export type MergeConflict = z.infer<typeof MergeConflict>;
+
+export const MergeFile = z
+  .object({
+    path: z.string(),
+    skill: z.string().nullable(),
+    side: z.enum(["mine", "server", "both"]),
+    state: z.enum(["auto", "conflict"]),
+    binary: z.boolean(),
+    /** Empty for a conflict of the whole file: the member takes one side. */
+    conflicts: z.array(MergeConflict),
+  })
+  .strict();
+export type MergeFile = z.infer<typeof MergeFile>;
+
+export const TeamMergePrepareResult = z.discriminatedUnion("state", [
+  z
+    .object({
+      state: z.literal("ok"),
+      treeHash: z.string(),
+      baseVersion: z.number().nullable(),
+      serverVersion: z.number(),
+      files: z.array(MergeFile),
+    })
+    .strict(),
+  z.object({ state: z.literal("error"), code: TeamChangeErrorCode, paths: z.array(z.string()).optional() }).strict(),
+]);
+export type TeamMergePrepareResult = z.infer<typeof TeamMergePrepareResult>;
+
+export const TeamMergeAcceptInput = z
+  .object({
+    ...TeamPluginRef,
+    treeHash: z.string().regex(/^[0-9a-f]{64}$/),
+    serverVersion: z.number().int().positive(),
+    results: z
+      .array(z.object({ path: z.string().max(1024), index: z.number().int().nonnegative(), text: z.string().max(PUBLISH_MAX_FILE_BYTES * 2) }).strict())
+      .max(PUBLISH_MAX_FILES * 4),
+    takes: z.array(z.object({ path: z.string().max(1024), side: MergeSide }).strict()).max(PUBLISH_MAX_FILES),
+  })
+  .strict();
+export type TeamMergeAcceptInput = z.infer<typeof TeamMergeAcceptInput>;
+
+export const TeamMergeAcceptResult = TeamDiscardResult;
+export type TeamMergeAcceptResult = z.infer<typeof TeamMergeAcceptResult>;

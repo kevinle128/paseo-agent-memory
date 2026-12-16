@@ -13,7 +13,7 @@ const DEL_BACKGROUND = "rgba(248, 81, 73, 0.18)";
 const HUNK_BACKGROUND = "rgba(110, 118, 129, 0.18)";
 const MONO = { fontFamily: "Menlo", fontSize: 12.5 } as const;
 
-export type LoadedChanges = { state: "loading" } | { state: "ok"; changes: ChangeSet } | { state: "error"; code: TeamChangeErrorCode };
+export type LoadedChanges = { state: "loading" } | { state: "ok"; changes: ChangeSet; treeHash?: string } | { state: "error"; code: TeamChangeErrorCode };
 
 /** Reads the change set of `input` again whenever it changes; null reads nothing. A late answer for an earlier input is dropped. */
 export function useLoadedChanges(input: TeamChangesInput | null): LoadedChanges {
@@ -27,7 +27,7 @@ export function useLoadedChanges(input: TeamChangesInput | null): LoadedChanges 
     if (input === null) return;
     void readChanges(input)
       .then((result) => {
-        if (round.current === mine) setLoaded(result.state === "ok" ? { state: "ok", changes: result.changes } : { state: "error", code: result.code });
+        if (round.current === mine) setLoaded(result.state === "ok" ? { state: "ok", changes: result.changes, ...(result.treeHash ? { treeHash: result.treeHash } : {}) } : { state: "error", code: result.code });
       })
       .catch(() => {
         if (round.current === mine) setLoaded({ state: "error", code: "bad_response" });

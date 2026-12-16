@@ -62,7 +62,7 @@ async function guard<T>(label: string, fn: () => Promise<T>): Promise<Branch<T>>
   }
 }
 
-function hasSecret(value: string, secret: string): boolean {
+export function hasSecret(value: string, secret: string): boolean {
   return secret.length > 0 && value.includes(secret);
 }
 

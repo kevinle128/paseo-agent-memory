@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.1](https://github.com/kevinle128/paseo-agent-memory/compare/v0.4.0...v0.4.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* **team-plugins:** list Codex plugins per configured marketplace ([#48](https://github.com/kevinle128/paseo-agent-memory/issues/48)) ([c7a8917](https://github.com/kevinle128/paseo-agent-memory/commit/c7a891700cb3d4177424928563b83358b51b2a6b))
+
 ## [0.4.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.3.2...v0.4.0) (2026-12-15)
 
 

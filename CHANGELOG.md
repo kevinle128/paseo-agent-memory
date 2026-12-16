@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.5.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.4.1...v0.5.0) (2026-12-16)
+
+
+### Features
+
+* **team-plugins:** compare a changed team plugin copy with the server and merge it ([#53](https://github.com/kevinle128/paseo-agent-memory/issues/53)) ([0345d3f](https://github.com/kevinle128/paseo-agent-memory/commit/0345d3fbd843e77714fb12d4f87dce8cd77a3f6e))
+* **team-plugins:** never replace a team plugin copy that has local changes ([#50](https://github.com/kevinle128/paseo-agent-memory/issues/50)) ([07513ea](https://github.com/kevinle128/paseo-agent-memory/commit/07513ea8762718b6482ac5848e8c781e6ec83472))
+* **team-plugins:** review a change request with a diff and show plugin version history ([#52](https://github.com/kevinle128/paseo-agent-memory/issues/52)) ([f4b548e](https://github.com/kevinle128/paseo-agent-memory/commit/f4b548e9d28181cd6c39e8cbafa449394363f350))
+* **team-plugins:** send a team plugin change as a request from the hub or an agent ([#51](https://github.com/kevinle128/paseo-agent-memory/issues/51)) ([160f707](https://github.com/kevinle128/paseo-agent-memory/commit/160f7077bc8642fb0d2a72e8ca7286a359d31c8b))
+
 ## [0.4.1](https://github.com/kevinle128/paseo-agent-memory/compare/v0.4.0...v0.4.1) (2026-12-16)
 
 

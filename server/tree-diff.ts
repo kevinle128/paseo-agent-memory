@@ -163,3 +163,39 @@ export async function diffTrees(before: TreeMap, after: TreeMap, options: DiffOp
     await rm(root, { recursive: true, force: true });
   }
 }
+
+export type MergeFileResult =
+  | { kind: "binary" }
+  /** `conflicts` is the exit code of git (it stops counting at 127); 0 is a clean merge. */
+  | { kind: "merged"; conflicts: number; output: Buffer };
+
+/**
+ * `git merge-file -p --diff3` of three versions of one file. The labels are fixed (`mine`, `base`, `server`) and
+ * `markerSize` is set by the caller, so it can tell git's markers from the file's own text. A binary file is `binary`, not an error.
+ */
+export async function mergeFile(mine: Buffer, base: Buffer, server: Buffer, options: DiffOptions, markerSize = 7): Promise<MergeFileResult> {
+  if (!options.git) throw new GitMissingError();
+  const git = options.git;
+  const platform = options.platform ?? process.platform;
+  const folder = await mkdtemp(join(options.workDir, "merge-"));
+  try {
+    await Promise.all([writeFile(join(folder, "mine"), mine), writeFile(join(folder, "base"), base), writeFile(join(folder, "server"), server)]);
+    return await new Promise<MergeFileResult>((resolve, reject) => {
+      execFile(
+        git,
+        ["merge-file", "-p", "--diff3", `--marker-size=${markerSize}`, "-L", "mine", "-L", "base", "-L", "server", "mine", "base", "server"],
+        { cwd: folder, env: gitEnv(platform), timeout: options.timeoutMs ?? DIFF_TIMEOUT_MS, maxBuffer: MAX_DIFF_BYTES, encoding: "buffer", windowsHide: true },
+        (error, stdout, stderr) => {
+          if (!error) return resolve({ kind: "merged", conflicts: 0, output: stdout });
+          const code: unknown = (error as NodeJS.ErrnoException).code;
+          if (code === "ENOENT") return reject(new GitMissingError());
+          if (typeof code === "number" && code > 0 && code < 128) return resolve({ kind: "merged", conflicts: code, output: stdout });
+          if (code === 255 && stderr.toString("utf8").includes("Cannot merge binary files")) return resolve({ kind: "binary" });
+          reject(new DiffFailedError());
+        },
+      );
+    });
+  } finally {
+    await rm(folder, { recursive: true, force: true });
+  }
+}

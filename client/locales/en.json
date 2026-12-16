@@ -470,7 +470,9 @@
     "cardApproved": "Your change was approved · version {{version}}",
     "cardRejected": "Rejected by {{by}}: \"{{reason}}\". Your changes are still on this machine.",
     "cardRejectedNoReason": "Rejected by {{by}}. Your changes are still on this machine.",
-    "cardStale": "Not used: version {{version}} came out after you sent it. Compare and merge, then send again."
+    "cardStale": "Not used: version {{version}} came out after you sent it. Compare and merge, then send again.",
+    "cardConflict": "Version {{version}} is on the server, and you have changes that are not in it. Nothing was overwritten.",
+    "compareWith": "Compare with version {{version}}"
   },
   "changeErrors": {
     "not_installed": "This plugin is not installed from a team on this machine.",
@@ -480,7 +482,11 @@
     "changed_again": "The folder changed after you looked at it. Review the changes again.",
     "git_missing": "Git is not installed, so the changes cannot be shown. Install Git, then try again.",
     "diff_failed": "The changes could not be read.",
-    "write_failed": "The folder could not be written. Nothing was lost."
+    "write_failed": "The folder could not be written. Nothing was lost.",
+    "unresolved": "A conflict has no answer yet. Settle every conflict, then accept.",
+    "not_a_plugin": "The merged files are not a plugin any more: the plugin manifest is missing or broken.",
+    "merge_failed": "The files could not be merged. Nothing was changed.",
+    "too_large": "The merged files are too big to send as a change request: a file, the whole plugin or the file count is over the limit. Make them smaller, then merge again."
   },
   "review": {
     "title": "{{plugin}} · change request from {{by}}",
@@ -509,5 +515,33 @@
     "notice": "Updated to version {{version}} · by {{by}} · {{time}} · \"{{note}}\"",
     "noticeNoNote": "Updated to version {{version}} · by {{by}} · {{time}}"
   },
-  "watchdogGaveUp": "The Agent-Memory plugin crashed and could not be restarted automatically. Reload it in Paseo settings, then check the plugin log."
+  "watchdogGaveUp": "The Agent-Memory plugin crashed and could not be restarted automatically. Reload it in Paseo settings, then check the plugin log.",
+  "compare": {
+    "title": "{{plugin}} · my copy compared with version {{version}}",
+    "mine": "mine",
+    "server": "server",
+    "both": "both",
+    "useServer": "Use version {{version}}, drop my changes",
+    "working": "Working...",
+    "merge": "Merge"
+  },
+  "merge": {
+    "title": "{{plugin}} · merge my changes into version {{version}}",
+    "conflictTitle": "{{path}} · line {{line}} · conflict {{index}} of {{count}}",
+    "wholeTitle": "{{path}} · changed on both sides",
+    "mine": "Mine",
+    "server": "Version {{version}}",
+    "takeMine": "Take mine",
+    "takeServer": "Take version {{version}}",
+    "takeBoth": "Take both",
+    "result": "Result (you can edit)",
+    "cancel": "Cancel, keep my copy",
+    "accept": "Accept merge",
+    "accepting": "Working...",
+    "loading": "Merging the files...",
+    "autoOne": "1 file merged on its own",
+    "autoMany": "{{count}} files merged on their own",
+    "needOne": "1 file needs you",
+    "needMany": "{{count}} files need you"
+  }
 }

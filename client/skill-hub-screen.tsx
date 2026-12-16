@@ -19,7 +19,9 @@ import {
 import { INSTALLED_PLUGINS_QUERY_KEY, INVENTORY_HUB_QUERY_KEY, SKILL_HUB_QUERY_KEY, STATUS_QUERY_KEY } from "./query-keys";
 import { messages } from "./messages";
 import { PublishDialog, formatBytes } from "./publish-dialog";
+import { CompareDialog, type CompareTarget } from "./compare-dialog";
 import { HistoryDialog } from "./history-dialog";
+import { MergeDialog } from "./merge-dialog";
 import { ReviewRequestDialog } from "./review-request-dialog";
 import { SendChangeDialog, changeErrorKey, type ChangeTarget } from "./send-change-dialog";
 import {
@@ -256,6 +258,8 @@ export function SkillHubScreen({
   const [actFailed, setActFailed] = useState<Readonly<Record<string, TeamRequestErrorCode>>>({});
   // The request an admin is rejecting, and the reason typed so far.
   const [rejecting, setRejecting] = useState<string | null>(null);
+  const rejectingRef = useRef<string | null>(null);
+  rejectingRef.current = rejecting;
   const [rejectReason, setRejectReason] = useState("");
   const [publishOpen, setPublishOpen] = useState(false);
   // The request an admin reads in the review dialog, and the plugin whose history is open.
@@ -263,6 +267,8 @@ export function SkillHubScreen({
   const [historyTarget, setHistoryTarget] = useState<{ teamId: string; name: string } | null>(null);
   // The send, update and view dialog of the edits of a team plugin copy.
   const [changeTarget, setChangeTarget] = useState<ChangeTarget | null>(null);
+  const [compareTarget, setCompareTarget] = useState<CompareTarget | null>(null);
+  const [mergeTarget, setMergeTarget] = useState<{ teamId: string; name: string } | null>(null);
   const [discarding, setDiscarding] = useState<Readonly<Record<string, true>>>({});
   const [discardFailed, setDiscardFailed] = useState<Readonly<Record<string, { code: TeamChangeErrorCode; paths?: string[] }>>>({});
   // Set when the dialog opens from an installed skill; null when the admin types a folder.
@@ -286,6 +292,8 @@ export function SkillHubScreen({
     setPublishSkill(null);
     setPublishPlugin(null);
     setChangeTarget(null);
+    setCompareTarget(null);
+    setMergeTarget(null);
     setReviewId(null);
     setHistoryTarget(null);
     setDiscardFailed({});
@@ -495,7 +503,8 @@ export function SkillHubScreen({
         const result = await decideRequest({ action, requestId: row.requestId, ...(action === "reject" && trimmed ? { reason: trimmed } : {}) });
         if (!isSameActiveSession(capturedSessionKey)) return false;
         if (result.state === "error") setActFailed((current) => ({ ...current, [row.requestId]: result.code }));
-        else if (action === "reject") {
+        else if (action === "reject" && rejectingRef.current === row.requestId) {
+          // A reason typed in another row stays.
           setRejecting(null);
           setRejectReason("");
         }
@@ -665,8 +674,10 @@ export function SkillHubScreen({
         buttons = reviewButtons;
         break;
       case "stale":
-        line = t("changes.cardStale", { version: state.version });
+      case "conflict":
+        line = state.kind === "stale" ? t("changes.cardStale", { version: state.version }) : t("changes.cardConflict", { version: state.version });
         tone = "error";
+        buttons = button(`hub-change-compare:${item.itemId}`, t("changes.compareWith", { version: state.version }), () => setCompareTarget({ teamId: item.teamId, name: item.name, version: state.version }), true);
         break;
     }
     return (
@@ -1411,6 +1422,18 @@ export function SkillHubScreen({
         onClose={() => setReviewId(null)}
       />
       <HistoryDialog key={`history:${sessionKey}`} target={isConnected ? historyTarget : null} styles={styles} onClose={() => setHistoryTarget(null)} />
+      <CompareDialog
+        key={`compare:${sessionKey}`}
+        target={isConnected ? compareTarget : null}
+        styles={styles}
+        onClose={() => setCompareTarget(null)}
+        onMerge={(next) => {
+          setCompareTarget(null);
+          setMergeTarget({ teamId: next.teamId, name: next.name });
+        }}
+        onDiscarded={onChangeSent}
+      />
+      <MergeDialog key={`merge:${sessionKey}`} target={isConnected ? mergeTarget : null} styles={styles} onClose={() => setMergeTarget(null)} onAccepted={onChangeSent} />
       <SendChangeDialog key={`change:${sessionKey}`} target={isConnected ? changeTarget : null} styles={styles} onClose={() => setChangeTarget(null)} onSent={onChangeSent} />
       <PublishDialog
         key={sessionKey}

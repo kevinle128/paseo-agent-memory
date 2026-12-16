@@ -6,7 +6,7 @@ import { InstalledPlugins } from "./plugins";
 import { PublishInput, PublishPreview, PublishPreviewInput, PublishResult } from "./publish";
 import { SkillHubSnapshot, TeamRequestAct, TeamRequestResult } from "./skill-hub";
 import { AccountStatus } from "./status";
-import { TeamChangesInput, TeamChangesResult, TeamDiscardInput, TeamDiscardResult, TeamHistoryInput, TeamHistoryResult, TeamSendInput, TeamSendResult } from "./team-changes";
+import { TeamChangesInput, TeamChangesResult, TeamDiscardInput, TeamDiscardResult, TeamHistoryInput, TeamHistoryResult, TeamMergeAcceptInput, TeamMergeAcceptResult, TeamMergePrepareInput, TeamMergePrepareResult, TeamSendInput, TeamSendResult } from "./team-changes";
 
 const empty = z.object({});
 
@@ -106,6 +106,10 @@ export const teamSendRpc = defineRpc({ name: "team.send", input: TeamSendInput, 
 export const teamDiscardRpc = defineRpc({ name: "team.discard", input: TeamDiscardInput, output: TeamDiscardResult });
 /** The kept versions of a team plugin, newest first, with who changed what. */
 export const teamHistoryRpc = defineRpc({ name: "team.history", input: TeamHistoryInput, output: TeamHistoryResult });
+/** What merging the copy on this machine into the server version gives: the files that merge on their own and the conflicts. */
+export const teamMergePrepareRpc = defineRpc({ name: "team.merge.prepare", input: TeamMergePrepareInput, output: TeamMergePrepareResult });
+/** Writes the merge the member resolved; the copy is then based on the server version. */
+export const teamMergeAcceptRpc = defineRpc({ name: "team.merge.accept", input: TeamMergeAcceptInput, output: TeamMergeAcceptResult });
 export const pluginsInstalledRpc = defineRpc({
   name: "plugins.installed",
   input: empty,

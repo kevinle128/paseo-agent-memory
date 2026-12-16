@@ -6,6 +6,7 @@ import { InstalledPlugins } from "./plugins";
 import { PublishInput, PublishPreview, PublishPreviewInput, PublishResult } from "./publish";
 import { SkillHubSnapshot, TeamRequestAct, TeamRequestResult } from "./skill-hub";
 import { AccountStatus } from "./status";
+import { TeamChangesInput, TeamChangesResult, TeamDiscardInput, TeamDiscardResult, TeamSendInput, TeamSendResult } from "./team-changes";
 
 const empty = z.object({});
 
@@ -97,6 +98,12 @@ export const teamRequestRpc = defineRpc({
   input: TeamRequestAct,
   output: TeamRequestResult,
 });
+/** The files of a team plugin that differ from the version they are compared with, as a git-style change set. */
+export const teamChangesRpc = defineRpc({ name: "team.changes", input: TeamChangesInput, output: TeamChangesResult });
+/** The member sends the changed copy on this machine to the team admins as a request. */
+export const teamSendRpc = defineRpc({ name: "team.send", input: TeamSendInput, output: TeamSendResult });
+/** The copy on this machine goes back to the version on the server. */
+export const teamDiscardRpc = defineRpc({ name: "team.discard", input: TeamDiscardInput, output: TeamDiscardResult });
 export const pluginsInstalledRpc = defineRpc({
   name: "plugins.installed",
   input: empty,

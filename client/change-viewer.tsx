@@ -1,0 +1,105 @@
+import { useState } from "react";
+import { Pressable, Text, View } from "react-native";
+import { useTranslation } from "@getpaseo/plugin/client";
+import { ScrollView } from "@getpaseo/plugin/client/ui";
+import { buildViewerModel } from "./change-viewer-model";
+import { messages } from "./messages";
+import type { useStyles } from "./skill-hub-screen";
+import type { ChangeSet } from "../shared/team-changes";
+
+const ADD_BACKGROUND = "rgba(46, 160, 67, 0.18)";
+const DEL_BACKGROUND = "rgba(248, 81, 73, 0.18)";
+const HUNK_BACKGROUND = "rgba(110, 118, 129, 0.18)";
+const MONO = { fontFamily: "Menlo", fontSize: 12.5 } as const;
+
+export interface ChangeViewerProps {
+  changes: ChangeSet;
+  /** Shows the files of one skill only. */
+  filterSkill?: string | null;
+  /** The text of the label each file carries when it has a `side`: who changed it. */
+  sideLabels?: Readonly<Record<"mine" | "server" | "both", string>>;
+  styles: ReturnType<typeof useStyles>;
+}
+
+/** The change viewer: the files grouped by skill folder on the left, the lines of the selected file on the right. */
+export function ChangeViewer({ changes, filterSkill, sideLabels, styles }: ChangeViewerProps) {
+  const { t } = useTranslation(messages);
+  const [selected, setSelected] = useState(0);
+  const model = buildViewerModel(changes, filterSkill);
+  const current = model.ordered[Math.min(selected, model.ordered.length - 1)];
+  const { header } = model;
+  let index = 0;
+
+  return (
+    <View testID="change-viewer" style={{ gap: 8 }}>
+      <Text style={styles.muted}>
+        {t("changes.summary", { files: header.files, skills: header.skills, added: header.added, removed: header.removed })}
+        {header.baseVersion !== null ? ` · ${t("changes.comparedWith", { version: header.baseVersion })}` : ""}
+      </Text>
+      {model.ordered.length === 0 ? (
+        <Text style={styles.muted}>{t("changes.empty")}</Text>
+      ) : (
+        <View style={{ flexDirection: "row", gap: 12, flexWrap: "wrap" }}>
+          <ScrollView style={{ width: 260, maxHeight: 330 }}>
+            {model.groups.map((group) => (
+              <View key={group.skill ?? "plugin"}>
+                <Text style={styles.muted}>{group.skill === null ? t("changes.pluginFiles") : `skills/${group.skill}/`}</Text>
+                {group.files.map((row) => {
+                  const rowIndex = index++;
+                  const on = current === row;
+                  return (
+                    <Pressable
+                      key={row.file.path}
+                      testID={`change-file:${row.file.path}`}
+                      accessibilityRole="button"
+                      accessibilityLabel={row.file.path}
+                      onPress={() => setSelected(rowIndex)}
+                      style={{ flexDirection: "row", gap: 8, paddingVertical: 4, paddingHorizontal: 8, opacity: on ? 1 : 0.8 }}
+                    >
+                      <Text style={on ? styles.text : styles.muted}>{row.file.status}</Text>
+                      <Text style={[on ? styles.text : styles.muted, MONO, { flexGrow: 1, flexShrink: 1 }]}>{row.name}</Text>
+                      {row.file.side && sideLabels ? <Text style={styles.muted}>{sideLabels[row.file.side]}</Text> : null}
+                      <Text style={styles.muted}>
+                        {row.stat.kind === "binary" ? t("changes.binary") : `+${row.stat.added} −${row.stat.removed}`}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            ))}
+          </ScrollView>
+          {current ? (
+            <ScrollView style={{ flexGrow: 1, flexBasis: 320, maxHeight: 330 }}>
+              <Text style={[styles.text, MONO]}>{`${current.file.status} ${current.file.path}`}</Text>
+              {current.file.hunks.length === 0 ? (
+                <Text style={styles.muted}>{current.file.binary ? t("changes.binaryFile") : t("changes.noLines")}</Text>
+              ) : (
+                current.file.hunks.map((hunk) => (
+                  <View key={`${hunk.oldStart}:${hunk.newStart}`}>
+                    <Text style={[styles.muted, MONO, { backgroundColor: HUNK_BACKGROUND }]}>
+                      {`@@ -${hunk.oldStart},${hunk.oldLines} +${hunk.newStart},${hunk.newLines} @@`}
+                    </Text>
+                    {hunk.lines.map((line, at) => (
+                      <View
+                        key={at}
+                        style={{
+                          flexDirection: "row",
+                          gap: 8,
+                          backgroundColor: line.kind === "add" ? ADD_BACKGROUND : line.kind === "del" ? DEL_BACKGROUND : undefined,
+                        }}
+                      >
+                        <Text style={[styles.muted, MONO, { width: 36, textAlign: "right" }]}>{line.oldNo ?? ""}</Text>
+                        <Text style={[styles.muted, MONO, { width: 36, textAlign: "right" }]}>{line.newNo ?? ""}</Text>
+                        <Text style={[styles.text, MONO, { flexShrink: 1 }]}>{`${line.kind === "add" ? "+" : line.kind === "del" ? "-" : " "}${line.text}`}</Text>
+                      </View>
+                    ))}
+                  </View>
+                ))
+              )}
+            </ScrollView>
+          ) : null}
+        </View>
+      )}
+    </View>
+  );
+}

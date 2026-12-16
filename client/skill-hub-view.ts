@@ -196,6 +196,31 @@ export interface TeamCard {
   note: string;
   /** The newest request of this account for this plugin, in any status. */
   myRequest: HubRequest | null;
+  /** Catalog hash of the changed copy on this machine, or null when it is not changed. */
+  localHash: string | null;
+}
+
+/** What the plugin card says about the edits of the member, with the buttons that go with it. */
+export type ChangeCardState =
+  | { kind: "local" }
+  | { kind: "pending"; request: HubRequest; canUpdate: boolean }
+  | { kind: "approved"; version: number }
+  | { kind: "rejected"; by: string; reason: string }
+  | { kind: "stale"; version: number };
+
+export function changeCardState(card: Pick<TeamCard, "localChange" | "localVersion" | "version" | "myRequest" | "localHash">): ChangeCardState | null {
+  const request = card.myRequest;
+  const changed = card.localChange !== "none";
+  if (request?.status === "pending") {
+    if (changed && request.baseVersion !== undefined && request.baseVersion < card.version) return { kind: "stale", version: card.version };
+    return { kind: "pending", request, canUpdate: changed && card.localHash !== null && card.localHash !== request.contentHash };
+  }
+  if (request?.status === "approved" && !changed && request.resultVersion !== undefined && card.localVersion === request.resultVersion) {
+    return { kind: "approved", version: request.resultVersion };
+  }
+  if (request?.status === "rejected" && changed) return { kind: "rejected", by: request.decidedBy ?? "", reason: request.rejectReason ?? "" };
+  if (request?.status === "stale" && changed) return { kind: "stale", version: card.version };
+  return card.localChange === "changed" ? { kind: "local" } : null;
 }
 
 /** `other_team`: another team's item with the same name is the copy on this machine. */
@@ -691,6 +716,7 @@ export function buildHubScreen(input: HubScreenInput): HubScreenModel {
         updatedFrom: entry?.updatedFrom ?? null,
         note: item.note ?? "",
         myRequest: newestRequest(hub?.requests?.mine, item),
+        localHash: entry?.local === "changed" ? (entry.localHash ?? null) : null,
       };
     });
   // A managed plugin that Claude Code also installed is one group in the installed section, not two.

@@ -11,7 +11,11 @@ import { buildReplacePayload, type ScannedSkill } from "./skill-scanner";
 
 /** Fixed text only: a key, header, path, or file body never reaches an error or a log. */
 export class InventoryApiError extends Error {
-  constructor(readonly kind: InventoryErrorCode) {
+  /** `not_found`: Core answered 404 with a code 40401 (a version or a request that does not exist). */
+  constructor(
+    readonly kind: InventoryErrorCode,
+    readonly detail?: "not_found",
+  ) {
     super(`inventory api ${kind}`);
     this.name = "InventoryApiError";
   }
@@ -107,7 +111,8 @@ export type TeamCatalogRequestSummary = z.infer<typeof TeamCatalogRequestSummary
 export interface CatalogRequestInput {
   teamId: string;
   name: string;
-  description: string;
+  /** Left out when absent: Core then keeps the description of the plugin that is live. */
+  description?: string;
   files: readonly { path: string; content: string; encoding: "utf-8" | "base64"; is_executable: boolean }[];
   /** The catalog version of the plugin the package was built on; 0 when it is new. */
   baseVersion: number;
@@ -148,6 +153,10 @@ export type TeamCatalogVersion = z.infer<typeof TeamCatalogVersion>;
 
 export const TeamCatalogVersionPackage = z.object({ version: TeamCatalogVersion, files: z.array(TeamCatalogFile) });
 export type TeamCatalogVersionPackage = z.infer<typeof TeamCatalogVersionPackage>;
+
+/** A request with the files it staged. The files are empty once the request is no longer pending. */
+export const TeamCatalogRequestPackage = z.object({ request: TeamCatalogRequestSummary, files: z.array(TeamCatalogFile) });
+export type TeamCatalogRequestPackage = z.infer<typeof TeamCatalogRequestPackage>;
 
 export const UsageEvent = z.object({
   event_id: z.string().optional(),
@@ -221,6 +230,11 @@ export function classifyMetaResult(status: number, json: unknown): TaskSessionRe
   if (status >= 500) return { ok: false, kind: "server_unavailable" };
   if (status >= 400) return refusal();
   return { ok: false, kind: "server_unavailable" };
+}
+
+function isCode(json: unknown, code: number): boolean {
+  const parsed = Envelope.safeParse(json);
+  return parsed.success && parsed.data.code === code;
 }
 
 function kindFor(status: number, json: unknown): InventoryErrorCode | "ok" {
@@ -315,7 +329,7 @@ export function createInventoryApi(opts: InventoryApiOptions) {
     const kind = kindFor(status, json);
     if (kind !== "ok") {
       console.error(`${route} failed (${kind})`);
-      throw new InventoryApiError(kind);
+      throw new InventoryApiError(kind, status === 404 && isCode(json, 40_401) ? "not_found" : undefined);
     }
     const parsed = Envelope.safeParse(json);
     if (!parsed.success) {
@@ -462,7 +476,7 @@ export function createInventoryApi(opts: InventoryApiOptions) {
           team_id: input.teamId,
           kind: "plugin",
           name: input.name,
-          description: input.description,
+          ...(input.description !== undefined ? { description: input.description } : {}),
           base_version: input.baseVersion,
           ...(input.note ? { note: input.note } : {}),
           files: input.files,
@@ -580,6 +594,29 @@ export function createInventoryApi(opts: InventoryApiOptions) {
       const parsed = TeamCatalogVersionPackage.safeParse(envelope.data);
       if (!parsed.success) {
         console.error("team-catalog/history/get failed (bad_response)");
+        throw new InventoryApiError("bad_response");
+      }
+      return parsed.data;
+    },
+
+    /** One request with its staged files. The submitter and the admins of the team may read it. */
+    async getTeamCatalogRequest(
+      origin: string,
+      instanceId: string,
+      key: string,
+      requestId: string,
+    ): Promise<TeamCatalogRequestPackage> {
+      const envelope = await requestCall(
+        "team-catalog/request/get",
+        origin,
+        instanceId,
+        key,
+        { request_id: requestId },
+        PUBLISH_UPSERT_TIMEOUT_MS,
+      );
+      const parsed = TeamCatalogRequestPackage.safeParse(envelope.data);
+      if (!parsed.success) {
+        console.error("team-catalog/request/get failed (bad_response)");
         throw new InventoryApiError("bad_response");
       }
       return parsed.data;

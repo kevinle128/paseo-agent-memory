@@ -30,7 +30,7 @@ export interface RequestRound {
   approved: ReadonlyMap<string, TeamCatalogRequestSummary>;
 }
 
-function errorFor(error: unknown): TeamRequestErrorCode {
+export function errorFor(error: unknown): TeamRequestErrorCode {
   if (error instanceof CatalogRequestRefused) {
     switch (error.reason) {
       case "request_stale":

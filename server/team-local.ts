@@ -37,9 +37,13 @@ export async function readLocalTeamTree(
       (platform === "win32"
         ? record.diskHash !== undefined && hashDiskTree(installed) === record.diskHash
         : hashTeamCatalogFiles(installed) === record.contentHash);
-    if (intact) return { files: installed, hash: record.contentHash, changed: false, unsendable: [] };
-    const walked = (await walkPublishFiles(rootReal)).filter((file) => !FILE_MANAGER_JUNK.test(file.path));
     const executables = new Set(record.executables ?? []);
+    if (intact) {
+      // win32 reads no bit from the disk: take it from the record, like the walked files below.
+      const files = platform === "win32" ? installed.map((file) => ({ ...file, executable: executables.has(file.path) })) : installed;
+      return { files, hash: record.contentHash, changed: false, unsendable: [] };
+    }
+    const walked = (await walkPublishFiles(rootReal)).filter((file) => !FILE_MANAGER_JUNK.test(file.path));
     const read = await readPublishFiles(rootReal, walked);
     const files = read.map((file) => ({
       path: file.path,

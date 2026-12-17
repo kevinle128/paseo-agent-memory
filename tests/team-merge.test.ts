@@ -66,25 +66,26 @@ describe("mergeFile", () => {
 });
 
 describe("mergeFile on win32", () => {
-  const win = { ...options(), platform: "win32" as const };
+  // A function: `work` is set by beforeEach, after the describe callback runs.
+  const win = () => ({ ...options(), platform: "win32" as const });
 
   it("keeps CRLF in a clean merge, in a conflict block and in a last line without an ending, and reports a binary file", async () => {
-    const clean = await mergeFile(Buffer.from("A\r\nb\r\nc\r\n"), Buffer.from("a\r\nb\r\nc\r\n"), Buffer.from("a\r\nb\r\nC\r\n"), win);
+    const clean = await mergeFile(Buffer.from("A\r\nb\r\nc\r\n"), Buffer.from("a\r\nb\r\nc\r\n"), Buffer.from("a\r\nb\r\nC\r\n"), win());
     expect(clean).toMatchObject({ kind: "merged", conflicts: 0 });
     if (clean.kind === "merged") expect(clean.output.toString()).toBe("A\r\nb\r\nC\r\n");
-    const clash = await mergeFile(Buffer.from("a\r\nX\r\nc\r\n"), Buffer.from("a\r\nb\r\nc\r\n"), Buffer.from("a\r\nY\r\nc\r\n"), win);
+    const clash = await mergeFile(Buffer.from("a\r\nX\r\nc\r\n"), Buffer.from("a\r\nb\r\nc\r\n"), Buffer.from("a\r\nY\r\nc\r\n"), win());
     expect(clash).toMatchObject({ kind: "merged", conflicts: 1 });
     if (clash.kind === "merged") expect(clash.output.toString()).toBe("a\r\n<<<<<<< mine\r\nX\r\n||||||| base\r\nb\r\n=======\r\nY\r\n>>>>>>> server\r\nc\r\n");
-    const noEnding = await mergeFile(Buffer.from("a\r\nb"), Buffer.from("a\r\nb"), Buffer.from("a\r\nB"), win);
-    if (noEnding.kind === "merged") expect(noEnding.output.toString()).toBe("a\r\nB");
-    expect(await mergeFile(Buffer.from([0, 1, 2, 4]), Buffer.from([0, 1, 2, 3]), Buffer.from([0, 1, 2, 5]), win)).toEqual({ kind: "binary" });
+    const noEnding = await mergeFile(Buffer.from("a\r\nb"), Buffer.from("a\r\nb"), Buffer.from("a\r\nB"), win());
+    expect(noEnding).toEqual({ kind: "merged", conflicts: 0, output: Buffer.from("a\r\nB") });
+    expect(await mergeFile(Buffer.from([0, 1, 2, 4]), Buffer.from([0, 1, 2, 3]), Buffer.from([0, 1, 2, 5]), win())).toEqual({ kind: "binary" });
   });
 
   it("plans a merge of a script that is executable on one side, an added file and a CRLF file", async () => {
     const base = tree({ "run.sh": "echo hi\r\n", f: "a\r\nb\r\nc\r\nd\r\ne\r\n" });
     const mine = tree({ "run.sh": { text: "echo hi\r\n", x: true }, f: "A\r\nb\r\nc\r\nd\r\ne\r\n", "mine.md": "m\r\n" });
     const server = tree({ "run.sh": "echo hi\r\n", f: "a\r\nb\r\nc\r\nd\r\nE\r\n" });
-    const result = await planMerge(base, mine, server, win);
+    const result = await planMerge(base, mine, server, win());
     expect(summarizePlan(result).map((file) => [file.path, file.side, file.state])).toEqual([
       ["f", "both", "auto"],
       ["mine.md", "mine", "auto"],

@@ -119,6 +119,7 @@ describe("local state of a team plugin copy on win32", () => {
     const local = await readLocalTeamTree(dir, winRecord, "win32");
     expect(local).toMatchObject({ hash: winRecord.contentHash, changed: false, unsendable: [] });
     expect(local?.files.find((file) => file.path === "skills/a/SKILL.md")?.bytes.equals(crlf)).toBe(true);
+    expect(local?.files.find((file) => file.path === "run.sh")?.executable).toBe(true);
   });
 
   it("is changed by a CRLF file that became LF, and by an added file", async () => {

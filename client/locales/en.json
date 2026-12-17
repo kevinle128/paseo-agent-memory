@@ -480,7 +480,7 @@
     "unsendable_files": "These files cannot be sent. Remove them from the plugin folder, then try again:",
     "server_moved": "A newer version is on the server. Compare and merge first, then send again.",
     "changed_again": "The folder changed after you looked at it. Review the changes again.",
-    "git_missing": "Git is not installed, so the changes cannot be shown. Install Git, then try again.",
+    "git_missing": "Git is not installed, so the changes cannot be shown. Install Git (on Windows, Git for Windows), then try again.",
     "diff_failed": "The changes could not be read.",
     "write_failed": "The folder could not be written. Nothing was lost.",
     "unresolved": "A conflict has no answer yet. Settle every conflict, then accept.",

@@ -1,17 +1,9 @@
-import { execFileSync } from "node:child_process";
 import { mkdtemp, rm, writeFile, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { diffTrees, GitMissingError, type TreeMap } from "../server/tree-diff";
-
-const GIT = (() => {
-  try {
-    return execFileSync("which", ["git"]).toString().trim();
-  } catch {
-    return "git";
-  }
-})();
+import { GIT } from "./support/git-binary";
 
 let work = "";
 beforeEach(async () => {
@@ -116,6 +108,22 @@ describe("tree diff", () => {
     } finally {
       await rm(shim, { force: true });
     }
+  });
+
+  it("on win32 keeps the CR of CRLF lines, lists an added CRLF file and an executable script, and sees a changed mode", async () => {
+    const options = { git: GIT, workDir: work, platform: "win32" as const };
+    const files = await diffTrees(
+      tree({ "SKILL.md": "one\r\ntwo\r\nthree\r\n", "run.sh": "echo hi\r\n" }),
+      tree({ "SKILL.md": "one\r\n2\r\nthree\r\nfour\r\n", "run.sh": { text: "echo hi\r\n", x: true }, "added.md": "x\r\ny\r\n" }),
+      options,
+    );
+    expect(files.map((file) => [file.path, file.status, file.added, file.removed])).toEqual([
+      ["SKILL.md", "M", 2, 1],
+      ["added.md", "A", 2, 0],
+      ["run.sh", "M", 0, 0],
+    ]);
+    expect(files[0]!.hunks[0]!.lines.map((line) => `${line.kind}:${line.text}`)).toEqual(["context:one\r", "del:two\r", "add:2\r", "context:three\r", "add:four\r"]);
+    expect(files[1]!.hunks[0]!.lines.map((line) => `${line.kind}:${line.text}`)).toEqual(["add:x\r", "add:y\r"]);
   });
 
   it("removes its temporary folder", async () => {

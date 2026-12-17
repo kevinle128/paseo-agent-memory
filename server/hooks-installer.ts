@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { HTTP_TIMEOUT_MS } from "../shared/constants";
 import type { HookFailureReason } from "../shared/harness";
-import { searchDirs, type Paths } from "./harness-paths";
+import { envValue, gitForWindowsRoots, searchDirs, type Paths } from "./harness-paths";
 import { rememberStderr, sanitizeOutput, STDERR_TAIL_BYTES } from "./installer-output";
 
 const MAX_SCRIPT_BYTES = 1024 * 1024;
@@ -126,30 +126,8 @@ function toGitBashPath(value: string): string {
   return rest.length > 0 ? `/${match[1].toLowerCase()}/${rest}` : `/${match[1].toLowerCase()}`;
 }
 
-function envValue(env: NodeJS.ProcessEnv, name: string): string | undefined {
-  const wanted = name.toLowerCase();
-  for (const [key, value] of Object.entries(env)) {
-    if (key.toLowerCase() === wanted && typeof value === "string" && value.length > 0) return value;
-  }
-  return undefined;
-}
-
 function gitBashCandidates(env: NodeJS.ProcessEnv): string[] {
-  const programFiles = envValue(env, "ProgramFiles") ?? "C:\\Program Files";
-  const programFilesX86 = envValue(env, "ProgramFiles(x86)") ?? "C:\\Program Files (x86)";
-  const localAppData = envValue(env, "LOCALAPPDATA");
-  const roots = [
-    envValue(env, "ProgramW6432"),
-    programFiles,
-    "C:\\Program Files",
-    programFilesX86,
-    "C:\\Program Files (x86)",
-  ].filter((root): root is string => Boolean(root));
-  const files = roots.map((root) => path.win32.normalize(path.win32.join(root, "Git", "bin", "bash.exe")));
-  if (localAppData) {
-    files.push(path.win32.normalize(path.win32.join(localAppData, "Programs", "Git", "bin", "bash.exe")));
-  }
-  return dedupe(files);
+  return dedupe(gitForWindowsRoots(env).map((root) => path.win32.join(root, "bin", "bash.exe")));
 }
 
 function isWslBash(file: string, env: NodeJS.ProcessEnv): boolean {

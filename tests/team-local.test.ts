@@ -2,7 +2,7 @@ import { chmod, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { hashTeamCatalogFiles } from "../server/team-catalog";
+import { hashDiskTree, hashTeamCatalogFiles } from "../server/team-catalog";
 import { readLocalTeamTree } from "../server/team-local";
 
 let dir = "";
@@ -29,8 +29,11 @@ const installed = hashTeamCatalogFiles([
 const record = { contentHash: installed, executables: ["run.sh"] };
 const SECRET_FILE = [".", "env"].join("");
 
+// "darwin" reads the executable bit from the disk, and a Windows disk has none.
+const itPosix = it.skipIf(process.platform === "win32");
+
 describe("local state of a team plugin copy", () => {
-  it("is not changed for the copy that was installed", async () => {
+  itPosix("is not changed for the copy that was installed", async () => {
     const local = await readLocalTeamTree(dir, record, "darwin");
     expect(local).toMatchObject({ hash: installed, changed: false, unsendable: [] });
   });
@@ -46,13 +49,13 @@ describe("local state of a team plugin copy", () => {
     expect((await readLocalTeamTree(dir, record, "darwin"))?.changed).toBe(true);
   });
 
-  it("ignores the files a file manager adds", async () => {
+  itPosix("ignores the files a file manager adds", async () => {
     await writeFile(join(dir, ".DS_Store"), "junk");
     await writeFile(join(dir, "skills", "Thumbs.db"), "junk");
     expect(await readLocalTeamTree(dir, record, "darwin")).toMatchObject({ changed: false, unsendable: [] });
   });
 
-  it("is not changed for an installed package that holds files a request would skip", async () => {
+  itPosix("is not changed for an installed package that holds files a request would skip", async () => {
     const big = Buffer.alloc(600 * 1024, 97);
     await mkdir(join(dir, "node_modules"));
     await writeFile(join(dir, "node_modules", "x.js"), "x");
@@ -94,5 +97,49 @@ describe("local state of a team plugin copy", () => {
     } finally {
       await rm(`${dir}-link`, { force: true });
     }
+  });
+});
+
+describe("local state of a team plugin copy on win32", () => {
+  // win32 keeps no executable bit on disk, so the install record names the executable paths.
+  const crlf = bytes("line one\r\nline two\r\n");
+  const installedFiles = [
+    { path: "plugin.json", bytes: bytes("{}"), executable: false },
+    { path: "run.sh", bytes: bytes("echo hi\r\n"), executable: true },
+    { path: "skills/a/SKILL.md", bytes: crlf, executable: false },
+  ];
+  const winRecord = { contentHash: hashTeamCatalogFiles(installedFiles), diskHash: hashDiskTree(installedFiles), executables: ["run.sh"] };
+
+  beforeEach(async () => {
+    await writeFile(join(dir, "run.sh"), "echo hi\r\n");
+    await writeFile(join(dir, "skills", "a", "SKILL.md"), crlf);
+  });
+
+  it("is not changed for the copy that was installed, with its script and its CRLF file", async () => {
+    const local = await readLocalTeamTree(dir, winRecord, "win32");
+    expect(local).toMatchObject({ hash: winRecord.contentHash, changed: false, unsendable: [] });
+    expect(local?.files.find((file) => file.path === "skills/a/SKILL.md")?.bytes.equals(crlf)).toBe(true);
+  });
+
+  it("is changed by a CRLF file that became LF, and by an added file", async () => {
+    await writeFile(join(dir, "skills", "a", "SKILL.md"), "line one\nline two\n");
+    expect((await readLocalTeamTree(dir, winRecord, "win32"))?.changed).toBe(true);
+    await writeFile(join(dir, "skills", "a", "SKILL.md"), crlf);
+    await writeFile(join(dir, "added.md"), bytes("new\r\n"));
+    const local = await readLocalTeamTree(dir, winRecord, "win32");
+    expect(local?.changed).toBe(true);
+    expect(local?.files.map((file) => `${file.path}:${file.executable}`)).toEqual(["added.md:false", "plugin.json:false", "run.sh:true", "skills/a/SKILL.md:false"]);
+  });
+
+  it("hashes an edited copy like the server version that holds the same files, so it can be taken over", async () => {
+    await writeFile(join(dir, "added.md"), bytes("new\r\n"));
+    const server = hashTeamCatalogFiles([...installedFiles, { path: "added.md", bytes: bytes("new\r\n"), executable: false }]);
+    const local = await readLocalTeamTree(dir, winRecord, "win32");
+    expect(local).toMatchObject({ hash: server, changed: true, unsendable: [] });
+  });
+
+  it("compares a record from an older build, which has no executable paths, without the bit", async () => {
+    const { executables: _none, ...older } = winRecord;
+    expect(await readLocalTeamTree(dir, older, "win32")).toMatchObject({ changed: false });
   });
 });

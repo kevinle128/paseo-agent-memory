@@ -239,7 +239,8 @@ describe("team catalog sync", () => {
     expect(await readFile(join(manual, "SKILL.md"), "utf8")).toBe("manual-body");
     const script = await stat(join(home, ".agent-memory", "plugins", "pack", "scripts", "run.sh"));
     expect(script.isSymbolicLink()).toBe(false);
-    expect(script.mode & 0o777).toBe(0o755);
+    // Windows keeps no POSIX mode bits.
+    if (process.platform !== "win32") expect(script.mode & 0o777).toBe(0o755);
     const owned = await store.readManaged();
     expect(owned?.catalogItems.map((item) => item.name)).toEqual(["pack"]);
     expect(owned?.catalogItems[0]?.contentHash).toBe(plugin.content_hash);
@@ -874,7 +875,8 @@ describe("team catalog sync", () => {
     expect(await readlink(join(home, ".claude", "skills", "alpha"))).toBe(await realpath(join(home, ".agent-memory", "plugins", "alpha", "skills", "alpha")));
   });
 
-  it("removes an empty directory, keeps a copy whose executable bit changed, and ignores mode on win32", async () => {
+  // chmod and the mode of a file exist on POSIX only; the win32 rules run in the next test on every host.
+  it.skipIf(process.platform === "win32")("removes an empty directory, keeps a copy whose executable bit changed, and ignores mode on win32", async () => {
     const { home, store, paths, catalog } = await fixture();
     const files = [MANIFEST, textFile("SKILL.md", "alpha-body"), textFile("scripts/run.sh", "echo hi", true)];
     const item = summary(
@@ -916,6 +918,45 @@ describe("team catalog sync", () => {
     await win.sync();
     expect(panel.count("team-catalog-get")).toBe(gets);
     expect((await stat(script)).mode & 0o111).toBe(0);
+  });
+
+  it("on win32 keeps an executable script by its record, repairs an empty directory, and adopts a CRLF edit that equals the next server version without a download", async () => {
+    const { home, store, paths } = await fixture();
+    const win = createTeamCatalogSync({
+      store,
+      paths,
+      api: createInventoryApi({ signal: lifetime.signal }),
+      readSettings: async () => ({ origin: panel.origin, deviceName: "laptop", instanceId: "inst-1" }),
+      platform: "win32",
+    });
+    const dest = join(home, ".agent-memory", "plugins", "alpha");
+    const v1 = [MANIFEST, textFile("SKILL.md", "one\r\ntwo\r\n"), textFile("scripts/run.sh", "echo hi\r\n", true)];
+    const item1 = summary(v1.map((file) => file.prepared), { kind: "plugin", name: "alpha", team_id: "team-a" });
+    panel.queue("team-catalog-list", envelope({ items: [item1] }));
+    panel.queue("team-catalog-get", envelope({ item: item1, files: v1.map((file) => file.wire) }));
+    await win.sync();
+    expect((await store.readManaged())?.catalogItems[0]?.executables).toEqual(["scripts/run.sh"]);
+    expect((await readFile(join(dest, "SKILL.md"))).equals(Buffer.from("one\r\ntwo\r\n"))).toBe(true);
+
+    // An empty folder is damage, not an edit, whatever the mode bits say.
+    await mkdir(join(dest, "empty-dir"));
+    panel.queue("team-catalog-list", envelope({ items: [item1] }));
+    panel.queue("team-catalog-get", envelope({ item: item1, files: v1.map((file) => file.wire) }));
+    await win.sync();
+    expect(panel.count("team-catalog-get")).toBe(2);
+    await expect(stat(join(dest, "empty-dir"))).rejects.toThrow();
+
+    // The member edits the CRLF file and adds one; the server then holds exactly that tree (the script keeps its bit).
+    await writeFile(join(dest, "SKILL.md"), Buffer.from("one\r\n2\r\nthree\r\n"));
+    await writeFile(join(dest, "extra.md"), Buffer.from("added\r\n"));
+    const v2 = [MANIFEST, textFile("SKILL.md", "one\r\n2\r\nthree\r\n"), textFile("extra.md", "added\r\n"), textFile("scripts/run.sh", "echo hi\r\n", true)];
+    const item2 = summary(v2.map((file) => file.prepared), { kind: "plugin", name: "alpha", team_id: "team-a", version: 2 });
+    panel.queue("team-catalog-list", envelope({ items: [item2] }));
+    expect((await win.syncOnce()).issues).toEqual([]);
+    expect(panel.count("team-catalog-get")).toBe(2);
+    const saved = (await store.readManaged())?.catalogItems[0];
+    expect(saved).toMatchObject({ version: 2, contentHash: item2.content_hash, executables: ["scripts/run.sh"] });
+    expect((await readFile(join(dest, "SKILL.md"))).equals(Buffer.from("one\r\n2\r\nthree\r\n"))).toBe(true);
   });
 
   describe("plugins installed on request", () => {
@@ -1046,7 +1087,7 @@ describe("team catalog sync", () => {
         expect((await store.readManaged())?.catalogItems.map((item) => `${item.name}@${item.version}`)).toEqual(["pack@2"]);
         // The approved copy is there, with the executable bit, and only then is the user's own folder gone.
         expect(await readFile(join(installed, "SKILL.md"), "utf8")).toBe("# cocos\n");
-        expect((await stat(join(installed, "scripts", "build.sh"))).mode & 0o111).not.toBe(0);
+        if (process.platform !== "win32") expect((await stat(join(installed, "scripts", "build.sh"))).mode & 0o111).not.toBe(0);
         expect(await stat(personal).then(() => true, () => false)).toBe(false);
         expect((await store.readManaged())?.pendingUploads).toEqual([]);
       });

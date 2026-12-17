@@ -14,6 +14,8 @@ import {
   detectHarnesses,
   detectManagedTargets,
   findAgyBinary,
+  findCliBinary,
+  gitForWindowsRoots,
   resolvePaths,
   searchDirs,
 } from "../server/harness-paths";
@@ -27,6 +29,8 @@ afterEach(async () => {
   await rm(home, { recursive: true, force: true });
 });
 
+/** An extensionless file is no command on Windows, which follows PATHEXT; "windows binary search" covers that side. */
+const itPosix = it.skipIf(process.platform === "win32");
 const noPath = { PATH: "/nonexistent-dir" };
 const isolated = { systemDirs: [] as const };
 
@@ -55,7 +59,7 @@ describe("detectHarnesses", () => {
     expect(await detectHarnesses(paths, noPath, isolated)).toContain("codex");
   });
 
-  it("counts a client whose CLI is an executable on PATH", async () => {
+  itPosix("counts a client whose CLI is an executable on PATH", async () => {
     const bin = join(home, "bin");
     await mkdir(bin);
     await writeFile(join(bin, "codex"), "#!/bin/sh\n");
@@ -71,7 +75,7 @@ describe("agy detection", () => {
     expect(await detectHarnesses(resolvePaths({ SHELL: "/bin/zsh" }, home), noPath, isolated)).not.toContain("agy");
   });
 
-  it("counts the agy CLI on PATH", async () => {
+  itPosix("counts the agy CLI on PATH", async () => {
     const bin = join(home, "bin");
     await mkdir(bin);
     await writeFile(join(bin, "agy"), "#!/bin/sh\n");
@@ -108,7 +112,7 @@ describe("detectManagedTargets", () => {
     expect(harnesses).not.toContain("cursor");
   });
 
-  it("counts a cursor-agent executable on PATH", async () => {
+  itPosix("counts a cursor-agent executable on PATH", async () => {
     const bin = join(home, "bin");
     await mkdir(bin);
     await writeFile(join(bin, "cursor-agent"), "#!/bin/sh\n");
@@ -116,7 +120,7 @@ describe("detectManagedTargets", () => {
     expect(await detectManagedTargets(resolvePaths({ SHELL: "/bin/zsh" }, home), { PATH: bin }, isolated)).toContain("cursor");
   });
 
-  it("returns the first agy executable on PATH and null when none is visible", async () => {
+  itPosix("returns the first agy executable on PATH and null when none is visible", async () => {
     const bin = join(home, "bin");
     await mkdir(bin);
     const binary = join(bin, "agy");
@@ -199,5 +203,56 @@ describe("windows binary search", () => {
     const odd = join(bin, "tool.bat");
     await writeFile(odd, "@echo off\r\ncalc.exe\r\n");
     expect(agySpawnPlan(odd, ["x"], "win32", [other])).toBeNull();
+  });
+});
+
+describe("git lookup on Windows", () => {
+  it("lists the Git for Windows folders: Program Files, Program Files (x86), and the per-user install", () => {
+    const roots = gitForWindowsRoots({ ProgramFiles: "D:\\Apps", "ProgramFiles(x86)": "D:\\Apps86", LOCALAPPDATA: "C:\\Users\\a\\AppData\\Local" });
+    expect(roots).toEqual([
+      "D:\\Apps\\Git",
+      "C:\\Program Files\\Git",
+      "D:\\Apps86\\Git",
+      "C:\\Program Files (x86)\\Git",
+      "C:\\Users\\a\\AppData\\Local\\Programs\\Git",
+    ]);
+    expect(gitForWindowsRoots({ PROGRAMFILES: "D:\\Apps" })).toContain("D:\\Apps\\Git");
+  });
+
+  // The search joins real Windows paths, so it runs on a Windows host only.
+  describe.skipIf(process.platform !== "win32")("on a Windows host", () => {
+    const winPaths = () => resolvePaths({ SHELL: "cmd.exe" }, home);
+    const options = { platform: "win32" as const, systemDirs: [] as const };
+
+    it("finds git.exe in the cmd folder of a Git for Windows install that is not on PATH", async () => {
+      const cmd = join(home, "Program Files", "Git", "cmd");
+      await mkdir(cmd, { recursive: true });
+      await writeFile(join(cmd, "git.exe"), "");
+      const env = { PATH: "", ProgramFiles: join(home, "Program Files"), "ProgramFiles(x86)": join(home, "none"), PATHEXT: ".EXE;.CMD" };
+      // PATHEXT gives the name its own case (`git.EXE`); Windows paths do not differ by case.
+      expect((await findCliBinary("git", env, winPaths(), options))?.toLowerCase()).toBe(join(cmd, "git.exe").toLowerCase());
+    });
+
+    it("prefers git.exe on PATH over the Git for Windows folders", async () => {
+      const onPath = join(home, "tools");
+      const cmd = join(home, "Program Files", "Git", "cmd");
+      await mkdir(onPath);
+      await mkdir(cmd, { recursive: true });
+      await writeFile(join(onPath, "git.exe"), "");
+      await writeFile(join(cmd, "git.exe"), "");
+      const env = { PATH: onPath, ProgramFiles: join(home, "Program Files"), PATHEXT: ".EXE" };
+      expect((await findCliBinary("git", env, winPaths(), options))?.toLowerCase()).toBe(join(onPath, "git.exe").toLowerCase());
+    });
+
+    it("skips a git.cmd wrapper on PATH and takes git.exe from the Git for Windows folders", async () => {
+      const onPath = join(home, "wrappers");
+      const cmd = join(home, "Program Files", "Git", "cmd");
+      await mkdir(onPath);
+      await mkdir(cmd, { recursive: true });
+      await writeFile(join(onPath, "git.cmd"), "@echo off");
+      await writeFile(join(cmd, "git.exe"), "");
+      const env = { PATH: onPath, ProgramFiles: join(home, "Program Files"), PATHEXT: ".COM;.EXE;.BAT;.CMD" };
+      expect((await findCliBinary("git", env, winPaths(), options))?.toLowerCase()).toBe(join(cmd, "git.exe").toLowerCase());
+    });
   });
 });

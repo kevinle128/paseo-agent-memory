@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,9 +15,9 @@ import { createStore, type CredentialFile, type ManagedFile } from "../server/st
 import { hashDiskTree, hashTeamCatalogFiles, type PreparedCatalogFile } from "../server/team-catalog";
 import { createTeamChanges } from "../server/team-changes";
 import { createWorkQueue } from "../server/work-queue";
+import { GIT } from "./support/git-binary";
 
 const NOW = Date.parse("2026-06-01T00:00:00.000Z");
-const GIT = execFileSync("which", ["git"]).toString().trim();
 
 let root = "";
 let calls: string[] = [];

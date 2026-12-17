@@ -211,7 +211,35 @@ export async function detectManagedTargets(
   return MANAGED_TARGET_IDS.filter((id) => present[id]);
 }
 
-/** First executable of `name` on the managed search path, or null when only data directories exist. */
+/** An environment value by name, ignoring case: Windows spells `ProgramFiles(x86)` and `PROGRAMFILES(X86)` alike. */
+export function envValue(env: NodeJS.ProcessEnv, name: string): string | undefined {
+  const wanted = name.toLowerCase();
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toLowerCase() === wanted && typeof value === "string" && value.length > 0) return value;
+  }
+  return undefined;
+}
+
+/** The folders Git for Windows installs into: Program Files, Program Files (x86), and the per-user `%LOCALAPPDATA%\Programs\Git`. */
+export function gitForWindowsRoots(env: NodeJS.ProcessEnv): string[] {
+  const roots = [
+    envValue(env, "ProgramW6432"),
+    envValue(env, "ProgramFiles") ?? "C:\\Program Files",
+    "C:\\Program Files",
+    envValue(env, "ProgramFiles(x86)") ?? "C:\\Program Files (x86)",
+    "C:\\Program Files (x86)",
+  ]
+    .filter((root): root is string => Boolean(root))
+    .map((root) => win32.normalize(win32.join(root, "Git")));
+  const localAppData = envValue(env, "LOCALAPPDATA");
+  if (localAppData) roots.push(win32.normalize(win32.join(localAppData, "Programs", "Git")));
+  return [...new Set(roots)];
+}
+
+/**
+ * First executable of `name` on the managed search path, or null when only data directories exist.
+ * On Windows `git` also comes from the Git for Windows folders (`cmd`, then `bin`), as the installer may leave PATH alone.
+ */
 export async function findCliBinary(
   name: "agy" | "claude" | "codex" | "git" | "paseo",
   env: NodeJS.ProcessEnv,
@@ -219,7 +247,13 @@ export async function findCliBinary(
   options: PathSearchOptions = {},
 ): Promise<string | null> {
   const platform = options.platform ?? process.platform;
-  return findNamedExecutable(searchDirs(env, p, options), name, env, platform);
+  const dirs = searchDirs(env, p, options);
+  if (name === "git" && platform === "win32") {
+    dirs.push(...gitForWindowsRoots(env).flatMap((root) => [win32.join(root, "cmd"), win32.join(root, "bin")]));
+    // Only git.exe: execFile runs no shell, so a git.cmd or git.bat wrapper would fail every diff and merge.
+    return findNamedExecutable([...new Set(dirs)], name, { ...env, PATHEXT: ".EXE" }, platform);
+  }
+  return findNamedExecutable([...new Set(dirs)], name, env, platform);
 }
 
 export const findAgyBinary = (env: NodeJS.ProcessEnv, p: Paths, options: PathSearchOptions = {}) => findCliBinary("agy", env, p, options);

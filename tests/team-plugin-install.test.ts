@@ -468,7 +468,8 @@ describe("a team plugin is installed only on request, kept up to date, and remov
 
     // Nothing was downloaded and the team copies stay. The copy the previous build had only switched off is another
     // install of the plugin, so it is uninstalled now; the records name where each tool holds the plugin.
-    expect(panel!.count("team-catalog-get")).toBe(0);
+    // On win32 a record without executable paths is renewed once by a download, so the paths get recorded.
+    expect(panel!.count("team-catalog-get")).toBe(process.platform === "win32" ? 1 : 0);
     expect(w.claude.calls.filter((argv) => argv[1] === "uninstall").map((argv) => argv[argv.length - 1])).toEqual(["pengi@pengi"]);
     expect(w.codex.calls.filter((argv) => argv[1] === "remove")).toHaveLength(0);
     expect(w.claude.plugins.map((row) => `${row.id}:${row.enabled}`)).toEqual([`${ID}:true`]);

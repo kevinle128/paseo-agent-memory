@@ -480,7 +480,7 @@
     "unsendable_files": "Không gửi được các file này. Hãy xóa chúng khỏi thư mục plugin rồi thử lại:",
     "server_moved": "Server đã có version mới hơn. Hãy so sánh và gộp trước, rồi gửi lại.",
     "changed_again": "Thư mục đã đổi sau khi bạn xem. Hãy xem lại các thay đổi.",
-    "git_missing": "Chưa cài Git nên không hiện được các thay đổi. Hãy cài Git rồi thử lại.",
+    "git_missing": "Chưa cài Git nên không hiện được các thay đổi. Hãy cài Git (trên Windows là Git for Windows) rồi thử lại.",
     "diff_failed": "Không đọc được các thay đổi.",
     "write_failed": "Không ghi được thư mục. Không mất gì.",
     "unresolved": "Còn xung đột chưa chọn. Hãy xử lý hết các xung đột rồi chấp nhận.",

@@ -243,5 +243,16 @@ describe("git lookup on Windows", () => {
       const env = { PATH: onPath, ProgramFiles: join(home, "Program Files"), PATHEXT: ".EXE" };
       expect((await findCliBinary("git", env, winPaths(), options))?.toLowerCase()).toBe(join(onPath, "git.exe").toLowerCase());
     });
+
+    it("skips a git.cmd wrapper on PATH and takes git.exe from the Git for Windows folders", async () => {
+      const onPath = join(home, "wrappers");
+      const cmd = join(home, "Program Files", "Git", "cmd");
+      await mkdir(onPath);
+      await mkdir(cmd, { recursive: true });
+      await writeFile(join(onPath, "git.cmd"), "@echo off");
+      await writeFile(join(cmd, "git.exe"), "");
+      const env = { PATH: onPath, ProgramFiles: join(home, "Program Files"), PATHEXT: ".COM;.EXE;.BAT;.CMD" };
+      expect((await findCliBinary("git", env, winPaths(), options))?.toLowerCase()).toBe(join(cmd, "git.exe").toLowerCase());
+    });
   });
 });

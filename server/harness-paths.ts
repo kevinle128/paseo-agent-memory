@@ -250,6 +250,8 @@ export async function findCliBinary(
   const dirs = searchDirs(env, p, options);
   if (name === "git" && platform === "win32") {
     dirs.push(...gitForWindowsRoots(env).flatMap((root) => [win32.join(root, "cmd"), win32.join(root, "bin")]));
+    // Only git.exe: execFile runs no shell, so a git.cmd or git.bat wrapper would fail every diff and merge.
+    return findNamedExecutable([...new Set(dirs)], name, { ...env, PATHEXT: ".EXE" }, platform);
   }
   return findNamedExecutable([...new Set(dirs)], name, env, platform);
 }

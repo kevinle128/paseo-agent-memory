@@ -35,7 +35,7 @@ export interface RecorderBridgeDeps {
     appliedLogin(tool: Tool): Promise<{ account: string; blob: LoginBlob } | null>;
     reportRefusal(report: { account: string; tool: Tool; reason: RefusalReason }): boolean;
   };
-  stores: Record<Tool, { read(): Promise<LoginBlob | null> }>;
+  stores: Record<Tool, { read(): Promise<LoginBlob | null>; readAll?(): Promise<LoginBlob[]> }>;
   log(message: string): void;
   now?(): number;
 }
@@ -94,7 +94,12 @@ export function createRecorderBridge(deps: RecorderBridgeDeps) {
     const held = await deps.sync.appliedLogin(t).catch(() => null);
     const live = await deps.stores[t].read().catch(() => null);
     const liveAuth = accountFields(t, live).authorization;
-    return held && liveAuth && accountFields(t, held.blob).authorization === liveAuth ? { account: held.account, authorization: liveAuth } : null;
+    if (!held || !liveAuth || accountFields(t, held.blob).authorization !== liveAuth) return null;
+    // Every place the tool keeps a login must hold the pool login: a personal login next to it (the file beside the
+    // keychain item) would be overwritten by the replacement Core sends. A place that cannot be read reports nothing.
+    const all = await (deps.stores[t].readAll?.() ?? Promise.resolve([live!])).catch(() => null);
+    if (!all || !all.every((login) => accountFields(t, login).authorization === liveAuth)) return null;
+    return { account: held.account, authorization: liveAuth };
   }
 
   /**

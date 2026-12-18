@@ -1756,6 +1756,35 @@ describe("a refused account leaves the device", () => {
     expect(h.state.value.applied.claude).toBeUndefined();
   });
 
+  it("a use that still waits for its login does not put an account back after a refusal", async () => {
+    const { h, sock } = await applied();
+    sock.push({ type: "use", tool: "claude", account: ACC2, email: "b@x.com", version: 2, delivery_id: "d2" });
+    await flush();
+    sock.push({ type: "assign-none", tool: "claude", earliest_reset_at: null, reason: "refused" });
+    await flush();
+    expect(h.state.value.applied.claude).toBeUndefined();
+    sock.push({ type: "login", account: ACC2, version: 2, blob: claudeBlob("pool-tok-2b") });
+    await flush();
+    expect(h.state.value.applied.claude).toBeUndefined();
+    expect(h.stores.claude.writes).toEqual([]);
+  });
+
+  it("removes the pool login left in the store when a newer login of the account could not be written", async () => {
+    const { h, sock } = await applied();
+    h.stores.claude.live = undefined;
+    sock.push({ type: "use", tool: "claude", account: ACC2, email: "b@x.com", version: 1, delivery_id: "d2" });
+    await flush();
+    expect(h.state.value.applied.claude?.account).toBe(ACC2);
+    h.stores.claude.failWrite = true;
+    sock.push({ type: "login", account: ACC2, version: 2, blob: claudeBlob("pool-tok-2b") });
+    await flush();
+    expect(h.state.value.needsApply.claude).toEqual({ account: ACC2 });
+    sock.push({ type: "assign-none", tool: "claude", earliest_reset_at: null, reason: "refused" });
+    await flush();
+    expect(h.stores.claude.removed).toBe(1);
+    expect(h.state.value.applied.claude).toBeUndefined();
+  });
+
   it("a use that arrives before the retry cancels the removal", async () => {
     const { h, sock } = await applied();
     h.stores.claude.failRemove = true;

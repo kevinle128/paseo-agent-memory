@@ -214,6 +214,16 @@ export function createAccountSync(deps: AccountSyncDeps) {
   const waitingRefusals = new Map<Tool, { account: string; reason: RefusalReason }>();
   /** Tools whose refused pool login still has to leave the store: a failed removal is tried again by the store watch. */
   const removals = new Set<Tool>();
+  /**
+   * Per tool, the last pool login a store write put in (memory only). A later write that fails leaves this one in the store,
+   * in whole or in part (the newer one may be in some places), so a refused account's cleanup removes both.
+   */
+  const written = new Map<Tool, { account: string; blob: LoginBlob }>();
+  /** Writes a pool login of `account` into the tool's store and remembers it once the write worked. */
+  const writeStore = async (tool: Tool, account: string, blob: LoginBlob) => {
+    await deps.stores[tool].write(blob);
+    written.set(tool, { account, blob });
+  };
   const setNotice = (notice: AccountNotice) => void notices.set(notice.tool, { ...notice, at: deps.now() });
 
   // Every state change runs one at a time, so two messages never write over each other.
@@ -318,7 +328,7 @@ export function createAccountSync(deps: AccountSyncDeps) {
     let acked = true;
     if (applied?.account === msg.account) {
       try {
-        await deps.stores[tool].write(blob);
+        await writeStore(tool, msg.account, blob);
         applied.version = msg.version;
         delete state.needsApply[tool];
       } catch {
@@ -406,7 +416,7 @@ export function createAccountSync(deps: AccountSyncDeps) {
       return settleAll({ kind: "failed" });
     }
     try {
-      await deps.stores[msg.tool].write(toWrite);
+      await writeStore(msg.tool, msg.account, toWrite);
     } catch {
       deps.log(`${msg.tool} store write failed`);
       return settleAll({ kind: "failed" });
@@ -489,7 +499,7 @@ export function createAccountSync(deps: AccountSyncDeps) {
     const blob = latestBlob(state, applied.account);
     if (!blob) return;
     try {
-      await deps.stores[tool].write(blob);
+      await writeStore(tool, applied.account, blob);
       delete state.needsApply[tool];
     } catch {
       deps.log(`${tool} store write failed; it is tried again`);
@@ -589,7 +599,7 @@ export function createAccountSync(deps: AccountSyncDeps) {
       const applied = state.applied[held.tool];
       if (applied?.account === msg.account) {
         try {
-          await deps.stores[held.tool].write(withoutRefreshToken(held.tool, fresh));
+          await writeStore(held.tool, msg.account, withoutRefreshToken(held.tool, fresh));
         } catch {
           deps.log(`${held.tool} store write failed; it is tried again`);
           state.needsApply[held.tool] = { account: msg.account };
@@ -615,7 +625,7 @@ export function createAccountSync(deps: AccountSyncDeps) {
       // The store of a tool that uses this account gets the acked login now.
       if (state.applied[held.tool]?.account === msg.account) {
         try {
-          await deps.stores[held.tool].write(blob);
+          await writeStore(held.tool, msg.account, blob);
           delete state.needsApply[held.tool];
         } catch {
           deps.log(`${held.tool} store write failed; it is tried again`);
@@ -673,7 +683,14 @@ export function createAccountSync(deps: AccountSyncDeps) {
     const applied = state.applied[tool];
     if (applied || refusedTools.has(tool)) setNotice({ tool, kind: "no-account", ...(reason ? { reason } : {}) });
     refusedTools.delete(tool);
-    if (requestId || reason !== "refused" || !applied) return;
+    if (requestId || reason !== "refused") return;
+    // Core's newest word for the tool is "none": a use that still waits for its login must not put an account back.
+    const waiting = waitingUse.get(tool);
+    if (waiting) {
+      waitingUse.delete(tool);
+      for (const id of waiting.requestIds) settle(id, { kind: "none", earliestResetAt: null, reason });
+    }
+    if (!applied) return;
     removals.add(tool);
     if (await dropRefused(state, tool)) await deps.state.write(state);
   }
@@ -690,15 +707,19 @@ export function createAccountSync(deps: AccountSyncDeps) {
       return false;
     }
     const pool = latestBlob(state, applied.account);
-    if (pool) {
+    // A newer login that could not be written leaves the one written before it in the store: that one goes too.
+    const last = written.get(tool);
+    const earlier = last?.account === applied.account ? last.blob : undefined;
+    if (pool || earlier) {
       try {
-        await deps.stores[tool].remove((found) => sameLogin(tool, found, pool));
+        await deps.stores[tool].remove((found) => (!!pool && sameLogin(tool, found, pool)) || (!!earlier && sameLogin(tool, found, earlier)));
       } catch {
         deps.log(`${tool} pool login of ${applied.account} could not be removed; it is tried again`);
         return false;
       }
     }
     removals.delete(tool);
+    written.delete(tool);
     delete state.applied[tool];
     delete state.needsApply[tool];
     delete state.foreign[tool];
@@ -928,6 +949,7 @@ export function createAccountSync(deps: AccountSyncDeps) {
     refusedTools.clear();
     waitingRefusals.clear();
     removals.clear();
+    written.clear();
     await locked(async () => {
       await deps.state.clear();
       await deps.removeLogins?.();

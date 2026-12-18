@@ -95,6 +95,30 @@ describe("recorder bridge: a refused token", () => {
     expect(h.reports).toEqual([]);
   });
 
+  it("does not report while another place the tool keeps a login holds a personal login", async () => {
+    const h = setup();
+    const personal = blobs.claude("personal-login");
+    (h.stores.claude as { readAll?: () => Promise<LoginBlob[]> }).readAll = async () => [h.stores.claude.current!, personal];
+    await h.bridge.handle(rejected);
+    expect(h.reports).toEqual([]);
+  });
+
+  it("does not report when the other places the tool keeps a login cannot be read", async () => {
+    const h = setup();
+    (h.stores.claude as { readAll?: () => Promise<LoginBlob[]> }).readAll = async () => {
+      throw new Error("keychain_locked");
+    };
+    await h.bridge.handle(rejected);
+    expect(h.reports).toEqual([]);
+  });
+
+  it("reports when every place the tool keeps a login holds the pool login", async () => {
+    const h = setup();
+    (h.stores.claude as { readAll?: () => Promise<LoginBlob[]> }).readAll = async () => [h.stores.claude.current!, blobs.claude("old-claude")];
+    await h.bridge.handle(rejected);
+    expect(h.reports).toHaveLength(1);
+  });
+
   it("answers ok and reports nothing when no account is applied", async () => {
     const h = setup({ recorded: { claude: null } });
     expect(await h.bridge.handle(rejected)).toEqual({ ok: true });

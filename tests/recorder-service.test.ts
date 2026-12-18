@@ -1369,6 +1369,84 @@ describe("a recovery has to be real", () => {
   });
 });
 
+describe("a recovery leaves alone what a restart cannot fix", () => {
+  const base = async (sys: ReturnType<typeof launchd>, extra: Partial<Parameters<typeof createRecorderService>[0]> = {}) => {
+    const home = await scratch();
+    const logs: string[] = [];
+    const dir = join(home, "data");
+    const service = createRecorderService({ dir, home, platform: "darwin", uid: 501, node: "/usr/bin/node", pluginDir, exec: sys.exec, recoverWaitMs: 30, setTimer: () => () => {}, fault: async () => null, findBinary: async () => null, probe: async () => ({ http: true, upgrade: true }), log: (m) => logs.push(m), ...extra });
+    return { service, logs, home, dir };
+  };
+
+  it("two Paseo homes with the production identity do not replace each other's recorder", async () => {
+    // The recorder of home A answers on the shared port; home B (another data folder) watches the same port.
+    const a = await scratch();
+    const tagA = recorderTag(recorderPaths(join(a, "data"), a).data);
+    const server = http.createServer((_req, res) => (res.writeHead(200, { "x-pam-recorder": tagA }), res.end("ok")));
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const port = (server.address() as { port: number }).port;
+    try {
+      const sys = launchd({ loaded: true, answers: true });
+      const b = await base(sys, { port, bundleExists: async () => true });
+      for (let i = 0; i < 3; i++) await b.service.tick();
+      expect(sys.count("kickstart")).toBe(0);
+      expect(sys.count("bootout")).toBe(0);
+      expect(sys.count("bootstrap")).toBe(0);
+      expect(b.logs).toContain("recorder recovery: the port is held by the recorder of another Paseo home; it is not replaced");
+      // Home A's own service sees its recorder as up and never recovers.
+      const sysA = launchd({ loaded: true, answers: true });
+      const serviceA = createRecorderService({ dir: join(a, "data"), home: a, platform: "darwin", uid: 501, node: "/usr/bin/node", pluginDir, exec: sysA.exec, port, setTimer: () => () => {}, fault: async () => null, findBinary: async () => null, probe: async () => ({ http: true, upgrade: true }), bundleExists: async () => true, log: () => {} });
+      for (let i = 0; i < 3; i++) await serviceA.tick();
+      expect(sysA.st.calls).toEqual([]);
+    } finally {
+      server.closeAllConnections();
+      server.close();
+    }
+  });
+
+  it("an answering recorder whose CA is in place is not restarted when the bundle cannot be built", async () => {
+    const sys = launchd({ loaded: true, answers: true });
+    const exec: Exec = async (f, a) => (f === "security" ? { ok: true, out: "-----BEGIN CERTIFICATE-----\nROOT\n-----END CERTIFICATE-----\n" } : sys.exec(f, a));
+    const { service, logs, home, dir } = await base(sys, { exec, health: async () => sys.st.loaded && sys.st.answers });
+    const p = recorderPaths(dir, home);
+    await mkdir(dirname(p.ca), { recursive: true });
+    await writeFile(p.ca, "CA-PEM\n");
+    // A folder where the bundle file goes: every write of the bundle fails.
+    await mkdir(join(p.bundle, "blocked"), { recursive: true });
+    for (let i = 0; i < 6; i++) await service.tick();
+    expect(sys.count("kickstart")).toBe(0);
+    expect(sys.count("bootout")).toBe(0);
+    expect(sys.count("bootstrap")).toBe(0);
+    expect(service.status().recoveryFailed).toBe(true);
+    expect(logs).toContain("recorder recovery: the trust bundle could not be built");
+  });
+
+  it("a stop while the first health call of a recovery is pending starts no restart", async () => {
+    const sys = launchd({ loaded: true, answers: false });
+    let armed = 0;
+    let entered!: () => void;
+    const pending = new Promise<void>((r) => (entered = r));
+    // The third tick's check fails; the recovery's own health call after it hangs until the stop.
+    const health = async () => {
+      if (armed === 0) return false;
+      armed += 1;
+      if (armed === 2) return false;
+      entered();
+      return new Promise<boolean>(() => {});
+    };
+    const { service } = await base(sys, { health, bundleExists: async () => true, healthLimitMs: 60_000 });
+    await service.tick();
+    await service.tick();
+    armed = 1;
+    const third = service.tick();
+    await pending;
+    await service.stop();
+    await third;
+    expect(sys.count("kickstart")).toBe(0);
+    expect(sys.count("bootstrap")).toBe(0);
+  });
+});
+
 describe("a recovery that waits for the trust bundle is retried", () => {
   it("an answering recorder does not end the retry state while the bundle is unusable, and the retry comes after the back-off", async () => {
     const sys = launchd({ loaded: true, answers: true });

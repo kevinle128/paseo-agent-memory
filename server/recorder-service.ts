@@ -690,6 +690,8 @@ export interface RecorderServiceDeps extends RecorderInstallDeps {
   probeLimitMs?: number;
   /** The reason the recorder gives when it is up but cannot write its queue (for example ENOSPC), or null. */
   fault?(): Promise<string | null>;
+  /** The tag of the recorder that answers on the port (another Paseo home's recorder has a tag of its own), or null. */
+  owner?(): Promise<string | null>;
   setTimer?(fn: () => void, ms: number): () => void;
   /** The longest a recovery step waits for the recorder to answer. */
   recoverWaitMs?: number;
@@ -703,17 +705,20 @@ export interface RecorderServiceDeps extends RecorderInstallDeps {
  */
 export const recorderTag = (dataDir: string) => createHash("sha256").update(dataDir).digest("hex").slice(0, 16);
 
-/** The recorder's /healthz: up at all (200, or 503 when it cannot write its queue), as this plugin's recorder, and the reason for a 503. */
+/**
+ * The recorder's /healthz: up at all (200, or 503 when it cannot write its queue), as this plugin's recorder, the reason for a
+ * 503, and the tag of whichever recorder answered.
+ */
 const healthz = (port: number, tag: string) =>
-  new Promise<{ alive: boolean; fault: string | null }>((resolve) => {
+  new Promise<{ alive: boolean; fault: string | null; owner: string | null }>((resolve) => {
     let settled = false;
-    const finish = (value: { alive: boolean; fault: string | null }) => {
+    const finish = (value: { alive: boolean; fault: string | null; owner: string | null }) => {
       if (settled) return;
       settled = true;
       clearTimeout(limit);
       resolve(value);
     };
-    const down = { alive: false, fault: null };
+    const down = { alive: false, fault: null, owner: null };
     // An absolute limit: the request's own timeout counts idle time only, so a listener that trickles bytes would hold it.
     const limit = setTimeout(() => (req.destroy(), finish(down)), 3000);
     limit.unref?.();
@@ -723,7 +728,12 @@ const healthz = (port: number, tag: string) =>
         if (text.length < 4096) text += c;
       });
       // A response that ends early (aborted, reset) is not an answer, whatever its status line said.
-      res.on("end", () => finish(res.complete && res.headers["x-pam-recorder"] === tag ? { alive: res.statusCode === 200 || res.statusCode === 503, fault: res.statusCode === 503 ? (/^queue_unwritable (\S+)/.exec(text)?.[1] ?? "unknown") : null } : down));
+      res.on("end", () => {
+        const owner = res.headers["x-pam-recorder"];
+        if (!res.complete || typeof owner !== "string") return finish(down);
+        if (owner !== tag) return finish({ ...down, owner });
+        finish({ alive: res.statusCode === 200 || res.statusCode === 503, fault: res.statusCode === 503 ? (/^queue_unwritable (\S+)/.exec(text)?.[1] ?? "unknown") : null, owner });
+      });
       res.on("error", () => finish(down));
       res.on("close", () => finish(down));
     });
@@ -739,6 +749,8 @@ export function createRecorderService(deps: RecorderServiceDeps) {
   const tag = recorderTag(paths.data);
   const health = deps.health ?? (async () => (await healthz(port, tag)).alive);
   const faultOf = deps.fault ?? (async () => (await healthz(port, tag)).fault);
+  // A test that gives its own health answer never asks the real port.
+  const ownerOf = deps.owner ?? (deps.health ? async () => null : async () => (await healthz(port, tag)).owner);
   let lastFault: string | null = null;
   const probe = deps.probe ?? (async () => probeRecorder({ port, ca: await readFile(paths.ca, "utf8").catch(() => "") }));
   /** The bundle is usable when it holds certificates and the recorder's CA; an empty or cut file is as bad as none. */
@@ -837,17 +849,36 @@ export function createRecorderService(deps: RecorderServiceDeps) {
     };
     try {
       // The recorder answers and only the bundle is unusable: building the bundle is enough, nothing is restarted.
+      let restart = true;
       if (await within(health(), signal, false, deps.healthLimitMs ?? HEALTH_CALL_MS)) {
         if (await ensureBundle(signal, wait)) return (recoveryFailed = false), true;
         if (signal.aborted) return false;
+        // A recorder that answers and has its CA is not restarted: a restart cannot read the system roots or write the file.
+        // The bundle is tried again after the back-off. Only a missing CA needs the recorder to start again.
+        if (await stat(paths.ca).then(() => true, () => false)) {
+          deps.log("recorder recovery: the trust bundle could not be built");
+          restart = false;
+        }
+      } else {
+        // Every Paseo home shares the service name and the port: a recorder that answers with another home's tag belongs to
+        // that home and is left alone, or the two homes would replace each other's recorder for ever.
+        const owner = await within(ownerOf(), signal, null, deps.healthLimitMs ?? HEALTH_CALL_MS).catch(() => null);
+        if (owner && owner !== tag) {
+          deps.log("recorder recovery: the port is held by the recorder of another Paseo home; it is not replaced");
+          restart = false;
+        }
       }
-      const restarted = await restartService();
-      note("restart", restarted ? "ok" : "failed");
-      if (restarted && (await answered())) return (recoveryFailed = false), true;
+      // A stop or a log out during the calls above starts nothing.
       if (signal.aborted) return false;
-      const built = await installRecorder({ ...deps, identity: id, force: true });
-      note("rebuild", built === "installed" ? "ok" : "failed");
-      if (built === "installed" && !signal.aborted && (await answered())) return (recoveryFailed = false), true;
+      if (restart) {
+        const restarted = await restartService();
+        note("restart", restarted ? "ok" : "failed");
+        if (restarted && (await answered())) return (recoveryFailed = false), true;
+        if (signal.aborted) return false;
+        const built = await installRecorder({ ...deps, identity: id, force: true });
+        note("rebuild", built === "installed" ? "ok" : "failed");
+        if (built === "installed" && !signal.aborted && (await answered())) return (recoveryFailed = false), true;
+      }
     } catch (error) {
       // Only the kind of error is logged: a message can carry a path or command output.
       deps.log(`recorder recovery: error (${(error as NodeJS.ErrnoException)?.code ?? "unknown"})`);

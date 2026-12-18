@@ -517,6 +517,7 @@
     "notice": "Đã cập nhật lên version {{version}} · bởi {{by}} · {{time}} · \"{{note}}\"",
     "noticeNoNote": "Đã cập nhật lên version {{version}} · bởi {{by}} · {{time}}"
   },
+  "recorderDown": "Recorder của Agent-Memory đang dừng và không khởi động lại được. Các phiên agent mới không được ghi lại. Hãy tải lại plugin trong cài đặt Paseo, rồi xem nhật ký plugin.",
   "watchdogGaveUp": "Plugin Agent-Memory bị dừng và không tự khởi động lại được. Hãy tải lại plugin trong cài đặt Paseo, rồi xem nhật ký plugin.",
   "compare": {
     "title": "{{plugin}} · bản của tôi so với version {{version}}",

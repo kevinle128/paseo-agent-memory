@@ -128,7 +128,7 @@ export const accountsRpc = defineRpc({
     accounts: z.partialRecord(SwitchTool, z.object({ email: z.string() })),
     /** Whether each tool goes through the local recorder, and why not when it does not (a tool that is not installed is not a failure). */
     recorder: z
-      .object({ healthy: z.boolean().nullable(), tools: z.partialRecord(SwitchTool, z.object({ proxied: z.boolean(), reason: z.string().optional() })) })
+      .object({ healthy: z.boolean().nullable(), recoveryFailed: z.boolean().optional(), tools: z.partialRecord(SwitchTool, z.object({ proxied: z.boolean(), reason: z.string().optional() })) })
       .optional(),
   }),
 });

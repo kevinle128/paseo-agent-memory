@@ -8,7 +8,9 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { codexHookCommand, createHooksList, migrateCodexHooks } from "../../server/codex-hooks";
 import { removeProfileBlocks } from "../../server/account-env";
 import { createDeviceAgent, type DeviceAgent } from "../../server/device-agent";
-import { removeRecorder } from "../../server/recorder-service";
+import { RECORDER_ID_ENV, recorderIdentity } from "../../server/recorder-service";
+import { removeIsolatedRecorder, removeRunDir } from "./support/isolated-recorder";
+import { liveRecorderPid } from "./support/live-recorder";
 import { removeSubCommands } from "../../server/sub-commands";
 import { ensureDataDir } from "../../server/data-dir";
 import { AGY_KEYCHAIN_ACCOUNT, AGY_KEYCHAIN_PREFIX, AGY_KEYCHAIN_SERVICE } from "../../server/login-store";
@@ -61,7 +63,9 @@ const digest = (text: string | null) => (text === null ? "none" : createHash("sh
 const codexInstalled = ((): boolean => { try { return require("node:child_process").spawnSync("/usr/bin/env", ["which", "codex"], { env: { PATH: `/opt/homebrew/bin:${USER_HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin` } }).status === 0; } catch { return false; } })();
 const hashedItems = async () => ((await sh("/usr/bin/security", ["dump-keychain"])).out.match(/Claude Code-credentials-[0-9a-f]{8}/g) ?? []).length;
 
-describe.skipIf(!CORE_DIR || !["darwin", "linux"].includes(process.platform))("setup features against a real Core", () => {
+// The daemon of this suite writes the profile lines and /sub files into the real home on Linux (a systemd user manager reads only
+// that one), so Linux runs only on a machine declared throw-away.
+describe.skipIf(!CORE_DIR || !(process.platform === "darwin" || (process.platform === "linux" && process.env.PAM_E2E_THROWAWAY_HOME === "1")))("setup features against a real Core", () => {
   let core: ChildProcess;
   let work: string;
   let coreLog: () => string = () => "";
@@ -91,7 +95,7 @@ describe.skipIf(!CORE_DIR || !["darwin", "linux"].includes(process.platform))("s
     if (process.env.PAM_E2E_LOG) console.log(`[core]\n${coreLog().slice(-3000)}`);
     core?.kill("SIGTERM");
     await new Promise((r) => setTimeout(r, 500));
-    if (work) await rm(work, { recursive: true, force: true });
+    if (work) await removeRunDir(work, "pam-e2e-setup-");
   });
 
   async function newAgent(home: string, bin: string) {
@@ -148,11 +152,14 @@ describe.skipIf(!CORE_DIR || !["darwin", "linux"].includes(process.platform))("s
     expect(await migrateCodexHooks({ home, codexDir, command, list, now: Date.now() })).toBe("unchanged");
     expect(await readFile(join(codexDir, "config.toml"), "utf8")).toBe(config);
     expect(await readFile(join(codexDir, "hooks.json"), "utf8")).toBe(jsonAfter);
-    await rm(home, { recursive: true, force: true });
+    await removeRunDir(home, "pam-e2e-home-");
   }, 90_000);
 
   it("brings a killed plugin back within 60 seconds and its device channel reconnects", async () => {
     const fake = await mkdtemp(join(tmpdir(), "pam-e2e-fakehome-"));
+    // The daemon's plugin installs a recorder under names derived from this Paseo home; the live recorder must stay as it is.
+    const liveBefore = await liveRecorderPid();
+    const recorderId = `e2e${process.pid}x${Date.now().toString(36)}`;
     // On a Mac the daemon runs under a temporary home, so nothing of the real one is touched. A systemd user manager reads
     // the real home only, so on Ubuntu (a throwaway container) the daemon runs under it.
     const daemonHome = mac ? fake : USER_HOME;
@@ -165,7 +172,7 @@ describe.skipIf(!CORE_DIR || !["darwin", "linux"].includes(process.platform))("s
     const pluginCopy = join(fake, "plugin");
     await cp(process.cwd(), pluginCopy, { recursive: true, filter: (src) => !/node_modules|\/\.git(\/|$)/.test(src) });
     await symlink(join(process.cwd(), "node_modules"), join(pluginCopy, "node_modules"));
-    const daemon = spawn("paseo", ["daemon", "run", "--home", paseoHome], { env: { ...process.env, PATH, HOME: daemonHome, AGENT_MEMORY_CORE_URL: origin }, stdio: "ignore" });
+    const daemon = spawn("paseo", ["daemon", "run", "--home", paseoHome], { env: { ...process.env, PATH, HOME: daemonHome, AGENT_MEMORY_CORE_URL: origin, PASEO_AGENT_MEMORY_DATA_DIR: dataDir, [RECORDER_ID_ENV]: recorderId }, stdio: "ignore" });
     try {
       const cli = (...args: string[]) => sh("paseo", ["--home", paseoHome, ...args], { HOME: daemonHome });
       await waitFor("daemon", async () => (await cli("plugin", "ls")).code === 0, 60_000);
@@ -213,14 +220,16 @@ describe.skipIf(!CORE_DIR || !["darwin", "linux"].includes(process.platform))("s
         await rm(join(USER_HOME, ".config", "systemd", "user", `${serviceName(paseoHome)}.service`), { force: true });
       }
       await Promise.race([stopped, new Promise((r) => setTimeout(r, 15_000))]);
-      // What the daemon's plugin installed outside the temporary folder: the recorder service (it restarts on its own and
-      // would point at a deleted directory) and, on Linux where the daemon uses the real home, the profile lines and /sub files.
-      await removeRecorder({ dir: dataDir, platform: process.platform, home: daemonHome, log: () => undefined }).catch(() => undefined);
+      // What the daemon's plugin installed outside the temporary folder: the recorder service of this run (it restarts on its
+      // own and would point at a deleted directory) and, on Linux where the daemon uses the real home, the profile lines and
+      // /sub files. The suite runs on Linux only on a machine declared throw-away (PAM_E2E_THROWAWAY_HOME=1), so they may go.
+      await removeIsolatedRecorder({ dir: dataDir, identity: recorderIdentity(recorderId), platform: process.platform, home: daemonHome, log: () => undefined }).catch(() => undefined);
       if (!mac) {
         await removeProfileBlocks({ home: daemonHome, platform: process.platform }).catch(() => undefined);
         await removeSubCommands({ home: daemonHome }).catch(() => undefined);
       }
-      await rm(fake, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 });
+      await removeRunDir(fake, "pam-e2e-fakehome-");
+      expect(await liveRecorderPid(), "the live recorder job was not touched").toBe(liveBefore);
     }
   }, 240_000);
 });

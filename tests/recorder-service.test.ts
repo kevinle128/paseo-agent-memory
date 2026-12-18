@@ -1,6 +1,7 @@
 import { lstat, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
-import { tmpdir } from "node:os";
+import http from "node:http";
+import { homedir, tmpdir } from "node:os";
 import tls from "node:tls";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -17,10 +18,15 @@ import {
   ownsRecorder,
   probeRecorder,
   recorderEnv,
+  JOB_ABSENT,
+  PRODUCTION_RECORDER,
+  recorderIdentity,
   recorderPaths,
+  recorderTag,
   removeRecorder,
 } from "../server/recorder-service";
 import { makePki, startRecorder, tmp, type RecorderProc } from "./support/recorder-harness";
+import { isolatedIdentity, removeIsolatedRecorder, removeRunDir, runTempDir } from "./e2e/support/isolated-recorder";
 
 const dirs: string[] = [];
 const procs: RecorderProc[] = [];
@@ -311,7 +317,7 @@ describe("health check", () => {
   it("restarts the service after 3 failed checks, not before, and counts a success as a reset", async () => {
     let healthy = false;
     let restarts = 0;
-    const h = createRecorderHealth({ check: async () => healthy, restart: async () => void restarts++, failLimit: 3 });
+    const h = createRecorderHealth({ check: async () => healthy, restart: async () => (restarts++, true), failLimit: 3 });
     await h.tick();
     await h.tick();
     expect(restarts).toBe(0);
@@ -329,7 +335,7 @@ describe("health check", () => {
   });
   it("runs every 15 seconds", async () => {
     const timers: { fn: () => void; ms: number }[] = [];
-    const h = createRecorderHealth({ check: async () => true, restart: async () => {}, setTimer: (fn, ms) => (timers.push({ fn, ms }), () => {}) });
+    const h = createRecorderHealth({ check: async () => true, restart: async () => true, setTimer: (fn, ms) => (timers.push({ fn, ms }), () => {}) });
     h.start();
     expect(timers[0]!.ms).toBe(15_000);
     h.stop();
@@ -666,7 +672,7 @@ describe("recorder service on Windows", () => {
     const proc = await runningRecorder(dir, home);
     for (const owned of [true, false]) {
       const x = winSystem({ proc: owned ? proc : { ...proc, created: proc.created + 600_000 }, listen: [proc.pid] });
-      const service = createRecorderService({ dir, home, platform: "win32", port: RECORDER_PORT, pluginDir, exec: x.exec, settleMs: 1, findBinary: async () => null, health: async () => false, probe: async () => ({ http: false, upgrade: false }), bundleExists: async () => true, log: () => {} });
+      const service = createRecorderService({ dir, home, platform: "win32", port: RECORDER_PORT, pluginDir, exec: x.exec, settleMs: 1, recoverWaitMs: 20, findBinary: async () => null, health: async () => false, probe: async () => ({ http: false, upgrade: false }), bundleExists: async () => true, log: () => {} });
       for (let i = 0; i < 3; i++) await service.tick();
       expect(x.state.steps.some((s) => s === "kill 4321"), String(owned)).toBe(owned);
       expect(x.state.steps.includes("start"), String(owned)).toBe(true);
@@ -824,5 +830,613 @@ describe("capability check with tools that hang", () => {
     // The two good answers were told before the hung one gave up.
     expect(told[0]).toHaveLength(1);
     expect(told[1]).toHaveLength(2);
+  });
+});
+
+/** A launchd that tracks whether the job is loaded and whether its process answers, with hooks to hold or fail a command. */
+function launchd(start: { loaded: boolean; answers: boolean }) {
+  const st = { ...start, kickstartOk: true, bootstrapOk: true, calls: [] as string[], hold: {} as Record<string, Promise<void>> };
+  const exec: Exec = async (file, args) => {
+    const verb = args[0] ?? "";
+    st.calls.push(`${verb} ${args.at(-1)?.split("/").pop() ?? ""}`.trim());
+    await st.hold[verb];
+    if (verb === "print") return { ok: st.loaded, out: "" };
+    if (verb === "bootout") return (st.loaded = st.answers = false), { ok: true, out: "" };
+    if (verb === "bootstrap") return st.bootstrapOk ? ((st.loaded = st.answers = true), { ok: true, out: "" }) : { ok: false, out: "" };
+    if (verb === "kickstart") return st.kickstartOk && st.loaded ? ((st.answers = true), { ok: true, out: "" }) : { ok: false, out: "" };
+    return { ok: true, out: "" };
+  };
+  return { st, exec, count: (verb: string) => st.calls.filter((c) => c.startsWith(`${verb} `) || c === verb).length };
+}
+
+describe("a recorder that stopped answering comes back", () => {
+  const make = async (sys: ReturnType<typeof launchd>, extra: Partial<Parameters<typeof createRecorderService>[0]> = {}) => {
+    const home = await scratch();
+    const logs: string[] = [];
+    const service = createRecorderService({ dir: join(home, "data"), home, platform: "darwin", uid: 501, node: "/usr/bin/node", pluginDir, exec: sys.exec, recoverWaitMs: 40, setTimer: () => () => {}, fault: async () => null, findBinary: async () => null, health: async () => sys.st.loaded && sys.st.answers, probe: async () => ({ http: true, upgrade: true }), bundleExists: async () => true, log: (m) => logs.push(m), ...extra });
+    const fail = async (n: number) => {
+      for (let i = 0; i < n; i++) await service.tick();
+    };
+    return { service, logs, fail, home };
+  };
+
+  it("a job that was removed is built again when the restart command fails", async () => {
+    const sys = launchd({ loaded: false, answers: false });
+    const { service, logs, fail } = await make(sys);
+    await fail(3);
+    expect(sys.count("kickstart")).toBe(1);
+    expect(sys.count("bootstrap")).toBe(1);
+    expect(service.status().recoveryFailed).toBe(false);
+    expect(logs).toEqual(["recorder recovery: restart failed (darwin)", "recorder recovery: rebuild ok (darwin)"]);
+    await service.tick();
+    expect(service.status()).toMatchObject({ healthy: true, restarts: 1 });
+  });
+
+  it("a job that is loaded but does not answer is booted out and loaded again after the restart did not help", async () => {
+    const sys = launchd({ loaded: true, answers: false });
+    sys.st.kickstartOk = false;
+    const { service, fail } = await make(sys);
+    await fail(3);
+    expect(sys.st.calls.filter((c) => /^(kickstart|bootout|bootstrap)/.test(c)).map((c) => c.split(" ")[0])).toEqual(["kickstart", "bootout", "bootstrap"]);
+    expect(service.status().recoveryFailed).toBe(false);
+  });
+
+  it("a failed rebuild shows the warning, waits before the next try, and the warning clears when the recorder answers", async () => {
+    const sys = launchd({ loaded: false, answers: false });
+    sys.st.bootstrapOk = false;
+    const { service, logs, fail } = await make(sys);
+    await fail(3);
+    expect(service.status()).toMatchObject({ recoveryFailed: true, restarts: 1 });
+    expect(logs).toContain("the recorder is down and could not be brought back");
+    const after = sys.st.calls.length;
+    await fail(1);
+    expect(sys.st.calls.length, "no new try during the wait").toBe(after);
+    await fail(1);
+    expect(sys.count("bootstrap")).toBe(2);
+    expect(service.status().restarts).toBe(2);
+    // The wait grows: after the second failure two ticks pass without a try.
+    const second = sys.st.calls.length;
+    await fail(2);
+    expect(sys.st.calls.length).toBe(second);
+    sys.st.bootstrapOk = true;
+    await fail(1);
+    expect(sys.count("bootstrap")).toBe(3);
+    expect(service.status().recoveryFailed).toBe(false);
+    await service.tick();
+    expect(service.status()).toMatchObject({ healthy: true, recoveryFailed: false });
+  });
+
+  it("a recorder that answers by itself clears the warning too", async () => {
+    const sys = launchd({ loaded: false, answers: false });
+    sys.st.bootstrapOk = false;
+    const { service, fail } = await make(sys);
+    await fail(3);
+    expect(service.status().recoveryFailed).toBe(true);
+    sys.st.loaded = sys.st.answers = true;
+    await service.tick();
+    expect(service.status().recoveryFailed).toBe(false);
+  });
+
+  it("a log out during a restart that fails does not build the job again", async () => {
+    const sys = launchd({ loaded: false, answers: false });
+    let release!: () => void;
+    sys.st.hold.kickstart = new Promise<void>((r) => (release = r));
+    const { service, fail, home } = await make(sys);
+    await fail(2);
+    const third = service.tick();
+    await new Promise((r) => setTimeout(r, 20));
+    const wiped = service.wipe();
+    await new Promise((r) => setTimeout(r, 5));
+    release();
+    await third;
+    await wiped;
+    expect(sys.count("bootstrap")).toBe(0);
+    await expect(stat(recorderPaths(join(home, "data"), home).plist)).rejects.toThrow();
+    expect(service.status().recoveryFailed).toBe(false);
+  });
+
+  it("a log out during a rebuild waits for it, then removes the job and its files", async () => {
+    const sys = launchd({ loaded: false, answers: false });
+    let release!: () => void;
+    sys.st.hold.bootstrap = new Promise<void>((r) => (release = r));
+    const { service, fail, home } = await make(sys);
+    await fail(2);
+    const third = service.tick();
+    for (let i = 0; i < 100 && sys.count("bootstrap") === 0; i++) await new Promise((r) => setTimeout(r, 20));
+    expect(sys.count("bootstrap")).toBe(1);
+    let wiped = false;
+    const done = service.wipe().then(() => (wiped = true));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(wiped, "the removal waits for the rebuild").toBe(false);
+    release();
+    await third;
+    await done;
+    expect(sys.st.loaded).toBe(false);
+    await expect(stat(recorderPaths(join(home, "data"), home).plist)).rejects.toThrow();
+    // Nothing comes back after the log out.
+    await service.tick();
+    expect(sys.count("bootstrap")).toBe(1);
+  });
+
+  it("Linux: a unit that was disabled is enabled again when the restart fails", async () => {
+    const home = await scratch();
+    const calls: string[] = [];
+    let active = false;
+    const exec: Exec = async (_f, args) => {
+      calls.push(args.join(" "));
+      if (args.includes("restart")) return { ok: false, out: "" };
+      if (args.includes("is-active")) return { ok: active, out: "" };
+      if (args.includes("enable")) return (active = true), { ok: true, out: "" };
+      return { ok: true, out: "" };
+    };
+    const service = createRecorderService({ dir: join(home, "data"), home, platform: "linux", pluginDir, exec, recoverWaitMs: 40, setTimer: () => () => {}, fault: async () => null, findBinary: async () => null, health: async () => active, probe: async () => ({ http: true, upgrade: true }), bundleExists: async () => true, log: () => {} });
+    for (let i = 0; i < 3; i++) await service.tick();
+    expect(calls.filter((c) => /restart|enable/.test(c))).toEqual(["--user restart agent-memory-recorder.service", "--user enable --now agent-memory-recorder.service"]);
+    expect(service.status().recoveryFailed).toBe(false);
+  });
+
+  it("Windows: a task that cannot be registered shows the warning", async () => {
+    const home = await scratch();
+    const logs: string[] = [];
+    const exec: Exec = async (_f, args) => ({ ok: !/-File|Start-ScheduledTask|Get-ScheduledTask/.test(args.join(" ")), out: JSON.stringify({ ok: true, listen: [], procs: [], hidden: [] }) });
+    const service = createRecorderService({ dir: join(home, "data"), home, platform: "win32", pluginDir, exec, exists: () => true, settleMs: 1, recoverWaitMs: 20, setTimer: () => () => {}, fault: async () => null, findBinary: async () => null, health: async () => false, probe: async () => ({ http: false, upgrade: false }), bundleExists: async () => true, log: (m) => logs.push(m) });
+    for (let i = 0; i < 3; i++) await service.tick();
+    expect(service.status().recoveryFailed).toBe(true);
+    expect(logs).toContain("recorder recovery: rebuild failed (win32)");
+  });
+
+  it("no log line carries command output", async () => {
+    const sys = launchd({ loaded: false, answers: false });
+    sys.st.bootstrapOk = false;
+    const secret = "Bearer secret-token";
+    const exec: Exec = async (f, a) => ({ ...(await sys.exec(f, a)), out: secret });
+    const { fail, logs } = await make(sys, { exec });
+    await fail(3);
+    expect(logs.length).toBeGreaterThan(0);
+    expect(logs.join("\n")).not.toContain(secret);
+  });
+});
+
+describe("recorder health back-off", () => {
+  it("waits 1, 2, 4 and then 8 ticks between failed recoveries, and the count starts again after a success", async () => {
+    let works = false;
+    const triedAt: number[] = [];
+    let tick = 0;
+    const h = createRecorderHealth({ check: async () => false, restart: async () => (triedAt.push(tick), works), failLimit: 1 });
+    for (; tick < 20; tick++) await h.tick();
+    // A gap of 2, 3, 5 and then 9 ticks: the try itself plus the ticks that wait.
+    expect(triedAt).toEqual([0, 2, 5, 10, 19]);
+    // The longest wait is 8 ticks; after it the next try runs and, when it works, the failure count starts again.
+    works = true;
+    for (let i = 0; i < 8; i++) await h.tick();
+    expect(triedAt).toHaveLength(5);
+    await h.tick();
+    expect(triedAt).toHaveLength(6);
+    // The recorder fails again at once: no wait is left over from the earlier failures.
+    await h.tick();
+    expect(triedAt).toHaveLength(7);
+  });
+});
+
+describe("recorder identity", () => {
+  it("every machine and Paseo home uses the production names and port unless a test sets an id", () => {
+    const production = { label: "com.vtc.agent-memory-recorder", unit: "agent-memory-recorder", task: "AgentMemoryRecorder", port: RECORDER_PORT };
+    expect(recorderIdentity()).toEqual(production);
+    expect(recorderIdentity("")).toEqual(production);
+    expect(recorderIdentity(undefined)).toEqual(production);
+  });
+
+  it("a test id gives its own names and a port that is not the production port", () => {
+    const a = recorderIdentity("e2e123");
+    expect(a).toEqual(recorderIdentity("e2e123"));
+    expect(a).toMatchObject({ label: "com.vtc.agent-memory-recorder-e2e123", unit: "agent-memory-recorder-e2e123", task: "AgentMemoryRecordere2e123" });
+    expect(recorderIdentity("e2e124").label).not.toBe(a.label);
+    expect(a.port).toBeGreaterThanOrEqual(20_000);
+    expect(a.port).toBeLessThan(30_000);
+  });
+
+  it("an id that is not a plain word is refused, never ignored", () => {
+    for (const bad of ["a b", "../x", "a-b", "x".repeat(25)]) expect(() => recorderIdentity(bad), bad).toThrow(/letters or digits/);
+  });
+
+  it("macOS: install, restart and removal with a test identity never name the production job", async () => {
+    const home = await scratch();
+    const dir = join(home, "data");
+    const identity = recorderIdentity("e2eone");
+    const sys = launchd({ loaded: false, answers: false });
+    const service = createRecorderService({ dir, home, platform: "darwin", uid: 501, node: "/usr/bin/node", pluginDir, identity, exec: sys.exec, recoverWaitMs: 20, setTimer: () => () => {}, fault: async () => null, findBinary: async () => null, health: async () => sys.st.loaded && sys.st.answers, probe: async () => ({ http: true, upgrade: true }), bundleExists: async () => true, log: () => {} });
+    expect(service.port).toBe(identity.port);
+    await service.start();
+    for (let i = 0; i < 3; i++) await service.tick();
+    await service.wipe();
+    expect(sys.st.calls.length).toBeGreaterThan(0);
+    expect(sys.st.calls.join("\n")).not.toMatch(/agent-memory-recorder(?!-)/);
+    expect(sys.st.calls.join("\n")).toContain(identity.label);
+  });
+
+  it("macOS: the plist and the config of a test identity carry its label and port", async () => {
+    const home = await scratch();
+    const dir = join(home, "data");
+    const identity = recorderIdentity("e2etwo");
+    const x = fakeExec();
+    await installRecorder({ dir, platform: "darwin", home, uid: 501, node: "/usr/bin/node", exec: x.exec, log: () => {}, pluginDir, identity });
+    const p = recorderPaths(dir, home, identity);
+    expect(p.plist.endsWith(`${identity.label}.plist`)).toBe(true);
+    expect(await readFile(p.plist, "utf8")).toContain(`<string>${identity.label}</string>`);
+    expect(JSON.parse(await readFile(p.config, "utf8"))).toMatchObject({ port: identity.port });
+    expect(x.calls.join("\n")).not.toMatch(/agent-memory-recorder(?!-)/);
+    await removeRecorder({ dir, platform: "darwin", home, uid: 501, exec: x.exec, log: () => {}, identity });
+    expect(x.calls.at(-1)).toBe(`launchctl bootout gui/501/${identity.label}`);
+  });
+
+  it("Linux: a test identity uses its own unit name", async () => {
+    const home = await scratch();
+    const dir = join(home, "data");
+    const identity = recorderIdentity("e2ethree");
+    const x = fakeExec();
+    await installRecorder({ dir, platform: "linux", home, exec: x.exec, log: () => {}, pluginDir, identity });
+    expect(x.calls.join("\n")).toContain(`${identity.unit}.service`);
+    expect(x.calls.join("\n")).not.toMatch(/agent-memory-recorder\.service/);
+    await removeRecorder({ dir, platform: "linux", home, exec: x.exec, log: () => {}, identity });
+    expect(x.calls.at(-1)).toBe(`systemctl --user disable --now ${identity.unit}.service`);
+  });
+});
+
+describe("service commands are checked", () => {
+  const install = async (platform: "darwin" | "linux", exec: Exec, extra: { force?: boolean } = {}) => {
+    const home = await scratch();
+    const logs: string[] = [];
+    const result = await installRecorder({ dir: join(home, "data"), platform, home, uid: 501, node: "/usr/bin/node", exec, log: (m) => logs.push(m), pluginDir, ...extra });
+    return { result, logs };
+  };
+
+  it("macOS: a forced bootout that fails for a reason other than a missing job is not reported as installed and loads nothing", async () => {
+    const calls: string[] = [];
+    const exec: Exec = async (_f, a) => (calls.push(a[0]!), a[0] === "bootout" ? { ok: false, out: "Boot-out failed: 5: Input/output error" } : { ok: false, out: "" });
+    const { result, logs } = await install("darwin", exec, { force: true });
+    expect(result).toBe("not_loaded");
+    expect(calls).toEqual(["bootout"]);
+    expect(logs).toContain("recorder service could not be unloaded");
+  });
+
+  it("macOS: a bootout of a job that is not loaded is the normal case and the job is loaded", async () => {
+    const calls: string[] = [];
+    const exec: Exec = async (_f, a) => (calls.push(a[0]!), a[0] === "bootout" ? { ok: false, out: "Boot-out failed: 3: No such process" } : { ok: a[0] === "bootstrap", out: "" });
+    const { result } = await install("darwin", exec, { force: true });
+    expect(result).toBe("installed");
+    expect(calls).toEqual(["bootout", "print", "bootstrap"]);
+  });
+
+  it("macOS: a kickstart that fails after a changed file is not reported as installed", async () => {
+    const home = await scratch();
+    const dir = join(home, "data");
+    const ok: Exec = async (_f, a) => ({ ok: a[0] !== "print", out: "" });
+    await installRecorder({ dir, platform: "darwin", home, uid: 501, node: "/usr/bin/node", exec: ok, log: () => {}, pluginDir });
+    // A recorder file changes while the plist stays the same, and the job is loaded.
+    await writeFile(recorderPaths(dir, home).code + "/ws.mjs", "old");
+    const exec: Exec = async (_f, a) => ({ ok: a[0] !== "kickstart", out: "" });
+    const logs: string[] = [];
+    expect(await installRecorder({ dir, platform: "darwin", home, uid: 501, node: "/usr/bin/node", exec, log: (m) => logs.push(m), pluginDir })).toBe("not_loaded");
+    expect(logs).toContain("recorder service could not be restarted");
+  });
+
+  it("Linux: a daemon-reload that fails is not reported as installed", async () => {
+    const exec: Exec = async (_f, a) => ({ ok: !a.includes("daemon-reload"), out: "" });
+    const { result, logs } = await install("linux", exec);
+    expect(result).toBe("not_loaded");
+    expect(logs).toContain("recorder service could not be reloaded");
+  });
+
+  it("Windows: a recorder that could not be ended makes the forced install fail", async () => {
+    const home = await scratch();
+    const logs: string[] = [];
+    const exec: Exec = async (_f, a) => ({ ok: true, out: /Get-NetTCPConnection/.test(a.join(" ")) ? JSON.stringify({ ok: false, listen: [], procs: [], hidden: [] }) : "" });
+    const result = await installRecorder({ dir: join(home, "data"), platform: "win32", home, node: "C:\\node.exe", exec, exists: () => true, settleMs: 1, log: (m) => logs.push(m), pluginDir, force: true });
+    expect(result).toBe("not_loaded");
+  });
+});
+
+describe("recovery is cancelled and contained", () => {
+  const make = async (sys: ReturnType<typeof launchd>, extra: Partial<Parameters<typeof createRecorderService>[0]> = {}) => {
+    const home = await scratch();
+    const logs: string[] = [];
+    const service = createRecorderService({ dir: join(home, "data"), home, platform: "darwin", uid: 501, node: "/usr/bin/node", pluginDir, exec: sys.exec, recoverWaitMs: 40, setTimer: () => () => {}, fault: async () => null, findBinary: async () => null, health: async () => sys.st.loaded && sys.st.answers, probe: async () => ({ http: true, upgrade: true }), bundleExists: async () => true, log: (m) => logs.push(m), ...extra });
+    return { service, logs, home };
+  };
+
+  it("stop() during a restart that fails waits for it and builds nothing afterwards", async () => {
+    const sys = launchd({ loaded: false, answers: false });
+    let release!: () => void;
+    sys.st.hold.kickstart = new Promise<void>((r) => (release = r));
+    const { service, home } = await make(sys);
+    await service.tick();
+    await service.tick();
+    const third = service.tick();
+    await new Promise((r) => setTimeout(r, 20));
+    let stopped = false;
+    const done = service.stop().then(() => (stopped = true));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(stopped, "stop waits for the recovery").toBe(false);
+    release();
+    await third;
+    await done;
+    expect(sys.count("bootstrap")).toBe(0);
+    await expect(stat(recorderPaths(join(home, "data"), home).plist)).rejects.toThrow();
+    // A removal after the stop is the last word: nothing comes back.
+    await removeRecorder({ dir: join(home, "data"), platform: "darwin", home, uid: 501, exec: sys.exec, log: () => {} });
+    await service.tick();
+    expect(sys.count("bootstrap")).toBe(0);
+  });
+
+  it("stop() during a rebuild waits for it, and no later tick reinstalls", async () => {
+    const sys = launchd({ loaded: false, answers: false });
+    let release!: () => void;
+    sys.st.hold.bootstrap = new Promise<void>((r) => (release = r));
+    const { service } = await make(sys);
+    await service.tick();
+    await service.tick();
+    const third = service.tick();
+    for (let i = 0; i < 100 && sys.count("bootstrap") === 0; i++) await new Promise((r) => setTimeout(r, 20));
+    let stopped = false;
+    const done = service.stop().then(() => (stopped = true));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(stopped).toBe(false);
+    release();
+    await third;
+    await done;
+    await service.tick();
+    await service.tick();
+    expect(sys.count("bootstrap")).toBe(1);
+  });
+
+  it("an exception inside a recovery is contained, logged by category, and shows the warning", async () => {
+    const sys = launchd({ loaded: false, answers: false });
+    const secret = "Authorization: Bearer abc123";
+    const boom: Exec = async (f, a) => {
+      if (a[0] === "bootstrap") throw Object.assign(new Error(secret), { code: "EACCES" });
+      return sys.exec(f, a);
+    };
+    const { service, logs } = await make(sys, { exec: boom });
+    for (let i = 0; i < 3; i++) await service.tick();
+    expect(service.status().recoveryFailed).toBe(true);
+    expect(logs).toContain("recorder recovery: error (EACCES)");
+    expect(logs.join("\n")).not.toContain("abc123");
+  });
+
+  it("a rebuilt recorder gets the trust bundle when the file is missing", async () => {
+    const sys = launchd({ loaded: false, answers: false });
+    const exec: Exec = async (f, a) => (f === "security" ? { ok: true, out: "-----BEGIN CERTIFICATE-----\nROOT\n-----END CERTIFICATE-----\n" } : sys.exec(f, a));
+    const { service, home } = await make(sys, { exec, bundleExists: undefined });
+    const p = recorderPaths(join(home, "data"), home);
+    await mkdir(dirname(p.ca), { recursive: true });
+    await writeFile(p.ca, "CA-PEM\n");
+    for (let i = 0; i < 3; i++) await service.tick();
+    expect(service.status().recoveryFailed).toBe(false);
+    expect(await readFile(p.bundle, "utf8")).toContain("CA-PEM");
+    await service.tick();
+    await service.check();
+    expect(service.status().healthy).toBe(true);
+  });
+
+  it("a health call that never answers does not hold a check, a recovery or a log out", async () => {
+    const sys = launchd({ loaded: false, answers: false });
+    const { service } = await make(sys, { health: () => new Promise<boolean>(() => {}), healthLimitMs: 30 });
+    const t0 = Date.now();
+    for (let i = 0; i < 3; i++) await service.tick();
+    expect(Date.now() - t0).toBeLessThan(3000);
+    expect(service.status().recoveryFailed).toBe(true);
+    const pending = service.tick();
+    await service.wipe();
+    await pending;
+  });
+});
+
+describe("the default health call", () => {
+  /** Serves what `handler` does on a free port and runs one check of a service that watches that port. */
+  const answerOf = async (handler: (tag: string) => http.RequestListener) => {
+    const home = await scratch();
+    const dir = join(home, "data");
+    const tag = recorderTag(recorderPaths(dir, home).data);
+    const server = http.createServer(handler(tag));
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const port = (server.address() as { port: number }).port;
+    const service = createRecorderService({ dir, home, platform: "linux", port, pluginDir, exec: async () => ({ ok: true, out: "" }), fault: async () => null, findBinary: async () => null, probe: async () => ({ http: true, upgrade: true }), bundleExists: async () => true, log: () => {} });
+    const t0 = Date.now();
+    await service.check();
+    const got = { healthy: service.status().healthy, ms: Date.now() - t0 };
+    server.closeAllConnections();
+    server.close();
+    return got;
+  };
+
+  it("a listener that trickles bytes for ever counts as down within the limit", async () => {
+    const got = await answerOf((tag) => (_req, res) => {
+      res.writeHead(200, { "content-length": "100000", "x-pam-recorder": tag });
+      const timer = setInterval(() => res.write("x"), 200);
+      res.on("close", () => clearInterval(timer));
+    });
+    expect(got.healthy).toBe(false);
+    expect(got.ms).toBeLessThan(5000);
+  }, 15_000);
+
+  it("a response that ends before its length is not an answer", async () => {
+    const got = await answerOf((tag) => (req, res) => {
+      res.writeHead(200, { "content-length": "100", "x-pam-recorder": tag });
+      res.write("abc");
+      setTimeout(() => req.socket.destroy(), 20);
+    });
+    expect(got.healthy).toBe(false);
+  });
+
+  it("a complete 200 from this plugin's recorder answers", async () => {
+    expect((await answerOf((tag) => (_req, res) => (res.writeHead(200, { "x-pam-recorder": tag }), res.end("ok")))).healthy).toBe(true);
+  });
+
+  it("a 200 from another listener on the port, or from another recorder, is not our recorder", async () => {
+    expect((await answerOf(() => (_req, res) => res.end("ok"))).healthy, "no tag").toBe(false);
+    expect((await answerOf(() => (_req, res) => (res.writeHead(200, { "x-pam-recorder": "0000000000000000" }), res.end("ok")))).healthy, "another recorder").toBe(false);
+  });
+
+  it("the real recorder carries the tag of its data folder", async () => {
+    const dir = tmp("rec-tag-");
+    const rec = await startRecorder({ dir });
+    procs.push(rec);
+    const res = await fetch(`http://127.0.0.1:${rec.port}/healthz`);
+    expect(res.headers.get("x-pam-recorder")).toBe(recorderTag(dir));
+  });
+});
+
+describe("a stop that comes while a start is waiting", () => {
+  it("waits for a removal that is still pending and installs nothing afterwards", async () => {
+    const home = await scratch();
+    const dir = join(home, "data");
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "recorder-removal-pending"), "");
+    const sys = launchd({ loaded: false, answers: false });
+    let release!: () => void;
+    sys.st.hold.bootout = new Promise<void>((r) => (release = r));
+    const service = createRecorderService({ dir, home, platform: "darwin", uid: 501, node: "/usr/bin/node", pluginDir, exec: sys.exec, setTimer: () => () => {}, fault: async () => null, findBinary: async () => null, health: async () => false, probe: async () => ({ http: false, upgrade: false }), bundleExists: async () => true, log: () => {} });
+    const started = service.start();
+    await new Promise((r) => setTimeout(r, 20));
+    let stopped = false;
+    const done = service.stop().then(() => (stopped = true));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(stopped, "the stop waits for the start").toBe(false);
+    release();
+    await started;
+    await done;
+    expect(sys.count("bootstrap")).toBe(0);
+  });
+});
+
+describe("a recovery has to be real", () => {
+  const make = async (sys: ReturnType<typeof launchd>, extra: Partial<Parameters<typeof createRecorderService>[0]> = {}) => {
+    const home = await scratch();
+    const logs: string[] = [];
+    const service = createRecorderService({ dir: join(home, "data"), home, platform: "darwin", uid: 501, node: "/usr/bin/node", pluginDir, exec: sys.exec, recoverWaitMs: 40, setTimer: () => () => {}, fault: async () => null, findBinary: async () => null, health: async () => sys.st.answers, probe: async () => ({ http: true, upgrade: true }), bundleExists: async () => true, log: (m) => logs.push(m), ...extra });
+    return { service, logs, home };
+  };
+
+  it("only the job's own absence counts as absent: a missing domain is a failure", async () => {
+    expect(JOB_ABSENT.test("Boot-out failed: 3: No such process")).toBe(true);
+    expect(JOB_ABSENT.test('Could not find service "com.vtc.agent-memory-recorder" in domain for user gui: 501')).toBe(true);
+    expect(JOB_ABSENT.test("Boot-out failed: 113: Could not find specified service")).toBe(true);
+    expect(JOB_ABSENT.test("Could not find domain for user gui: 501")).toBe(false);
+    expect(JOB_ABSENT.test("Bad request: could not find target")).toBe(false);
+    const calls: string[] = [];
+    const exec: Exec = async (_f, a) => (calls.push(a[0]!), a[0] === "bootout" ? { ok: false, out: "Could not find domain for user gui: 501" } : { ok: true, out: "" });
+    const home = await scratch();
+    const result = await installRecorder({ dir: join(home, "data"), platform: "darwin", home, uid: 501, node: "/usr/bin/node", exec, log: () => {}, pluginDir, force: true });
+    expect(result).toBe("not_loaded");
+    expect(calls).toEqual(["bootout"]);
+  });
+
+  it("a rebuild whose install did not load the job is not a recovery, even when something answers on the port", async () => {
+    const sys = launchd({ loaded: false, answers: false });
+    sys.st.bootstrapOk = false;
+    // Another process answers on the port as soon as the recovery starts.
+    let intruder = false;
+    const exec: Exec = async (f, a) => ((intruder ||= a[0] === "kickstart"), sys.exec(f, a));
+    const { service, logs } = await make(sys, { exec, health: async () => intruder });
+    for (let i = 0; i < 3; i++) await service.tick();
+    expect(sys.count("bootstrap")).toBe(1);
+    expect(service.status().recoveryFailed).toBe(true);
+    expect(logs).toContain("recorder recovery: rebuild failed (darwin)");
+  });
+
+  it("when the CA never appears the bundle is not usable, the recovery fails and is tried again after a wait", async () => {
+    const sys = launchd({ loaded: false, answers: false });
+    const { service, logs } = await make(sys, { bundleExists: undefined });
+    for (let i = 0; i < 3; i++) await service.tick();
+    expect(service.status().recoveryFailed).toBe(true);
+    expect(logs).toContain("recorder recovery: the trust bundle is not usable");
+    const before = sys.count("bootstrap");
+    await service.tick();
+    expect(sys.count("bootstrap"), "backed off").toBe(before);
+  });
+
+  it("a bundle that is cut or lacks the recorder's CA is rebuilt", async () => {
+    const sys = launchd({ loaded: false, answers: false });
+    const exec: Exec = async (f, a) => (f === "security" ? { ok: true, out: "-----BEGIN CERTIFICATE-----\nROOT\n-----END CERTIFICATE-----\n" } : sys.exec(f, a));
+    const { service, home } = await make(sys, { exec, bundleExists: undefined });
+    const p = recorderPaths(join(home, "data"), home);
+    await mkdir(dirname(p.ca), { recursive: true });
+    await writeFile(p.ca, "CA-PEM\n");
+    await writeFile(p.bundle, "-----BEGIN CERTIFICATE-----\nCUT");
+    for (let i = 0; i < 3; i++) await service.tick();
+    expect(service.status().recoveryFailed).toBe(false);
+    expect(await readFile(p.bundle, "utf8")).toContain("CA-PEM");
+  });
+});
+
+describe("a recovery that waits for the trust bundle is retried", () => {
+  it("an answering recorder does not end the retry state while the bundle is unusable, and the retry comes after the back-off", async () => {
+    const sys = launchd({ loaded: true, answers: true });
+    const exec: Exec = async (f, a) => (f === "security" ? { ok: true, out: "-----BEGIN CERTIFICATE-----\nROOT\n-----END CERTIFICATE-----\n" } : sys.exec(f, a));
+    const home = await scratch();
+    const dir = join(home, "data");
+    const service = createRecorderService({ dir, home, platform: "darwin", uid: 501, node: "/usr/bin/node", pluginDir, exec, recoverWaitMs: 30, setTimer: () => () => {}, fault: async () => null, findBinary: async () => null, health: async () => sys.st.loaded && sys.st.answers, probe: async () => ({ http: true, upgrade: true }), log: () => {} });
+    const p = recorderPaths(dir, home);
+    // The recorder answers on every tick, but its CA and so the bundle are missing.
+    for (let i = 0; i < 3; i++) await service.tick();
+    expect(service.status()).toMatchObject({ restarts: 1, recoveryFailed: true });
+    await service.tick();
+    expect(service.status(), "the wait after a failed recovery").toMatchObject({ restarts: 1, recoveryFailed: true });
+    await service.tick();
+    expect(service.status(), "the retry").toMatchObject({ restarts: 2, recoveryFailed: true });
+    // The CA appears; the next retry (after a wait of two ticks) builds the bundle and the warning clears.
+    await mkdir(dirname(p.ca), { recursive: true });
+    await writeFile(p.ca, "CA-PEM\n");
+    await service.tick();
+    await service.tick();
+    expect(service.status().recoveryFailed).toBe(true);
+    await service.tick();
+    expect(service.status()).toMatchObject({ restarts: 3, recoveryFailed: false });
+    expect(await readFile(p.bundle, "utf8")).toContain("CA-PEM");
+  });
+});
+
+describe("a test never removes the production recorder", () => {
+  it("a missing or production identity is refused, an isolated one is accepted", () => {
+    expect(() => isolatedIdentity(undefined)).toThrow(/no isolated recorder identity/);
+    expect(() => isolatedIdentity(PRODUCTION_RECORDER)).toThrow(/production/);
+    expect(() => isolatedIdentity({ ...recorderIdentity("e2e9"), port: RECORDER_PORT })).toThrow(/production/);
+    expect(isolatedIdentity(recorderIdentity("e2e9")).label).toBe("com.vtc.agent-memory-recorder-e2e9");
+  });
+
+  it("the removal helper runs no command for a missing or production identity", async () => {
+    const calls: string[] = [];
+    const exec: Exec = async (f, a) => (calls.push(`${f} ${a.join(" ")}`), { ok: true, out: "" });
+    const home = await scratch();
+    for (const identity of [undefined, PRODUCTION_RECORDER]) {
+      await expect(removeIsolatedRecorder({ dir: join(home, "data"), platform: "darwin", home, uid: 501, exec, log: () => {}, identity })).rejects.toThrow();
+    }
+    expect(calls).toEqual([]);
+  });
+
+  it("a teardown deletes only a folder this run made under the temp folder", async () => {
+    for (const bad of [undefined, "", "recorder", "./data", "/", homedir(), join(tmpdir(), "other-run-x"), tmpdir(), join(tmpdir(), "..", "am-run-x")]) expect(() => runTempDir(bad, "am-run-"), String(bad)).toThrow();
+    const made = await mkdtemp(join(tmpdir(), "am-run-"));
+    expect(runTempDir(made, "am-run-")).toBe(made);
+    await writeFile(join(made, "f"), "x");
+    // A path that is empty does nothing at all, and nothing relative to the working directory is touched.
+    const marker = join(process.cwd(), "tests", "recorder-service.test.ts");
+    await expect(removeRunDir("", "am-run-")).rejects.toThrow();
+    expect((await stat(marker)).isFile()).toBe(true);
+    await removeRunDir(made, "am-run-");
+    await expect(stat(made)).rejects.toThrow();
+  });
+
+  it("the recorder removal helper refuses a folder outside the temp folder", async () => {
+    const calls: string[] = [];
+    const exec: Exec = async (f, a) => (calls.push(`${f} ${a.join(" ")}`), { ok: true, out: "" });
+    for (const dir of ["", "data", homedir()]) {
+      await expect(removeIsolatedRecorder({ dir, platform: "darwin", home: tmpdir(), uid: 501, exec, log: () => {}, identity: recorderIdentity("e2eguard") }), dir).rejects.toThrow();
+    }
+    expect(calls).toEqual([]);
+  });
+
+  it("the live-job check reads only this job's absence as absent", () => {
+    expect(JOB_ABSENT.test("Could not find domain for user gui: 501")).toBe(false);
   });
 });

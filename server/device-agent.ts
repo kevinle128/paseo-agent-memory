@@ -314,8 +314,9 @@ export function createDeviceAgent(deps: DeviceAgentDeps) {
       generation++;
       tracker.stop();
       sync.stop();
-      deps.recorder?.stop();
+      // The install that is running ends first: it may be about to start the recorder, and the stop then has to find that start.
       await installing.catch(() => undefined);
+      await deps.recorder?.stop();
       await endpoint?.close();
       endpointStarting = undefined;
     },

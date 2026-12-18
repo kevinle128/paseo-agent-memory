@@ -19,7 +19,7 @@ export function resolveDataDir(env: NodeJS.ProcessEnv = process.env): string {
   return join(paseoHome(env), "plugin-data", DATA_DIR_NAME);
 }
 
-function paseoHome(env: NodeJS.ProcessEnv): string {
+export function paseoHome(env: NodeJS.ProcessEnv = process.env): string {
   return env.PASEO_HOME ? expandHome(env.PASEO_HOME) : join(homedir(), ".paseo");
 }
 

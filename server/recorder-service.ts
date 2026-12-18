@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { createHmac } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { lstat, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import http from "node:http";
@@ -74,13 +74,45 @@ export const HEALTH_EVERY_MS = 15_000;
 export const HEALTH_FAIL_LIMIT = 3;
 const LABEL = "com.vtc.agent-memory-recorder";
 const UNIT = "agent-memory-recorder";
+const TASK = "AgentMemoryRecorder";
 const PROBE_HOST = "probe.agent-memory.invalid";
 const TOOLS: readonly Tool[] = ["claude", "codex", "agy"];
 /** One tool's own probe runs 25 s; the check never waits longer than this for it. */
 const TOOL_CHECK_MS = 45_000;
+/** After a restart or a rebuild the recorder gets this long to answer /healthz. */
+const RECOVER_WAIT_MS = 8000;
+/** One health call never holds a check longer than this, whatever the listener does. */
+const HEALTH_CALL_MS = 5000;
 const PROVIDER_TOOL: Record<string, Tool> = { claude: "claude", codex: "codex", antigravity: "agy" };
 
-export function recorderPaths(dir: string, home = homedir()) {
+/**
+ * What names one recorder on the machine: the launchd label, the systemd unit, the Scheduled Task and the port. There is one
+ * recorder per machine and user, so every Paseo home uses the production identity: a second recorder on another port would
+ * write to the same queue folder with its own sequence counter, and old sessions would keep the first port.
+ */
+export interface RecorderIdentity {
+  label: string;
+  unit: string;
+  task: string;
+  port: number;
+}
+export const PRODUCTION_RECORDER: RecorderIdentity = { label: LABEL, unit: UNIT, task: TASK, port: RECORDER_PORT };
+/** Test only: a suite that starts its own plugin sets this to a short word, and its recorder gets names and a port of its own. */
+export const RECORDER_ID_ENV = "PASEO_AGENT_MEMORY_RECORDER_ID";
+
+/**
+ * The production identity, unless a test gave a suffix. The suffix is added to the label, unit and task name, and the port is
+ * derived from it (20000-29999, below the ephemeral ranges). A suffix that is not a plain word is refused rather than
+ * ignored, because ignoring it would point a test at the live recorder.
+ */
+export function recorderIdentity(suffix?: string): RecorderIdentity {
+  if (!suffix) return PRODUCTION_RECORDER;
+  if (!/^[A-Za-z0-9]{1,24}$/.test(suffix)) throw new Error(`${RECORDER_ID_ENV} must be 1 to 24 letters or digits`);
+  const digest = createHash("sha256").update(suffix).digest();
+  return { label: `${LABEL}-${suffix}`, unit: `${UNIT}-${suffix}`, task: `${TASK}${suffix}`, port: 20_000 + (digest.readUInt16BE(0) % 10_000) };
+}
+
+export function recorderPaths(dir: string, home = homedir(), id: RecorderIdentity = PRODUCTION_RECORDER) {
   const data = join(dir, "recorder-data");
   return {
     code: join(dir, "recorder"),
@@ -91,8 +123,8 @@ export function recorderPaths(dir: string, home = homedir()) {
     ca: join(data, "ca", "ca.pem"),
     bundle: join(data, "ca-bundle.pem"),
     log: join(dir, "recorder.log"),
-    plist: join(home, "Library", "LaunchAgents", `${LABEL}.plist`),
-    unit: join(home, ".config", "systemd", "user", `${UNIT}.service`),
+    plist: join(home, "Library", "LaunchAgents", `${id.label}.plist`),
+    unit: join(home, ".config", "systemd", "user", `${id.unit}.service`),
     /** Windows: the script that registers the Scheduled Task, and the file in which the recorder writes its pid. */
     task: join(dir, "recorder-task.ps1"),
     pidFile: join(data, "recorder.json"),
@@ -110,6 +142,10 @@ export interface RecorderInstallDeps {
   uid?: number;
   node?: string;
   port?: number;
+  /** The names of this recorder's service. Without it the machine's production recorder is meant. */
+  identity?: RecorderIdentity;
+  /** Build the service again even when it looks loaded and unchanged (a recorder that is loaded but does not answer). */
+  force?: boolean;
   /** The plugin folder that holds `recorder/` and `server/`. Without it, the folder in the daemon config is used. */
   pluginDir?: string;
   env?: NodeJS.ProcessEnv;
@@ -125,7 +161,11 @@ export interface RecorderInstallDeps {
 // Windows: the recorder is a Scheduled Task. A logon trigger plus a trigger that repeats every minute replace KeepAlive and
 // Restart=always (the task setting RestartCount does not restart it); IgnoreNew keeps one copy running.
 
-const TASK = "AgentMemoryRecorder";
+/**
+ * What launchctl says when this job is not loaded: that is the state a bootout wants, not a failure. Other "could not find"
+ * answers (a missing domain, a bad target) are failures.
+ */
+export const JOB_ABSENT = /no such process|could not find specified service|could not find service "[^"]*" in domain/i;
 const q = (value: string) => value.replace(/'/g, "''");
 const psArgs = (script: string) => ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script];
 /** PowerShell 5.1 reads a script without a byte order mark as ANSI, which breaks a profile path with non-ASCII letters. */
@@ -146,7 +186,7 @@ function opensslBin(vars: NodeJS.ProcessEnv, exists: (file: string) => boolean):
  * conhost --headless hides the console window. The task runs cmd, which sets the variables the recorder needs and appends its
  * output to the log.
  */
-function winTaskScript(o: { exe: string; script: string; config: string; log: string; openssl: string | null }): string {
+function winTaskScript(o: { task: string; exe: string; script: string; config: string; log: string; openssl: string | null }): string {
   const set = (name: string, value: string) => `set "${name}=${value}"&& `;
   const cmd = `/d /s /c "${set("ELECTRON_RUN_AS_NODE", "1")}${o.openssl ? set("OPENSSL_BIN", o.openssl) : ""}"${o.exe}" "${o.script}" "${o.config}" >> "${o.log}" 2>&1"`;
   return [
@@ -154,8 +194,8 @@ function winTaskScript(o: { exe: string; script: string; config: string; log: st
     `$t=@((New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME),(New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 1) -RepetitionDuration (New-TimeSpan -Days 3650)))`,
     `$s=New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries`,
     `$p=New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited`,
-    `Register-ScheduledTask -TaskName ${TASK} -Action $a -Trigger $t -Settings $s -Principal $p -Force|Out-Null`,
-    `Start-ScheduledTask -TaskName ${TASK}`,
+    `Register-ScheduledTask -TaskName ${o.task} -Action $a -Trigger $t -Settings $s -Principal $p -Force|Out-Null`,
+    `Start-ScheduledTask -TaskName ${o.task}`,
     "",
   ].join("\r\n");
 }
@@ -241,12 +281,14 @@ const target = (d: RecorderInstallDeps) => `gui/${d.uid ?? process.getuid?.() ??
 
 /**
  * Copies the recorder, writes its config and its service file, and loads the service. It is called again at every start:
- * a changed file restarts a running service, and an unchanged install does nothing.
+ * a changed file restarts a running service, and an unchanged install does nothing (with `force`, the service is built
+ * again). The answer is "not_loaded" when the files are in place but the OS did not load or start the service.
  */
-export async function installRecorder(d: RecorderInstallDeps): Promise<"installed" | "unsupported"> {
+export async function installRecorder(d: RecorderInstallDeps): Promise<"installed" | "not_loaded" | "unsupported"> {
   if (d.platform !== "darwin" && d.platform !== "linux" && d.platform !== "win32") return "unsupported";
   const run = d.exec ?? defaultExec;
-  const p = recorderPaths(d.dir, d.home);
+  const id = d.identity ?? PRODUCTION_RECORDER;
+  const p = recorderPaths(d.dir, d.home, id);
   const root = d.pluginDir ?? (await pluginInstallDir(d.env));
   if (!root) {
     d.log("plugin folder not found in the Paseo config; the recorder is not installed");
@@ -270,43 +312,63 @@ export async function installRecorder(d: RecorderInstallDeps): Promise<"installe
     await writeAtomic(file, text, true);
   };
   for (const f of files) await put(join(f.dir, f.name), f.text);
-  await put(p.config, JSON.stringify({ dir: p.data, port: d.port ?? RECORDER_PORT, bridgeFile: join(d.dir, "sub-endpoint") }));
+  await put(p.config, JSON.stringify({ dir: p.data, port: d.port ?? id.port, bridgeFile: join(d.dir, "sub-endpoint") }));
   const node = d.node ?? process.execPath;
   const script = join(p.code, "recorder.mjs");
   const path = [...new Set([dirname(node), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"])].join(":");
+  let loadedOk = true;
   if (d.platform === "darwin") {
     const before = await readFile(p.plist, "utf8").catch(() => null);
-    const text = launchdPlist({ label: LABEL, node, script, config: p.config, log: p.log, path, throttle: 2 });
+    const text = launchdPlist({ label: id.label, node, script, config: p.config, log: p.log, path, throttle: 2 });
     await mkdir(dirname(p.plist), { recursive: true });
     await writeAtomic(p.plist, text);
-    if (before !== text) await run("/bin/launchctl", ["bootout", `${target(d)}/${LABEL}`]);
-    const loaded = await run("/bin/launchctl", ["print", `${target(d)}/${LABEL}`]);
-    if (!loaded.ok) {
-      if (!(await run("/bin/launchctl", ["bootstrap", target(d), p.plist])).ok) d.log("recorder service could not be loaded");
-    } else if (changed && before === text) await run("/bin/launchctl", ["kickstart", "-k", `${target(d)}/${LABEL}`]);
+    // A job that is not loaded is the normal case for bootout; any other failure leaves the old job in place, and loading on top of it would not replace it.
+    const out = before !== text || d.force ? await run("/bin/launchctl", ["bootout", `${target(d)}/${id.label}`]) : { ok: true, out: "" };
+    if (!out.ok && !JOB_ABSENT.test(out.out)) {
+      loadedOk = false;
+      d.log("recorder service could not be unloaded");
+    } else {
+      const loaded = await run("/bin/launchctl", ["print", `${target(d)}/${id.label}`]);
+      if (!loaded.ok) {
+        loadedOk = (await run("/bin/launchctl", ["bootstrap", target(d), p.plist])).ok;
+        if (!loadedOk) d.log("recorder service could not be loaded");
+      } else if (changed && before === text) {
+        loadedOk = (await run("/bin/launchctl", ["kickstart", "-k", `${target(d)}/${id.label}`])).ok;
+        if (!loadedOk) d.log("recorder service could not be restarted");
+      }
+    }
   } else if (d.platform === "win32") {
     const openssl = opensslBin(d.env ?? process.env, d.exists ?? existsSync);
     // Without it the recorder cannot make its CA and stops; the tools then show recorder_down and go direct.
     if (!openssl) d.log("openssl of Git for Windows was not found; the recorder cannot start");
     const before = await readFile(p.task, "utf8").catch(() => null);
-    const text = BOM + winTaskScript({ exe: node, script, config: p.config, log: p.log, openssl });
+    const text = BOM + winTaskScript({ task: id.task, exe: node, script, config: p.config, log: p.log, openssl });
     await writeAtomic(p.task, text);
-    const registered = (await run("powershell.exe", psArgs(`Get-ScheduledTask -TaskName ${TASK} -ErrorAction Stop|Out-Null`))).ok;
-    if (!registered || before !== text || changed) {
-      if (registered) await stopRecorder({ run, paths: p, port: d.port ?? RECORDER_PORT, vars: d.env, settleMs: d.settleMs, log: d.log });
-      if (!(await run("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", p.task])).ok) d.log("recorder task could not be registered");
+    const registered = (await run("powershell.exe", psArgs(`Get-ScheduledTask -TaskName ${id.task} -ErrorAction Stop|Out-Null`))).ok;
+    if (!registered || before !== text || changed || d.force) {
+      const stopped = !registered || (await stopRecorder({ run, paths: p, port: d.port ?? id.port, vars: d.env, settleMs: d.settleMs, log: d.log }));
+      const done = (await run("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", p.task])).ok;
+      if (!done) d.log("recorder task could not be registered");
+      loadedOk = stopped && done;
     }
   } else {
     const before = await readFile(p.unit, "utf8").catch(() => null);
     const text = systemdUnit({ node, script, config: p.config, path, description: "Agent-Memory recorder: sits between the coding tools and their providers", restartSec: 2 });
     await mkdir(dirname(p.unit), { recursive: true });
     await writeAtomic(p.unit, text);
-    await run("systemctl", ["--user", "daemon-reload"]);
-    const active = await run("systemctl", ["--user", "is-active", `${UNIT}.service`]);
-    if ((before !== text || changed) && active.ok) await run("systemctl", ["--user", "restart", `${UNIT}.service`]);
-    else if (!active.ok && !(await run("systemctl", ["--user", "enable", "--now", `${UNIT}.service`])).ok) d.log("recorder service could not be started");
+    // Without the reload systemd runs the old unit text, so the service is not what was installed.
+    if (!(await run("systemctl", ["--user", "daemon-reload"])).ok) {
+      loadedOk = false;
+      d.log("recorder service could not be reloaded");
+    }
+    const active = await run("systemctl", ["--user", "is-active", `${id.unit}.service`]);
+    let started = true;
+    if ((before !== text || changed || d.force) && active.ok) started = (await run("systemctl", ["--user", "restart", `${id.unit}.service`])).ok;
+    else if (!active.ok) started = (await run("systemctl", ["--user", "enable", "--now", `${id.unit}.service`])).ok;
+    if (!started) d.log("recorder service could not be started");
+    loadedOk = loadedOk && started;
   }
-  return "installed";
+  return loadedOk ? "installed" : "not_loaded";
 }
 
 /**
@@ -322,21 +384,22 @@ export async function installRecorder(d: RecorderInstallDeps): Promise<"installe
 export async function removeRecorder(d: Omit<RecorderInstallDeps, "pluginDir" | "node" | "port">): Promise<void> {
   if (d.platform !== "darwin" && d.platform !== "linux" && d.platform !== "win32") return;
   const run = d.exec ?? defaultExec;
-  const p = recorderPaths(d.dir, d.home);
+  const id = d.identity ?? PRODUCTION_RECORDER;
+  const p = recorderPaths(d.dir, d.home, id);
   if (d.platform === "darwin") {
-    await run("/bin/launchctl", ["bootout", `${target(d)}/${LABEL}`]);
+    await run("/bin/launchctl", ["bootout", `${target(d)}/${id.label}`]);
     await rm(p.plist, { force: true });
   } else if (d.platform === "win32") {
     // The task goes first, so its repeat trigger cannot start a new recorder while this one is stopped. Nothing is deleted
     // under a recorder that is still running: its queue and its files stay until a later removal finds it ended.
-    await run("powershell.exe", psArgs(`Unregister-ScheduledTask -TaskName ${TASK} -Confirm:$false -ErrorAction SilentlyContinue`));
-    if (!(await stopRecorder({ run, paths: p, port: RECORDER_PORT, vars: d.env, settleMs: d.settleMs, log: d.log }, 15))) {
+    await run("powershell.exe", psArgs(`Unregister-ScheduledTask -TaskName ${id.task} -Confirm:$false -ErrorAction SilentlyContinue`));
+    if (!(await stopRecorder({ run, paths: p, port: id.port, vars: d.env, settleMs: d.settleMs, log: d.log }, 15))) {
       d.log("the recorder is still running; its files are kept");
       throw new Error("recorder_still_running");
     }
     await rm(p.task, { force: true });
   } else {
-    await run("systemctl", ["--user", "disable", "--now", `${UNIT}.service`]);
+    await run("systemctl", ["--user", "disable", "--now", `${id.unit}.service`]);
     await rm(p.unit, { force: true });
   }
   for (const path of [p.code, p.shared, p.log]) await rm(path, { recursive: true, force: true });
@@ -447,6 +510,8 @@ export type ToolCapability = { proxied: true } | { proxied: false; reason: strin
 export interface RecorderStatus {
   supported: boolean;
   healthy: boolean | null;
+  /** True after the service was restarted and built again and the recorder still does not answer; clears when it answers. */
+  recoveryFailed: boolean;
   restarts: number;
   tools: Record<Tool, ToolCapability>;
 }
@@ -475,9 +540,13 @@ export function createRecorderEnvHook(deps: EnvHookDeps) {
 
 // ---------------------------------------------------------------------------------------------------
 
+/** After a failed recovery the next tries wait 1, 2, 4 and then 8 ticks, so a recorder that cannot start is not hammered. */
+const MAX_BACKOFF_TICKS = 8;
+
 export interface HealthDeps {
   check(): Promise<boolean>;
-  restart(): Promise<void>;
+  /** Brings the recorder back; true only when it answers afterwards. */
+  restart(): Promise<boolean>;
   failLimit?: number;
   intervalMs?: number;
   setTimer?(fn: () => void, ms: number): () => void;
@@ -486,7 +555,7 @@ export interface HealthDeps {
   extra?(): Promise<void>;
 }
 
-/** Checks the recorder every 15 s and restarts its service after 3 failed checks in a row. */
+/** Checks the recorder every 15 s and runs a recovery after 3 failed checks in a row, with a growing wait after a failed one. */
 export function createRecorderHealth(deps: HealthDeps) {
   const limit = deps.failLimit ?? HEALTH_FAIL_LIMIT;
   let failures = 0;
@@ -496,15 +565,30 @@ export function createRecorderHealth(deps: HealthDeps) {
   let busy = false;
   let halted = false;
   let current: Promise<void> | undefined;
+  let failedRecoveries = 0;
+  let waitTicks = 0;
   async function step() {
     const ok = await deps.check().catch(() => false);
     // After halt() nothing restarts the recorder or runs a check: a log out is removing it.
     if (halted) return;
     failures = ok ? 0 : failures + 1;
-    if (!ok && failures >= limit) {
-      failures = 0;
-      restarts += 1;
-      await deps.restart().catch(() => undefined);
+    if (ok) {
+      failedRecoveries = 0;
+      waitTicks = 0;
+    } else if (failures >= limit) {
+      if (waitTicks > 0) waitTicks -= 1;
+      else {
+        restarts += 1;
+        const back = await deps.restart().catch(() => false);
+        if (halted) return;
+        if (back) {
+          failures = 0;
+          failedRecoveries = 0;
+        } else {
+          failedRecoveries += 1;
+          waitTicks = Math.min(2 ** (failedRecoveries - 1), MAX_BACKOFF_TICKS);
+        }
+      }
     }
     if (healthy !== ok) {
       healthy = ok;
@@ -607,33 +691,67 @@ export interface RecorderServiceDeps extends RecorderInstallDeps {
   /** The reason the recorder gives when it is up but cannot write its queue (for example ENOSPC), or null. */
   fault?(): Promise<string | null>;
   setTimer?(fn: () => void, ms: number): () => void;
+  /** The longest a recovery step waits for the recorder to answer. */
+  recoverWaitMs?: number;
+  /** The longest one health call may take before it counts as failed. */
+  healthLimitMs?: number;
 }
 
-/** The recorder's /healthz: up at all (200, or 503 when it cannot write its queue), and the reason for a 503. */
-const healthz = (port: number) =>
+/**
+ * The tag the recorder puts in its /healthz answer: a digest of its data folder (not a secret). It tells this plugin's recorder
+ * from any other process that listens on the port and answers 200.
+ */
+export const recorderTag = (dataDir: string) => createHash("sha256").update(dataDir).digest("hex").slice(0, 16);
+
+/** The recorder's /healthz: up at all (200, or 503 when it cannot write its queue), as this plugin's recorder, and the reason for a 503. */
+const healthz = (port: number, tag: string) =>
   new Promise<{ alive: boolean; fault: string | null }>((resolve) => {
-    const req = http.get({ host: "127.0.0.1", port, path: "/healthz", timeout: 3000 }, (res) => {
+    let settled = false;
+    const finish = (value: { alive: boolean; fault: string | null }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(limit);
+      resolve(value);
+    };
+    const down = { alive: false, fault: null };
+    // An absolute limit: the request's own timeout counts idle time only, so a listener that trickles bytes would hold it.
+    const limit = setTimeout(() => (req.destroy(), finish(down)), 3000);
+    limit.unref?.();
+    const req = http.get({ host: "127.0.0.1", port, path: "/healthz" }, (res) => {
       let text = "";
-      res.on("data", (c: Buffer) => (text += c));
-      res.on("end", () => resolve({ alive: res.statusCode === 200 || res.statusCode === 503, fault: res.statusCode === 503 ? (/^queue_unwritable (\S+)/.exec(text)?.[1] ?? "unknown") : null }));
+      res.on("data", (c: Buffer) => {
+        if (text.length < 4096) text += c;
+      });
+      // A response that ends early (aborted, reset) is not an answer, whatever its status line said.
+      res.on("end", () => finish(res.complete && res.headers["x-pam-recorder"] === tag ? { alive: res.statusCode === 200 || res.statusCode === 503, fault: res.statusCode === 503 ? (/^queue_unwritable (\S+)/.exec(text)?.[1] ?? "unknown") : null } : down));
+      res.on("error", () => finish(down));
+      res.on("close", () => finish(down));
     });
-    req.on("timeout", () => req.destroy());
-    req.on("error", () => resolve({ alive: false, fault: null }));
+    req.on("error", () => finish(down));
   });
 
 /** Install, health, capability check and the per-tool answer, in one place. */
 export function createRecorderService(deps: RecorderServiceDeps) {
-  const port = deps.port ?? RECORDER_PORT;
-  const paths = recorderPaths(deps.dir, deps.home);
+  const id = deps.identity ?? PRODUCTION_RECORDER;
+  const port = deps.port ?? id.port;
+  const paths = recorderPaths(deps.dir, deps.home, id);
   const run = deps.exec ?? defaultExec;
-  const health = deps.health ?? (async () => (await healthz(port)).alive);
-  const faultOf = deps.fault ?? (async () => (await healthz(port)).fault);
+  const tag = recorderTag(paths.data);
+  const health = deps.health ?? (async () => (await healthz(port, tag)).alive);
+  const faultOf = deps.fault ?? (async () => (await healthz(port, tag)).fault);
   let lastFault: string | null = null;
   const probe = deps.probe ?? (async () => probeRecorder({ port, ca: await readFile(paths.ca, "utf8").catch(() => "") }));
-  const bundleExists = deps.bundleExists ?? (() => stat(paths.bundle).then(() => true, () => false));
+  /** The bundle is usable when it holds certificates and the recorder's CA; an empty or cut file is as bad as none. */
+  const bundleExists =
+    deps.bundleExists ??
+    (async () => {
+      const [bundle, ca] = await Promise.all([readFile(paths.bundle, "utf8").catch(() => ""), readFile(paths.ca, "utf8").catch(() => "")]);
+      return bundle.includes("BEGIN CERTIFICATE") && ca.trim() !== "" && bundle.includes(ca.trim());
+    });
   let tools = Object.fromEntries(TOOLS.map((t) => [t, { proxied: false, reason: "not_checked" } as ToolCapability])) as Record<Tool, ToolCapability>;
   let supported = deps.platform === "darwin" || deps.platform === "linux" || deps.platform === "win32";
   let lastHealthy: boolean | null = null;
+  let recoveryFailed = false;
   const listeners = new Set<() => void>();
   // A log out that could not remove the recorder's queue (Windows, recorder still running): its rows belong to the old
   // login, so nothing is uploaded and no recorder is installed until a later removal succeeds. The file survives a restart.
@@ -648,11 +766,11 @@ export function createRecorderService(deps: RecorderServiceDeps) {
   const check = () => (checking ??= doCheck(life.signal).finally(() => (checking = null)));
 
   /** The probe's answer, or `fallback` when it does not come within the limit or the run is cancelled. */
-  const within = <T>(work: Promise<T>, signal: AbortSignal, fallback: T) =>
+  const within = <T>(work: Promise<T>, signal: AbortSignal, fallback: T, ms = deps.probeLimitMs ?? TOOL_CHECK_MS) =>
     new Promise<T>((resolve) => {
       const done = (value: T) => (clearTimeout(timer), signal.removeEventListener("abort", cancel), resolve(value));
       const cancel = () => done(fallback);
-      const timer = setTimeout(cancel, deps.probeLimitMs ?? TOOL_CHECK_MS);
+      const timer = setTimeout(cancel, ms);
       timer.unref?.();
       signal.addEventListener("abort", cancel, { once: true });
       work.then(done, () => done(fallback));
@@ -672,7 +790,7 @@ export function createRecorderService(deps: RecorderServiceDeps) {
   }
 
   async function doCheck(signal: AbortSignal) {
-    const healthy = await health().catch(() => false);
+    const healthy = await within(health(), signal, false, deps.healthLimitMs ?? HEALTH_CALL_MS);
     if (signal.aborted) return;
     lastHealthy = healthy;
     lastFault = healthy ? await faultOf().catch(() => null) : null;
@@ -690,18 +808,66 @@ export function createRecorderService(deps: RecorderServiceDeps) {
     );
   }
 
-  const restart = async () => {
-    if (deps.platform === "darwin") await run("/bin/launchctl", ["kickstart", "-k", `${target(deps)}/${LABEL}`]);
-    else if (deps.platform === "win32") {
-      await stopRecorder({ run, paths, port, vars: deps.env, settleMs: deps.settleMs, log: deps.log });
-      await run("powershell.exe", psArgs(`Start-ScheduledTask -TaskName ${TASK}`));
-    } else await run("systemctl", ["--user", "restart", `${UNIT}.service`]);
+  /** Asks the OS to restart the service. False when the command failed (a job that is not loaded cannot be restarted). */
+  const restartService = async (): Promise<boolean> => {
+    if (deps.platform === "darwin") return (await run("/bin/launchctl", ["kickstart", "-k", `${target(deps)}/${id.label}`])).ok;
+    if (deps.platform === "win32") {
+      // The task is started even when the old process could not be identified (IgnoreNew keeps one copy), but the restart
+      // does not count as done: a recorder that was not ended has not been restarted.
+      const stopped = await stopRecorder({ run, paths, port, vars: deps.env, settleMs: deps.settleMs, log: deps.log });
+      return (await run("powershell.exe", psArgs(`Start-ScheduledTask -TaskName ${id.task}`))).ok && stopped;
+    }
+    return (await run("systemctl", ["--user", "restart", `${id.unit}.service`])).ok;
   };
+  const note = (step: string, result: "ok" | "failed") => deps.log(`recorder recovery: ${step} ${result} (${deps.platform})`);
+
+  /**
+   * Brings a recorder that stopped answering back: first a restart of the service, then, when that fails or the recorder
+   * still does not answer, the service is built again. Reports success only when the recorder answers. A log out cancels
+   * it between the steps, so a rebuild never starts after the removal began.
+   */
+  async function recover(): Promise<boolean> {
+    const signal = life.signal;
+    const wait = deps.recoverWaitMs ?? RECOVER_WAIT_MS;
+    const answered = async () => {
+      if (!(await waitFor(health, wait, signal))) return false;
+      if (await ensureBundle(signal, wait)) return true;
+      if (!signal.aborted) deps.log("recorder recovery: the trust bundle is not usable");
+      return false;
+    };
+    try {
+      // The recorder answers and only the bundle is unusable: building the bundle is enough, nothing is restarted.
+      if (await within(health(), signal, false, deps.healthLimitMs ?? HEALTH_CALL_MS)) {
+        if (await ensureBundle(signal, wait)) return (recoveryFailed = false), true;
+        if (signal.aborted) return false;
+      }
+      const restarted = await restartService();
+      note("restart", restarted ? "ok" : "failed");
+      if (restarted && (await answered())) return (recoveryFailed = false), true;
+      if (signal.aborted) return false;
+      const built = await installRecorder({ ...deps, identity: id, force: true });
+      note("rebuild", built === "installed" ? "ok" : "failed");
+      if (built === "installed" && !signal.aborted && (await answered())) return (recoveryFailed = false), true;
+    } catch (error) {
+      // Only the kind of error is logged: a message can carry a path or command output.
+      deps.log(`recorder recovery: error (${(error as NodeJS.ErrnoException)?.code ?? "unknown"})`);
+    }
+    if (!signal.aborted) {
+      if (!recoveryFailed) deps.log("the recorder is down and could not be brought back");
+      recoveryFailed = true;
+    }
+    return false;
+  }
   const monitor = createRecorderHealth({
-    check: health,
-    restart,
+    // Up means answering as our recorder and holding a usable trust bundle: an answer alone must not end a recovery that is
+    // still waiting for the bundle, or the retry after the back-off would never come.
+    check: async () => (await within(health(), life.signal, false, deps.healthLimitMs ?? HEALTH_CALL_MS)) && (await bundleExists().catch(() => false)),
+    restart: recover,
     setTimer: deps.setTimer,
-    onChange: () => void check().catch(() => undefined),
+    onChange: (ok) => {
+      if (ok) recoveryFailed = false;
+      void check().catch(() => undefined);
+    },
     extra: async () => {
       const now = lastHealthy ? await faultOf().catch(() => null) : null;
       if (now !== lastFault) await check();
@@ -711,10 +877,27 @@ export function createRecorderService(deps: RecorderServiceDeps) {
   async function waitFor(ok: () => Promise<boolean>, ms: number, signal: AbortSignal) {
     const end = Date.now() + ms;
     while (Date.now() < end && !signal.aborted) {
-      if (await ok()) return true;
+      // A call that never answers ends with the wait, so a stalled listener cannot hold a recovery or a log out.
+      if (await within(ok(), signal, false, Math.max(end - Date.now(), 1))) return true;
       await new Promise((r) => setTimeout(r, 150));
     }
     return false;
+  }
+
+  /** Builds the trust bundle once the recorder has made its CA. A tool that reads only SSL_CERT_FILE needs it. */
+  async function buildBundle(signal: AbortSignal, caWaitMs: number) {
+    if (!(await waitFor(() => stat(paths.ca).then(() => true, () => false), caWaitMs, signal))) return;
+    const caPem = await readFile(paths.ca, "utf8");
+    if (signal.aborted) return;
+    await buildCaBundle({ file: paths.bundle, caPem, platform: deps.platform, exec: run, readFile: (f) => readFile(f, "utf8") }).catch(() => deps.log("the trust bundle could not be built"));
+  }
+  /** After a recovery: the bundle file may be gone (the removal deletes it), and without it every tool stays direct. */
+  /** True when a usable bundle is in place afterwards. A CA that never appears, or a build that fails, is false. */
+  async function ensureBundle(signal: AbortSignal, caWaitMs: number): Promise<boolean> {
+    if (signal.aborted) return false;
+    if (await bundleExists().catch(() => false)) return true;
+    await buildBundle(signal, caWaitMs);
+    return !signal.aborted && (await bundleExists().catch(() => false));
   }
 
   return {
@@ -726,7 +909,7 @@ export function createRecorderService(deps: RecorderServiceDeps) {
       listeners.add(cb);
     },
     status(): RecorderStatus {
-      return { supported, healthy: lastHealthy, restarts: monitor.state().restarts, tools };
+      return { supported, healthy: lastHealthy, recoveryFailed, restarts: monitor.state().restarts, tools };
     },
     /** Starts the periodic health check (start() does this too) and runs one round now: for tests. */
     watch: () => monitor.start(),
@@ -734,23 +917,21 @@ export function createRecorderService(deps: RecorderServiceDeps) {
     /** Installs the service, builds the trust bundle once the recorder has made its CA, checks the tools, and starts watching. */
     async start() {
       if (life.signal.aborted) life = new AbortController();
-      if (removalPending) {
-        if (!(await removeRecorder(deps).then(() => true, () => false))) return;
-        await rm(pendingFile, { force: true });
-        removalPending = false;
-      }
       const { signal } = life;
-      // A log out while this runs aborts the signal: every wait ends, and nothing is started after the abort.
+      // The run is tracked before its first wait, so a stop or a log out that comes while a removal is still pending finds it
+      // and waits for it. A log out aborts the signal: every wait ends, and nothing is started after the abort.
       const work = (async () => {
+        if (removalPending) {
+          if (!(await removeRecorder(deps).then(() => true, () => false))) return;
+          await rm(pendingFile, { force: true });
+          removalPending = false;
+        }
+        if (signal.aborted) return;
         const result = await installRecorder(deps);
         if (signal.aborted) return;
-        supported = result === "installed";
+        supported = result !== "unsupported";
         if (!supported) return;
-        if (await waitFor(() => stat(paths.ca).then(() => true, () => false), 8000, signal)) {
-          const caPem = await readFile(paths.ca, "utf8");
-          if (signal.aborted) return;
-          await buildCaBundle({ file: paths.bundle, caPem, platform: deps.platform, exec: run, readFile: (f) => readFile(f, "utf8") }).catch(() => deps.log("the trust bundle could not be built"));
-        }
+        await buildBundle(signal, 8000);
         await waitFor(health, 5000, signal);
         if (signal.aborted) return;
         await check();
@@ -773,8 +954,15 @@ export function createRecorderService(deps: RecorderServiceDeps) {
       }
       return { port, tools: ready };
     },
-    stop() {
-      monitor.stop();
+    /**
+     * Stops watching, cancels a recovery that is running and waits for it, so nothing reinstalls the service once the plugin
+     * stops or a removal begins. A later start() makes a new run.
+     */
+    async stop() {
+      life.abort();
+      await monitor.halt();
+      await starting?.catch(() => undefined);
+      await checking?.catch(() => undefined);
     },
     /** True while the queue of an earlier login may still be on disk: capture uploads wait. */
     removalPending: () => removalPending,
@@ -796,6 +984,7 @@ export function createRecorderService(deps: RecorderServiceDeps) {
       removalPending = false;
       tools = Object.fromEntries(TOOLS.map((t) => [t, { proxied: false, reason: "not_installed" } as ToolCapability])) as Record<Tool, ToolCapability>;
       lastHealthy = null;
+      recoveryFailed = false;
     },
   };
 }

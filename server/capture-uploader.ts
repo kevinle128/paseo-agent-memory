@@ -84,6 +84,8 @@ export interface CaptureUploaderDeps {
   /** The recorder's data directory (the queue lives here). */
   queueDir: string;
   post(batch: CaptureBatchBody): Promise<CaptureReply>;
+  /** True while the queue may still hold rows of an earlier login: nothing is sent. */
+  paused?(): boolean;
   injections: { list(session: string): Promise<InjectionEntry[]> };
   now(): number;
   log(message: string): void;
@@ -272,7 +274,7 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
   /** Sends batches until nothing is left or one fails. */
   async function pump(): Promise<"idle" | "sent" | "failed" | "waiting"> {
     await load();
-    if (deps.now() < nextTryAt) return "waiting";
+    if (deps.paused?.() || deps.now() < nextTryAt) return "waiting";
     await finalize(false);
     await resetIfQueueStartedOver();
     let sent = false;
@@ -411,7 +413,8 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
       const mine = state.pending.filter((p) => (p.agent ?? p.session) === agent);
       for (const p of mine) closeEnd(p);
       // A boundary the settle timer already took may not be on disk yet: every closed end of the agent is written before the turn goes on.
-      if (mine.some((p) => p.end_seq !== undefined)) await save().catch(() => deps.log("capture: the turn boundary could not be written"));
+      // An end that finalize already moved to the marks may still be in a write on the file's line: that write is awaited too.
+      await (mine.some((p) => p.end_seq !== undefined) ? save() : writing).catch(() => deps.log("capture: the turn boundary could not be written"));
     },
     tick: () => serial(pump),
     status: () => ({ cursor: state.cursor, streamId: state.streamId, pendingMarks: state.marks.length + state.pending.length, nextTryInMs: Math.max(0, nextTryAt - deps.now()), failures }),

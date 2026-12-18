@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHmac } from "node:crypto";
-import { lstat, mkdir, readdir, readFile, rm, stat } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import http from "node:http";
 import { homedir } from "node:os";
@@ -635,6 +635,10 @@ export function createRecorderService(deps: RecorderServiceDeps) {
   let supported = deps.platform === "darwin" || deps.platform === "linux" || deps.platform === "win32";
   let lastHealthy: boolean | null = null;
   const listeners = new Set<() => void>();
+  // A log out that could not remove the recorder's queue (Windows, recorder still running): its rows belong to the old
+  // login, so nothing is uploaded and no recorder is installed until a later removal succeeds. The file survives a restart.
+  const pendingFile = join(deps.dir, "recorder-removal-pending");
+  let removalPending = existsSync(pendingFile);
 
   // One controller per run between a start and the next log out. A log out aborts it: the probes stop, and a check or a
   // start that began before it neither publishes nor starts anything afterwards.
@@ -730,6 +734,11 @@ export function createRecorderService(deps: RecorderServiceDeps) {
     /** Installs the service, builds the trust bundle once the recorder has made its CA, checks the tools, and starts watching. */
     async start() {
       if (life.signal.aborted) life = new AbortController();
+      if (removalPending) {
+        if (!(await removeRecorder(deps).then(() => true, () => false))) return;
+        await rm(pendingFile, { force: true });
+        removalPending = false;
+      }
       const { signal } = life;
       // A log out while this runs aborts the signal: every wait ends, and nothing is started after the abort.
       const work = (async () => {
@@ -767,13 +776,24 @@ export function createRecorderService(deps: RecorderServiceDeps) {
     stop() {
       monitor.stop();
     },
+    /** True while the queue of an earlier login may still be on disk: capture uploads wait. */
+    removalPending: () => removalPending,
     async wipe() {
       // Cancel what is running and wait for it, so nothing starts or publishes after the files are gone.
       life.abort();
       await monitor.halt();
       await starting?.catch(() => undefined);
       await checking?.catch(() => undefined);
-      await removeRecorder(deps);
+      try {
+        await removeRecorder(deps);
+      } catch (error) {
+        removalPending = true;
+        await writeFile(pendingFile, "").catch(() => deps.log("the pending recorder removal could not be noted"));
+        throw error;
+      }
+      // A removal that worked leaves nothing of an earlier login, whatever an earlier failed one noted.
+      await rm(pendingFile, { force: true });
+      removalPending = false;
       tools = Object.fromEntries(TOOLS.map((t) => [t, { proxied: false, reason: "not_installed" } as ToolCapability])) as Record<Tool, ToolCapability>;
       lastHealthy = null;
     },

@@ -689,6 +689,40 @@ describe("log out while the recorder service runs", () => {
     return { x, make: async (dir: string, home: string) => createRecorderService({ dir, home, platform: "win32", port: RECORDER_PORT, pluginDir, exec: x.exec, exists: () => true, settleMs: 1, fault: async () => null, findBinary: async (t) => `C:\\bin\\${t}.exe`, log: () => {}, ...extra }) };
   };
 
+  it("a log out that cannot end the recorder pauses uploads, also after a restart, until a later removal works", async () => {
+    const home = await scratch();
+    const dir = join(home, "data");
+    const p = recorderPaths(dir, home);
+    await mkdir(join(p.data, "queue"), { recursive: true });
+    await writeFile(join(p.data, "queue", "seg-000000000001.jsonl"), "{}\n");
+    let stuck = true;
+    const x = winSystem();
+    const exec = async (file: string, args: string[]) =>
+      stuck && /Get-NetTCPConnection/.test(args.join(" ")) ? { ok: true, out: JSON.stringify({ ok: false, listen: [4321], procs: [], hidden: [4321] }) } : x.exec(file, args);
+    const make = () => createRecorderService({ dir, home, platform: "win32", port: RECORDER_PORT, pluginDir, exec, exists: () => true, settleMs: 1, fault: async () => null, findBinary: async (t) => `C:\\bin\\${t}.exe`, log: () => {} });
+    const first = make();
+    expect(first.removalPending()).toBe(false);
+    await expect(first.wipe()).rejects.toThrow(/recorder_still_running/);
+    expect(first.removalPending()).toBe(true);
+    // The marker outlives the process: the next run of the plugin starts paused.
+    const second = make();
+    expect(second.removalPending()).toBe(true);
+    // A start while the removal still fails installs nothing and keeps the queue.
+    await second.start();
+    expect(second.removalPending()).toBe(true);
+    expect(x.state.steps).not.toContain("register");
+    expect(await readFile(join(p.data, "queue", "seg-000000000001.jsonl"), "utf8")).toBe("{}\n");
+    stuck = false;
+    // The start retries the removal first; its wait for the new recorder's CA is cut short by a log out.
+    const started = second.start();
+    await new Promise((r) => setTimeout(r, 200));
+    expect(second.removalPending()).toBe(false);
+    await expect(stat(join(p.data, "queue", "seg-000000000001.jsonl"))).rejects.toThrow();
+    expect(make().removalPending()).toBe(false);
+    await second.wipe();
+    await started;
+  });
+
   it("a log out during the wait for the CA ends the start: no monitor, no check, the task is unregistered", async () => {
     const home = await scratch();
     const dir = join(home, "data");

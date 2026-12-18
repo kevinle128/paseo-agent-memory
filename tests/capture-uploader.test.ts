@@ -89,6 +89,18 @@ function setup(over: { git?: (cwd: string) => Promise<{ toplevel: string | null;
 const TURN = { tool: "claude" as const, session: "ag1", agent: "ag1" };
 
 describe("capture uploader", () => {
+  it("sends nothing while the queue may still hold rows of an earlier login, and sends again when that is over", async () => {
+    const h = setup();
+    let paused = true;
+    const up = createCaptureUploader({ dir: h.dir, queueDir: h.recorderData, post: h.core.post, paused: () => paused, injections: { list: async () => [] }, now: () => h.clock.now, settleMs: 0, log: () => {}, setTimer: () => () => {} });
+    h.exchange("ag1");
+    expect(await up.tick()).toBe("waiting");
+    expect(h.core.calls).toBe(0);
+    paused = false;
+    expect(await up.tick()).toBe("sent");
+    expect(h.core.allRowSeqs()).toEqual([1, 2, 3]);
+  });
+
   it("a turn end with a folder sends the git remote and toplevel of that folder; one without sends neither", async () => {
     const asked: string[] = [];
     const h = setup({ git: async (cwd) => (asked.push(cwd), { toplevel: "/work/demo", remote: "git@gitlab.example.com:team/demo.git" }) });

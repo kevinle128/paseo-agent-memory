@@ -251,6 +251,7 @@ export default function contribute(server: PluginServerContext) {
   const capture = createCaptureUploader({
     dir,
     queueDir: recorderPaths(dir, paths.home).data,
+    paused: () => recorder.removalPending(),
     post: createCapturePost({ readCredential: () => store.readCredential(), env: process.env, log: (message) => console.error(message) }),
     injections: createInjectionLog({ dir }),
     git: gitIdentity,

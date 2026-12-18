@@ -100,61 +100,79 @@ export function openQueue(dir, options = {}) {
   };
 }
 
-/** Rows with a number above `afterSeq`, at most `limit`, oldest first. A cut last line is skipped. */
-export function readQueue(dir, afterSeq, limit) {
+/** The segment files, oldest first. A directory that is not there is an empty queue; any other failure throws. */
+function listing(qdir) {
+  try {
+    return segments(qdir);
+  } catch (error) {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  }
+}
+
+/**
+ * Rows with a number above `afterSeq`, at most `limit`, oldest first. A malformed line is skipped (`log` is told where). A
+ * segment or a listing that cannot be read ends the read: the rows before it are returned and `stalled` names the cause, so
+ * the caller never moves past rows it has not seen. A cut last line is skipped without a word.
+ */
+export function readQueue(dir, afterSeq, limit, log = () => {}) {
   const qdir = join(dir, "queue");
+  const rows = [];
   let files;
   try {
-    files = segments(qdir);
-  } catch {
-    return [];
+    files = listing(qdir);
+  } catch (error) {
+    return { rows, stalled: { file: "queue", error: String(error.code ?? error.message) } };
   }
-  const rows = [];
   for (let i = 0; i < files.length && rows.length < limit; i++) {
     const nextFirst = i + 1 < files.length ? firstOf(files[i + 1]) : Infinity;
     if (nextFirst - 1 <= afterSeq) continue;
     let text;
     try {
       text = readFileSync(join(qdir, files[i]), "utf8");
-    } catch {
-      continue;
+    } catch (error) {
+      return { rows, stalled: { file: files[i], error: String(error.code ?? error.message) } };
     }
-    for (const line of text.split("\n")) {
-      if (!line) continue;
+    const lines = text.split("\n");
+    for (let n = 0; n < lines.length; n++) {
+      if (!lines[n]) continue;
       let row;
       try {
-        row = JSON.parse(line);
+        row = JSON.parse(lines[n]);
       } catch {
+        if (n < lines.length - 1) log(`queue: skipped a malformed line ${n + 1} in ${files[i]}`);
         continue;
       }
       if (row.seq > afterSeq) rows.push(row);
       if (rows.length >= limit) break;
     }
   }
-  return rows;
+  return { rows, stalled: null };
 }
 
-/** The number of the newest row (0 when there is none). Part B of the plan reads it to place a turn end. */
+/**
+ * The number of the newest row: 0 when the queue has none, null when the queue cannot be read now. Part B of the plan reads
+ * it to place a turn end.
+ */
 export function lastSeq(dir) {
   const qdir = join(dir, "queue");
-  let files;
   try {
-    files = segments(qdir);
-  } catch {
-    return 0;
-  }
-  for (let i = files.length - 1; i >= 0; i--) {
-    const lines = readFileSync(join(qdir, files[i]), "utf8").split("\n");
-    for (let j = lines.length - 1; j >= 0; j--) {
-      if (!lines[j]) continue;
-      try {
-        return JSON.parse(lines[j]).seq;
-      } catch {
-        // a cut last line: look one further back
+    const files = listing(qdir);
+    for (let i = files.length - 1; i >= 0; i--) {
+      const lines = readFileSync(join(qdir, files[i]), "utf8").split("\n");
+      for (let j = lines.length - 1; j >= 0; j--) {
+        if (!lines[j]) continue;
+        try {
+          return JSON.parse(lines[j]).seq;
+        } catch {
+          // a cut last line: look one further back
+        }
       }
     }
+    return 0;
+  } catch {
+    return null;
   }
-  return 0;
 }
 
 /**

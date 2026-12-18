@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -15,7 +15,7 @@ afterEach(() => {
 class FakeCore {
   batches = new Map<string, CaptureBatchBody>();
   rows = new Map<string, number[]>();
-  marks: { turn_id: string; end_seq: number; session_id: string; injected?: string | null }[] = [];
+  marks: { turn_id: string; end_seq: number; session_id: string; injected?: string | null; task_id?: string | null }[] = [];
   through = new Map<string, number>();
   down = 0;
   /** The next answers that never come back after the batch was stored (a lost ack). */
@@ -39,9 +39,8 @@ class FakeCore {
       const seen = this.rows.get(b.stream_id) ?? [];
       for (const r of b.rows) if (!seen.includes(r.seq)) seen.push(r.seq);
       this.rows.set(b.stream_id, seen);
-      let t = through;
-      while (seen.includes(t + 1)) t += 1;
-      this.through.set(b.stream_id, t);
+      // An accepted batch moves the stream up to its last number, whatever holes the device's pruned queue has.
+      this.through.set(b.stream_id, b.rows.length > 0 ? Math.max(through, b.to_seq) : through);
       this.marks.push(...b.turns);
     }
     if (this.loseAcks > 0) {
@@ -59,6 +58,7 @@ function setup(over: { git?: (cwd: string) => Promise<{ toplevel: string | null;
   const recorderData = join(dir, "recorder-data");
   const queue = openQueue(recorderData, over.segmentBytes ? { segmentBytes: over.segmentBytes } : undefined);
   const core = new FakeCore();
+  const logs: string[] = [];
   const clock = { now: Date.parse("2026-12-09T04:00:00Z") };
   const timers: { fn: () => void; at: number }[] = [];
   const make = () =>
@@ -71,7 +71,7 @@ function setup(over: { git?: (cwd: string) => Promise<{ toplevel: string | null;
       batchRows: over.batchRows ?? 200,
       ...(over.git ? { git: over.git } : {}),
       settleMs: over.settleMs ?? 0,
-      log: () => {},
+      log: (line) => logs.push(line),
       setTimer: (fn, ms) => (timers.push({ fn, at: clock.now + ms }), () => {}),
     });
   const exchange = (agent: string, n = 1) => {
@@ -83,12 +83,24 @@ function setup(over: { git?: (cwd: string) => Promise<{ toplevel: string | null;
     }
     return seqs;
   };
-  return { dir, recorderData, queue, core, clock, make, exchange, timers };
+  return { dir, recorderData, queue, core, clock, make, exchange, timers, logs };
 }
 
 const TURN = { tool: "claude" as const, session: "ag1", agent: "ag1" };
 
 describe("capture uploader", () => {
+  it("sends nothing while the queue may still hold rows of an earlier login, and sends again when that is over", async () => {
+    const h = setup();
+    let paused = true;
+    const up = createCaptureUploader({ dir: h.dir, queueDir: h.recorderData, post: h.core.post, paused: () => paused, injections: { list: async () => [] }, now: () => h.clock.now, settleMs: 0, log: () => {}, setTimer: () => () => {} });
+    h.exchange("ag1");
+    expect(await up.tick()).toBe("waiting");
+    expect(h.core.calls).toBe(0);
+    paused = false;
+    expect(await up.tick()).toBe("sent");
+    expect(h.core.allRowSeqs()).toEqual([1, 2, 3]);
+  });
+
   it("a turn end with a folder sends the git remote and toplevel of that folder; one without sends neither", async () => {
     const asked: string[] = [];
     const h = setup({ git: async (cwd) => (asked.push(cwd), { toplevel: "/work/demo", remote: "git@gitlab.example.com:team/demo.git" }) });
@@ -146,7 +158,7 @@ describe("capture uploader", () => {
     expect(decoded).toContain("authorization: [redacted]");
   });
 
-  it("does not move the cursor when the answer is lost, and the second try is the same batch", async () => {
+  it("does not move the cursor when the answer is lost, and the next try sends the rows in smaller batches that Core takes again", async () => {
     const h = setup();
     const up = h.make();
     h.exchange("ag1");
@@ -157,8 +169,8 @@ describe("capture uploader", () => {
     h.clock.now += 5_000; // the wait after a failed try
     await up.tick();
     expect(up.status().cursor).toBe(3);
-    expect(h.core.batches.size).toBe(1);
-    expect(h.core.allRowSeqs()).toEqual([1, 2, 3]);
+    expect([...new Set(h.core.allRowSeqs())].sort()).toEqual([1, 2, 3]);
+    expect(new Set(h.core.marks.map((m) => m.turn_id)).size).toBe(1);
   });
 
   it("the plugin is killed right after the turn end: the new process still sends the end mark", async () => {
@@ -316,6 +328,74 @@ describe("the queue on disk", () => {
   });
 });
 
+describe("a queue that cannot be read", () => {
+  it("a segment that fails to read once is sent after it becomes readable, and nothing after it is acked before it", async () => {
+    const h = setup({ segmentBytes: 600 });
+    const up = h.make();
+    for (let i = 0; i < 6; i++) h.exchange(`ag${i}`);
+    const dir = join(h.recorderData, "queue");
+    const files = readdirSync(dir).filter((f) => f.endsWith(".jsonl")).sort();
+    expect(files.length).toBeGreaterThan(2);
+    // A directory in place of the segment fails to read for every user, root included.
+    const seg = join(dir, files[1]!);
+    renameSync(seg, `${seg}.away`);
+    mkdirSync(seg);
+    await up.tick();
+    await up.tick();
+    const before = h.core.allRowSeqs();
+    const cursor = up.status().cursor;
+    expect(before.length).toBeGreaterThan(0);
+    expect(before).toEqual(Array.from({ length: before.length }, (_, i) => i + 1));
+    expect(cursor).toBe(before.length);
+    expect(cursor).toBeLessThan(18);
+    expect(h.logs.filter((l) => l.includes("cannot read the queue"))).toHaveLength(1);
+    rmSync(seg, { recursive: true });
+    renameSync(`${seg}.away`, seg);
+    await up.tick();
+    expect(h.core.allRowSeqs()).toEqual(Array.from({ length: 18 }, (_, i) => i + 1));
+    expect(up.status().cursor).toBe(18);
+  });
+
+  it("a malformed line is skipped, logged once with its place, and the rows around it are sent", async () => {
+    const h = setup();
+    const up = h.make();
+    h.exchange("ag1");
+    appendFileSync(join(h.recorderData, "queue", readdirSync(join(h.recorderData, "queue"))[0]!), "{broken\n");
+    h.exchange("ag2");
+    await up.tick();
+    h.exchange("ag3");
+    await up.tick();
+    expect(h.core.allRowSeqs()).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    expect(h.logs.filter((l) => /malformed line 4 in seg-/.test(l))).toHaveLength(1);
+  });
+
+  it("a failed queue listing keeps the stream and the marks", async () => {
+    const h = setup();
+    const up = h.make();
+    h.exchange("ag1");
+    await up.tick();
+    const stream = up.status().streamId;
+    expect(up.status().cursor).toBe(3);
+    h.exchange("ag2");
+    h.core.down = 1;
+    await up.noteTurnEnd({ tool: "claude", session: "ag2", agent: "ag2" });
+    await up.tick();
+    expect(up.status().pendingMarks).toBe(1);
+    // The queue directory cannot be listed: a file stands in its place.
+    const queueDir = join(h.recorderData, "queue");
+    renameSync(queueDir, `${queueDir}-away`);
+    writeFileSync(queueDir, "not a directory");
+    h.clock.now += 120_000;
+    await up.tick();
+    expect(up.status()).toMatchObject({ streamId: stream, cursor: 3, pendingMarks: 1 });
+    rmSync(queueDir);
+    renameSync(`${queueDir}-away`, queueDir);
+    await up.tick();
+    expect(up.status()).toMatchObject({ streamId: stream, cursor: 6, pendingMarks: 0 });
+    expect(h.core.marks).toMatchObject([{ session_id: "ag2", end_seq: 6 }]);
+  });
+});
+
 describe("a batch that Core refuses", () => {
   const poisonRow = (h: ReturnType<typeof setup>) => h.queue.append({ kind: "req", ex: "p", tool: "claude", agent: "agp", pid: null, raw: Buffer.from("POISON").toString("base64") });
 
@@ -351,6 +431,179 @@ describe("a batch that Core refuses", () => {
     expect(up.status().cursor).toBe(12);
     expect([...h.core.batches.values()].flatMap((b) => b.rows).every((r) => r.kind !== "skipped")).toBe(true);
     expect(h.core.allRowSeqs().sort((a, b) => a - b)).toEqual(Array.from({ length: 12 }, (_, i) => i + 1));
+  });
+});
+
+describe("turn boundary and task", () => {
+  const req = (queue: { append(r: object): number }, agent: string, ex: string) => queue.append({ kind: "req", ex, tool: "claude", agent, pid: null, raw: "e30=" });
+  const fire = (h: ReturnType<typeof setup>) => { for (const t of h.timers.splice(0)) t.fn(); };
+
+  it("a turn end carries the task of its pane, an explicit null, or no field for a native turn", async () => {
+    const h = setup();
+    const up = h.make();
+    for (const [session, extra] of [["a", { task: "wi-1" }], ["b", { task: null }], ["c", {}]] as const) {
+      h.exchange(session);
+      await up.noteTurnEnd({ tool: "claude", session, agent: session, ...extra });
+    }
+    await up.tick();
+    const bySession = Object.fromEntries(h.core.marks.map((m) => [m.session_id, m]));
+    expect(bySession.a!.task_id).toBe("wi-1");
+    expect(bySession.b).toHaveProperty("task_id", null);
+    expect(bySession.c).not.toHaveProperty("task_id");
+  });
+
+  it("a pending turn end keeps its task across a restart", async () => {
+    const h = setup({ settleMs: 5_000 });
+    h.exchange("a");
+    await h.make().noteTurnEnd({ ...TURN, session: "a", agent: "a", task: "wi-9" });
+    const second = h.make();
+    await second.start();
+    await second.tick();
+    expect(h.core.marks[0]).toMatchObject({ session_id: "a", task_id: "wi-9" });
+  });
+
+  it("a turn start returns while a post is still held, with the boundary already taken", async () => {
+    const h = setup({ settleMs: 1500 });
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const post = h.core.post;
+    h.core.post = async (b) => (await gate, post(b));
+    const up = h.make();
+    h.exchange("ag1");
+    await up.noteTurnEnd(TURN);
+    const sending = up.tick(); // the post is held
+    await new Promise((r) => setTimeout(r, 5));
+    // The turn start ends (its file write included) while the post is still held.
+    const started = await Promise.race([up.noteTurnStart("ag1").then(() => true), new Promise<boolean>((r) => setTimeout(() => r(false), 2_000))]);
+    expect(started).toBe(true);
+    h.exchange("ag1");
+    release();
+    await sending;
+    fire(h);
+    await up.tick();
+    expect(h.core.marks.map((m) => m.end_seq)).toEqual([3]);
+  });
+
+  it("two turns of one agent during a blocked post get their own boundaries", async () => {
+    const h = setup({ settleMs: 1500 });
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const post = h.core.post;
+    h.core.post = async (b) => (await gate, post(b));
+    const up = h.make();
+    h.exchange("ag1");
+    const sending = up.tick(); // the post is held
+    void up.noteTurnEnd(TURN); // its file write waits behind the held post
+    await new Promise((r) => setTimeout(r, 5));
+    fire(h);
+    h.exchange("ag1");
+    void up.noteTurnStart("ag1");
+    void up.noteTurnEnd(TURN);
+    await new Promise((r) => setTimeout(r, 5));
+    fire(h);
+    release();
+    await sending;
+    await up.tick();
+    expect(h.core.marks.map((m) => m.end_seq)).toEqual([3, 6]);
+  });
+
+  it("the next turn's start closes the boundary of a turn ended less than the settle wait ago", async () => {
+    const h = setup({ settleMs: 1500 });
+    const up = h.make();
+    h.exchange("ag1");
+    await up.noteTurnEnd(TURN);
+    await up.noteTurnStart("ag1");
+    h.exchange("ag1");
+    fire(h);
+    await up.noteTurnEnd(TURN);
+    fire(h);
+    await up.tick();
+    expect(h.core.marks.map((m) => m.end_seq)).toEqual([3, 6]);
+  });
+
+  it("a reply row that lands after the turn end and inside the settle wait belongs to that turn", async () => {
+    const h = setup({ settleMs: 1500 });
+    const up = h.make();
+    req(h.queue, "ag1", "x1");
+    await up.noteTurnEnd(TURN);
+    h.queue.append({ kind: "res", ex: "x1", status: 200, raw: "e30=" });
+    fire(h);
+    await up.tick();
+    expect(h.core.marks[0]!.end_seq).toBe(2);
+  });
+
+  it("a restart inside the settle wait takes the boundary at start", async () => {
+    const h = setup({ settleMs: 5_000 });
+    h.exchange("ag1");
+    await h.make().noteTurnEnd(TURN);
+    h.exchange("ag1");
+    const second = h.make();
+    await second.start();
+    await second.tick();
+    expect(h.core.marks[0]!.end_seq).toBe(6);
+  });
+
+  it("a restart after the boundary was stored keeps it", async () => {
+    const h = setup({ settleMs: 5_000 });
+    h.exchange("ag1");
+    const first = h.make();
+    await first.noteTurnEnd(TURN);
+    await first.noteTurnStart("ag1");
+    h.exchange("ag1");
+    const second = h.make();
+    await second.start();
+    await second.tick();
+    expect(h.core.marks[0]!.end_seq).toBe(3);
+  });
+
+  it("a restart while a post is still held keeps the boundary the turn start took", async () => {
+    const h = setup({ settleMs: 5_000 });
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const post = h.core.post;
+    h.core.post = async (b) => (await gate, post(b));
+    h.exchange("ag1");
+    const first = h.make();
+    await first.noteTurnEnd(TURN);
+    const sending = first.tick(); // the post is held and never ends before the restart
+    await new Promise((r) => setTimeout(r, 5));
+    await first.noteTurnStart("ag1");
+    h.exchange("ag1"); // the next turn's rows
+    expect((JSON.parse(readFileSync(join(h.dir, "capture-state.json"), "utf8")) as { pending: { end_seq?: number }[] }).pending[0]?.end_seq).toBe(3);
+    h.core.post = post;
+    const second = h.make();
+    await second.start();
+    await second.tick();
+    expect(h.core.marks[0]!.end_seq).toBe(3);
+    first.stop();
+    release();
+    await sending;
+  });
+
+  it("a restart while a post is held keeps the boundary the settle timer took before the next turn", async () => {
+    const h = setup({ settleMs: 5_000 });
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const post = h.core.post;
+    h.core.post = async (b) => (await gate, post(b));
+    h.exchange("ag1");
+    const first = h.make();
+    await first.noteTurnEnd(TURN);
+    const sending = first.tick(); // the post is held, so the finalize the timer queues waits behind it
+    await new Promise((r) => setTimeout(r, 5));
+    h.clock.now += 6_000;
+    h.timers[0]!.fn(); // the settle timer takes the boundary
+    await first.noteTurnStart("ag1");
+    h.exchange("ag1"); // the next turn's rows
+    expect((JSON.parse(readFileSync(join(h.dir, "capture-state.json"), "utf8")) as { pending: { end_seq?: number }[] }).pending[0]?.end_seq).toBe(3);
+    h.core.post = post;
+    const second = h.make();
+    await second.start();
+    await second.tick();
+    expect(h.core.marks[0]!.end_seq).toBe(3);
+    first.stop();
+    release();
+    await sending;
   });
 });
 
@@ -404,5 +657,156 @@ describe("redaction", () => {
     const open = redactRow({ seq: 3, t: 1, kind: "ws-open", req, res: Buffer.from("HTTP/1.1 101 x\r\nSet-Cookie: a=b\r\n\r\n").toString("base64") });
     expect(Buffer.from(String(open.req), "base64").toString("latin1")).not.toContain("Bearer abc");
     expect(Buffer.from(String(open.res), "base64").toString("latin1")).toContain("Set-Cookie: [redacted]");
+  });
+
+  it("a decoded message that contains a blank line is uploaded unchanged", () => {
+    const text = '{"input":"Authorization: Bearer abc\\r\\n\\r\\ncookie: x"}';
+    const raw = Buffer.from(`GET / HTTP/1.1\r\nauthorization: Bearer abc\r\n\r\n${text}`).toString("base64");
+    const row = { seq: 5, t: 1, kind: "ws-msg", dir: "c2s" as const, op: 1, raw };
+    expect(redactRow(row)).toEqual(row);
+  });
+});
+
+describe("bounded batches and refusals", () => {
+  const mark = (n: number, end_seq: number, injected: string | null = null) => ({ turn_id: `s${n}:1`, session_id: `s${n}`, tool: "claude" as const, key: { agent: `s${n}`, pid: null }, end_seq, ended_at: 1, injected });
+  const seed = (h: ReturnType<typeof setup>, marks: ReturnType<typeof mark>[]) => writeFileSync(join(h.dir, "capture-state.json"), JSON.stringify({ streamId: "st", cursor: 0, pending: [], marks, lastEndAt: {}, turnCount: {} }));
+  const drain = async (up: ReturnType<ReturnType<typeof setup>["make"]>, h: ReturnType<typeof setup>, done: () => boolean) => {
+    await up.start();
+    for (let i = 0; i < 40 && !done(); i++) {
+      await up.tick();
+      h.clock.now += 70_000;
+    }
+  };
+
+  it("a timed-out batch is sent again at half the rows, and an ack grows the batch back", async () => {
+    const h = setup({ batchRows: 8 });
+    h.exchange("ag1", 4);
+    const sizes: number[] = [];
+    let slow = 1;
+    const up = createCaptureUploader({ dir: h.dir, queueDir: h.recorderData, post: async (b) => { sizes.push(b.rows.length); if (slow-- > 0) throw new Error("This operation was aborted"); return h.core.post(b); }, injections: { list: async () => [] }, now: () => h.clock.now, batchRows: 8, settleMs: 0, log: () => undefined });
+    await drain(up, h, () => up.status().cursor >= 12);
+    expect(sizes.slice(0, 3)).toEqual([8, 4, 8]);
+    expect(h.core.allRowSeqs().sort((a, b) => a - b)).toEqual(Array.from({ length: 12 }, (_, i) => i + 1));
+  });
+
+  it("a batch Core already stored is accepted again in halves, and the cursor moves on", async () => {
+    const h = setup({ batchRows: 8 });
+    h.exchange("ag1", 2);
+    let first = true;
+    const tries: number[][] = [];
+    const up = createCaptureUploader({ dir: h.dir, queueDir: h.recorderData, post: async (b) => { tries.push(b.rows.map((r) => r.seq)); const r = await h.core.post(b); if (first) { first = false; throw new Error("aborted"); } return r; }, injections: { list: async () => [] }, now: () => h.clock.now, batchRows: 8, settleMs: 0, log: () => undefined });
+    await drain(up, h, () => up.status().cursor >= 6);
+    // The stored six rows are sent again as two batches of three, not as the same six.
+    expect(tries.slice(0, 3)).toEqual([[1, 2, 3, 4, 5, 6], [1, 2, 3], [4, 5, 6]]);
+    expect(up.status().cursor).toBe(6);
+    expect(h.core.through.values().next().value).toBe(6);
+  });
+
+  it("501 marks without rows go in several batches and all reach Core", async () => {
+    const h = setup();
+    seed(h, Array.from({ length: 501 }, (_, i) => mark(i, 0)));
+    const up = h.make();
+    await drain(up, h, () => up.status().pendingMarks === 0);
+    expect(h.core.marks).toHaveLength(501);
+    expect([...h.core.batches.values()].every((b) => b.turns.length <= 200)).toBe(true);
+  });
+
+  it("501 marks with rows go in several batches and all reach Core", async () => {
+    const h = setup();
+    h.exchange("ag1");
+    seed(h, Array.from({ length: 501 }, (_, i) => mark(i, 3)));
+    const up = h.make();
+    await drain(up, h, () => up.status().pendingMarks === 0);
+    expect(h.core.marks).toHaveLength(501);
+    expect(h.core.allRowSeqs().sort()).toEqual([1, 2, 3]);
+    expect([...h.core.batches.values()].every((b) => b.turns.length <= 200)).toBe(true);
+  });
+
+  it("marks with large injected text are split by size", async () => {
+    const h = setup();
+    seed(h, Array.from({ length: 5 }, (_, i) => mark(i, 0, "x".repeat(400_000))));
+    const up = h.make();
+    await drain(up, h, () => up.status().pendingMarks === 0);
+    expect(h.core.marks).toHaveLength(5);
+    for (const b of h.core.batches.values()) expect(Buffer.byteLength(JSON.stringify(b.turns), "utf8")).toBeLessThanOrEqual(1024 * 1024);
+  });
+
+  it("marks with multibyte injected text are split by their UTF-8 size, not their length", async () => {
+    const h = setup();
+    // Each mark is about 300 KB in UTF-8 but 150 K characters: five fit in 1 MiB by length, not by bytes.
+    seed(h, Array.from({ length: 5 }, (_, i) => mark(i, 0, "đ".repeat(150_000))));
+    const up = h.make();
+    await drain(up, h, () => up.status().pendingMarks === 0);
+    expect(h.core.marks).toHaveLength(5);
+    expect(h.core.batches.size).toBeGreaterThan(1);
+    for (const b of h.core.batches.values()) expect(Buffer.byteLength(JSON.stringify(b.turns), "utf8")).toBeLessThanOrEqual(1024 * 1024);
+  });
+
+  it("a valid mark larger than 1 MiB travels alone, and the normal marks after it follow", async () => {
+    const h = setup();
+    seed(h, [mark(0, 0, "y".repeat(1_100_000)), mark(1, 0), mark(2, 0)]);
+    const up = h.make();
+    await drain(up, h, () => up.status().pendingMarks === 0);
+    const big = [...h.core.batches.values()].find((b) => b.turns.some((t) => t.turn_id === "s0:1"))!;
+    expect(big.turns).toHaveLength(1);
+    expect(big.rows).toHaveLength(0);
+    expect(h.core.marks.map((m) => m.turn_id).sort()).toEqual(["s0:1", "s1:1", "s2:1"]);
+  });
+
+  it("one bad mark among many is dropped alone and the others are sent", async () => {
+    const h = setup();
+    seed(h, [mark(0, 0), mark(1, 0), mark(2, 0), mark(3, 0)]);
+    h.core.refuse = (b) => (b.turns.some((t) => t.turn_id === "s2:1") ? 400 : null);
+    const up = h.make();
+    await drain(up, h, () => up.status().pendingMarks === 0);
+    expect(h.core.marks.map((m) => m.turn_id).sort()).toEqual(["s0:1", "s1:1", "s3:1"]);
+    expect(h.logs.some((l) => l.includes("s2:1") && l.includes("dropped"))).toBe(true);
+  });
+
+  it("one valid row and one invalid mark: the row reaches Core unchanged and only the mark is dropped", async () => {
+    const h = setup();
+    h.exchange("ag1");
+    seed(h, [mark(0, 3), mark(1, 3)]);
+    h.core.refuse = (b) => (b.turns.some((t) => t.turn_id === "s1:1") ? 400 : null);
+    const up = h.make();
+    await drain(up, h, () => up.status().pendingMarks === 0);
+    const rows = [...h.core.batches.values()].flatMap((b) => b.rows);
+    expect(rows.map((r) => r.seq)).toEqual([1, 2, 3]);
+    expect(rows.every((r) => r.kind !== "skipped")).toBe(true);
+    expect(h.core.marks.map((m) => m.turn_id)).toEqual(["s0:1"]);
+  });
+
+  it("a refused single row gets a placeholder without marks, and its marks go next", async () => {
+    const h = setup();
+    const poison = h.queue.append({ kind: "req", ex: "p", tool: "claude", agent: "agp", pid: null, raw: Buffer.from("POISON").toString("base64") });
+    seed(h, [mark(0, poison)]);
+    h.core.refuse = (b) => (b.rows.some((r) => r.kind === "req") ? 400 : null);
+    const up = h.make();
+    await drain(up, h, () => up.status().pendingMarks === 0);
+    const holes = [...h.core.batches.values()].filter((b) => b.rows.some((r) => r.kind === "skipped"));
+    expect(holes).toHaveLength(1);
+    expect(holes[0]!.turns).toEqual([]);
+    expect(h.core.marks.map((m) => m.turn_id)).toEqual(["s0:1"]);
+  });
+
+  it("the cursor never moves past Core's through", async () => {
+    const h = setup();
+    h.exchange("ag1", 2);
+    const up = createCaptureUploader({ dir: h.dir, queueDir: h.recorderData, post: async (b) => ({ status: 200, through: Math.min(b.to_seq, 4) }), injections: { list: async () => [] }, now: () => h.clock.now, settleMs: 0, log: () => undefined });
+    await up.tick();
+    expect(up.status().cursor).toBe(4);
+  });
+
+  it("a missing state file over a partially pruned queue uploads without a loop", async () => {
+    const h = setup({ segmentBytes: 400 });
+    h.exchange("ag1", 6);
+    const first = h.make();
+    await first.tick();
+    rmSync(join(h.dir, "capture-state.json"));
+    const second = h.make();
+    await second.tick();
+    await second.tick();
+    expect(h.core.calls).toBeLessThan(6);
+    expect(second.status().cursor).toBe(18);
   });
 });

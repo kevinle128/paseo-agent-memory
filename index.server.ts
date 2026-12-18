@@ -49,10 +49,10 @@ import { createHarnessSetup } from "./server/harness-setup";
 import { codexDir, detectHarnesses, detectManagedTargets, findCliBinary, findCodexBinary, resolvePaths, searchDirs } from "./server/harness-paths";
 import { createManagedHome, type ManagedReport } from "./server/managed-home";
 import { createInstallerRunner } from "./server/hooks-installer";
-import { codexHookCommand, createHooksList, migrateCodexHooks } from "./server/codex-hooks";
+import { codexHookCommand, createHooksList, removeMovedHooks, settleCodexHooks } from "./server/codex-hooks";
 import { chainOpenSteps } from "./server/agy-gateway-env";
 import { createDeviceAgent } from "./server/device-agent";
-import { createCaptureTurnHook } from "./server/capture-hook";
+import { createCaptureTurnHook, createCaptureTurnStartHook } from "./server/capture-hook";
 import { createQuotaTurnHook } from "./server/quota-switch";
 import { createCapturePost } from "./server/capture-transport";
 import { createCaptureUploader } from "./server/capture-uploader";
@@ -201,7 +201,7 @@ export default function contribute(server: PluginServerContext) {
   // The Codex hooks live in hooks.json only; the proxy installer writes them into config.toml, so this runs after it.
   const codexCommand = codexHookCommand(paths.home);
   const moveCodexHooks = () =>
-    migrateCodexHooks({
+    settleCodexHooks({
       home: paths.home,
       codexDir: codexDir(paths),
       command: codexCommand,
@@ -216,15 +216,18 @@ export default function contribute(server: PluginServerContext) {
     now: Date.now,
     signal: lifetime.signal,
     afterCodexHooks: moveCodexHooks,
+    removeCodexHooks: (saved) => removeMovedHooks({ codexDir: codexDir(saved), command: codexHookCommand(saved.home), now: Date.now() }),
   });
-  // The recorder is an OS service of its own (macOS and Linux). The agent starts it once Core has answered.
+  // One runner for the whole run, so it remembers a probe child that did not end and starts no second one for that tool.
+  const toolRun = runTool(25_000, searchDirs(process.env, paths).join(delimiter), { log: (message) => console.error(message) });
+  // The recorder is an OS service of its own (macOS, Linux and Windows). The agent starts it once Core has answered.
   const recorder = createRecorderService({
     dir,
     platform: process.platform,
     home: paths.home,
     findBinary: (tool) => findCliBinary(tool, process.env, paths),
     // The real tool runs once against the recorder's probe host, in a folder of its own that goes away after.
-    toolProbe: async (tool, binary) => {
+    toolProbe: async (tool, binary, signal) => {
       const scratch = join(dir, `probe-${tool}-${process.pid}`);
       try {
         return await probeTool(tool, binary, {
@@ -232,7 +235,8 @@ export default function contribute(server: PluginServerContext) {
           port: RECORDER_PORT,
           home: paths.home,
           scratch,
-          run: runTool(25_000, searchDirs(process.env, paths).join(delimiter)),
+          signal,
+          run: toolRun,
           hits: () => fetchProbeHits(RECORDER_PORT),
           writeFile: writePrivate,
           log: (message) => console.error(message),
@@ -247,7 +251,8 @@ export default function contribute(server: PluginServerContext) {
   const capture = createCaptureUploader({
     dir,
     queueDir: recorderPaths(dir, paths.home).data,
-    post: createCapturePost({ readCredential: () => store.readCredential(), env: process.env }),
+    paused: () => recorder.removalPending(),
+    post: createCapturePost({ readCredential: () => store.readCredential(), env: process.env, log: (message) => console.error(message) }),
     injections: createInjectionLog({ dir }),
     git: gitIdentity,
     now: Date.now,
@@ -346,7 +351,12 @@ export default function contribute(server: PluginServerContext) {
           log: (message) => console.error(message),
         });
       })().catch(() => console.error("watchdog install failed"));
-      void moveCodexHooks().catch(() => console.error("codex hooks move failed"));
+      // A client whose installer failed last time gets one more run, and the Codex hooks are moved and checked.
+      void (async () => {
+        const credential = await store.readCredential().catch(() => null);
+        if (credential) harness.retryFailedInstalls(credential);
+        await harness.reconcileCodexHooks();
+      })().catch(() => console.error("codex hooks move failed"));
     })
     .then(
       () => null,
@@ -422,6 +432,7 @@ export default function contribute(server: PluginServerContext) {
   server.addHook("agent.close.after", async (payload) => deviceAgent.agentEnded(payload.agent.id));
   server.addHook("agent.archive.after", async (payload) => deviceAgent.agentEnded(payload.agent.id));
   server.addHook("agent.turn.after", createCaptureTurnHook({ noteTurnEnd }));
+  server.addHook("agent.turn.before", createCaptureTurnStartHook({ noteTurnStart: (agent) => capture.noteTurnStart(agent) }));
   // A turn that failed on the account's quota moves the tool to the next account and sends the message again, for sessions the recorder does not see too.
   server.addHook(
     "agent.turn.after",

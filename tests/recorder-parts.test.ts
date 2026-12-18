@@ -1,12 +1,14 @@
-import { appendFileSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { deflateRawSync } from "node:zlib";
+import { createDeflateRaw, deflateRawSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { tmp } from "./support/recorder-harness";
 // @ts-expect-error plain ESM without types: the recorder runs as its own service
 import { classifyHttp, classifyWsFrame, resetFrom, usageSignal } from "../recorder/quota.mjs";
 import { openQueue, readQueue } from "../server/recorder-queue.mjs";
+// @ts-expect-error plain ESM without types
+import { pidFromNetstat } from "../recorder/netstat.mjs";
 // @ts-expect-error plain ESM without types
 import { WsDecoder } from "../recorder/ws.mjs";
 // @ts-expect-error plain ESM without types
@@ -71,9 +73,9 @@ describe("record queue", () => {
     expect(statSync(join(dir, "queue")).mode & 0o777).toBe(0o700);
     const file = join(dir, "queue", readdirSync(join(dir, "queue"))[0]!);
     expect(statSync(file).mode & 0o777).toBe(0o600);
-    expect(readQueue(dir, 0, 10).map((r: { seq: number }) => r.seq)).toEqual([1, 2]);
-    expect(readQueue(dir, 1, 10).map((r: { seq: number }) => r.seq)).toEqual([2]);
-    expect(readQueue(dir, 0, 1)).toHaveLength(1);
+    expect(readQueue(dir, 0, 10).rows.map((r: { seq: number }) => r.seq)).toEqual([1, 2]);
+    expect(readQueue(dir, 1, 10).rows.map((r: { seq: number }) => r.seq)).toEqual([2]);
+    expect(readQueue(dir, 0, 1).rows).toHaveLength(1);
   });
   it("continues the numbers after a restart and cuts a half-written last line", () => {
     const dir = tmp("queue-");
@@ -85,7 +87,7 @@ describe("record queue", () => {
     const q2 = openQueue(dir);
     expect(q2.append({ kind: "res" })).toBe(2);
     q2.close();
-    expect(readQueue(dir, 0, 10).map((r: { seq: number; kind: string }) => `${r.seq}${r.kind}`)).toEqual(["1req", "2res"]);
+    expect(readQueue(dir, 0, 10).rows.map((r: { seq: number; kind: string }) => `${r.seq}${r.kind}`)).toEqual(["1req", "2res"]);
   });
   it("starts a new file when the old one is full, and reads across files", () => {
     const dir = tmp("queue-");
@@ -93,8 +95,8 @@ describe("record queue", () => {
     for (let i = 0; i < 10; i++) q.append({ kind: "req", pad: "x".repeat(60) });
     q.close();
     expect(readdirSync(join(dir, "queue")).filter((n) => n.endsWith(".jsonl")).length).toBeGreaterThan(1);
-    expect(readQueue(dir, 0, 100)).toHaveLength(10);
-    expect(readQueue(dir, 7, 100).map((r: { seq: number }) => r.seq)).toEqual([8, 9, 10]);
+    expect(readQueue(dir, 0, 100).rows).toHaveLength(10);
+    expect(readQueue(dir, 7, 100).rows.map((r: { seq: number }) => r.seq)).toEqual([8, 9, 10]);
   });
   it("a failed append leaves no gap in the numbers", () => {
     const dir = tmp("queue-");
@@ -106,7 +108,39 @@ describe("record queue", () => {
     rmSync(fault);
     expect(q.append({ kind: "res" })).toBe(2);
     q.close();
-    expect(readQueue(dir, 0, 10).map((r: { seq: number }) => r.seq)).toEqual([1, 2]);
+    expect(readQueue(dir, 0, 10).rows.map((r: { seq: number }) => r.seq)).toEqual([1, 2]);
+  });
+  it("a segment that cannot be read stops the read and returns the rows before it", () => {
+    const dir = tmp("queue-");
+    const q = openQueue(dir, { segmentBytes: 200 });
+    for (let i = 0; i < 10; i++) q.append({ kind: "req", pad: "x".repeat(60) });
+    q.close();
+    const files = readdirSync(join(dir, "queue")).sort();
+    // A directory in place of the segment fails to read for every user, root included.
+    const seg = join(dir, "queue", files[1]!);
+    renameSync(seg, `${seg}.away`);
+    mkdirSync(seg);
+    const stopped = readQueue(dir, 0, 100);
+    rmSync(seg, { recursive: true });
+    renameSync(`${seg}.away`, seg);
+    expect(stopped.stalled).toMatchObject({ file: files[1] });
+    expect(stopped.rows.length).toBeGreaterThan(0);
+    expect(stopped.rows.map((r: { seq: number }) => r.seq)).toEqual(Array.from({ length: stopped.rows.length }, (_, i) => i + 1));
+    const whole = readQueue(dir, 0, 100);
+    expect(whole.stalled).toBeNull();
+    expect(whole.rows).toHaveLength(10);
+  });
+  it("a malformed line is skipped and reported with its segment and line number", () => {
+    const dir = tmp("queue-");
+    const q = openQueue(dir);
+    q.append({ kind: "req" });
+    const file = join(dir, "queue", readdirSync(join(dir, "queue"))[0]!);
+    appendFileSync(file, "not json\n");
+    q.append({ kind: "res" });
+    q.close();
+    const told: string[] = [];
+    expect(readQueue(dir, 0, 10, (l: string) => told.push(l)).rows.map((r: { seq: number }) => r.seq)).toEqual([1, 2]);
+    expect(told).toEqual([expect.stringContaining("line 2 in seg-")]);
   });
   it("refuses a directory it cannot write", () => {
     const dir = tmp("queue-");
@@ -118,16 +152,138 @@ describe("record queue", () => {
 });
 
 describe("WebSocket frame decoder", () => {
-  const frame = (payload: Buffer, rsv1: boolean, fin = true, op = 1) => Buffer.concat([Buffer.from([(fin ? 0x80 : 0) | (rsv1 ? 0x40 : 0) | op, payload.length]), payload]);
-  it("reads compressed text frames split at any byte, and keeps raw bytes", async () => {
-    const msg = '{"type":"error","error":{"type":"usage_limit_reached"}}';
-    const z = deflateRawSync(Buffer.from(msg), { finishFlush: 2 /* Z_SYNC_FLUSH */ });
-    const wire = Buffer.concat([frame(z.subarray(0, z.length - 4), true), frame(Buffer.from("plain"), false)]);
-    const dec = new WsDecoder(false);
-    const got: { raw: Buffer; text: string | null }[] = [];
+  const TAIL = Buffer.from([0, 0, 0xff, 0xff]);
+  /** One frame as the wire carries it; a masked frame is a client frame. */
+  const frame = (payload: Buffer, o: { rsv1?: boolean; fin?: boolean; op?: number; mask?: boolean } = {}) => {
+    const { rsv1 = false, fin = true, op = 1, mask = false } = o;
+    const len = payload.length < 126 ? [payload.length | (mask ? 0x80 : 0)] : [126 | (mask ? 0x80 : 0), payload.length >> 8, payload.length & 255];
+    const key = Buffer.from([9, 8, 7, 6]);
+    const body = mask ? Buffer.from(payload.map((b, i) => b ^ key[i % 4]!)) : payload;
+    return Buffer.concat([Buffer.from([(fin ? 0x80 : 0) | (rsv1 ? 0x40 : 0) | op, ...len]), mask ? key : Buffer.alloc(0), body]);
+  };
+  /** A deflate context for one direction: with context takeover it is kept across messages. */
+  const deflater = (noTakeover = false) => {
+    let z = createDeflateRaw();
+    return async (text: string) => {
+      if (noTakeover) z = createDeflateRaw();
+      const out: Buffer[] = [];
+      z.on("data", (d: Buffer) => out.push(d));
+      z.write(text);
+      await new Promise<void>((ok) => z.flush(2 /* Z_SYNC_FLUSH */, () => ok()));
+      z.removeAllListeners("data");
+      const all = Buffer.concat(out);
+      return all.subarray(0, all.length - TAIL.length);
+    };
+  };
+  type Item = { raw: Buffer; rows: { op?: number; data?: Buffer; raw?: Buffer; undecoded?: boolean }[]; late?: boolean; failed?: boolean };
+  const decoded = (items: Item[]) => items.flatMap((i) => i.rows.map((r) => (r.data ? `${r.op}:${r.data.toString()}` : "raw")));
+  const msg = '{"type":"response.create","input":"hello hello hello hello"}';
+
+  it("a compressed client message is written decoded", async () => {
+    const z = deflater();
+    const wire = frame(await z(msg), { rsv1: true, mask: true });
+    const items: Item[] = await new WsDecoder({ deflate: true }).feed(wire);
+    expect(decoded(items)).toEqual([`1:${msg}`]);
+    expect(items[0].raw.equals(wire)).toBe(true);
+  });
+
+  it("a compressed server message is written decoded, split at any byte", async () => {
+    const z = deflater();
+    const wire = Buffer.concat([frame(await z(msg), { rsv1: true }), frame(Buffer.from("plain"))]);
+    const dec = new WsDecoder({ deflate: true });
+    const got: Item[] = [];
     for (let i = 0; i < wire.length; i += 5) got.push(...(await dec.feed(wire.subarray(i, i + 5))));
-    expect(got.map((g) => g.text)).toEqual([msg, "plain"]);
+    expect(decoded(got)).toEqual([`1:${msg}`, "1:plain"]);
     expect(Buffer.concat(got.map((g) => g.raw)).equals(wire)).toBe(true);
+  });
+
+  it("a message in several frames is written once, whole, on its last frame", async () => {
+    const z = deflater();
+    const packed = await z(msg);
+    const wire = [frame(packed.subarray(0, 10), { rsv1: true, fin: false }), frame(packed.subarray(10), { op: 0 })];
+    const items: Item[] = await new WsDecoder({ deflate: true }).feed(Buffer.concat(wire));
+    expect(items.map((i) => i.raw.equals(wire[items.indexOf(i)]!))).toEqual([true, true]);
+    expect(decoded(items)).toEqual([`1:${msg}`]);
+    expect(items[0].rows).toEqual([]);
+    expect(items[1].late).toBe(true);
+  });
+
+  it("context takeover across messages decodes each message", async () => {
+    const z = deflater();
+    const dec = new WsDecoder({ deflate: true });
+    for (const m of [msg, msg, `${msg} again`]) expect(decoded(await dec.feed(frame(await z(m), { rsv1: true })))).toEqual([`1:${m}`]);
+  });
+
+  it("context takeover over messages that each end with a final deflate block decodes every message", async () => {
+    const dec = new WsDecoder({ deflate: true });
+    const first = deflateRawSync(Buffer.from("abc"));
+    const second = deflateRawSync(Buffer.from("def"));
+    // The third message refers back into the window that the earlier messages left.
+    const window = Buffer.from("abcdef");
+    const third = deflateRawSync(Buffer.from(`abcdef ${msg}`), { dictionary: window });
+    const big = "x".repeat(70_000) + msg;
+    const fourth = deflateRawSync(Buffer.from(big), { dictionary: Buffer.from(`abcdef ${msg}`) });
+    const items: Item[] = await dec.feed(Buffer.concat([first, second, third].map((p) => frame(p, { rsv1: true }))));
+    expect(decoded(items)).toEqual(["1:abc", "1:def", `1:abcdef ${msg}`]);
+    expect(items.some((i) => i.failed)).toBe(false);
+    const last: Item[] = await dec.feed(frame(fourth, { rsv1: true }));
+    expect(decoded(last)).toEqual([`1:${big}`]);
+    expect(decoded(await dec.feed(frame(await deflater()(msg), { rsv1: true })))).toEqual([`1:${msg}`]);
+  });
+
+  it("a final deflate block followed by an empty stored block decodes, and the next message uses its window", async () => {
+    const dec = new WsDecoder({ deflate: true });
+    // RFC 7692 7.2.3.3: "Hello" in a final block, then the header byte of an empty stored block.
+    const hello = Buffer.from([0xf3, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00, 0x00]);
+    const next = deflateRawSync(Buffer.from(`Hello ${msg}`), { dictionary: Buffer.from("Hello") });
+    const items: Item[] = await dec.feed(Buffer.concat([frame(hello, { rsv1: true }), frame(next, { rsv1: true })]));
+    expect(decoded(items)).toEqual(["1:Hello", `1:Hello ${msg}`]);
+    expect(items.some((i) => i.failed)).toBe(false);
+    const extra: Item[] = await new WsDecoder({ deflate: true }).feed(frame(Buffer.concat([hello, Buffer.from([1])]), { rsv1: true }));
+    expect(extra[0].failed).toBe(true);
+  });
+
+  it("client_no_context_takeover and server_no_context_takeover decode each message", async () => {
+    const z = deflater(true);
+    const dec = new WsDecoder({ deflate: true, noTakeover: true });
+    for (const m of [msg, msg]) expect(decoded(await dec.feed(frame(await z(m), { rsv1: true, mask: true })))).toEqual([`1:${m}`]);
+  });
+
+  it("an uncompressed socket writes decoded rows, binary included", async () => {
+    const dec = new WsDecoder({ deflate: false });
+    const items: Item[] = await dec.feed(Buffer.concat([frame(Buffer.from("a b"), { mask: true }), frame(Buffer.from([1, 2, 3]), { op: 2 })]));
+    expect(items.flatMap((i) => i.rows.map((r) => `${r.op}:${r.data!.toString("hex")}`))).toEqual([`1:${Buffer.from("a b").toString("hex")}`, "2:010203"]);
+  });
+
+  it("a failed message after decoded messages with context takeover writes all its fragments raw, and later compressed messages of that direction raw", async () => {
+    const z = deflater();
+    const dec = new WsDecoder({ deflate: true });
+    expect(decoded(await dec.feed(frame(await z(msg), { rsv1: true })))).toEqual([`1:${msg}`]);
+    const bad = [frame(Buffer.from("garbage-not-deflate"), { rsv1: true, fin: false }), frame(Buffer.from("more garbage"), { op: 0 })];
+    const items: Item[] = await dec.feed(Buffer.concat(bad));
+    expect(items[0].rows).toEqual([]);
+    expect(items[1].failed).toBe(true);
+    expect(items[1].rows.map((r) => r.raw!.equals(bad[items[1].rows.indexOf(r)]!))).toEqual([true, true]);
+    expect(items[1].rows.every((r) => r.undecoded)).toBe(true);
+    const later: Item[] = await dec.feed(frame(await z(msg), { rsv1: true }));
+    expect(later[0].failed).toBe(false);
+    expect(later[0].rows).toMatchObject([{ undecoded: true }]);
+    expect(decoded(await dec.feed(frame(Buffer.from("not compressed"))))).toEqual(["1:not compressed"]);
+  });
+
+  it("a failed message without context takeover writes it raw and decodes the next message", async () => {
+    const z = deflater(true);
+    const dec = new WsDecoder({ deflate: true, noTakeover: true });
+    const failed: Item[] = await dec.feed(frame(Buffer.from("garbage-not-deflate"), { rsv1: true }));
+    expect(failed[0]).toMatchObject({ failed: true, rows: [{ undecoded: true }] });
+    expect(decoded(await dec.feed(frame(await z(msg), { rsv1: true })))).toEqual([`1:${msg}`]);
+  });
+
+  it("a close frame is written; ping and pong are not", async () => {
+    const dec = new WsDecoder({ deflate: true });
+    const items: Item[] = await dec.feed(Buffer.concat([frame(Buffer.from("hi"), { op: 9 }), frame(Buffer.from("hi"), { op: 10 }), frame(Buffer.from([0x03, 0xe8]), { op: 8 })]));
+    expect(decoded(items)).toEqual([`8:${Buffer.from([0x03, 0xe8]).toString()}`]);
+    expect(items[0].rows).toEqual([]);
   });
 });
 
@@ -141,5 +297,31 @@ describe("chunked body", () => {
     const parser = new HttpParser("response");
     parser.feed(Buffer.from("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n" + "f".repeat(300) + "\r\nxyz"));
     expect(parser.broken).toBe(true);
+  });
+});
+
+describe("calling process on Windows (netstat)", () => {
+  const out = [
+    "Active Connections",
+    "",
+    "  Proto  Local Address          Foreign Address        State           PID",
+    "  TCP    127.0.0.1:18463        0.0.0.0:0              LISTENING       4321",
+    "  TCP    127.0.0.1:51234        127.0.0.1:18463        ESTABLISHED     7788",
+    "  TCP    127.0.0.1:18463        127.0.0.1:51234        ESTABLISHED     4321",
+    "  TCP    127.0.0.1:51300        127.0.0.1:9229         ESTABLISHED     9001",
+    "  TCP    127.0.0.1:51301        127.0.0.1:18463        TIME_WAIT       0",
+    "  TCP    127.0.0.1:51302        127.0.0.1:18463        HERGESTELLT     5566",
+    "",
+  ].join("\r\n");
+  it("finds the client's pid on the line of its own local port, whatever language the state word is in", () => {
+    expect(pidFromNetstat(out, 51234, 18463, 4321)).toBe(7788);
+    expect(pidFromNetstat(out, 51302, 18463, 4321)).toBe(5566);
+  });
+  it("answers nothing for the recorder's own pid, a closing socket, another recorder port or an unknown port", () => {
+    expect(pidFromNetstat(out, 18463, 51234, 4321)).toBeNull();
+    expect(pidFromNetstat(out, 51301, 18463, 4321)).toBeNull();
+    expect(pidFromNetstat(out, 51300, 18463, 4321)).toBeNull();
+    expect(pidFromNetstat(out, 60000, 18463, 4321)).toBeNull();
+    expect(pidFromNetstat("", 51234, 18463, 4321)).toBeNull();
   });
 });

@@ -1,7 +1,8 @@
 import { spawn } from "node:child_process";
 import { readFile, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { join, win32 } from "node:path";
 import { backupFile, writeAtomic } from "./harness-files";
+import { shimSpawn, taskkillExe } from "./hooks-installer";
 
 /**
  * Codex 0.174 warns when hooks sit in both `hooks.json` and `config.toml`, so the Agent-Memory hooks live in
@@ -25,11 +26,22 @@ const MARKERS = new Set([
 /** Block copies the proxy installer keeps to compare with the next run; they are not valid after a move. */
 const SAVED_BLOCKS = ["codex-hooks.block", "codex-trust.block"];
 
-/** The command the proxy installer writes: the hook file and its argument, the path quoted when it has odd characters. */
-export function codexHookCommand(home: string): string {
+/**
+ * The command the proxy installer writes: the hook file and its argument, the path quoted when it has odd characters. On
+ * Windows codex cannot run a .sh file, so the installer writes a launcher, `hook-codex.cmd`, and its Windows path (what
+ * `cygpath -w` gives) is the command; it is quoted only when the path has a character outside `A-Za-z0-9_.\/+@:-`.
+ */
+export function codexHookCommand(home: string, platform: NodeJS.Platform = process.platform): string {
+  if (platform === "win32") {
+    const launcher = win32.join(home, ".agent-memory", "hook-codex.cmd");
+    return /[^A-Za-z0-9_.\\/+@:-]/.test(launcher) ? `"${launcher}" codex` : `${launcher} codex`;
+  }
   const file = join(home, ".agent-memory", "hook.sh");
   return /[^A-Za-z0-9_./+@:-]/.test(file) ? `"${file}" codex` : `${file} codex`;
 }
+
+/** The installer gives a hook through the Windows launcher 20 s, because Git Bash needs about 4 s to start it. */
+const hookTimeout = (command: string) => (command.includes("hook-codex.cmd") ? 20 : HOOK_TIMEOUT_S);
 
 export interface ListedHook {
   key: string;
@@ -40,7 +52,8 @@ export interface ListedHook {
 /** What `codex app-server` says to hooks/list, only for the Agent-Memory hook command. */
 export type HooksListAnswer = { errors: number; hooks: (ListedHook & { command: string })[] } | "no_codex" | "no_answer";
 export type HooksList = () => Promise<HooksListAnswer>;
-export type MigrateOutcome = "none" | "unchanged" | "migrated" | "untrusted" | "failed";
+/** `failed`: the move went wrong and the files were put back. `restore_failed`: they could not be put back either. */
+export type MigrateOutcome = "none" | "unchanged" | "migrated" | "untrusted" | "failed" | "restore_failed";
 
 // ---------------------------------------------------------------------------------------------------
 // config.toml, as tables. Only the tables of the Agent-Memory hooks are touched; every other line stays as it is.
@@ -79,50 +92,91 @@ interface Stripped {
   found: number;
 }
 
-export function stripConfig(text: string, command: string): Stripped {
+/** Where a hook moved: its new group and hook index, or null when it is gone. Keyed by `<event>:<group>:<hook>`. */
+type Moves = Map<string, [number, number] | null>;
+/** The key of a trust table: `<path of the file>:<event>:<group>:<hook>`, in a basic or a literal TOML string. */
+const STATE_KEY = /^hooks\.state\.(["'])(.*):(session_start|user_prompt_submit):(\d+):(\d+)\1$/;
+
+/** One form for a path in a trust key and a path on disk: forward slashes, and no case on a Windows drive path. */
+const samePath = (a: string, b: string) => {
+  const norm = (value: string) => {
+    const slashes = value.replace(/\\/g, "/");
+    return /^[a-z]:\//i.test(slashes) ? slashes.toLowerCase() : slashes;
+  };
+  return norm(a) === norm(b);
+};
+
+/**
+ * Keeps the trust and enabled state of a hook with the hook. Codex keys that state by the hook's file and its place in that
+ * file, so when hooks leave `source`, the table of a removed hook goes and the table of each hook that stays follows it to
+ * its new place. A table of a hook that this change did not touch, or of another file, stays as it is.
+ */
+function followHooks(sections: Section[], source: string, moves: Moves, drop: Set<Section>): boolean {
+  let rekeyed = false;
+  for (const section of sections) {
+    const match = STATE_KEY.exec(headerName(section));
+    if (!match) continue;
+    const path = match[1] === '"' ? unescapeToml(match[2]!) : match[2]!;
+    if (!samePath(path, source)) continue;
+    const old = `:${match[3]}:${match[4]}:${match[5]}`;
+    const to = moves.get(old.slice(1));
+    if (to === undefined) continue;
+    if (to === null) {
+      drop.add(section);
+      continue;
+    }
+    const header = section.header!;
+    const at = header.lastIndexOf(old);
+    if (`${to[0]}:${to[1]}` === `${match[4]}:${match[5]}`) continue;
+    section.header = `${header.slice(0, at)}:${match[3]}:${to[0]}:${to[1]}${header.slice(at + old.length)}`;
+    rekeyed = true;
+  }
+  return rekeyed;
+}
+
+/** `source` is the path of the config.toml that `text` was read from: only the trust tables of its hooks follow them. */
+export function stripConfig(text: string, command: string, source: string): Stripped {
   const sections = splitSections(text);
   const drop = new Set<Section>();
+  const moves: Moves = new Map();
   let found = 0;
-  const removedEvents = new Set<string>();
 
   for (const event of EVENTS) {
-    let group: { head: Section; children: Section[] } | null = null;
-    const closeGroup = () => {
-      if (!group) return;
-      const ours = group.children.filter((child) => commandOf(child) === command);
-      if (ours.length > 0) {
-        found += ours.length;
-        removedEvents.add(event.snake);
-        ours.forEach((child) => drop.add(child));
-        // A group left with no hook of the user's own goes entirely, with the marker lines in its body.
-        if (ours.length === group.children.length) drop.add(group.head);
-      }
-      group = null;
-    };
+    const groups: { head: Section; children: Section[] }[] = [];
+    let group: (typeof groups)[number] | null = null;
     for (const section of sections) {
       const name = headerName(section);
       if (name === `hooks.${event.name}` && section.header!.trimStart().startsWith("[[")) {
-        closeGroup();
         group = { head: section, children: [] };
+        groups.push(group);
       } else if (group && name === `hooks.${event.name}.hooks`) {
         group.children.push(section);
       } else {
-        closeGroup();
+        group = null;
       }
     }
-    closeGroup();
+    let nextGroup = 0;
+    groups.forEach((g, gi) => {
+      const ours = g.children.filter((child) => commandOf(child) === command);
+      found += ours.length;
+      ours.forEach((child) => drop.add(child));
+      // A group left with no hook of the user's own goes entirely, with the marker lines in its body.
+      const whole = ours.length > 0 && ours.length === g.children.length;
+      if (whole) drop.add(g.head);
+      let nextHook = 0;
+      g.children.forEach((child, hi) => moves.set(`${event.snake}:${gi}:${hi}`, ours.includes(child) ? null : [nextGroup, nextHook++]));
+      if (!whole) nextGroup++;
+    });
   }
 
+  const rekeyed = followHooks(sections, source, moves, drop);
   for (const section of sections) {
-    const name = headerName(section);
-    const state = /^hooks\.state\."[^"]*config\.toml:(session_start|user_prompt_submit):\d+:\d+"$/.exec(name);
-    if (state && removedEvents.has(state[1]!)) drop.add(section);
     // The empty `[hooks.state]` the installer's block leaves in front of the trust tables.
     // Only the one inside the installer's block (it holds a marker line); an empty table of the person's own stays.
-    if (name === "hooks.state" && section.lines.some((line) => MARKERS.has(line)) && section.lines.every((line) => isBlank(line) || MARKERS.has(line))) drop.add(section);
+    if (headerName(section) === "hooks.state" && section.lines.some((line) => MARKERS.has(line)) && section.lines.every((line) => isBlank(line) || MARKERS.has(line))) drop.add(section);
   }
 
-  let changed = drop.size > 0;
+  let changed = drop.size > 0 || rekeyed;
   const kept = sections
     .filter((section) => !drop.has(section))
     .map((section) => {
@@ -181,7 +235,7 @@ function addOurs(json: HooksJson, command: string): number {
   for (const event of EVENTS) {
     const groups = (json.hooks[event.name] ??= []);
     if (hasOurs(groups, command)) continue;
-    groups.push({ ...(event.matcher ? { matcher: event.matcher } : {}), hooks: [{ type: "command", command, timeout: HOOK_TIMEOUT_S } as { command: string }] });
+    groups.push({ ...(event.matcher ? { matcher: event.matcher } : {}), hooks: [{ type: "command", command, timeout: hookTimeout(command) } as { command: string }] });
     added++;
   }
   return added;
@@ -216,7 +270,7 @@ export async function migrateCodexHooks(options: MigrateOptions): Promise<Migrat
   const json = parseHooksJson(hooksBefore);
   if (!json) return "failed";
 
-  const stripped = stripConfig(configBefore ?? "", command);
+  const stripped = stripConfig(configBefore ?? "", command, configFile);
   // Nothing of ours in either file: the person never installed the hooks, so none are added.
   if (stripped.found === 0 && !EVENTS.some((event) => hasOurs(json.hooks?.[event.name] ?? [], command))) return "none";
   const added = addOurs(json, command);
@@ -229,6 +283,8 @@ export async function migrateCodexHooks(options: MigrateOptions): Promise<Migrat
       else await writeAtomic(file, before);
     }
   };
+  // A failed move puts both files back. When even that fails, the hooks may be in neither file.
+  const undo = (): Promise<MigrateOutcome> => restore().then(() => "failed" as const, () => "restore_failed" as const);
   if (stripped.text !== (configBefore ?? "") && configBefore !== null) await backupFile(configFile, now);
   if (added > 0 && hooksBefore !== null) await backupFile(hooksFile, now);
   try {
@@ -241,18 +297,112 @@ export async function migrateCodexHooks(options: MigrateOptions): Promise<Migrat
     }
     const listed = answer === "no_answer" ? [] : answer.hooks.filter((hook) => hook.command === command);
     const eventsListed = EVENTS.every((event) => listed.some((hook) => hook.key.includes(`hooks.json:${event.snake}:`)));
-    if (answer === "no_answer" || answer.errors > 0 || !eventsListed) {
-      await restore();
-      return "failed";
-    }
+    if (answer === "no_answer" || answer.errors > 0 || !eventsListed) return await undo();
     let text = stripped.text;
     for (const hook of listed) text = setTrust(text, hook.key, hook.hash);
     if (text !== stripped.text) await writeAtomic(configFile, text);
     await forgetSavedBlocks(home);
     return "migrated";
   } catch {
-    await restore().catch(() => undefined);
-    return "failed";
+    return await undo();
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------
+// What Codex says about the hooks, after the move.
+
+export type CodexHooksState = "none" | "trusted" | "untrusted";
+
+/** Both Agent-Memory events are listed with no error, and Codex trusts each hook (`trustStatus` is `trusted`). */
+const bothTrusted = (answer: HooksListAnswer, command: string) =>
+  typeof answer !== "string" &&
+  answer.errors === 0 &&
+  EVENTS.every((event) => answer.hooks.some((hook) => hook.command === command && hook.key.includes(`:${event.snake}:`) && hook.status === "trusted"));
+
+/**
+ * Moves the hooks (see `migrateCodexHooks`) and then asks Codex again what it loads: the hooks count as working only when it
+ * lists both and trusts both, whichever file they ended up in. A hook that Codex lists but does not trust (its hash changed)
+ * gets the trust of its current hash once, as at the move. `none`: the person has no Agent-Memory hooks for Codex.
+ */
+export async function settleCodexHooks(options: MigrateOptions): Promise<CodexHooksState> {
+  const outcome = await migrateCodexHooks(options).catch(() => "restore_failed" as const);
+  if (outcome === "none") return "none";
+  if (outcome === "untrusted" || outcome === "restore_failed") return "untrusted";
+  const { command, codexDir, list } = options;
+  const first = await list().catch(() => "no_answer" as const);
+  if (bothTrusted(first, command)) return "trusted";
+  if (typeof first === "string" || first.errors > 0 || !EVENTS.every((event) => first.hooks.some((hook) => hook.key.includes(`:${event.snake}:`)))) return "untrusted";
+  try {
+    const configFile = join(codexDir, "config.toml");
+    let text = (await readOrNull(configFile)) ?? "";
+    for (const hook of first.hooks) if (hook.status !== "trusted") text = setTrust(text, hook.key, hook.hash);
+    await writeAtomic(configFile, text);
+    return bothTrusted(await list(), command) ? "trusted" : "untrusted";
+  } catch {
+    return "untrusted";
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Removal: the hooks that the move put into hooks.json go out of it again, with their trust.
+
+/**
+ * Takes the Agent-Memory command out of both events of `hooks.json` (a group left with no hook goes, an event left with no
+ * group goes, and a file left empty by this goes) and the trust tables of those hooks out of `config.toml`. The hooks of
+ * the person stay, and so does their trust and enabled state, which follows each hook to its new place. Throws when a file
+ * cannot be read or written; the first file is put back when the second write fails.
+ */
+export async function removeMovedHooks(options: { codexDir: string; command: string; now: number }): Promise<void> {
+  const { codexDir, command, now } = options;
+  const configFile = join(codexDir, "config.toml");
+  const hooksFile = join(codexDir, "hooks.json");
+  const hooksBefore = await readOrNull(hooksFile);
+  if (hooksBefore === null) return;
+  const json = parseHooksJson(hooksBefore);
+  if (!json) throw new Error("hooks_json_unreadable");
+
+  const moves: Moves = new Map();
+  let removed = 0;
+  for (const event of EVENTS) {
+    const groups = json.hooks?.[event.name];
+    if (!groups) continue;
+    const kept: typeof groups = [];
+    groups.forEach((group, gi) => {
+      const hooks = Array.isArray(group?.hooks) ? group.hooks : [];
+      const rest = hooks.filter((hook) => hook?.command !== command);
+      removed += hooks.length - rest.length;
+      // A group whose hooks were all ours goes. A group that was empty before stays: it is the person's.
+      const whole = hooks.length > 0 && rest.length === 0;
+      let nextHook = 0;
+      hooks.forEach((hook, hi) => moves.set(`${event.snake}:${gi}:${hi}`, hook?.command === command ? null : [kept.length, nextHook++]));
+      if (!whole) kept.push(rest.length === hooks.length ? group : { ...group, hooks: rest });
+    });
+    if (kept.length === groups.length && kept.every((group, i) => group === groups[i])) continue;
+    if (kept.length > 0) json.hooks![event.name] = kept;
+    else delete json.hooks![event.name];
+  }
+  if (removed === 0) return;
+
+  const emptied = Object.keys(json).every((key) => key === "hooks") && Object.keys(json.hooks ?? {}).length === 0;
+  const configBefore = await readOrNull(configFile);
+  let configAfter = configBefore;
+  if (configBefore !== null) {
+    const sections = splitSections(configBefore);
+    const drop = new Set<Section>();
+    if (followHooks(sections, hooksFile, moves, drop) || drop.size > 0) {
+      configAfter = joinSections(sections.filter((section) => !drop.has(section)));
+      await backupFile(configFile, now);
+    }
+  }
+  await backupFile(hooksFile, now);
+  if (emptied) await rm(hooksFile, { force: true });
+  else await writeAtomic(hooksFile, `${JSON.stringify(json, null, 2)}\n`);
+  if (configAfter === configBefore) return;
+  try {
+    await writeAtomic(configFile, configAfter!);
+  } catch (error) {
+    await writeAtomic(hooksFile, hooksBefore).catch(() => undefined);
+    throw error;
   }
 }
 
@@ -268,12 +418,15 @@ const LIST_TIMEOUT_MS = 15_000;
  * Asks `codex app-server` (stdio JSON-RPC) for the hooks Codex loads. The environment is the daemon's own, so the keys
  * carry the same config path the person's Codex uses (CODEX_HOME is never set here).
  */
-export function createHooksList(options: { codexBinary: () => Promise<string | null>; env: NodeJS.ProcessEnv; cwd: string; command: string; timeoutMs?: number }): HooksList {
+export function createHooksList(options: { codexBinary: () => Promise<string | null>; env: NodeJS.ProcessEnv; cwd: string; command: string; timeoutMs?: number; platform?: NodeJS.Platform; spawn?: typeof spawn }): HooksList {
+  const start = options.spawn ?? spawn;
   return async () => {
     const binary = await options.codexBinary();
     if (!binary) return "no_codex";
     return new Promise<HooksListAnswer>((resolve) => {
-      const child = spawn(binary, ["app-server"], { env: options.env, cwd: options.cwd, stdio: ["pipe", "pipe", "ignore"] });
+      // The npm shim of Codex on Windows is a .cmd file, which needs a shell.
+      const shim = shimSpawn(binary, ["app-server"], options.platform);
+      const child = start(shim.file, shim.args, { env: options.env, cwd: options.cwd, stdio: ["pipe", "pipe", "ignore"], shell: shim.shell, windowsHide: true });
       let buffer = "";
       let done = false;
       const finish = (answer: HooksListAnswer) => {
@@ -281,7 +434,9 @@ export function createHooksList(options: { codexBinary: () => Promise<string | n
         done = true;
         clearTimeout(timer);
         child.stdin.end();
-        child.kill("SIGTERM");
+        // A shell only starts the program: the shell's own end does not end Codex, so the whole tree goes.
+        if (shim.shell && child.pid) start(taskkillExe(options.env), ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" }).on("error", () => child.kill());
+        else child.kill("SIGTERM");
         resolve(answer);
       };
       const timer = setTimeout(() => finish("no_answer"), options.timeoutMs ?? LIST_TIMEOUT_MS);

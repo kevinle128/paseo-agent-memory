@@ -173,7 +173,10 @@ describe("byte-exact forwarding", () => {
     expect(seen.subarray(0, upgrade.length).toString("latin1")).toBe(upgrade);
     expect(seen.subarray(upgrade.length).equals(frame)).toBe(true);
     expect(frames.at(-1)!.toString()).toBe('{"type":"response.create"}');
-    expect(readQueueFiles(dir).some((r) => r.kind === "ws-frame")).toBe(true);
+    const msgs = readQueueFiles(dir).filter((r) => r.kind === "ws-msg");
+    expect(msgs).toMatchObject([{ dir: "c2s", op: 1 }, { dir: "s2c", op: 1 }]);
+    expect(Buffer.from(String(msgs[0]!.raw), "base64").toString()).toBe('{"type":"response.create"}');
+    expect(Buffer.from(String(msgs[1]!.raw), "base64").toString()).toBe('{"type":"response.completed"}');
   });
 });
 
@@ -323,6 +326,38 @@ describe("in-flight account move", () => {
     expect((exhausted.reset_at as number) - (exhausted.observed_at as number)).toBeLessThan(166 * 3600e3);
   });
 
+  it("Codex WebSocket: compressed messages in both directions reach each side unchanged and are written decoded, with and without context takeover", async () => {
+    const big = (n: number) => JSON.stringify({ type: "response.create", n, input: "hello world ".repeat(200) });
+    const seen: string[] = [];
+    stub.onWs = (ws) => ws.on("message", (m) => (seen.push(String(m)), ws.send(String(m).replace("response.create", "response.done"))));
+    for (const takeover of [true, false]) {
+      seen.length = 0;
+      const { rec, ca, dir } = await boot({}, false);
+      const tunnel = await connectVia(rec.port, "chatgpt.com", ca);
+      const ws = new WebSocket("wss://chatgpt.com/backend-api/codex/responses", {
+        createConnection: () => tunnel,
+        headers: { Authorization: "Bearer cdxA", "chatgpt-account-id": "a" },
+        perMessageDeflate: { threshold: 0, clientNoContextTakeover: !takeover, serverNoContextTakeover: !takeover },
+      });
+      const back: string[] = [];
+      ws.on("message", (m) => back.push(String(m)));
+      await new Promise<void>((r) => ws.once("open", () => r()));
+      for (const n of [1, 2, 3]) ws.send(big(n));
+      for (let i = 0; i < 50 && back.length < 3; i++) await sleep(50);
+      ws.close();
+      await sleep(200);
+      expect(seen).toEqual([1, 2, 3].map(big));
+      expect(back).toEqual([1, 2, 3].map((n) => big(n).replace("response.create", "response.done")));
+      const open = readQueueFiles(dir).find((r) => r.kind === "ws-open")!;
+      expect(Buffer.from(String(open.res), "base64").toString()).toMatch(/permessage-deflate/i);
+      const rows = readQueueFiles(dir).filter((r) => r.kind === "ws-msg" && r.op === 1);
+      const text = (d: string) => rows.filter((r) => r.dir === d).map((r) => Buffer.from(String(r.raw), "base64").toString());
+      expect(text("c2s")).toEqual([1, 2, 3].map(big));
+      expect(text("s2c")).toEqual(back);
+      expect(readQueueFiles(dir).some((r) => r.kind === "ws-msg" && r.op === 8 && r.dir === "c2s")).toBe(true);
+    }
+  });
+
   it("Codex WebSocket: drops the quota frame, closes the client socket, and opens the next socket with the next account", async () => {
     const accounts: string[] = [];
     stub.onWs = (ws, req) => {
@@ -364,6 +399,9 @@ describe("in-flight account move", () => {
     expect(bridge.calls.find((c) => c.state === "exhausted")).toMatchObject({ tool: "codex" });
     const rows = readQueueFiles(dir);
     expect(rows.some((r) => r.kind === "move" && r.tool === "codex")).toBe(true);
+    // The quota message is kept, decoded and hidden, and the tool never got it.
+    const hidden = rows.find((r) => r.kind === "ws-msg" && r.hidden);
+    expect(JSON.parse(Buffer.from(String(hidden!.raw), "base64").toString())).toMatchObject({ error: { type: "usage_limit_reached" } });
   });
 
   it("Codex WebSocket: an overload frame is passed to the tool", async () => {

@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createHarnessSetup, type HarnessSetupDeps } from "../server/harness-setup";
+import type { CodexHooksState } from "../server/codex-hooks";
 import type { Paths } from "../server/harness-paths";
 import type { InstallerResult, InstallerRun } from "../server/hooks-installer";
 import { createStore, type CredentialFile } from "../server/store";
@@ -281,18 +282,11 @@ describe("configure", () => {
   });
 
   it("moves the Codex hooks out of config.toml after the Codex installer ran, and not after another installer", async () => {
-    const moved = vi.fn(async () => "migrated");
+    const moved = vi.fn(async (): Promise<CodexHooksState> => "trusted");
     const { setup } = build(["claude", "codex"], { afterCodexHooks: moved });
     setup.configure(credential());
     await settled(setup);
     expect(moved).toHaveBeenCalledTimes(1);
-  });
-
-  it("does not fail the Codex setup when moving the hooks throws", async () => {
-    const { setup, store } = build(["codex"], { afterCodexHooks: async () => Promise.reject(new Error("boom")) });
-    setup.configure(credential());
-    await settled(setup);
-    expect(await store.readHarness()).toMatchObject({ harnesses: [{ id: "codex", state: "configured" }] });
   });
 
   it("still removes the URL file and the hook when the MCP file turned invalid, and reports the failure", async () => {
@@ -1052,5 +1046,115 @@ describe("install one client", () => {
     hold = null;
     await idle(setup);
     expect(setup.view().setup?.harnesses.map((item) => item.state)).toEqual(["configured", "configured"]);
+  });
+});
+
+describe("Codex hooks and the state of the Codex entry", () => {
+  const codexEntry = (setup: ReturnType<typeof build>["setup"]) => setup.view().setup?.harnesses.find((item) => item.id === "codex");
+
+  it("is configured only when Codex trusts both hooks; untrusted is partial with its own error, stored, and shown after a restart", async () => {
+    let answer: CodexHooksState = "untrusted";
+    const { setup, store } = build(["codex"], { afterCodexHooks: async () => answer });
+    setup.configure(credential());
+    await settled(setup);
+    expect(codexEntry(setup)).toMatchObject({ state: "partial", error: "codex_hooks_untrusted", failures: [{ step: "hook", error: "codex_hooks_untrusted" }] });
+    expect(await store.readHarness()).toMatchObject({ harnesses: [{ id: "codex", state: "partial", error: "codex_hooks_untrusted", failures: [{ step: "hook", error: "codex_hooks_untrusted" }] }] });
+
+    const restarted = build(["codex"]);
+    await restarted.setup.init();
+    expect(codexEntry(restarted.setup)).toMatchObject({ state: "partial", error: "codex_hooks_untrusted" });
+
+    // Try again runs the hook step and the move once more, and the entry turns configured.
+    answer = "trusted";
+    expect(setup.install(credential(), "codex")).toBe(true);
+    await vi.waitFor(() => expect(codexEntry(setup)).toMatchObject({ state: "configured" }));
+    expect(codexEntry(setup)?.error).toBeUndefined();
+  });
+
+  it("trusted and none are configured", async () => {
+    for (const answer of ["trusted", "none"] as const) {
+      const { setup } = build(["codex"], { afterCodexHooks: async () => answer });
+      setup.configure(credential());
+      await settled(setup);
+      expect(codexEntry(setup), answer).toMatchObject({ state: "configured" });
+      await (await setup.beginRemoval()).done;
+    }
+  });
+
+  it("a move that throws is not proven: partial, not configured", async () => {
+    const { setup } = build(["codex"], { afterCodexHooks: async () => Promise.reject(new Error("boom")) });
+    setup.configure(credential());
+    await settled(setup);
+    expect(codexEntry(setup)).toMatchObject({ state: "partial", error: "codex_hooks_untrusted" });
+  });
+
+  it("the check at start turns the entry partial while Codex does not trust the hooks, and configured again once it does", async () => {
+    let answer: CodexHooksState = "trusted";
+    const { setup, store } = build(["codex"], { afterCodexHooks: async () => answer });
+    setup.configure(credential());
+    await settled(setup);
+    answer = "untrusted";
+    await setup.reconcileCodexHooks();
+    expect(codexEntry(setup)).toMatchObject({ state: "partial", error: "codex_hooks_untrusted" });
+    expect((await store.readHarness())?.harnesses[0]).toMatchObject({ state: "partial", error: "codex_hooks_untrusted" });
+    answer = "none";
+    await setup.reconcileCodexHooks();
+    expect(codexEntry(setup)).toMatchObject({ state: "partial" });
+    answer = "trusted";
+    await setup.reconcileCodexHooks();
+    expect(codexEntry(setup)).toMatchObject({ state: "configured" });
+    expect(codexEntry(setup)?.error).toBeUndefined();
+  });
+
+  it("the check at start leaves an entry with another error alone, and moves the hooks when there is no record", async () => {
+    installFails = (run) => run.args.includes("codex");
+    const moved = vi.fn(async (): Promise<CodexHooksState> => "trusted");
+    const { setup } = build(["codex"], { afterCodexHooks: moved });
+    await setup.reconcileCodexHooks();
+    expect(moved).toHaveBeenCalledTimes(1);
+    setup.configure(credential());
+    await settled(setup);
+    expect(codexEntry(setup)).toMatchObject({ state: "partial", error: "installer_failed" });
+    await setup.reconcileCodexHooks();
+    expect(codexEntry(setup)).toMatchObject({ state: "partial", error: "installer_failed" });
+  });
+
+  it("a start runs the installer again once for each client whose last result was installer_failed, and for no other", async () => {
+    installFails = (run) => run.args.includes("codex") || run.args.includes("omp");
+    const first = build(["claude", "codex", "omp"]);
+    first.setup.configure(credential());
+    await settled(first.setup);
+    installFails = () => false;
+    const second = build(["claude", "codex", "omp"]);
+    await second.store.writeCredential(credential());
+    await second.setup.init();
+    installs.length = 0;
+    expect(second.setup.retryFailedInstalls(credential()).sort()).toEqual(["codex", "omp"]);
+    await vi.waitFor(() => expect(second.setup.view().setup?.installing).toBeUndefined());
+    expect(installs.map((call) => call.args[1]).sort()).toEqual(["codex", "omp"]);
+    expect(second.setup.retryFailedInstalls(credential())).toEqual([]);
+  });
+
+  it("the codex removal takes the moved hooks out first, then runs the installer's uninstall, with the saved paths", async () => {
+    const events: string[] = [];
+    const removeCodexHooks = vi.fn(async (saved: Paths) => void events.push(`hooks ${saved.home}`));
+    const { setup } = build(["codex"], { afterCodexHooks: async () => "trusted", removeCodexHooks });
+    setup.configure(credential());
+    await settled(setup);
+    const before = installs.length;
+    await (await setup.beginRemoval()).done;
+    expect(events).toEqual([`hooks ${home}`]);
+    expect(installs.slice(before).map((call) => call.args)).toEqual([["--uninstall", "--client", "codex"]]);
+    expect(setup.view().removal).toBeUndefined();
+  });
+
+  it("a failure while taking the moved hooks out fails the codex removal, and the installer's uninstall does not run", async () => {
+    const { setup } = build(["codex"], { afterCodexHooks: async () => "trusted", removeCodexHooks: async () => Promise.reject(new Error("hooks_json_unreadable")) });
+    setup.configure(credential());
+    await settled(setup);
+    const before = installs.length;
+    await (await setup.beginRemoval()).done;
+    expect(installs.slice(before)).toEqual([]);
+    expect(setup.view().removal).toEqual([{ id: "codex", result: "failed" }]);
   });
 });

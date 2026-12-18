@@ -128,7 +128,8 @@
     "toml_unsupported": "Đơn giản hóa bảng model_providers trong cấu hình Codex, rồi bấm Thử lại.",
     "no_models": "Kiểm tra Agent-Memory có liệt kê model cho key này, rồi bấm Thử lại.",
     "write_failed": "Kiểm tra tệp ghi được, rồi bấm Thử lại.",
-    "installer_failed": "Bấm Cài hook để chạy lại trình cài."
+    "installer_failed": "Bấm Cài hook để chạy lại trình cài.",
+    "codex_hooks_untrusted": "Bấm Thử lại. Nếu vẫn chưa được tin cậy, hãy mở /hooks trong Codex và tin cậy các hook của Agent-Memory."
   },
   "harnessErrors": {
     "settings_invalid": "Tệp cài đặt không phải JSON hợp lệ nên được giữ nguyên.",
@@ -138,7 +139,8 @@
     "toml_unsupported": "Cấu hình Codex dùng dạng model_providers không sửa an toàn được nên được giữ nguyên.",
     "no_models": "Agent-Memory không liệt kê model nào cho omp.",
     "write_failed": "Không ghi được một tệp.",
-    "installer_failed": "Trình cài hook của Agent-Memory bị lỗi."
+    "installer_failed": "Trình cài hook của Agent-Memory bị lỗi.",
+    "codex_hooks_untrusted": "Codex chưa tin cậy các hook của Agent-Memory nên chúng chưa chạy."
   },
   "setupErrors": {
     "no_proxy": "Agent-Memory không cung cấp địa chỉ proxy nên chưa cấu hình công cụ nào.",

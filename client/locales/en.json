@@ -128,7 +128,8 @@
     "toml_unsupported": "Simplify the model_providers table in the Codex config, then press Try again.",
     "no_models": "Check that Agent-Memory lists models for this key, then press Try again.",
     "write_failed": "Check that the file can be written, then press Try again.",
-    "installer_failed": "Press Install hook to run the installer again."
+    "installer_failed": "Press Install hook to run the installer again.",
+    "codex_hooks_untrusted": "Press Try again. If it stays untrusted, open /hooks in Codex and trust the Agent-Memory hooks."
   },
   "harnessErrors": {
     "settings_invalid": "The settings file is not valid JSON, so it was left as it is.",
@@ -138,7 +139,8 @@
     "toml_unsupported": "The Codex config uses a form of model_providers that cannot be edited safely, so it was left as it is.",
     "no_models": "Agent-Memory listed no models for omp.",
     "write_failed": "A file could not be written.",
-    "installer_failed": "The Agent-Memory hook installer failed."
+    "installer_failed": "The Agent-Memory hook installer failed.",
+    "codex_hooks_untrusted": "Codex does not trust the Agent-Memory hooks yet, so they do not run."
   },
   "setupErrors": {
     "no_proxy": "Agent-Memory did not give a proxy address, so no tool was set up.",

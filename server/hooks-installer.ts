@@ -117,7 +117,7 @@ export function resolveBash(
 }
 
 /** `C:\Users\x` and `C:/Users/x` become `/c/Users/x`. A path that is already POSIX is left as it is. */
-function toGitBashPath(value: string): string {
+export function toGitBashPath(value: string): string {
   const unc = /^[/\\]{2}([^/\\].*)$/.exec(value);
   if (unc) return `//${unc[1].replace(/[/\\]+/g, "/")}`;
   const match = /^([A-Za-z]):(?:[/\\](.*))?$/.exec(value);
@@ -175,9 +175,32 @@ function dedupe(items: string[]): string[] {
   return out;
 }
 
-function taskkillExe(env: NodeJS.ProcessEnv): string {
+export function taskkillExe(env: NodeJS.ProcessEnv): string {
   const root = envValue(env, "SYSTEMROOT") ?? envValue(env, "WINDIR") ?? "C:\\Windows";
   return path.win32.join(root, "System32", "taskkill.exe");
+}
+
+/**
+ * One argument on a cmd.exe command line. A plain one stays as it is. One with a space or a cmd.exe operator is put in
+ * double quotes, inside which cmd.exe takes `& | < > ^ ( )` literally; the backslashes before the closing quote are
+ * doubled so the program still reads them as backslashes. One that also holds a quote, `%` or `!`, or holds an odd number
+ * of quotes, cannot be passed safely through cmd.exe, so it is refused.
+ */
+function cmdArg(arg: string): string {
+  // An odd quote would turn cmd.exe's quoting around for every argument after it.
+  if ((arg.match(/"/g)?.length ?? 0) % 2 === 1) throw new Error("unsafe_shim_argument");
+  if (/^[^\s&|<>^()%!]*$/.test(arg)) return arg;
+  if (/["%!]/.test(arg)) throw new Error("unsafe_shim_argument");
+  return `"${arg.replace(/(\\+)$/, "$1$1")}"`;
+}
+
+/**
+ * A `.cmd` or `.bat` file (the npm shim of Codex) cannot be started without a shell on Windows. The shell splits an unquoted
+ * path at a space, so the path is quoted, and so is each argument that needs it (see `cmdArg`). The arguments go into the
+ * command line here, not into the spawn call: Node would join them without quoting and warn about it.
+ */
+export function shimSpawn(file: string, args: string[], platform: NodeJS.Platform = process.platform): { file: string; args: string[]; shell: boolean } {
+  return platform === "win32" && /\.(cmd|bat)$/i.test(file) ? { file: [`"${file}"`, ...args.map(cmdArg)].join(" "), args: [], shell: true } : { file, args, shell: false };
 }
 
 async function download(

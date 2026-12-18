@@ -11,6 +11,7 @@ import net from "node:net";
 import { join } from "node:path";
 import tls from "node:tls";
 import { HttpParser, parseHeaders } from "./http-parser.mjs";
+import { pidFromNetstat } from "./netstat.mjs";
 import { createPki } from "./pki.mjs";
 import { classifyHttp, classifyWsFrame, usageSignal } from "./quota.mjs";
 import { openQueue } from "../server/recorder-queue.mjs";
@@ -319,6 +320,11 @@ const LSOF = ["/usr/sbin/lsof", "/usr/bin/lsof", "lsof"];
 
 function pidOfPort(port, which = 0) {
   return new Promise((resolve) => {
+    if (process.platform === "win32") {
+      return execFile("netstat.exe", ["-ano", "-p", "tcp"], { timeout: 1500, windowsHide: true, maxBuffer: 8 << 20 }, (error, stdout) => {
+        resolve(error ? null : pidFromNetstat(stdout, port, server.address()?.port, process.pid));
+      });
+    }
     if (which >= LSOF.length) return resolve(null);
     execFile(LSOF[which], ["-nP", `-iTCP:${port}`, "-sTCP:ESTABLISHED", "-Fp"], { timeout: 1500 }, (error, stdout) => {
       if (error?.code === "ENOENT") return resolve(pidOfPort(port, which + 1));
@@ -382,10 +388,11 @@ function handle(cli, host, agent, pid) {
   cli.on("data", (chunk) => {
     cap("c2s", chunk);
     if (conn.mode === "ws") {
-      // Each frame is recorded first and then forwarded as it came; a row that cannot be written ends the connection.
+      // The rows of a message are recorded when its last frame is in, then that frame is forwarded as it came (earlier
+      // frames of the message are already on their way); a row that cannot be written ends the connection.
       wsFrames = wsFrames.then(async () => {
         for (const f of await conn.cdec.feed(chunk)) {
-          if (!rec({ kind: "ws-frame", ex: conn.wsEx, dir: "c2s", raw: f.raw.toString("base64") })) return;
+          if (!recWs(f, "c2s")) return;
           toUp(f.raw);
         }
       });
@@ -594,31 +601,44 @@ function handle(cli, host, agent, pid) {
   function startWs(x, ev) {
     conn.mode = "ws";
     conn.wsEx = x.ex;
-    conn.sdec = new WsDecoder(/server_no_context_takeover/i.test(ev.headers["sec-websocket-extensions"] ?? ""));
-    conn.cdec = new WsDecoder(false, { inflate: false });
+    const ext = ev.headers["sec-websocket-extensions"] ?? "";
+    const deflate = /permessage-deflate/i.test(ext);
+    conn.sdec = new WsDecoder({ deflate, noTakeover: /server_no_context_takeover/i.test(ext) });
+    conn.cdec = new WsDecoder({ deflate, noTakeover: /client_no_context_takeover/i.test(ext) });
     conn.pending.shift();
     conn.wireOf = x.wire;
     if (rec({ kind: "ws-open", ex: x.ex, login: fingerprint(x.wire.authorization), account: lastAccount[tool] ?? null, req: Buffer.concat(x.raws).toString("base64"), res: ev.raw.toString("base64") }, true)) toCli(ev.raw);
   }
 
+  // One row per whole message, decoded; the raw frames of a message that could not be inflated.
+  function recWs(f, dir, extra = {}) {
+    if (f.failed) log("ws-undecoded", { ex: conn.wsEx, dir });
+    for (const r of f.rows) {
+      const row = r.undecoded ? { kind: "ws-frame", ex: conn.wsEx, dir, undecoded: true, raw: r.raw.toString("base64"), ...extra } : { kind: "ws-msg", ex: conn.wsEx, dir, op: r.op, raw: r.data.toString("base64"), ...extra };
+      if (!rec(row)) return false;
+    }
+    return true;
+  }
+
   async function onWsUp(d) {
     for (const f of await conn.sdec.feed(d)) {
-      if (f.text !== null && !f.late) {
-        const v = classifyWsFrame(f.text, Date.now());
+      const msg = f.rows[0];
+      if (msg?.op === 1 && !f.late) {
+        const v = classifyWsFrame(msg.data.toString(), Date.now());
         if (v.kind === "ok") reportOk(tool);
         if (v.kind === "quota") {
           const moved = await ensureMove(tool, { auth: conn.wireOf.authorization, accountId: conn.wireOf["chatgpt-account-id"], resetAt: v.resetAt });
           if (moved.ok) {
             // Not passed on. The tool sees its socket close, sends the whole history on a new socket, and that
             // socket opens with the new account.
-            rec({ kind: "ws-frame", ex: conn.wsEx, dir: "s2c", hidden: true, raw: f.raw.toString("base64") });
+            recWs(f, "s2c", { hidden: true });
             cli.destroy();
             up.destroy();
             return;
           }
         }
       }
-      rec({ kind: "ws-frame", ex: conn.wsEx, dir: "s2c", raw: f.raw.toString("base64") });
+      if (!recWs(f, "s2c")) return;
       toCli(f.raw);
     }
   }

@@ -49,7 +49,7 @@ function runTool(file: string, args: string[], vars: Record<string, string>, ms:
 describe.skipIf(!E2E)("capture: recorder queue to Core, L0 and retention", () => {
   let root = "";
   let core: ChildProcess;
-  let info: { port: number; bearer: string; deviceKey: string; ownerKey: string };
+  let info: { port: number; bearer: string; deviceKey: string; ownerKey: string; team: string };
   let pki: Pki;
   let stub: Stub;
   let recorder: RecorderProc;
@@ -137,7 +137,7 @@ describe.skipIf(!E2E)("capture: recorder queue to Core, L0 and retention", () =>
     console.log(`claude: L0 rows ${rows.length} after ${ms} ms`);
     expect(ms).toBeLessThan(10_000);
     expect(rows.map((r: any) => `${r.role}:${r.text}`).sort()).toEqual(["assistant:pelicans eat fish", "user:what do pelicans eat?"]);
-    expect(rows[0]).toMatchObject({ team: "team-e2e" });
+    expect(rows[0]).toMatchObject({ team: info.team });
   }, 150_000);
 
   it("Codex: a real turn over the WebSocket reaches Core and gives an L0 pair", async () => {
@@ -210,12 +210,23 @@ describe.skipIf(!E2E)("capture: recorder queue to Core, L0 and retention", () =>
     expect(sent).toMatch(/authorization: \[redacted\]/i);
     const history = await coreCall("/v1/devices/history", { limit: 10 }, { "x-tdai-user-key": info.ownerKey, authorization: info.bearer });
     expect(history.status).toBe(200);
-    expect(history.json.data!.turns.length).toBeGreaterThanOrEqual(3);
+    const turns = history.json.data!.turns;
+    expect(turns.length).toBeGreaterThanOrEqual(3);
+    // History carries the timeline items only; the raw rows come from export.
+    for (const t of turns) {
+      expect(t.items.length).toBeGreaterThan(0);
+      expect(t.rows).toBeUndefined();
+    }
+    const exported = await coreCall("/v1/devices/export", {}, { "x-tdai-user-key": info.ownerKey, authorization: info.bearer });
+    expect(exported.status).toBe(200);
+    const exportedTurns = exported.json.data!.lines.map((l: string) => JSON.parse(l));
+    expect(exportedTurns.length).toBe(turns.length);
+    for (const t of exportedTurns) expect(t.rows.length).toBeGreaterThan(0);
   });
 
   it("a batch sent again is acked as a duplicate and makes no new rows", async () => {
     const before = (await coreCall("/_e2e/counts", {})).json;
-    const again = await coreCall("/v1/devices/capture", posted.at(-1), { "x-tdai-user-key": info.deviceKey });
+    const again = await coreCall("/v1/devices/capture", posted.at(-1), { "x-tdai-user-key": info.deviceKey, "x-tdai-install-id": "install-1234" });
     expect(again.json.data).toMatchObject({ ack: true, duplicate: true, stored: 0 });
     expect((await coreCall("/_e2e/counts", {})).json).toEqual(before);
   });

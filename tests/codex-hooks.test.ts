@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -248,6 +249,7 @@ ${oldConfig(codexDir, command).split("\n").slice(3).join("\n")}`;
 // The state of a person's own hook, the command on Windows, the removal, and what Codex says at the end.
 
 const OURS = "/home/u/.agent-memory/hook.sh codex";
+const HOME_CONFIG = "/home/u/.codex/config.toml";
 const hookTable = (event: string, command: string, group = true) => `${group ? `[[hooks.${event}]]\n` : ""}[[hooks.${event}.hooks]]\ntype = "command"\ncommand = "${command}"\ntimeout = 5\n`;
 const state = (file: string, event: string, g: number, h: number, body: string) => `[hooks.state."/home/u/.codex/${file}:${event}:${g}:${h}"]\n${body}\n`;
 
@@ -257,7 +259,7 @@ describe("stripConfig keeps the state of a person's own hook", () => {
 
   it("ours first: the personal hook moves up and keeps both values under its new key", () => {
     const text = `${hookTable("SessionStart", OURS)}\n${hookTable("SessionStart", "echo mine")}\n${state("config.toml", "session_start", 0, 0, ours)}\n${state("config.toml", "session_start", 1, 0, mine)}`;
-    const out = stripConfig(text, OURS);
+    const out = stripConfig(text, OURS, HOME_CONFIG);
     expect(out.found).toBe(1);
     expect(out.text).not.toContain("ours");
     expect(out.text).toContain('[hooks.state."/home/u/.codex/config.toml:session_start:0:0"]\nenabled = false\ntrusted_hash = "sha256:mine"');
@@ -273,33 +275,42 @@ describe("stripConfig keeps the state of a person's own hook", () => {
       state("config.toml", "session_start", 1, 0, ours),
       state("config.toml", "session_start", 2, 0, 'trusted_hash = "sha256:b"'),
     ].join("\n");
-    const out = stripConfig(text, OURS).text;
+    const out = stripConfig(text, OURS, HOME_CONFIG).text;
     expect(out).toContain('session_start:0:0"]\ntrusted_hash = "sha256:a"');
     expect(out).toContain('session_start:1:0"]\ntrusted_hash = "sha256:b"');
     expect(out).not.toContain("sha256:ours");
     const last = [hookTable("SessionStart", "echo a"), hookTable("SessionStart", OURS), state("config.toml", "session_start", 0, 0, 'trusted_hash = "sha256:a"'), state("config.toml", "session_start", 1, 0, ours)].join("\n");
-    expect(stripConfig(last, OURS).text).toContain('session_start:0:0"]\ntrusted_hash = "sha256:a"');
-    expect(stripConfig(last, OURS).text).not.toContain("sha256:ours");
+    expect(stripConfig(last, OURS, HOME_CONFIG).text).toContain('session_start:0:0"]\ntrusted_hash = "sha256:a"');
+    expect(stripConfig(last, OURS, HOME_CONFIG).text).not.toContain("sha256:ours");
   });
 
   it("ours and a personal hook in one group: the personal hook's index inside the group follows", () => {
     const text = `[[hooks.UserPromptSubmit]]\n${hookTable("UserPromptSubmit", OURS, false)}${hookTable("UserPromptSubmit", "echo mine", false)}\n${state("config.toml", "user_prompt_submit", 0, 1, mine)}`;
-    const out = stripConfig(text, OURS).text;
+    const out = stripConfig(text, OURS, HOME_CONFIG).text;
     expect(out).toContain('user_prompt_submit:0:0"]\nenabled = false');
     expect(out).toContain('command = "echo mine"');
   });
 
   it("leaves the state of another event, of another file and of a hook it did not touch as it is", () => {
     const text = [hookTable("SessionStart", OURS), state("config.toml", "user_prompt_submit", 0, 0, mine), state("hooks.json", "session_start", 0, 0, mine), state("config.toml", "session_start", 5, 0, mine)].join("\n");
-    const out = stripConfig(text, OURS).text;
+    const out = stripConfig(text, OURS, HOME_CONFIG).text;
     expect(out).toContain('config.toml:user_prompt_submit:0:0"]');
     expect(out).toContain('hooks.json:session_start:0:0"]');
     expect(out).toContain('config.toml:session_start:5:0"]');
   });
 
+  it("leaves the trust tables of another directory's config.toml with the same event and indexes as they are", () => {
+    const other = (g: number, body: string) => `[hooks.state."/work/project/.codex/config.toml:session_start:${g}:0"]\n${body}\n`;
+    const text = [hookTable("SessionStart", OURS), hookTable("SessionStart", "echo mine"), state("config.toml", "session_start", 0, 0, ours), state("config.toml", "session_start", 1, 0, mine), other(0, 'trusted_hash = "sha256:project0"'), other(1, "enabled = false")].join("\n");
+    const out = stripConfig(text, OURS, HOME_CONFIG).text;
+    expect(out).toContain('[hooks.state."/home/u/.codex/config.toml:session_start:0:0"]\nenabled = false\ntrusted_hash = "sha256:mine"');
+    expect(out).toContain('[hooks.state."/work/project/.codex/config.toml:session_start:0:0"]\ntrusted_hash = "sha256:project0"');
+    expect(out).toContain('[hooks.state."/work/project/.codex/config.toml:session_start:1:0"]\nenabled = false');
+  });
+
   it("follows a key in a literal string and a Windows path with doubled backslashes", () => {
     const text = [hookTable("SessionStart", OURS), hookTable("SessionStart", "echo mine"), "[hooks.state.'C:\\Users\\u\\.codex\\config.toml:session_start:1:0']\nenabled = false", "", '[hooks.state."C:\\\\Users\\\\u\\\\.codex\\\\config.toml:session_start:0:0"]\ntrusted_hash = "sha256:ours"'].join("\n");
-    const out = stripConfig(text, OURS).text;
+    const out = stripConfig(text, OURS, "C:\\Users\\u\\.codex\\config.toml").text;
     expect(out).toContain("[hooks.state.'C:\\Users\\u\\.codex\\config.toml:session_start:0:0']\nenabled = false");
     expect(out).not.toContain("sha256:ours");
   });
@@ -350,13 +361,13 @@ describe("createHooksList on Windows", () => {
  * and calls a hook trusted only when config.toml holds a state table of that key with that hash.
  */
 function trustingList(codexDir: string, command: string, options: { refuseTrust?: boolean; errors?: boolean } = {}): HooksList {
-  const hashOf = (key: string) => `sha256:${Buffer.from(key + command).toString("hex").slice(0, 48)}`;
+  const hashOf = (key: string) => `sha256:${createHash("sha256").update(`${key}\n${command}`).digest("hex")}`;
   return vi.fn(async () => {
     const config = await readFile(join(codexDir, "config.toml"), "utf8").catch(() => "");
     const hooks: { key: string; hash: string; command: string; status: string }[] = [];
     const add = (file: string, event: string, g: number, h: number, cmd: string) => {
-      const key = `${codexDir}/${file}:${SNAKE[event] ?? event}:${g}:${h}`;
-      const table = new RegExp(`\\[hooks\\.state\\."${key.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}"\\]\\n(?:[^\\[]*\\n)?trusted_hash = "([^"]*)"`).exec(config);
+      const key = `${join(codexDir, file)}:${SNAKE[event] ?? event}:${g}:${h}`;
+      const table = new RegExp(`\\[hooks\\.state\\."${JSON.stringify(key).slice(1, -1).replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}"\\]\\n(?:[^\\[]*\\n)?trusted_hash = "([^"]*)"`).exec(config);
       hooks.push({ key, hash: hashOf(key), command: cmd, status: !options.refuseTrust && table?.[1] === hashOf(key) ? "trusted" : table ? "modified" : "untrusted" });
     };
     try {
@@ -413,7 +424,7 @@ describe("settleCodexHooks", () => {
     const list = trustingList(codexDir, command);
     expect(await settleCodexHooks({ home, codexDir, command, list, now: 1 })).toBe("trusted");
     const config = await readFile(join(codexDir, "config.toml"), "utf8");
-    await writeFile(join(codexDir, "config.toml"), config.replace(/trusted_hash = "sha256:[0-9a-f]{48}"/g, 'trusted_hash = "sha256:stale"'));
+    await writeFile(join(codexDir, "config.toml"), config.replace(/trusted_hash = "sha256:[0-9a-f]{64}"/g, 'trusted_hash = "sha256:stale"'));
     expect(await settleCodexHooks({ home, codexDir, command, list, now: 2 })).toBe("trusted");
     expect(await readFile(join(codexDir, "config.toml"), "utf8")).not.toContain("sha256:stale");
     expect(await settleCodexHooks({ home, codexDir, command, list: trustingList(codexDir, command, { refuseTrust: true }), now: 3 })).toBe("untrusted");

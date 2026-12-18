@@ -234,7 +234,8 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
     let bytes = 0;
     for (const m of state.marks) {
       if (m.end_seq > to) continue;
-      const size = JSON.stringify(m).length;
+      // Bytes on the wire, not UTF-16 code units: injected text may hold any letters.
+      const size = Buffer.byteLength(JSON.stringify(m), "utf8");
       if (size > MARK_BYTES) return marks.length === 0 && m.end_seq <= state.cursor ? { marks: [m], solo: true } : { marks, solo: false };
       if (marks.length >= markCap || bytes + size > MARK_BYTES) break;
       marks.push(m);
@@ -383,13 +384,14 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
     },
     /**
      * A new turn of the agent begins: the boundary of its pending ends is fixed now, before the new turn's first request,
-     * so the new turn's rows never extend an earlier turn. The boundary is taken before this returns; only the file write queues behind a send.
+     * so the new turn's rows never extend an earlier turn. The boundary is taken before this returns. The file write queues
+     * behind a send and is not waited for: the turn must not wait for Core.
      */
     async noteTurnStart(agent: string) {
       await load();
       const open = state.pending.filter((p) => (p.agent ?? p.session) === agent && p.end_seq === undefined);
       for (const p of open) closeEnd(p);
-      if (open.some((p) => p.end_seq !== undefined)) await serial(save);
+      if (open.some((p) => p.end_seq !== undefined)) void serial(save).catch(() => deps.log("capture: the turn boundary could not be written"));
     },
     tick: () => serial(pump),
     status: () => ({ cursor: state.cursor, streamId: state.streamId, pendingMarks: state.marks.length + state.pending.length, nextTryInMs: Math.max(0, nextTryAt - deps.now()), failures }),

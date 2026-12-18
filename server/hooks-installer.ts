@@ -181,12 +181,26 @@ export function taskkillExe(env: NodeJS.ProcessEnv): string {
 }
 
 /**
+ * One argument on a cmd.exe command line. A plain one stays as it is. One with a space or a cmd.exe operator is put in
+ * double quotes, inside which cmd.exe takes `& | < > ^ ( )` literally; the backslashes before the closing quote are
+ * doubled so the program still reads them as backslashes. One that also holds a quote, `%` or `!`, or holds an odd number
+ * of quotes, cannot be passed safely through cmd.exe, so it is refused.
+ */
+function cmdArg(arg: string): string {
+  // An odd quote would turn cmd.exe's quoting around for every argument after it.
+  if ((arg.match(/"/g)?.length ?? 0) % 2 === 1) throw new Error("unsafe_shim_argument");
+  if (/^[^\s&|<>^()%!]*$/.test(arg)) return arg;
+  if (/["%!]/.test(arg)) throw new Error("unsafe_shim_argument");
+  return `"${arg.replace(/(\\+)$/, "$1$1")}"`;
+}
+
+/**
  * A `.cmd` or `.bat` file (the npm shim of Codex) cannot be started without a shell on Windows. The shell splits an unquoted
- * path at a space, so the path is quoted. The arguments go into the command line here, not into the spawn call: Node
- * would join them the same way and warn about it. Only fixed arguments of the plugin are passed.
+ * path at a space, so the path is quoted, and so is each argument that needs it (see `cmdArg`). The arguments go into the
+ * command line here, not into the spawn call: Node would join them without quoting and warn about it.
  */
 export function shimSpawn(file: string, args: string[], platform: NodeJS.Platform = process.platform): { file: string; args: string[]; shell: boolean } {
-  return platform === "win32" && /\.(cmd|bat)$/i.test(file) ? { file: [`"${file}"`, ...args].join(" "), args: [], shell: true } : { file, args, shell: false };
+  return platform === "win32" && /\.(cmd|bat)$/i.test(file) ? { file: [`"${file}"`, ...args.map(cmdArg)].join(" "), args: [], shell: true } : { file, args, shell: false };
 }
 
 async function download(

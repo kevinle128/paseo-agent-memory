@@ -160,12 +160,20 @@ function winTaskScript(o: { exe: string; script: string; config: string; log: st
   ].join("\r\n");
 }
 
-/** Who listens on the port, and every process that runs a recorder.mjs (not its cmd, conhost or PowerShell wrapper), with the start time in epoch ms. */
+/**
+ * Who listens on the port, and every process that runs a recorder.mjs (not its cmd, conhost or PowerShell wrapper), with the
+ * start time in epoch ms. `ok` is false when the process list could not be read, and `hidden` names the listeners whose
+ * command line could not be read: in both cases the inventory cannot prove that no recorder runs.
+ */
 const OWNER_SCRIPT = (port: number) =>
   [
     `$l=@(Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort ${port} -State Listen -ErrorAction SilentlyContinue|ForEach-Object{[int]$_.OwningProcess})`,
-    `$p=@(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue|Where-Object{$_.CommandLine -like '*recorder.mjs*' -and $_.Name -notmatch '^(cmd|conhost|powershell|pwsh)\\.exe$'}|ForEach-Object{[pscustomobject]@{pid=[int]$_.ProcessId;created=[int64]([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds();cmd=$_.CommandLine}})`,
-    `[pscustomobject]@{listen=$l;procs=$p}|ConvertTo-Json -Compress -Depth 4`,
+    `$ok=$true`,
+    `$all=@()`,
+    `try{$all=@(Get-CimInstance Win32_Process -ErrorAction Stop)}catch{$ok=$false}`,
+    `$p=@($all|Where-Object{$_.CommandLine -like '*recorder.mjs*' -and $_.Name -notmatch '^(cmd|conhost|powershell|pwsh)\\.exe$'}|ForEach-Object{[pscustomobject]@{pid=[int]$_.ProcessId;created=[int64]([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds();cmd=$_.CommandLine}})`,
+    `$h=@($l|Where-Object{$id=$_;$c=@($all|Where-Object{[int]$_.ProcessId -eq $id});$c.Count -eq 0 -or -not $c[0].CommandLine})`,
+    `[pscustomobject]@{ok=$ok;listen=$l;procs=$p;hidden=$h}|ConvertTo-Json -Compress -Depth 4`,
   ].join(";");
 
 /** The recorder writes its start time after it made its CA, so its process is older than the file says, never younger. */
@@ -186,12 +194,14 @@ export async function ownsRecorder(run: Exec, p: ReturnType<typeof recorderPaths
   const line = got.out.split(/\r?\n/).reverse().find((l) => l.startsWith("{"));
   if (!got.ok || !line) return { state: "unsure" };
   type Proc = { pid: number; created: number; cmd: string };
-  let seen: { listen?: number | number[]; procs?: Proc | Proc[] };
+  let seen: { ok?: boolean; listen?: number | number[]; procs?: Proc | Proc[]; hidden?: number | number[] };
   try {
     seen = JSON.parse(line);
   } catch {
     return { state: "unsure" };
   }
+  // A process list that could not be read, or a listener whose command line is hidden, proves nothing.
+  if (seen.ok === false || list(seen.hidden).length > 0) return { state: "unsure" };
   const config = p.config.toLowerCase();
   const mine = list(seen.procs).filter((proc) => proc.cmd.toLowerCase().includes(config) && proc.cmd.toLowerCase().includes("recorder.mjs"));
   if (mine.length === 0) return { state: "none" };

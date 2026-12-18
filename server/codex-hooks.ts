@@ -94,19 +94,30 @@ interface Stripped {
 
 /** Where a hook moved: its new group and hook index, or null when it is gone. Keyed by `<event>:<group>:<hook>`. */
 type Moves = Map<string, [number, number] | null>;
-/** The key of a trust table: `<path>/<file>:<event>:<group>:<hook>`, in a basic or a literal TOML string. */
-const STATE_KEY = /^hooks\.state\.(["'])(?:.*?)(config\.toml|hooks\.json):(session_start|user_prompt_submit):(\d+):(\d+)\1$/;
+/** The key of a trust table: `<path of the file>:<event>:<group>:<hook>`, in a basic or a literal TOML string. */
+const STATE_KEY = /^hooks\.state\.(["'])(.*):(session_start|user_prompt_submit):(\d+):(\d+)\1$/;
+
+/** One form for a path in a trust key and a path on disk: forward slashes, and no case on a Windows drive path. */
+const samePath = (a: string, b: string) => {
+  const norm = (value: string) => {
+    const slashes = value.replace(/\\/g, "/");
+    return /^[a-z]:\//i.test(slashes) ? slashes.toLowerCase() : slashes;
+  };
+  return norm(a) === norm(b);
+};
 
 /**
- * Keeps the trust and enabled state of a hook with the hook. Codex keys that state by the hook's place in its file, so when
- * hooks leave a file, the table of a removed hook goes and the table of each hook that stays follows it to its new place.
- * A table of a hook that this change did not touch stays as it is.
+ * Keeps the trust and enabled state of a hook with the hook. Codex keys that state by the hook's file and its place in that
+ * file, so when hooks leave `source`, the table of a removed hook goes and the table of each hook that stays follows it to
+ * its new place. A table of a hook that this change did not touch, or of another file, stays as it is.
  */
-function followHooks(sections: Section[], file: "config.toml" | "hooks.json", moves: Moves, drop: Set<Section>): boolean {
+function followHooks(sections: Section[], source: string, moves: Moves, drop: Set<Section>): boolean {
   let rekeyed = false;
   for (const section of sections) {
     const match = STATE_KEY.exec(headerName(section));
-    if (!match || match[2] !== file) continue;
+    if (!match) continue;
+    const path = match[1] === '"' ? unescapeToml(match[2]!) : match[2]!;
+    if (!samePath(path, source)) continue;
     const old = `:${match[3]}:${match[4]}:${match[5]}`;
     const to = moves.get(old.slice(1));
     if (to === undefined) continue;
@@ -123,7 +134,8 @@ function followHooks(sections: Section[], file: "config.toml" | "hooks.json", mo
   return rekeyed;
 }
 
-export function stripConfig(text: string, command: string): Stripped {
+/** `source` is the path of the config.toml that `text` was read from: only the trust tables of its hooks follow them. */
+export function stripConfig(text: string, command: string, source: string): Stripped {
   const sections = splitSections(text);
   const drop = new Set<Section>();
   const moves: Moves = new Map();
@@ -157,7 +169,7 @@ export function stripConfig(text: string, command: string): Stripped {
     });
   }
 
-  const rekeyed = followHooks(sections, "config.toml", moves, drop);
+  const rekeyed = followHooks(sections, source, moves, drop);
   for (const section of sections) {
     // The empty `[hooks.state]` the installer's block leaves in front of the trust tables.
     // Only the one inside the installer's block (it holds a marker line); an empty table of the person's own stays.
@@ -258,7 +270,7 @@ export async function migrateCodexHooks(options: MigrateOptions): Promise<Migrat
   const json = parseHooksJson(hooksBefore);
   if (!json) return "failed";
 
-  const stripped = stripConfig(configBefore ?? "", command);
+  const stripped = stripConfig(configBefore ?? "", command, configFile);
   // Nothing of ours in either file: the person never installed the hooks, so none are added.
   if (stripped.found === 0 && !EVENTS.some((event) => hasOurs(json.hooks?.[event.name] ?? [], command))) return "none";
   const added = addOurs(json, command);
@@ -377,7 +389,7 @@ export async function removeMovedHooks(options: { codexDir: string; command: str
   if (configBefore !== null) {
     const sections = splitSections(configBefore);
     const drop = new Set<Section>();
-    if (followHooks(sections, "hooks.json", moves, drop) || drop.size > 0) {
+    if (followHooks(sections, hooksFile, moves, drop) || drop.size > 0) {
       configAfter = joinSections(sections.filter((section) => !drop.has(section)));
       await backupFile(configFile, now);
     }

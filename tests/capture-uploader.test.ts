@@ -1,7 +1,7 @@
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { openQueue } from "../server/recorder-queue.mjs";
 import { createCaptureUploader, type CaptureBatchBody, type CaptureReply } from "../server/capture-uploader";
 import { redactRow } from "../server/capture-redact";
@@ -450,6 +450,29 @@ describe("turn boundary and task", () => {
     expect(h.core.marks[0]).toMatchObject({ session_id: "a", task_id: "wi-9" });
   });
 
+  it("a turn start returns while a post is still held, with the boundary already taken", async () => {
+    const h = setup({ settleMs: 1500 });
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const post = h.core.post;
+    h.core.post = async (b) => (await gate, post(b));
+    const up = h.make();
+    h.exchange("ag1");
+    await up.noteTurnEnd(TURN);
+    const sending = up.tick(); // the post is held
+    await new Promise((r) => setTimeout(r, 5));
+    let started = false;
+    void up.noteTurnStart("ag1").then(() => (started = true));
+    await new Promise((r) => setTimeout(r, 5));
+    expect(started).toBe(true);
+    h.exchange("ag1");
+    release();
+    await sending;
+    fire(h);
+    await up.tick();
+    expect(h.core.marks.map((m) => m.end_seq)).toEqual([3]);
+  });
+
   it("two turns of one agent during a blocked post get their own boundaries", async () => {
     const h = setup({ settleMs: 1500 });
     let release!: () => void;
@@ -515,6 +538,8 @@ describe("turn boundary and task", () => {
     const first = h.make();
     await first.noteTurnEnd(TURN);
     await first.noteTurnStart("ag1");
+    // The write of the boundary is not waited for by the turn start; the restart comes after it.
+    await vi.waitFor(() => expect((JSON.parse(readFileSync(join(h.dir, "capture-state.json"), "utf8")) as { pending: { end_seq?: number }[] }).pending[0]?.end_seq).toBe(3));
     h.exchange("ag1");
     const second = h.make();
     await second.start();
@@ -609,8 +634,11 @@ describe("bounded batches and refusals", () => {
     const h = setup({ batchRows: 8 });
     h.exchange("ag1", 2);
     let first = true;
-    const up = createCaptureUploader({ dir: h.dir, queueDir: h.recorderData, post: async (b) => { const r = await h.core.post(b); if (first) { first = false; throw new Error("aborted"); } return r; }, injections: { list: async () => [] }, now: () => h.clock.now, batchRows: 8, settleMs: 0, log: () => undefined });
+    const tries: number[][] = [];
+    const up = createCaptureUploader({ dir: h.dir, queueDir: h.recorderData, post: async (b) => { tries.push(b.rows.map((r) => r.seq)); const r = await h.core.post(b); if (first) { first = false; throw new Error("aborted"); } return r; }, injections: { list: async () => [] }, now: () => h.clock.now, batchRows: 8, settleMs: 0, log: () => undefined });
     await drain(up, h, () => up.status().cursor >= 6);
+    // The stored six rows are sent again as two batches of three, not as the same six.
+    expect(tries.slice(0, 3)).toEqual([[1, 2, 3, 4, 5, 6], [1, 2, 3], [4, 5, 6]]);
     expect(up.status().cursor).toBe(6);
     expect(h.core.through.values().next().value).toBe(6);
   });
@@ -641,7 +669,18 @@ describe("bounded batches and refusals", () => {
     const up = h.make();
     await drain(up, h, () => up.status().pendingMarks === 0);
     expect(h.core.marks).toHaveLength(5);
-    for (const b of h.core.batches.values()) expect(JSON.stringify(b.turns).length).toBeLessThanOrEqual(1024 * 1024);
+    for (const b of h.core.batches.values()) expect(Buffer.byteLength(JSON.stringify(b.turns), "utf8")).toBeLessThanOrEqual(1024 * 1024);
+  });
+
+  it("marks with multibyte injected text are split by their UTF-8 size, not their length", async () => {
+    const h = setup();
+    // Each mark is about 300 KB in UTF-8 but 150 K characters: five fit in 1 MiB by length, not by bytes.
+    seed(h, Array.from({ length: 5 }, (_, i) => mark(i, 0, "đ".repeat(150_000))));
+    const up = h.make();
+    await drain(up, h, () => up.status().pendingMarks === 0);
+    expect(h.core.marks).toHaveLength(5);
+    expect(h.core.batches.size).toBeGreaterThan(1);
+    for (const b of h.core.batches.values()) expect(Buffer.byteLength(JSON.stringify(b.turns), "utf8")).toBeLessThanOrEqual(1024 * 1024);
   });
 
   it("a valid mark larger than 1 MiB travels alone, and the normal marks after it follow", async () => {

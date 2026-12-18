@@ -622,6 +622,23 @@ describe("recorder service on Windows", () => {
     const single = async () => ({ ok: true, out: `noise\r\n${JSON.stringify({ listen: proc.pid, procs: proc })}` });
     await writeFile(p.pidFile, JSON.stringify({ pid: proc.pid, port: RECORDER_PORT, startedAt: proc.created + 4000 }));
     expect(await ownsRecorder(single, p, RECORDER_PORT)).toEqual({ state: "ours", pid: 4321 });
+    // PowerShell ran, but the process list could not be read, or a listener's command line is hidden: nothing is proven.
+    const cimFailed = async () => ({ ok: true, out: JSON.stringify({ ok: false, listen: [proc.pid], procs: [], hidden: [proc.pid] }) });
+    expect(await ownsRecorder(cimFailed, p, RECORDER_PORT)).toEqual({ state: "unsure" });
+    const hidden = async () => ({ ok: true, out: JSON.stringify({ ok: true, listen: [proc.pid], procs: [], hidden: proc.pid }) });
+    expect(await ownsRecorder(hidden, p, RECORDER_PORT)).toEqual({ state: "unsure" });
+  });
+
+  it("removal keeps the queue when PowerShell runs but the process query fails", async () => {
+    const home = await scratch();
+    const dir = join(home, "data");
+    const p = recorderPaths(dir, home);
+    await mkdir(join(p.data, "queue"), { recursive: true });
+    await writeFile(join(p.data, "queue", "seg-000000000001.jsonl"), "{}\n");
+    const exec = async (file: string, args: string[]) =>
+      /Get-NetTCPConnection/.test(args.join(" ")) ? { ok: true, out: JSON.stringify({ ok: false, listen: [4321], procs: [], hidden: [4321] }) } : { ok: true, out: "" };
+    await expect(removeRecorder({ dir, platform: "win32", home, exec, settleMs: 1, log: () => {} })).rejects.toThrow(/recorder_still_running/);
+    expect(await readFile(join(p.data, "queue", "seg-000000000001.jsonl"), "utf8")).toBe("{}\n");
   });
 
   it("the health restart ends the owned recorder and starts the task, and ends nothing it does not own", async () => {

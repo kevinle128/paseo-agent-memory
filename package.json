@@ -1,7 +1,7 @@
 {
   "name": "paseo-agent-memory",
   "private": true,
-  "version": "0.7.0",
+  "version": "0.7.1",
   "type": "module",
   "files": [
     "paseo-plugin.json",

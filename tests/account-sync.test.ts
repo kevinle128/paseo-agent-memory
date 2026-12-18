@@ -1799,6 +1799,28 @@ describe("a refused account leaves the device", () => {
     expect(h.state.value.applied.claude).toBeUndefined();
   });
 
+  it("removes the pool login applied before a restart when a refresh result and a newer login could not be written", async () => {
+    const h = setup({ refresh: async () => claudeWithRefresh("pool-tok-b", "r-new") });
+    h.state.value.accounts[ACC] = { tool: "claude", email: "a@x.com", version: 1, blob: claudeBlob("pool-tok") };
+    h.state.value.applied.claude = { account: ACC, email: "a@x.com", version: 1, deliveryId: "d1" };
+    h.state.value.appliedDeliveries.claude = "d1";
+    h.stores.claude.writes.push(claudeBlob("pool-tok"));
+    const sock = await h.connect();
+    sock.push({ type: "current-result", accounts: {}, request_id: (sock.last("current") as { request_id: string }).request_id });
+    await flush();
+    h.stores.claude.failWrite = true;
+    sock.push({ type: "refresh-now", account: ACC, version: 1, lease_id: "L1", refresh_token: "r-1" });
+    await flush();
+    expect(sock.of("refresh-done")).toHaveLength(1);
+    sock.push({ type: "login", account: ACC, version: 2, blob: claudeBlob("pool-tok-c") });
+    await flush();
+    expect(h.state.value.needsApply.claude).toEqual({ account: ACC });
+    sock.push({ type: "assign-none", tool: "claude", earliest_reset_at: null, reason: "refused" });
+    await flush();
+    expect(h.stores.claude.removed).toBe(1);
+    expect(h.state.value.applied.claude).toBeUndefined();
+  });
+
   it("a use that arrives before the retry cancels the removal", async () => {
     const { h, sock } = await applied();
     h.stores.claude.failRemove = true;

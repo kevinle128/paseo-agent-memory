@@ -319,10 +319,11 @@ export function createAccountSync(deps: AccountSyncDeps) {
     const held = state.accounts[msg.account];
     if (held && held.version >= msg.version) return;
     // The store of a tool that uses this account holds the cached login (also when it was applied before a restart): it is
-    // remembered before the cache is replaced, so a refusal cleanup after a failed write still removes it.
-    const previous = latestBlob(state, msg.account);
-    if (state.applied[tool]?.account === msg.account && previous && written.get(tool)?.account !== msg.account) {
-      written.set(tool, { account: msg.account, blob: previous });
+    // remembered before the cache is replaced, so a refusal cleanup after a failed write still removes it. A refresh result
+    // that waits for its ack is not taken: when its write worked, `written` already holds it; when it failed, the store
+    // still holds the cached login.
+    if (held && state.applied[tool]?.account === msg.account && written.get(tool)?.account !== msg.account) {
+      written.set(tool, { account: msg.account, blob: withoutRefreshToken(tool, held.blob) });
     }
     state.accounts[msg.account] = { tool, email: held?.email ?? "", version: msg.version, blob };
     state.needsLogin = state.needsLogin.filter((id) => id !== msg.account);

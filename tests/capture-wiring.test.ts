@@ -1,3 +1,4 @@
+import { gunzipSync } from "node:zlib";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import http from "node:http";
@@ -6,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createCaptureTurnHook, createCaptureTurnStartHook } from "../server/capture-hook";
-import { createCapturePost } from "../server/capture-transport";
+import { captureTimeoutMs, createCapturePost } from "../server/capture-transport";
 import { createSubEndpoint } from "../server/sub-endpoint";
 
 const closers: (() => Promise<void>)[] = [];
@@ -20,8 +21,9 @@ async function fakeCore(handler: (req: http.IncomingMessage, body: string, res: 
   const seen: { url: string; headers: http.IncomingHttpHeaders; body: string }[] = [];
   const server = http.createServer((req, res) => {
     let body = "";
-    req.on("data", (c) => (body += c));
-    req.on("end", () => (seen.push({ url: req.url ?? "", headers: req.headers, body }), handler(req, body, res)));
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => (body = (req.headers["content-encoding"] === "gzip" ? gunzipSync(Buffer.concat(chunks)) : Buffer.concat(chunks)).toString("utf8"), seen.push({ url: req.url ?? "", headers: req.headers, body }), handler(req, body, res)));
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   closers.push(() => new Promise<void>((r) => (server.close(() => r()), server.closeAllConnections())));
@@ -42,6 +44,25 @@ describe("capture transport", () => {
     expect(core.seen[0]!.headers["x-tdai-service-id"]).toBe("default");
     expect(core.seen[0]!.headers["x-tdai-install-id"]).toBe("install-1234");
     expect(JSON.parse(core.seen[0]!.body)).toEqual(batch);
+  });
+
+  it("a capture post is gzip with content-encoding gzip", async () => {
+    const core = await fakeCore((_r, _b, res) => envelope(res, 200, { code: 0, message: "ok", data: { ack: true } }));
+    await createCapturePost({ readCredential: credential(core.url), env: {} })(batch);
+    expect(core.seen[0]!.headers["content-encoding"]).toBe("gzip");
+  });
+
+  it("the timeout of a 4 MiB batch is longer than that of a small one", () => {
+    expect(captureTimeoutMs(4 * 1024 * 1024)).toBe(30_000 + 60_000);
+    expect(captureTimeoutMs(1024)).toBeLessThan(captureTimeoutMs(4 * 1024 * 1024));
+  });
+
+  it("a failed post logs its range, rows, marks, bytes and time, and no secret", async () => {
+    const lines: string[] = [];
+    const core = await fakeCore((_r, _b, res) => envelope(res, 503, { code: 503, message: "core_unavailable: x", data: null }));
+    await createCapturePost({ readCredential: credential(core.url), env: {}, log: (l) => lines.push(l) })(batch);
+    expect(lines[0]).toMatch(/post 1-3 rows=0 marks=0 bytes=\d+ ms=\d+ status=503/);
+    expect(lines.join()).not.toContain("device-key-value");
   });
 
   it("reads a gap answer with the number Core holds, and any other error as its status", async () => {

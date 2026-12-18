@@ -99,6 +99,8 @@ const BATCH_BYTES = 4 * 1024 * 1024;
 const BACKOFF_START_MS = 2_000;
 const BACKOFF_MAX_MS = 60_000;
 const BAD_BATCH_TRIES = 5;
+const MARKS_PER_BATCH = 200;
+const MARK_BYTES = 1024 * 1024;
 
 export function createCaptureUploader(deps: CaptureUploaderDeps) {
   const file = join(deps.dir, "capture-state.json");
@@ -110,6 +112,10 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
   let badTries = 0;
   /** Rows in the next batch; cut down after a batch that Core refuses, built up again after each ack. */
   let limit = batchRows;
+  /** Marks in the next batch; cut down the same way as `limit`. */
+  let markCap = MARKS_PER_BATCH;
+  /** After Core refused a batch of rows and marks together, rows and marks go apart so that a bad one cannot hold back a good one. */
+  let mode: "both" | "rows" | "marks" = "both";
   let running: Promise<unknown> = Promise.resolve();
   const settleTimers = new Set<() => void>();
 
@@ -207,15 +213,42 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
 
   const sizeOf = (r: QueueRow) => (r.raw?.length ?? 0) + (r.req?.length ?? 0) + (r.res?.length ?? 0) + 200;
 
-  /** Core holds the batch: the cursor moves, the marks in it are done, and the segments below the cursor can go. */
-  async function acked(to: number, turns: CaptureMark[]) {
-    state.cursor = to;
+  /** Core holds the batch: the cursor moves (never past what Core says it holds), the marks in it are done, and the segments below the cursor can go. */
+  async function acked(to: number, turns: CaptureMark[], through?: number) {
+    state.cursor = through === undefined ? to : Math.min(to, through);
     state.marks = state.marks.filter((m) => !turns.includes(m));
     failures = 0;
     badTries = 0;
     limit = Math.min(batchRows, limit * 2);
+    markCap = Math.min(MARKS_PER_BATCH, markCap * 2);
     await save();
     pruneBelow(deps.queueDir, state.cursor);
+  }
+
+  /**
+   * The marks of the next batch, oldest first, at most `markCap` and 1 MiB. A mark above 1 MiB cannot share a batch: it goes
+   * alone, and only after its rows are stored, so Core never gets a turn end ahead of the rows it closes.
+   */
+  function pickMarks(to: number): { marks: CaptureMark[]; solo: boolean } {
+    const marks: CaptureMark[] = [];
+    let bytes = 0;
+    for (const m of state.marks) {
+      if (m.end_seq > to) continue;
+      const size = JSON.stringify(m).length;
+      if (size > MARK_BYTES) return marks.length === 0 && m.end_seq <= state.cursor ? { marks: [m], solo: true } : { marks, solo: false };
+      if (marks.length >= markCap || bytes + size > MARK_BYTES) break;
+      marks.push(m);
+      bytes += size;
+    }
+    return { marks, solo: false };
+  }
+
+  /** Halves what the next batch carries; false when it is already one row or one mark. */
+  function shrink(rows: number, marks: number): boolean {
+    if (rows > 1) limit = Math.floor(rows / 2);
+    else if (marks > 1) markCap = Math.floor(marks / 2);
+    else return false;
+    return true;
   }
 
   /** Sends batches until nothing is left or one fails. */
@@ -226,19 +259,30 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
     await resetIfQueueStartedOver();
     let sent = false;
     for (;;) {
-      const { rows: all, stalled } = readQueue(deps.queueDir, state.cursor, limit, logOnce);
-      if (stalled) logOnce(`capture: cannot read the queue (${stalled.file}: ${stalled.error}); rows after it wait`);
-      const rows: QueueRow[] = [];
-      let bytes = 0;
-      for (const r of all) {
-        if (rows.length > 0 && bytes + sizeOf(r) > BATCH_BYTES) break;
-        rows.push(r);
-        bytes += sizeOf(r);
+      let rows: QueueRow[] = [];
+      if (mode !== "marks") {
+        const { rows: all, stalled } = readQueue(deps.queueDir, state.cursor, limit, logOnce);
+        if (stalled) logOnce(`capture: cannot read the queue (${stalled.file}: ${stalled.error}); rows after it wait`);
+        let bytes = 0;
+        for (const r of all) {
+          if (rows.length > 0 && bytes + sizeOf(r) > BATCH_BYTES) break;
+          rows.push(r);
+          bytes += sizeOf(r);
+        }
       }
-      const to = rows.at(-1)?.seq ?? state.cursor;
+      let to = rows.at(-1)?.seq ?? state.cursor;
       // A mark rides the batch that holds its last row; one whose rows are already sent goes with the next batch.
-      const turns = state.marks.filter((m) => m.end_seq <= to);
-      if (rows.length === 0 && turns.length === 0) return sent ? "sent" : "idle";
+      const picked = mode === "rows" ? { marks: [], solo: false } : pickMarks(to);
+      const turns = picked.marks;
+      if (picked.solo) {
+        rows = [];
+        to = state.cursor;
+      }
+      if (rows.length === 0 && turns.length === 0) {
+        if (mode === "both") return sent ? "sent" : "idle";
+        mode = "both";
+        continue;
+      }
       const from = state.cursor + 1;
       const marksHash = turns.length ? `:${createHash("sha256").update(turns.map((t) => t.turn_id).join("|")).digest("hex").slice(0, 12)}` : "";
       const batch: CaptureBatchBody = { batch_id: `${state.streamId}:${from}-${to}${marksHash}`, stream_id: state.streamId, from_seq: from, to_seq: to, rows: rows.map(redactRow), turns };
@@ -246,10 +290,17 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
       try {
         reply = await deps.post(batch);
       } catch (error) {
+        // A timeout is no sign that the same batch will pass the next time: send less.
+        shrink(rows.length, turns.length);
         return backoff(`could not reach Core (${(error as Error).message.slice(0, 40)})`);
       }
       if (reply.status === 200) {
-        await acked(to, turns);
+        const before = state.cursor;
+        await acked(to, turns, reply.through);
+        // Core holds less than it was sent, and nothing new: sending again at once would loop.
+        if (rows.length > 0 && state.cursor <= before) return backoff(`Core holds the stream only up to ${reply.through}`);
+        mode = mode === "rows" ? "marks" : "both";
+        sent = true;
         continue;
       }
       if (reply.status === 409 && reply.code === "gap" && typeof reply.through === "number") {
@@ -261,17 +312,18 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
         continue;
       }
       if (reply.status === 400 || reply.status === 413) {
-        // A batch that Core will not take. Cut it down first: one bad row, or a body over the limit, is found by halves.
-        if (rows.length > 1) {
-          limit = Math.max(1, Math.floor(rows.length / 2));
+        // Core checks rows and marks apart. With both in the batch, find out which side it is before anything is cut or dropped.
+        if (rows.length > 0 && turns.length > 0) {
+          mode = "rows";
           continue;
         }
-        if (++badTries >= BAD_BATCH_TRIES) {
-          // One row, or marks alone, that Core refuses whatever is done. A placeholder takes its number so Core's count goes on;
+        if (shrink(rows.length, turns.length)) continue;
+        if (++badTries >= BAD_BATCH_TRIES && rows.length === 1) {
+          // One row that Core refuses whatever is done. A placeholder takes its number so Core's count goes on;
           // the row stays in the local queue. Without it every later batch would be a gap.
-          deps.log(`capture: Core refuses row ${from}${rows.length === 0 ? " (marks)" : ""}; a placeholder is sent for it`);
+          deps.log(`capture: Core refuses row ${from}; a placeholder is sent for it`);
           const holes: QueueRow[] = rows.map((r) => ({ seq: r.seq, t: r.t, kind: "skipped" }));
-          const skipped: CaptureBatchBody = { batch_id: `${state.streamId}:${from}-${to}:skipped`, stream_id: state.streamId, from_seq: from, to_seq: to, rows: holes, turns: rows.length === 0 ? [] : turns };
+          const skipped: CaptureBatchBody = { batch_id: `${state.streamId}:${from}-${to}:skipped`, stream_id: state.streamId, from_seq: from, to_seq: to, rows: holes, turns: [] };
           let answer: CaptureReply;
           try {
             answer = await deps.post(skipped);
@@ -279,11 +331,17 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
             return backoff(`could not reach Core (${(error as Error).message.slice(0, 40)})`);
           }
           if (answer.status === 200) {
-            if (rows.length === 0) state.marks = state.marks.filter((m) => !turns.includes(m));
-            badTries = 0;
-            await acked(to, rows.length === 0 ? [] : turns);
+            await acked(to, [], answer.through);
             continue;
           }
+        } else if (badTries >= BAD_BATCH_TRIES && turns.length === 1) {
+          // One mark that Core refuses on its own: its rows are stored, only the turn end is lost.
+          deps.log(`capture: Core refuses the turn end ${turns[0]!.turn_id}; it is dropped`);
+          state.marks = state.marks.filter((m) => m !== turns[0]);
+          badTries = 0;
+          mode = "both";
+          await save();
+          continue;
         }
       }
       return backoff(`Core answered ${reply.status}`);
@@ -353,6 +411,8 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
         nextTryAt = 0;
         badTries = 0;
         limit = batchRows;
+        markCap = MARKS_PER_BATCH;
+        mode = "both";
         await rm(file, { force: true });
       });
     },

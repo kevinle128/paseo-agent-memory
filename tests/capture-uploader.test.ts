@@ -567,6 +567,32 @@ describe("turn boundary and task", () => {
     release();
     await sending;
   });
+
+  it("a restart while a post is held keeps the boundary the settle timer took before the next turn", async () => {
+    const h = setup({ settleMs: 5_000 });
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const post = h.core.post;
+    h.core.post = async (b) => (await gate, post(b));
+    h.exchange("ag1");
+    const first = h.make();
+    await first.noteTurnEnd(TURN);
+    const sending = first.tick(); // the post is held, so the finalize the timer queues waits behind it
+    await new Promise((r) => setTimeout(r, 5));
+    h.clock.now += 6_000;
+    h.timers[0]!.fn(); // the settle timer takes the boundary
+    await first.noteTurnStart("ag1");
+    h.exchange("ag1"); // the next turn's rows
+    expect((JSON.parse(readFileSync(join(h.dir, "capture-state.json"), "utf8")) as { pending: { end_seq?: number }[] }).pending[0]?.end_seq).toBe(3);
+    h.core.post = post;
+    const second = h.make();
+    await second.start();
+    await second.tick();
+    expect(h.core.marks[0]!.end_seq).toBe(3);
+    first.stop();
+    release();
+    await sending;
+  });
 });
 
 describe("wipe", () => {

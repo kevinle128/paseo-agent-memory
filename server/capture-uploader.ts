@@ -390,6 +390,8 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
         const cancel = deps.setTimer(() => {
           settleTimers.delete(cancel);
           closeEnd(p);
+          // The boundary is written down at once in the file's own line: the mark may wait behind a held send.
+          if (p.end_seq !== undefined) void save().catch(() => deps.log("capture: the turn boundary could not be written"));
           void serial(() => finalize(false)).catch(() => undefined);
         }, settleMs + 50);
         settleTimers.add(cancel);
@@ -406,9 +408,10 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
      */
     async noteTurnStart(agent: string) {
       await load();
-      const open = state.pending.filter((p) => (p.agent ?? p.session) === agent && p.end_seq === undefined);
-      for (const p of open) closeEnd(p);
-      if (open.some((p) => p.end_seq !== undefined)) await save().catch(() => deps.log("capture: the turn boundary could not be written"));
+      const mine = state.pending.filter((p) => (p.agent ?? p.session) === agent);
+      for (const p of mine) closeEnd(p);
+      // A boundary the settle timer already took may not be on disk yet: every closed end of the agent is written before the turn goes on.
+      if (mine.some((p) => p.end_seq !== undefined)) await save().catch(() => deps.log("capture: the turn boundary could not be written"));
     },
     tick: () => serial(pump),
     status: () => ({ cursor: state.cursor, streamId: state.streamId, pendingMarks: state.marks.length + state.pending.length, nextTryInMs: Math.max(0, nextTryAt - deps.now()), failures }),

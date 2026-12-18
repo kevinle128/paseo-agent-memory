@@ -162,15 +162,16 @@ function winTaskScript(o: { exe: string; script: string; config: string; log: st
 
 /**
  * Who listens on the port, and every process that runs a recorder.mjs (not its cmd, conhost or PowerShell wrapper), with the
- * start time in epoch ms. `ok` is false when the listeners or the process list could not be read (no listener at all is
- * ObjectNotFound, which is a read), and `hidden` names the listeners whose command line could not be read: in these cases
- * the inventory cannot prove that no recorder runs.
+ * start time in epoch ms. `ok` is false when the listeners or the process list could not be read (only Get-NetTCPConnection's
+ * own no-match error, CmdletizationQuery_NotFound, is an empty read; a missing command, also ObjectNotFound, is not), and
+ * `hidden` names the listeners whose command line could not be read: in these cases the inventory cannot prove that no
+ * recorder runs.
  */
 const OWNER_SCRIPT = (port: number) =>
   [
     `$ok=$true`,
     `$l=@()`,
-    `try{$l=@(Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort ${port} -State Listen -ErrorAction Stop|ForEach-Object{[int]$_.OwningProcess})}catch{if($_.CategoryInfo.Category -ne 'ObjectNotFound'){$ok=$false}}`,
+    `try{$l=@(Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort ${port} -State Listen -ErrorAction Stop|ForEach-Object{[int]$_.OwningProcess})}catch{if($_.FullyQualifiedErrorId -notlike 'CmdletizationQuery_NotFound*'){$ok=$false}}`,
     `$all=@()`,
     `try{$all=@(Get-CimInstance Win32_Process -ErrorAction Stop)}catch{$ok=$false}`,
     `$p=@($all|Where-Object{$_.CommandLine -like '*recorder.mjs*' -and $_.Name -notmatch '^(cmd|conhost|powershell|pwsh)\\.exe$'}|ForEach-Object{[pscustomobject]@{pid=[int]$_.ProcessId;created=[int64]([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds();cmd=$_.CommandLine}})`,

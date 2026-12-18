@@ -653,9 +653,11 @@ describe("recorder service on Windows", () => {
       /Get-NetTCPConnection/.test(args.join(" ")) ? (scripts.push(args.join(" ")), { ok: true, out: JSON.stringify({ ok: false, listen: [], procs: [], hidden: [] }) }) : { ok: true, out: "" };
     await expect(removeRecorder({ dir, platform: "win32", home, exec, settleMs: 1, log: () => {} })).rejects.toThrow(/recorder_still_running/);
     expect(await readFile(join(p.data, "queue", "seg-000000000001.jsonl"), "utf8")).toBe("{}\n");
-    // A failed listener query sets ok to false; only "no listener" (ObjectNotFound) is a successful empty read.
+    // A failed listener query sets ok to false; only the cmdlet's own no-match error is a successful empty read. A missing
+    // Get-NetTCPConnection (CommandNotFoundException, also category ObjectNotFound) must not count as "no listener".
     expect(scripts[0]).toMatch(/Get-NetTCPConnection [^|]*-ErrorAction Stop/);
-    expect(scripts[0]).toMatch(/catch\{if\(\$_\.CategoryInfo\.Category -ne 'ObjectNotFound'\)\{\$ok=\$false\}\}/);
+    expect(scripts[0]).toMatch(/catch\{if\(\$_\.FullyQualifiedErrorId -notlike 'CmdletizationQuery_NotFound\*'\)\{\$ok=\$false\}\}/);
+    expect(scripts[0]).not.toMatch(/ObjectNotFound/);
   });
 
   it("the health restart ends the owned recorder and starts the task, and ends nothing it does not own", async () => {

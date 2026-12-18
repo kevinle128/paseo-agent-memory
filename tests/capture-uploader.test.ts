@@ -15,7 +15,7 @@ afterEach(() => {
 class FakeCore {
   batches = new Map<string, CaptureBatchBody>();
   rows = new Map<string, number[]>();
-  marks: { turn_id: string; end_seq: number; session_id: string; injected?: string | null }[] = [];
+  marks: { turn_id: string; end_seq: number; session_id: string; injected?: string | null; task_id?: string | null }[] = [];
   through = new Map<string, number>();
   down = 0;
   /** The next answers that never come back after the batch was stored (a lost ack). */
@@ -420,6 +420,107 @@ describe("a batch that Core refuses", () => {
     expect(up.status().cursor).toBe(12);
     expect([...h.core.batches.values()].flatMap((b) => b.rows).every((r) => r.kind !== "skipped")).toBe(true);
     expect(h.core.allRowSeqs().sort((a, b) => a - b)).toEqual(Array.from({ length: 12 }, (_, i) => i + 1));
+  });
+});
+
+describe("turn boundary and task", () => {
+  const req = (queue: { append(r: object): number }, agent: string, ex: string) => queue.append({ kind: "req", ex, tool: "claude", agent, pid: null, raw: "e30=" });
+  const fire = (h: ReturnType<typeof setup>) => { for (const t of h.timers.splice(0)) t.fn(); };
+
+  it("a turn end carries the task of its pane, an explicit null, or no field for a native turn", async () => {
+    const h = setup();
+    const up = h.make();
+    for (const [session, extra] of [["a", { task: "wi-1" }], ["b", { task: null }], ["c", {}]] as const) {
+      h.exchange(session);
+      await up.noteTurnEnd({ tool: "claude", session, agent: session, ...extra });
+    }
+    await up.tick();
+    const bySession = Object.fromEntries(h.core.marks.map((m) => [m.session_id, m]));
+    expect(bySession.a!.task_id).toBe("wi-1");
+    expect(bySession.b).toHaveProperty("task_id", null);
+    expect(bySession.c).not.toHaveProperty("task_id");
+  });
+
+  it("a pending turn end keeps its task across a restart", async () => {
+    const h = setup({ settleMs: 5_000 });
+    h.exchange("a");
+    await h.make().noteTurnEnd({ ...TURN, session: "a", agent: "a", task: "wi-9" });
+    const second = h.make();
+    await second.start();
+    await second.tick();
+    expect(h.core.marks[0]).toMatchObject({ session_id: "a", task_id: "wi-9" });
+  });
+
+  it("two turns of one agent during a blocked post get their own boundaries", async () => {
+    const h = setup({ settleMs: 1500 });
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const post = h.core.post;
+    h.core.post = async (b) => (await gate, post(b));
+    const up = h.make();
+    h.exchange("ag1");
+    const sending = up.tick(); // the post is held
+    void up.noteTurnEnd(TURN); // its file write waits behind the held post
+    await new Promise((r) => setTimeout(r, 5));
+    fire(h);
+    h.exchange("ag1");
+    void up.noteTurnStart("ag1");
+    void up.noteTurnEnd(TURN);
+    await new Promise((r) => setTimeout(r, 5));
+    fire(h);
+    release();
+    await sending;
+    await up.tick();
+    expect(h.core.marks.map((m) => m.end_seq)).toEqual([3, 6]);
+  });
+
+  it("the next turn's start closes the boundary of a turn ended less than the settle wait ago", async () => {
+    const h = setup({ settleMs: 1500 });
+    const up = h.make();
+    h.exchange("ag1");
+    await up.noteTurnEnd(TURN);
+    await up.noteTurnStart("ag1");
+    h.exchange("ag1");
+    fire(h);
+    await up.noteTurnEnd(TURN);
+    fire(h);
+    await up.tick();
+    expect(h.core.marks.map((m) => m.end_seq)).toEqual([3, 6]);
+  });
+
+  it("a reply row that lands after the turn end and inside the settle wait belongs to that turn", async () => {
+    const h = setup({ settleMs: 1500 });
+    const up = h.make();
+    req(h.queue, "ag1", "x1");
+    await up.noteTurnEnd(TURN);
+    h.queue.append({ kind: "res", ex: "x1", status: 200, raw: "e30=" });
+    fire(h);
+    await up.tick();
+    expect(h.core.marks[0]!.end_seq).toBe(2);
+  });
+
+  it("a restart inside the settle wait takes the boundary at start", async () => {
+    const h = setup({ settleMs: 5_000 });
+    h.exchange("ag1");
+    await h.make().noteTurnEnd(TURN);
+    h.exchange("ag1");
+    const second = h.make();
+    await second.start();
+    await second.tick();
+    expect(h.core.marks[0]!.end_seq).toBe(6);
+  });
+
+  it("a restart after the boundary was stored keeps it", async () => {
+    const h = setup({ settleMs: 5_000 });
+    h.exchange("ag1");
+    const first = h.make();
+    await first.noteTurnEnd(TURN);
+    await first.noteTurnStart("ag1");
+    h.exchange("ag1");
+    const second = h.make();
+    await second.start();
+    await second.tick();
+    expect(h.core.marks[0]!.end_seq).toBe(3);
   });
 });
 

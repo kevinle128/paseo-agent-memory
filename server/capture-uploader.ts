@@ -13,8 +13,9 @@ import type { Tool } from "./login-store";
  * A cursor runs over the queue numbers. A batch is the rows after the cursor (at most `batchRows`, at most 4 MiB) and the turn
  * marks whose last row is inside it; its id is made from the stream, the range and the marks, so the same batch has the same id
  * whatever number of times it is sent. The cursor moves only after Core answers that it holds the batch, so a lost answer
- * costs one more send, never a hole and never a second copy. A turn end is first written to the state file (before the
- * short wait that lets the last rows of the turn reach the queue), so a plugin that dies right after a turn still sends it.
+ * costs one more send, never a hole and never a second copy. A turn end is noted in memory at once and written to the state
+ * file through the serial line. Its end number is taken by its own timer (after the short wait that lets the last rows of
+ * the turn reach the queue) or when the agent's next turn starts, whichever is first, so a send in progress never moves it.
  */
 
 export interface CaptureMark {
@@ -28,6 +29,8 @@ export interface CaptureMark {
   /** Git remote and toplevel of the folder of the session. Core turns them into the project of the turn. */
   git_remote?: string;
   git_toplevel?: string;
+  /** The pane's Plane task id, or null when the pane has no link. Absent for a native turn, which has no pane. */
+  task_id?: string | null;
 }
 
 export interface CaptureBatchBody {
@@ -56,10 +59,14 @@ export interface TurnEnd {
   pid?: number | null;
   /** The folder the session ran in; the git identity of the turn comes from it. */
   cwd?: string | null;
+  /** The Plane task id of the pane, `null` when the pane has no link. Left out for a native turn end. */
+  task?: string | null;
 }
 
 interface PendingEnd extends TurnEnd {
   at: number;
+  /** The newest queue number when the turn's wait ended or the agent's next turn started. */
+  end_seq?: number;
 }
 
 interface State {
@@ -98,7 +105,6 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
   const batchRows = deps.batchRows ?? 200;
   const settleMs = deps.settleMs ?? 1500;
   let state: State = { streamId: randomUUID(), cursor: 0, pending: [], marks: [], lastEndAt: {}, turnCount: {} };
-  let loaded = false;
   let failures = 0;
   let nextTryAt = 0;
   let badTries = 0;
@@ -122,15 +128,23 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
     return run;
   };
 
-  async function load() {
-    if (loaded) return;
-    loaded = true;
+  // One load for every caller: a turn end noted outside the serial line must not be overwritten by a second load.
+  let loading: Promise<void> | undefined;
+  const load = () => (loading ??= readState());
+  async function readState() {
     try {
       const parsed = JSON.parse(await readFile(file, "utf8")) as Partial<State>;
       state = { ...state, ...parsed, pending: parsed.pending ?? [], marks: parsed.marks ?? [], lastEndAt: parsed.lastEndAt ?? {}, turnCount: parsed.turnCount ?? {} };
     } catch {
       // no state yet, or an unreadable one: a new stream starts, which Core takes as it is
     }
+  }
+
+  /** Fixes the boundary of a pending end now, synchronously, so rows that arrive later never extend it. A queue that cannot be read leaves it open. */
+  function closeEnd(p: PendingEnd) {
+    if (p.end_seq !== undefined) return;
+    const n = lastSeq(deps.queueDir);
+    if (n !== null) p.end_seq = n;
   }
 
   /** The git identity of the folder of a turn, or nothing: a turn without it gets no project and still uploads. */
@@ -154,24 +168,30 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
     }
   }
 
-  /** Pending ends whose wait is over become marks with the number of the newest queue row. */
+  /** Pending ends whose boundary is fixed (or whose wait is over) become marks. */
   async function finalize(all: boolean) {
-    const due = state.pending.filter((p) => all || deps.now() - p.at >= settleMs);
-    if (due.length === 0) return;
-    const end = lastSeq(deps.queueDir);
-    // A queue that cannot be read now has no known end: the turn ends stay pending and are placed at the next tick.
-    if (end === null) return logOnce("capture: the queue cannot be read; turn ends wait");
-    for (const p of due) {
+    const due: PendingEnd[] = [];
+    for (const p of state.pending) {
+      if (!all && p.end_seq === undefined && deps.now() - p.at < settleMs) continue;
+      closeEnd(p);
+      due.push(p);
+    }
+    // A queue that cannot be read now has no known end: such turn ends stay pending and are placed at the next tick.
+    const ready = due.filter((p) => p.end_seq !== undefined);
+    if (ready.length < due.length) logOnce("capture: the queue cannot be read; turn ends wait");
+    if (ready.length === 0) return;
+    for (const p of ready) {
       const n = (state.turnCount[p.session] ?? 0) + 1;
       state.turnCount[p.session] = n;
       const since = state.lastEndAt[p.session] ?? 0;
       state.marks.push({
         turn_id: `${p.session}:${n}`, session_id: p.session, tool: p.tool, key: p.agent ? { agent: p.agent, pid: null } : { agent: null, pid: p.pid ?? null },
-        end_seq: end, ended_at: p.at, injected: await injectedFor(p.session, since, p.at), ...(await gitMarkOf(p.cwd)),
+        end_seq: p.end_seq!, ended_at: p.at, injected: await injectedFor(p.session, since, p.at), ...(await gitMarkOf(p.cwd)),
+        ...(p.task !== undefined ? { task_id: p.task } : {}),
       });
       state.lastEndAt[p.session] = p.at;
     }
-    state.pending = state.pending.filter((p) => !due.includes(p));
+    state.pending = state.pending.filter((p) => !ready.includes(p));
     await save();
   }
 
@@ -284,20 +304,34 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
       await load();
       await serial(() => finalize(true));
     },
-    /** A turn ended. It is written down now; its end number is taken after the settle wait. */
-    noteTurnEnd(end: TurnEnd) {
-      return serial(async () => {
-        await load();
-        state.pending.push({ ...end, at: deps.now() });
-        await save();
-        if (settleMs > 0 && deps.setTimer) {
-          const cancel = deps.setTimer(() => {
-            settleTimers.delete(cancel);
-            void serial(() => finalize(false)).catch(() => undefined);
-          }, settleMs + 50);
-          settleTimers.add(cancel);
-        } else await finalize(false);
-      });
+    /** A turn ended. It is noted in memory now and written down in turn; its end number is taken by its own timer, outside the send. */
+    async noteTurnEnd(end: TurnEnd) {
+      await load();
+      const p: PendingEnd = { ...end, at: deps.now() };
+      state.pending.push(p);
+      const written = serial(save);
+      if (settleMs > 0 && deps.setTimer) {
+        const cancel = deps.setTimer(() => {
+          settleTimers.delete(cancel);
+          closeEnd(p);
+          void serial(() => finalize(false)).catch(() => undefined);
+        }, settleMs + 50);
+        settleTimers.add(cancel);
+      } else {
+        closeEnd(p);
+        void serial(() => finalize(false)).catch(() => undefined);
+      }
+      await written;
+    },
+    /**
+     * A new turn of the agent begins: the boundary of its pending ends is fixed now, before the new turn's first request,
+     * so the new turn's rows never extend an earlier turn. The boundary is taken before this returns; only the file write queues behind a send.
+     */
+    async noteTurnStart(agent: string) {
+      await load();
+      const open = state.pending.filter((p) => (p.agent ?? p.session) === agent && p.end_seq === undefined);
+      for (const p of open) closeEnd(p);
+      if (open.some((p) => p.end_seq !== undefined)) await serial(save);
     },
     tick: () => serial(pump),
     status: () => ({ cursor: state.cursor, streamId: state.streamId, pendingMarks: state.marks.length + state.pending.length, nextTryInMs: Math.max(0, nextTryAt - deps.now()), failures }),
@@ -314,7 +348,7 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
       settleTimers.clear();
       return serial(async () => {
         state = { streamId: randomUUID(), cursor: 0, pending: [], marks: [], lastEndAt: {}, turnCount: {} };
-        loaded = true;
+        loading = Promise.resolve();
         failures = 0;
         nextTryAt = 0;
         badTries = 0;

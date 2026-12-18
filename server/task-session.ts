@@ -20,7 +20,7 @@ const LIST_MAX_PAGES = 50;
 const WORKSPACE_NOT_MAPPED = "plane_workspace_not_mapped";
 
 /** `metadata.plane` of a Paseo agent (written by the Plane plugin). Other keys are ignored. */
-const PlaneLink = z.object({
+export const PlaneLink = z.object({
   host: z.string().min(1),
   workspace_slug: z.string().min(1),
   work_item_id: z.string().min(1),
@@ -28,7 +28,7 @@ const PlaneLink = z.object({
   url: z.string().min(1),
   title: z.string(),
 });
-type PlaneLink = z.infer<typeof PlaneLink>;
+export type PlaneLink = z.infer<typeof PlaneLink>;
 
 const HARNESS_LABELS = { claude: "Claude Code", codex: "Codex", cursor: "Cursor", agy: "Antigravity", omp: "omp" } as const;
 

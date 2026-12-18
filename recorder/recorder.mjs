@@ -189,6 +189,7 @@ const lastAccount = {};
 const inflight = {};
 const noAccountUntil = {};
 const lastOk = {};
+const lastRejected = {};
 /**
  * Per tool: the account of each login this recorder put on the wire in a move. A socket opened during a move keeps that
  * login after the move is dropped, and a quota answer on it is about that account, not the one applied now.
@@ -253,6 +254,19 @@ function reportOk(tool) {
     syncMove(tool, r);
     lastAccount[tool] = r.account;
   });
+}
+
+/**
+ * The provider refused the access token this request carried. The plugin decides whether that login is the applied pool
+ * account's and tells Core, which checks the token itself. Fire and forget; the reply to the client is unchanged. The
+ * header goes only to the local plugin, once a minute per login.
+ */
+function reportRejected(tool, authorization) {
+  if (!cfg.bridgeFile || !/^Bearer \S/i.test(authorization ?? "")) return;
+  const key = fingerprint(authorization);
+  if (Date.now() - (lastRejected[`${tool}:${key}`] ?? 0) < OK_TO_REPORT_EVERY_MS) return;
+  lastRejected[`${tool}:${key}`] = Date.now();
+  void bridgeCall({ tool, state: "rejected", authorization }, 5000);
 }
 
 /** The plugin's applied account is the truth: a move to another account is dropped, a refreshed token replaces the old one. */
@@ -578,6 +592,7 @@ function handle(cli, host, agent, pid) {
       toCli(raw);
     }
     recordRes(x);
+    if (x.watched && !x.exempt && r.status === 401) reportRejected(tool, x.wire.authorization);
     if (x.watched && r.status < 300 && INFERENCE_PATH[tool].test(x.path) && (tool !== "claude" || usageSignal(tool, r.headers))) reportOk(tool);
     conn.pending.shift();
   }

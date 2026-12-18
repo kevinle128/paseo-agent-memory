@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.6.0...v0.7.0) (2026-12-18)
+
+
+### Features
+
+* **recorder:** report a provider 401 on a pool account to Core ([#58](https://github.com/kevinle128/paseo-agent-memory/issues/58)) ([59c1cf7](https://github.com/kevinle128/paseo-agent-memory/commit/59c1cf70b694e5740f5910e65b8aadde42eea043))
+
 ## [0.6.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.5.0...v0.6.0) (2026-12-17)
 
 

@@ -15,7 +15,7 @@ const blobs = {
   agy: (t: string, project: string): LoginBlob => ({ token: { access_token: t, refresh_token: `refresh-${t}` }, project, id_token_email: "a@x.com" }),
 };
 
-function setup(over: { fresh?: (tool: Tool) => LoginBlob | null; applied?: Partial<Record<Tool, { account: string; email: string; version: number }>>; assign?: (tool: Tool) => Promise<AssignOutcome>; reportOk?: boolean } = {}) {
+function setup(over: { refusalOk?: boolean; recorded?: Partial<Record<Tool, LoginBlob | null>>; clock?: { at: number }; fresh?: (tool: Tool) => LoginBlob | null; applied?: Partial<Record<Tool, { account: string; email: string; version: number }>>; assign?: (tool: Tool) => Promise<AssignOutcome>; reportOk?: boolean } = {}) {
   const calls: string[] = [];
   const reports: Record<string, unknown>[] = [];
   const logs: string[] = [];
@@ -32,6 +32,15 @@ function setup(over: { fresh?: (tool: Tool) => LoginBlob | null; applied?: Parti
         reports.push(r as unknown as Record<string, unknown>);
         return over.reportOk ?? true;
       },
+      appliedLogin: async (tool) => {
+        const blob = over.recorded && tool in over.recorded ? over.recorded[tool] : stores[tool].current;
+        return blob ? { account: `${tool}:a@x.com`, blob } : null;
+      },
+      reportRefusal: (r) => {
+        calls.push("refusal");
+        reports.push(r as unknown as Record<string, unknown>);
+        return over.refusalOk ?? true;
+      },
       freshLogin: async (tool) => {
         calls.push(`fresh:${tool}`);
         return over.fresh ? over.fresh(tool) : null;
@@ -47,10 +56,64 @@ function setup(over: { fresh?: (tool: Tool) => LoginBlob | null; applied?: Parti
     },
     stores,
     log: (m) => logs.push(m),
-    now: () => NOW,
+    now: () => over.clock?.at ?? NOW,
   });
   return { bridge, calls, reports, stores, logs };
 }
+
+describe("recorder bridge: a refused token", () => {
+  const rejected = { tool: "claude", state: "rejected", authorization: "Bearer old-claude" };
+
+  it("reports once when the header is the recorded pool login and the live login", async () => {
+    const h = setup();
+    expect(await h.bridge.handle(rejected)).toEqual({ ok: true });
+    expect(h.reports).toEqual([{ account: "claude:a@x.com", tool: "claude" }]);
+    expect(h.logs.join("\n")).not.toContain("old-claude");
+  });
+
+  it("reports an account again only after the throttle time", async () => {
+    const clock = { at: NOW };
+    const h = setup({ clock });
+    await h.bridge.handle(rejected);
+    clock.at += 59_000;
+    await h.bridge.handle(rejected);
+    expect(h.reports).toHaveLength(1);
+    clock.at += 2_000;
+    await h.bridge.handle(rejected);
+    expect(h.reports).toHaveLength(2);
+  });
+
+  it("does not report a personal login that is in the store while an older pool login is recorded", async () => {
+    const h = setup({ recorded: { claude: blobs.claude("pool-login") } });
+    expect(await h.bridge.handle({ ...rejected, authorization: "Bearer old-claude" })).toEqual({ ok: true });
+    expect(h.reports).toEqual([]);
+  });
+
+  it("does not report a recorded pool login the store no longer holds", async () => {
+    const h = setup({ recorded: { claude: blobs.claude("pool-login") } });
+    await h.bridge.handle({ ...rejected, authorization: "Bearer pool-login" });
+    expect(h.reports).toEqual([]);
+  });
+
+  it("answers ok and reports nothing when no account is applied", async () => {
+    const h = setup({ recorded: { claude: null } });
+    expect(await h.bridge.handle(rejected)).toEqual({ ok: true });
+    expect(h.reports).toEqual([]);
+  });
+
+  it("does not count a report the channel could not send, so the next refusal can try again", async () => {
+    const h = setup({ refusalOk: false });
+    await h.bridge.handle(rejected);
+    await h.bridge.handle(rejected);
+    expect(h.calls).toEqual(["refusal", "refusal"]);
+  });
+
+  it("refuses a bad tool or an empty header", async () => {
+    const h = setup();
+    expect(await h.bridge.handle({ ...rejected, tool: "nope" })).toEqual({ ok: false, reason: "bad_request" });
+    expect(await h.bridge.handle({ ...rejected, authorization: "" })).toEqual({ ok: false, reason: "bad_request" });
+  });
+});
 
 describe("recorder bridge", () => {
   it("reports exhaustion first, then asks for the next account, and answers with its login fields", async () => {

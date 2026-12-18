@@ -15,6 +15,9 @@ const isObj = (value: unknown): value is Obj => typeof value === "object" && val
 const str = (value: unknown): string => (typeof value === "string" ? value : "");
 const positive = (value: unknown): value is number => typeof value === "number" && Number.isInteger(value) && value > 0;
 
+/** One refusal report per account in this time; Core throttles again on its side. */
+export const REFUSAL_REPORT_EVERY_MS = 60_000;
+
 /** Failures of one tool this close after a move belong to the move, not to the account it went to. */
 export const QUOTA_MOVE_WINDOW_MS = 60_000;
 
@@ -29,6 +32,8 @@ export interface RecorderBridgeDeps {
     reportQuota(report: { account: string; tool: Tool; state: "exhausted" | "ok"; resetAt?: number; observedAt: number }): boolean;
     assign(tool: Tool): Promise<AssignOutcome>;
     freshLogin(tool: Tool, budgetMs?: number, marginMs?: number): Promise<LoginBlob | null>;
+    appliedLogin(tool: Tool): Promise<{ account: string; blob: LoginBlob } | null>;
+    reportRefusal(report: { account: string; tool: Tool }): boolean;
   };
   stores: Record<Tool, { read(): Promise<LoginBlob | null> }>;
   log(message: string): void;
@@ -82,6 +87,31 @@ export function createRecorderBridge(deps: RecorderBridgeDeps) {
     return { ok: true, to: { authorization: next } };
   }
 
+  const lastRefusal = new Map<string, number>();
+
+  /**
+   * The provider answered 401 to a request that carried this header. Core is told only when the header is the login the
+   * plugin recorded for the applied pool account and the login now in the tool's store, both read once: a personal login
+   * or an older pool login that was refused never blames the pool account. The header is compared in memory and never logged.
+   */
+  async function rejected(body: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const tool = str(body.tool);
+    const carried = str(body.authorization);
+    if (!TOOLS.includes(tool) || !carried) return { ok: false, reason: "bad_request" };
+    const t = tool as Tool;
+    const held = await deps.sync.appliedLogin(t).catch(() => null);
+    const live = await deps.stores[t].read().catch(() => null);
+    if (!held || accountFields(t, held.blob).authorization !== carried || accountFields(t, live).authorization !== carried) return { ok: true };
+    const key = `${t}:${held.account}`;
+    const nowMs = (deps.now ?? Date.now)();
+    if (nowMs - (lastRefusal.get(key) ?? -Infinity) < REFUSAL_REPORT_EVERY_MS) return { ok: true };
+    if (deps.sync.reportRefusal({ account: held.account, tool: t })) {
+      lastRefusal.set(key, nowMs);
+      deps.log(`${t} token refusal reported for ${held.account}`);
+    }
+    return { ok: true };
+  }
+
   const inflight = new Map<Tool, Promise<QuotaMove>>();
   const lastMove = new Map<Tool, { from: string; to: string; at: number; move: Extract<QuotaMove, { ok: true }> }>();
 
@@ -132,6 +162,7 @@ export function createRecorderBridge(deps: RecorderBridgeDeps) {
     moveAfterQuota,
     async handle(body: Record<string, unknown>): Promise<Record<string, unknown>> {
       if (body.state === "renew") return renew(body);
+      if (body.state === "rejected") return rejected(body);
       const tool = str(body.tool);
       const state = body.state;
       if (!TOOLS.includes(tool) || (state !== "ok" && state !== "exhausted") || !positive(body.observed_at) || (state === "exhausted" && !positive(body.reset_at))) {

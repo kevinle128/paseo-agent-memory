@@ -70,6 +70,8 @@ describe("openWebSocket without a platform close", () => {
     static last: FakeSocket;
     listeners = new Map<string, Listener[]>();
     closed = 0;
+    readyState = 0;
+    sent: string[] = [];
     constructor() {
       FakeSocket.last = this;
     }
@@ -79,7 +81,11 @@ describe("openWebSocket without a platform close", () => {
     emit(event: string, payload: { code?: number } = {}) {
       for (const cb of this.listeners.get(event) ?? []) cb(payload);
     }
-    send() {}
+    send(data: string) {
+      // Like the platform: nothing is transmitted unless open, and only a connecting socket throws.
+      if (this.readyState === 0) throw new Error("InvalidStateError");
+      if (this.readyState === 1) this.sent.push(data);
+    }
     close() {
       this.closed++;
     }
@@ -132,5 +138,16 @@ describe("openWebSocket without a platform close", () => {
     FakeSocket.last.emit("open");
     vi.advanceTimersByTime(OPEN_TIMEOUT_MS * 2);
     expect(codes).toEqual([]);
+  });
+
+  it("refuses a frame while the socket is closing, which the platform would drop silently", () => {
+    const sock = openWebSocket("ws://x/", {});
+    FakeSocket.last.readyState = 1;
+    sock.send("first");
+    FakeSocket.last.readyState = 2;
+    expect(() => sock.send("second")).toThrow();
+    FakeSocket.last.readyState = 3;
+    expect(() => sock.send("third")).toThrow();
+    expect(FakeSocket.last.sent).toEqual(["first"]);
   });
 });

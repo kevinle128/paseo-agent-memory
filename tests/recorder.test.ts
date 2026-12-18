@@ -432,6 +432,32 @@ describe("in-flight account move", () => {
   });
 });
 
+describe("provider 401 report", () => {
+  it("passes the 401 to the client unchanged and tells the plugin once per login", async () => {
+    stub.onHttp = () => ({ status: 401, headers: { "content-type": "application/json" }, body: '{"error":{"type":"authentication_error"}}' });
+    const { rec, ca, bridge } = await boot();
+    const sock = await connectVia(rec.port, "api.anthropic.com", ca);
+    const first = await rawExchange(sock, claudeRequest("tokA"));
+    await rawExchange(sock, claudeRequest("tokA"));
+    sock.destroy();
+    await sleep(200);
+    expect(first.toString()).toContain("401");
+    expect(first.toString()).toContain("authentication_error");
+    const rejected = bridge.calls.filter((c) => c.state === "rejected");
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0]).toMatchObject({ tool: "claude", authorization: "Bearer tokA" });
+  });
+
+  it("makes no rejected call for a served reply", async () => {
+    const { rec, ca, bridge } = await boot();
+    const sock = await connectVia(rec.port, "api.anthropic.com", ca);
+    await rawExchange(sock, claudeRequest("tokA"));
+    sock.destroy();
+    await sleep(200);
+    expect(bridge.calls.filter((c) => c.state === "rejected")).toHaveLength(0);
+  });
+});
+
 describe("account move limits", () => {
   it("does not move to the login that just ran out", async () => {
     stub.onHttp = () => ({ status: 429, headers: { "anthropic-ratelimit-unified-status": "rejected" }, body: '{"error":{"type":"rate_limit_error"}}' });

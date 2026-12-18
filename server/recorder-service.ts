@@ -881,7 +881,12 @@ export function createRecorderService(deps: RecorderServiceDeps) {
         if (signal.aborted) return false;
         // After the restart the same two cases are left alone: a recorder of ours that answers and has its CA (only the bundle
         // failed, a rebuild cannot fix that), and another home's recorder that the restart brought up on the shared port.
-        const ours = restarted && (await within(health(), signal, false, deps.healthLimitMs ?? HEALTH_CALL_MS));
+        // On Windows the recorder is checked even when the restart reported a failure: the task is started although the old
+        // process could not be stopped, and a recorder of ours that answers then must not be replaced by a forced rebuild.
+        // Elsewhere a failed restart means the service is not loaded, and a recorder that answers outside it is rebuilt.
+        const ours = (restarted || deps.platform === "win32") && (await within(health(), signal, false, deps.healthLimitMs ?? HEALTH_CALL_MS));
+        if (signal.aborted) return false;
+        if (ours && !restarted && (await ensureBundle(signal, wait))) return (recoveryFailed = false), true;
         if (signal.aborted) return false;
         const leave = ours ? await caExists() : await foreign();
         if (ours && leave) deps.log("recorder recovery: the trust bundle could not be built");

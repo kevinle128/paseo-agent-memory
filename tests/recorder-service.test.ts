@@ -1475,6 +1475,24 @@ describe("a recovery leaves alone what a restart cannot fix", () => {
     expect(service.status().recoveryFailed).toBe(true);
     expect(logs).toContain("recorder recovery: the trust bundle could not be built");
   });
+
+  it("Windows: our recorder that answers after a restart whose stop failed is not rebuilt", async () => {
+    const home = await scratch();
+    const calls: string[] = [];
+    let started = false;
+    // The old process cannot be identified (a hidden command line), so the stop fails; the task still starts.
+    const exec: Exec = async (_f, args) => {
+      const cmd = args.join(" ");
+      calls.push(cmd);
+      if (cmd.includes("Start-ScheduledTask")) return (started = true), { ok: true, out: "" };
+      return { ok: true, out: JSON.stringify({ ok: true, listen: [], procs: [], hidden: [1] }) };
+    };
+    const service = createRecorderService({ dir: join(home, "data"), home, platform: "win32", pluginDir, exec, exists: () => true, settleMs: 1, recoverWaitMs: 20, setTimer: () => () => {}, fault: async () => null, findBinary: async () => null, health: async () => started, probe: async () => ({ http: true, upgrade: true }), bundleExists: async () => true, log: () => {} });
+    for (let i = 0; i < 3; i++) await service.tick();
+    expect(calls.filter((c) => c.includes("Start-ScheduledTask")).length).toBe(1);
+    expect(calls.some((c) => /-File|Register-ScheduledTask|Unregister-ScheduledTask/.test(c))).toBe(false);
+    expect(service.status().recoveryFailed).toBe(false);
+  });
 });
 
 describe("a recovery that waits for the trust bundle is retried", () => {

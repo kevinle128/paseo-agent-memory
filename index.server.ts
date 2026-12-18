@@ -478,6 +478,7 @@ export default function contribute(server: PluginServerContext) {
     const status = recorder.status();
     return {
       accounts: Object.fromEntries(Object.entries(applied).filter(([, a]) => a).map(([tool, a]) => [tool, { email: a!.email }])),
+      notices: deviceAgent.sync.notices(),
       recorder: status.supported ? { healthy: status.healthy, recoveryFailed: status.recoveryFailed, tools: status.tools } : undefined,
     };
   });

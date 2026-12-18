@@ -99,3 +99,28 @@ export function replyText(headers, bodyRaw) {
     return bodyRaw.toString("utf8");
   }
 }
+
+/** The text of a reply body, decoded strictly: an unsupported content or transfer encoding, a body that does not decode and bytes that are not UTF-8 give null. */
+function strictReplyText(headers, bodyRaw) {
+  const encoding = String(headers["content-encoding"] ?? "").trim().toLowerCase();
+  if (encoding && encoding !== "identity" && !["gzip", "br", "deflate"].includes(encoding)) return null;
+  const transfer = String(headers["transfer-encoding"] ?? "").trim().toLowerCase();
+  if (transfer && transfer !== "identity" && transfer !== "chunked") return null;
+  try {
+    const plain = transfer === "chunked" ? dechunk(bodyRaw) : bodyRaw;
+    return new TextDecoder("utf-8", { fatal: true }).decode(decode(plain, encoding));
+  } catch {
+    return null;
+  }
+}
+
+/** Is this reply body the provider's `oauth_org_not_allowed` error? A body that is cut off, wrongly encoded, not JSON or another error is not. */
+export function isOrgRefusal(headers, bodyRaw) {
+  const text = strictReplyText(headers, bodyRaw);
+  if (text === null) return false;
+  try {
+    return JSON.parse(text)?.error?.type === "oauth_org_not_allowed";
+  } catch {
+    return false;
+  }
+}

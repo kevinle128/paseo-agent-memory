@@ -107,9 +107,31 @@ export interface AccountSyncDeps {
   removeLogins?(): Promise<void>;
 }
 
+/** What a device tells Core about a refused login: the provider answered 401, or 403 with an organisation refusal. */
+export type RefusalReason = "unauthorized" | "org-refused";
+
+/** Why Core had no account to give. Anything else Core sends is not shown. */
+export const NONE_REASONS = ["refused", "exhausted", "none_usable"] as const;
+export type NoneReason = (typeof NONE_REASONS)[number];
+
+/**
+ * What the Account screen tells the user about a tool. `no-account`: the device has no other account to use (`offline`: the
+ * report to Core waits for the channel). `restart`: the tool moved to another account after a refusal, and a running
+ * session keeps the old login until it restarts. Holds tool, account e-mail and reason only, never a login.
+ */
+export interface AccountNotice {
+  tool: Tool;
+  kind: "no-account" | "restart";
+  reason?: NoneReason | "offline";
+  email?: string;
+}
+
+/** How long a notice stays when nothing replaces it. */
+export const NOTICE_MS = 6 * 3_600_000;
+
 export type AssignOutcome =
   | { kind: "use"; account: string; email: string }
-  | { kind: "none"; earliestResetAt: number | null }
+  | { kind: "none"; earliestResetAt: number | null; reason?: NoneReason }
   | { kind: "rejected"; reason: string }
   | { kind: "needs_login" }
   | { kind: "failed" }
@@ -184,6 +206,15 @@ export function createAccountSync(deps: AccountSyncDeps) {
   const askedAtStart = new Set<Tool>();
   /** The installed tools of the last heartbeat, to see when the list changes. */
   let installedKey = "";
+  /** What the user is told per tool (memory only: a restart of the plugin asks Core again at the first session). */
+  const notices = new Map<Tool, AccountNotice & { at: number }>();
+  /** Tools whose refusal was reported and whose move has not come yet: the move that follows asks for a restart. */
+  const refusedTools = new Set<Tool>();
+  /** A refusal that could not be sent: one per tool, sent after the next sync when the account is still the applied one. */
+  const waitingRefusals = new Map<Tool, { account: string; reason: RefusalReason }>();
+  /** Tools whose refused pool login still has to leave the store: a failed removal is tried again by the store watch. */
+  const removals = new Set<Tool>();
+  const setNotice = (notice: AccountNotice) => void notices.set(notice.tool, { ...notice, at: deps.now() });
 
   // Every state change runs one at a time, so two messages never write over each other.
   const locked = <T>(fn: () => Promise<T>): Promise<T> => {
@@ -367,6 +398,7 @@ export function createAccountSync(deps: AccountSyncDeps) {
       ack();
       return settleAll({ kind: "use", account: msg.account, email: msg.email });
     }
+    const before = applied?.account;
     const toWrite = latestBlob(state, msg.account) ?? held.blob;
     const check = checkLogin(msg.tool, toWrite);
     if (!check.ok) {
@@ -388,8 +420,11 @@ export function createAccountSync(deps: AccountSyncDeps) {
       ...(msg.tool === "codex" ? { runningSessionsKeepOldAccount: true } : {}),
     };
     delete state.needsApply[msg.tool];
+    removals.delete(msg.tool);
     if (msg.delivery_id) state.appliedDeliveries[msg.tool] = msg.delivery_id;
     await deps.state.write(state);
+    if (notices.get(msg.tool)?.kind === "no-account" || before !== msg.account) notices.delete(msg.tool);
+    if (refusedTools.delete(msg.tool) && before && before !== msg.account) setNotice({ tool: msg.tool, kind: "restart", email: msg.email });
     ack();
     notifyFresh();
     deps.onApplied?.(msg.tool, msg.account);
@@ -465,6 +500,7 @@ export function createAccountSync(deps: AccountSyncDeps) {
   /** Writes again the logins that a store refused, and tells Core the version once it is in. */
   async function retryApply(state: AgentState) {
     for (const tool of Object.keys(state.needsApply) as Tool[]) {
+      if (removals.has(tool)) continue;
       const pending = state.needsApply[tool]!;
       const applied = state.applied[tool];
       if (applied?.account !== pending.account) {
@@ -482,10 +518,13 @@ export function createAccountSync(deps: AccountSyncDeps) {
   async function watchStores() {
     const state = await deps.state.read();
     const before = JSON.stringify([state.foreign, state.needsApply, state.applied]);
+    for (const tool of [...removals]) await dropRefused(state, tool);
+    // A tool whose refused login still has to leave the store gets nothing written back: that would put the refused
+    // credential again in a place that was already cleaned.
     await retryApply(state);
     for (const tool of Object.keys(state.applied) as Tool[]) {
       // A store that still has to be written holds the old login: it says nothing about what the tool did.
-      if (state.needsApply[tool]) continue;
+      if (state.needsApply[tool] || removals.has(tool)) continue;
       await markForeign(state, tool);
     }
     if (JSON.stringify([state.foreign, state.needsApply, state.applied]) !== before) await deps.state.write(state);
@@ -617,6 +656,89 @@ export function createAccountSync(deps: AccountSyncDeps) {
     }
   }
 
+  /**
+   * Core has no account for the tool. An answer to a question settles that question. The user is told only when the tool has
+   * (or, after a refusal report, just had) a pool account here. A frame with no request id and the reason `refused` is Core
+   * taking the device off an account the provider refused: the pool login in the tool's store goes, and so does the
+   * assignment; a login that is not the pool's (a personal one) stays. For any other reason (or none) the login and the
+   * assignment stay: an exhausted account is usable again when its quota resets.
+   */
+  async function onAssignNone(frame: Frame) {
+    const tool = frame.tool;
+    if (tool !== "claude" && tool !== "codex" && tool !== "agy") return;
+    const reason = NONE_REASONS.find((known) => known === frame.reason);
+    const requestId = typeof frame.request_id === "string" ? frame.request_id : undefined;
+    settle(requestId, { kind: "none", earliestResetAt: (frame.earliest_reset_at as number | null) ?? null, ...(reason ? { reason } : {}) });
+    const state = await deps.state.read();
+    const applied = state.applied[tool];
+    if (applied || refusedTools.has(tool)) setNotice({ tool, kind: "no-account", ...(reason ? { reason } : {}) });
+    refusedTools.delete(tool);
+    if (requestId || reason !== "refused" || !applied) return;
+    removals.add(tool);
+    if (await dropRefused(state, tool)) await deps.state.write(state);
+  }
+
+  /**
+   * Takes the refused pool login of a tool out of its store and ends the assignment. Only a login equal to the recorded pool
+   * login is removed, in each place the store keeps one; a personal login stays. When the store cannot be read or written the
+   * assignment stays, so the removal is tried again. Returns true when the assignment is gone (the caller writes the state).
+   */
+  async function dropRefused(state: AgentState, tool: Tool): Promise<boolean> {
+    const applied = state.applied[tool];
+    if (!applied) {
+      removals.delete(tool);
+      return false;
+    }
+    const pool = latestBlob(state, applied.account);
+    if (pool) {
+      try {
+        await deps.stores[tool].remove((found) => sameLogin(tool, found, pool));
+      } catch {
+        deps.log(`${tool} pool login of ${applied.account} could not be removed; it is tried again`);
+        return false;
+      }
+    }
+    removals.delete(tool);
+    delete state.applied[tool];
+    delete state.needsApply[tool];
+    delete state.foreign[tool];
+    delete state.appliedDeliveries[tool];
+    deps.log(`${tool} account ${applied.account} taken off the device (refused)`);
+    return true;
+  }
+
+  /** The refusals that waited for the channel go out now, when their account is still the one the tool uses. */
+  async function sendWaitingRefusals() {
+    if (waitingRefusals.size === 0) return;
+    const state = await deps.state.read();
+    for (const [tool, waiting] of [...waitingRefusals]) {
+      // The report is still true only while the store holds the pool login recorded for that account.
+      const pool = state.applied[tool]?.account === waiting.account ? latestBlob(state, waiting.account) : undefined;
+      // Every place the tool keeps a login must hold the pool login or nothing: a personal login anywhere (the file next to the
+      // keychain item) means Core's replacement would overwrite it. A place that cannot be read keeps the report and the notice.
+      let logins: LoginBlob[] = [];
+      if (pool) {
+        try {
+          const store = deps.stores[tool];
+          logins = store.readAll ? await store.readAll() : [await store.read()].filter((login): login is LoginBlob => login !== null);
+        } catch {
+          deps.log(`${tool} stores could not be read; the refusal report waits`);
+          continue;
+        }
+      }
+      if (!pool || logins.length === 0 || !logins.every((login) => sameLogin(tool, login, pool))) {
+        waitingRefusals.delete(tool);
+        refusedTools.delete(tool);
+        if (notices.get(tool)?.reason === "offline") notices.delete(tool);
+        continue;
+      }
+      // A frame the socket refuses stays queued for the next sync.
+      if (!send({ type: "token-rejected", account: waiting.account, tool, reason: waiting.reason })) continue;
+      waitingRefusals.delete(tool);
+      if (notices.get(tool)?.reason === "offline") notices.delete(tool);
+    }
+  }
+
   async function handle(frame: Frame) {
     switch (frame.type) {
       case "login":
@@ -651,7 +773,7 @@ export function createAccountSync(deps: AccountSyncDeps) {
         return;
       }
       case "assign-none":
-        return settle(frame.request_id as string | undefined, { kind: "none", earliestResetAt: (frame.earliest_reset_at as number | null) ?? null });
+        return onAssignNone(frame);
       case "move-rejected":
         return settle(frame.request_id as string | undefined, { kind: "rejected", reason: String(frame.reason) });
       case "current-result":
@@ -659,6 +781,7 @@ export function createAccountSync(deps: AccountSyncDeps) {
           synced = true;
           deps.onSynced?.();
           failed = false;
+          await sendWaitingRefusals();
           assignMissingSafe();
           for (const resolve of syncWaiters) resolve(true);
           syncWaiters.clear();
@@ -801,6 +924,10 @@ export function createAccountSync(deps: AccountSyncDeps) {
   async function wipe() {
     generation++;
     halt();
+    notices.clear();
+    refusedTools.clear();
+    waitingRefusals.clear();
+    removals.clear();
     await locked(async () => {
       await deps.state.clear();
       await deps.removeLogins?.();
@@ -891,8 +1018,22 @@ export function createAccountSync(deps: AccountSyncDeps) {
      * never says the token is bad. An older Core answers `invalid_message`, which the channel logs. False when the channel is
      * down or the frame was not sent (a socket still connecting), so the caller does not count it as reported.
      */
-    reportRefusal(report: { account: string; tool: Tool }): boolean {
-      return send({ type: "token-rejected", account: report.account, tool: report.tool });
+    reportRefusal(report: { account: string; tool: Tool; reason: RefusalReason }): boolean {
+      if (send({ type: "token-rejected", account: report.account, tool: report.tool, reason: report.reason })) {
+        refusedTools.add(report.tool);
+        return true;
+      }
+      // Logged out: there is nothing to move. Otherwise the channel is down: the user is told at once, and Core after the next sync.
+      if (stopped || !loggedIn) return false;
+      refusedTools.add(report.tool);
+      waitingRefusals.set(report.tool, { account: report.account, reason: report.reason });
+      setNotice({ tool: report.tool, kind: "no-account", reason: "offline" });
+      return true;
+    },
+    /** What the user is told now, per tool. A notice older than `NOTICE_MS` is gone. */
+    notices(): AccountNotice[] {
+      const now = deps.now();
+      return [...notices.values()].filter((n) => now - n.at < NOTICE_MS).map(({ at: _at, ...notice }) => notice);
     },
     /**
      * What the provider said about an account's quota (from the recorder). `observedAt` is this device's time of that reply;

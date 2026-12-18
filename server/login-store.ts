@@ -10,8 +10,17 @@ export type LoginBlob = Record<string, unknown>;
 export interface LoginStore {
   read(): Promise<LoginBlob | null>;
   write(blob: LoginBlob): Promise<void>;
-  /** Takes the login out of the tool's store and leaves everything else the store holds. */
-  remove(): Promise<void>;
+  /**
+   * Takes the login out of the tool's store and leaves everything else the store holds. With `match`, a login is taken out
+   * only where it satisfies `match`: every copy the store keeps (keychain items, files) is looked at on its own, so a
+   * different login in another item or file stays.
+   */
+  remove(match?: (blob: LoginBlob) => boolean): Promise<void>;
+  /**
+   * Every login the tool keeps, in each place it keeps one (every keychain item, every file). `read` gives the one the tool
+   * reads first. Errors are thrown: a place that cannot be read is not an empty place.
+   */
+  readAll?(): Promise<LoginBlob[]>;
   /**
    * A plain file that holds the same login next to the keychain item, on macOS only. A tool that cannot unlock the
    * keychain (an SSH session) reads it. `read` gives the login in it, or null when the file has none.
@@ -126,20 +135,37 @@ export function createLoginStores(options: LoginStoreOptions): Record<Tool, Logi
       if (mac) return writeClaudeKeychain(blob);
       await writeClaudeFile(blob);
     },
-    async remove() {
+    async readAll() {
+      const found: LoginBlob[] = [];
+      if (mac) {
+        for (const account of [user, ...(await claudeAccounts()).filter((name) => name !== user)]) {
+          try {
+            const item = await snapshotClaude(account);
+            if (item.parsed && "claudeAiOauth" in item.parsed) found.push(item.parsed);
+          } catch (error) {
+            // An item that is not JSON holds no login of this plugin's kind and is not ours to read.
+            if (codeOf(error) !== "keychain_value_unreadable") throw error;
+          }
+        }
+      }
+      const file = await readJson(claudeFile);
+      if (file && "claudeAiOauth" in file) found.push(file);
+      return found;
+    },
+    async remove(match) {
       // The file is cleaned even when the keychain item cannot be: a token must not stay behind in the file.
       try {
-        if (mac) await removeClaudeKeychain();
+        if (mac) await removeClaudeKeychain(match);
       } finally {
-        await removeClaudeFile();
+        await removeClaudeFile(match);
       }
     },
   };
 
   /** The login leaves the file; the file goes when nothing else is in it. */
-  async function removeClaudeFile(): Promise<void> {
+  async function removeClaudeFile(match?: (blob: LoginBlob) => boolean): Promise<void> {
     const file = await readJson(claudeFile);
-    if (!file || !("claudeAiOauth" in file)) return;
+    if (!file || !("claudeAiOauth" in file) || (match && !match(file))) return;
     const { claudeAiOauth: _login, ...rest } = file;
     if (Object.keys(rest).length === 0) await rm(claudeFile, { force: true });
     else await writePrivate(claudeFile, rest);
@@ -151,29 +177,27 @@ export function createLoginStores(options: LoginStoreOptions): Record<Tool, Logi
    * The login leaves every item of the service (Claude Code keeps other keys in them); an item goes when nothing else
    * is in it. An item of another account that is not JSON is not ours to read and stays as it is.
    */
-  async function removeClaudeKeychain(): Promise<void> {
-    await removeLoginFromItem(user);
-    // The other items do not decide the result: one that cannot be read or written is logged and the rest go on.
-    let others: string[];
-    try {
-      others = (await claudeAccounts()).filter((name) => name !== user);
-    } catch (error) {
-      log(`claude keychain: other items not listed (${codeOf(error)})`);
-      return;
-    }
+  async function removeClaudeKeychain(match?: (blob: LoginBlob) => boolean): Promise<void> {
+    await removeLoginFromItem(user, match);
+    // A failure on another item is not hidden: the rest go on, then the failure is thrown so the caller keeps its state and tries again.
+    const others = (await claudeAccounts()).filter((name) => name !== user);
+    let failure: unknown;
     for (const account of others) {
       try {
-        await removeLoginFromItem(account);
+        await removeLoginFromItem(account, match);
       } catch (error) {
-        if (codeOf(error) !== "keychain_value_unreadable") log(`claude keychain: other item not cleaned (${codeOf(error)})`);
+        if (codeOf(error) === "keychain_value_unreadable") continue;
+        log(`claude keychain: other item not cleaned (${codeOf(error)})`);
+        failure ??= error;
       }
     }
+    if (failure) throw failure;
   }
 
-  async function removeLoginFromItem(account: string): Promise<void> {
+  async function removeLoginFromItem(account: string, match?: (blob: LoginBlob) => boolean): Promise<void> {
     for (let attempt = 0; attempt < MERGE_ATTEMPTS; attempt++) {
       const first = await snapshotClaude(account);
-      if (!first.parsed || !("claudeAiOauth" in first.parsed)) return;
+      if (!first.parsed || !("claudeAiOauth" in first.parsed) || (match && !match(first.parsed))) return;
       const second = await snapshotClaude(account);
       if (second.raw !== first.raw) continue;
       const { claudeAiOauth: _login, ...rest } = first.parsed;
@@ -293,13 +317,17 @@ export function createLoginStores(options: LoginStoreOptions): Record<Tool, Logi
   const codexFile = join(env.CODEX_HOME || join(home, ".codex"), "auth.json");
   const codex: LoginStore = {
     read: () => readJson(codexFile),
+    async readAll() {
+      const file = await readJson(codexFile);
+      return file && file.tokens ? [file] : [];
+    },
     async write(blob) {
       const current = await readJson(codexFile);
       await writePrivate(codexFile, { ...(current ?? {}), ...blob, OPENAI_API_KEY: null });
     },
-    async remove() {
+    async remove(match) {
       const current = await readJson(codexFile);
-      if (!current) return;
+      if (!current || (match && !match(current))) return;
       const { tokens: _tokens, last_refresh: _refreshed, auth_mode: _mode, OPENAI_API_KEY: _key, ...rest } = current;
       if (Object.keys(rest).length === 0) await rm(codexFile, { force: true });
       else await writePrivate(codexFile, rest);
@@ -328,9 +356,9 @@ export function createLoginStores(options: LoginStoreOptions): Record<Tool, Logi
     const file = await readJson(agyFile);
     return file && file.token ? file : null;
   };
-  const dropAgyFileLogin = async (): Promise<void> => {
+  const dropAgyFileLogin = async (match?: (blob: LoginBlob) => boolean): Promise<void> => {
     const file = await readJson(agyFile);
-    if (!file || !AGY_LOGIN_KEYS.some((key) => key in file)) return;
+    if (!file || !AGY_LOGIN_KEYS.some((key) => key in file) || (match && !match(file))) return;
     const rest = Object.fromEntries(Object.entries(file).filter(([key]) => !AGY_LOGIN_KEYS.includes(key)));
     if (Object.keys(rest).length === 0) await rm(agyFile, { force: true });
     else await writePrivate(agyFile, rest);
@@ -364,14 +392,26 @@ export function createLoginStores(options: LoginStoreOptions): Record<Tool, Logi
     const ownRefresh = !!token && typeof token === "object" && typeof token.refresh_token === "string" && token.refresh_token !== "";
     return typeof email === "string" && file.id_token_email === email && !ownRefresh;
   };
-  const removeLinuxAgy = async (): Promise<void> => {
+  const removeLinuxAgy = async (match?: (blob: LoginBlob) => boolean): Promise<void> => {
     const marker = await readJson(agyMarker);
     if (!marker) return;
-    const file = await readJson(agyFile);
-    if (file && (appliedBy(file, marker) || appliedBy(file, marker.previous))) await dropAgyFileLogin();
-    await rm(agyMarker, { force: true });
+    // Ownership and the match are judged on the very content that is then removed: `dropAgyFileLogin` reads the file once.
+    await dropAgyFileLogin((file) => (appliedBy(file, marker) || appliedBy(file, marker.previous)) && (!match || match(file)));
+    // A login that was left in place is not the one the marker is about: the marker stays for a later log out.
+    if (!match || !(await readAgyFile())) await rm(agyMarker, { force: true });
   };
+  const readAgyKeychain = async (): Promise<LoginBlob | null> => decodeAgy(await keychain.read(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT));
   const agy: LoginStore = {
+    async readAll() {
+      const found: LoginBlob[] = [];
+      if (mac) {
+        const item = await readAgyKeychain();
+        if (item) found.push(item);
+      }
+      const file = await readAgyFile();
+      if (file) found.push(file);
+      return found;
+    },
     async read() {
       if (linux) return readAgyFile();
       if (!mac) return null;
@@ -396,11 +436,13 @@ export function createLoginStores(options: LoginStoreOptions): Record<Tool, Logi
         throw new Error("agy_file_write_failed");
       }
     },
-    async remove() {
-      if (linux) return removeLinuxAgy();
+    async remove(match) {
+      if (linux) return removeLinuxAgy(match);
       if (!mac) return;
-      if (await this.read()) await keychain.remove(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT);
-      await dropAgyFileLogin();
+      // A keychain that cannot be read is an error here, not an empty keychain.
+      const held = await readAgyKeychain();
+      if (held && (!match || match(held))) await keychain.remove(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT);
+      await dropAgyFileLogin(match);
     },
   };
 

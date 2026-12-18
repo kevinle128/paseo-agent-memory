@@ -100,7 +100,9 @@ export function securityKeychain(exec: Exec = realExec, keychainPath: string = j
       if (result.code !== 0) throw new Error("keychain_write_failed");
     },
     async remove(service, account) {
-      await exec(["delete-generic-password", "-s", service, "-a", account, keychainPath]);
+      const result = await exec(["delete-generic-password", "-s", service, "-a", account, keychainPath]);
+      // An item that is already gone is a success; a locked keychain or a refused delete is not.
+      if (result.code !== 0 && result.code !== ITEM_NOT_FOUND_EXIT) throw new Error("keychain_delete_failed");
     },
   };
 }

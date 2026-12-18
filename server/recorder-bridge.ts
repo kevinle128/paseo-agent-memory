@@ -1,4 +1,4 @@
-import type { AssignOutcome, AgentState } from "./account-sync";
+import type { AssignOutcome, AgentState, RefusalReason } from "./account-sync";
 import { accessEnded } from "./login-check";
 import type { LoginBlob, Tool } from "./login-store";
 
@@ -33,7 +33,7 @@ export interface RecorderBridgeDeps {
     assign(tool: Tool): Promise<AssignOutcome>;
     freshLogin(tool: Tool, budgetMs?: number, marginMs?: number): Promise<LoginBlob | null>;
     appliedLogin(tool: Tool): Promise<{ account: string; blob: LoginBlob } | null>;
-    reportRefusal(report: { account: string; tool: Tool }): boolean;
+    reportRefusal(report: { account: string; tool: Tool; reason: RefusalReason }): boolean;
   };
   stores: Record<Tool, { read(): Promise<LoginBlob | null> }>;
   log(message: string): void;
@@ -89,26 +89,39 @@ export function createRecorderBridge(deps: RecorderBridgeDeps) {
 
   const lastRefusal = new Map<string, number>();
 
+  /** The recorded pool login of the tool's applied account, when the tool's store holds that very login; else null. */
+  async function poolInUse(t: Tool): Promise<{ account: string; authorization: string } | null> {
+    const held = await deps.sync.appliedLogin(t).catch(() => null);
+    const live = await deps.stores[t].read().catch(() => null);
+    const liveAuth = accountFields(t, live).authorization;
+    return held && liveAuth && accountFields(t, held.blob).authorization === liveAuth ? { account: held.account, authorization: liveAuth } : null;
+  }
+
   /**
-   * The provider answered 401 to a request that carried this header. Core is told only when the header is the login the
-   * plugin recorded for the applied pool account and the login now in the tool's store, both read once: a personal login
-   * or an older pool login that was refused never blames the pool account. The header is compared in memory and never logged.
+   * The provider refused the login the tool uses (401, or 403 with an organisation refusal). Core is told only when the pool
+   * account the plugin recorded for the tool has the login that is in the tool's store now, and the
+   * header the refused request carried is that same login. A personal login or an older pool login that was
+   * refused never blames the pool account. Logins are compared in memory and never logged. One report per account in
+   * `REFUSAL_REPORT_EVERY_MS`, whoever asks.
    */
+  async function reportRefused(t: Tool, reason: RefusalReason, carried: string): Promise<boolean> {
+    const pool = await poolInUse(t);
+    if (!pool || carried !== pool.authorization) return false;
+    const key = `${t}:${pool.account}`;
+    const nowMs = (deps.now ?? Date.now)();
+    if (nowMs - (lastRefusal.get(key) ?? -Infinity) < REFUSAL_REPORT_EVERY_MS) return false;
+    if (!deps.sync.reportRefusal({ account: pool.account, tool: t, reason })) return false;
+    lastRefusal.set(key, nowMs);
+    deps.log(`${t} token refusal reported for ${pool.account} (${reason})`);
+    return true;
+  }
+
   async function rejected(body: Record<string, unknown>): Promise<Record<string, unknown>> {
     const tool = str(body.tool);
     const carried = str(body.authorization);
-    if (!TOOLS.includes(tool) || !carried) return { ok: false, reason: "bad_request" };
-    const t = tool as Tool;
-    const held = await deps.sync.appliedLogin(t).catch(() => null);
-    const live = await deps.stores[t].read().catch(() => null);
-    if (!held || accountFields(t, held.blob).authorization !== carried || accountFields(t, live).authorization !== carried) return { ok: true };
-    const key = `${t}:${held.account}`;
-    const nowMs = (deps.now ?? Date.now)();
-    if (nowMs - (lastRefusal.get(key) ?? -Infinity) < REFUSAL_REPORT_EVERY_MS) return { ok: true };
-    if (deps.sync.reportRefusal({ account: held.account, tool: t })) {
-      lastRefusal.set(key, nowMs);
-      deps.log(`${t} token refusal reported for ${held.account}`);
-    }
+    const reason = body.reason ?? "unauthorized";
+    if (!TOOLS.includes(tool) || !carried || (reason !== "unauthorized" && reason !== "org-refused")) return { ok: false, reason: "bad_request" };
+    await reportRefused(tool as Tool, reason, carried);
     return { ok: true };
   }
 

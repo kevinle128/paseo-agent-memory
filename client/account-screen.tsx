@@ -506,6 +506,26 @@ function RecorderNotice({ styles }: { styles: Styles }) {
   ) : null;
 }
 
+/** What the pool could not do for a tool: no other account to move to, or running sessions that still hold the old account. */
+function AccountNotices({ styles }: { styles: Styles }) {
+  const { t } = useTranslation(messages);
+  const read = useRpc(accountsRpc);
+  const query = useQuery({ queryKey: ["recorder-health"], queryFn: () => read({}), refetchInterval: 30_000 });
+  return (
+    <>
+      {(query.data?.notices ?? []).map((notice) => (
+        <View key={`${notice.tool}:${notice.kind}`} style={styles.banner}>
+          <Text style={styles.error}>
+            {notice.kind === "restart"
+              ? t("restartSessions", { tool: notice.tool, email: notice.email ?? "" })
+              : t("noAccount", { tool: notice.tool, reason: t(`noAccountReason.${notice.reason ?? "unknown"}`) })}
+          </Text>
+        </View>
+      ))}
+    </>
+  );
+}
+
 function ConnectedCard({
   status,
   actions,
@@ -554,6 +574,7 @@ function ConnectedCard({
       <McpSwitch styles={styles} />
       <WatchdogNotice styles={styles} />
       <RecorderNotice styles={styles} />
+      <AccountNotices styles={styles} />
       {status.setup ? <SetupSummary setup={status.setup} actions={actions} styles={styles} /> : null}
       <TextLink label={t("logout")} onPress={logout} styles={styles} />
     </View>

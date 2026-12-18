@@ -79,7 +79,7 @@ class MemoryState implements StateStore {
   }
 }
 
-type FakeStore = LoginStore & { removed: number; writes: LoginBlob[]; failWrite: boolean; live: LoginBlob | null | undefined };
+type FakeStore = LoginStore & { extra: LoginBlob[]; removed: number; writes: LoginBlob[]; failWrite: boolean; failRemove: boolean; failRead: boolean; live: LoginBlob | null | undefined };
 
 /** A store with a login file next to it (macOS): `file.value` is what the file holds, `file.writes` what the plugin put in it. */
 function withFile(store: FakeStore) {
@@ -104,6 +104,7 @@ function fakeStore(): FakeStore {
     /** What the tool holds now, when it changed the store by itself. */
     live: undefined as LoginBlob | null | undefined,
     async read() {
+      if (store.failRead) throw new Error("read_failed");
       return store.live !== undefined ? store.live : (store.writes.at(-1) ?? null);
     },
     async write(blob: LoginBlob) {
@@ -111,7 +112,21 @@ function fakeStore(): FakeStore {
       store.writes.push(blob);
     },
     removed: 0,
-    async remove() {
+    /** Logins in other places the tool keeps one (a file next to the keychain item). */
+    extra: [] as LoginBlob[],
+    async readAll() {
+      const first = await store.read();
+      return [...(first ? [first] : []), ...store.extra];
+    },
+    failRemove: false,
+    failRead: false,
+    /** With `match`, only a login that satisfies it is removed, as the real stores do for each item they keep. */
+    async remove(match?: (blob: LoginBlob) => boolean) {
+      if (store.failRemove) throw new Error("remove_failed");
+      if (match) {
+        const found = await store.read();
+        if (!found || !match(found)) return;
+      }
       store.removed++;
     },
   };
@@ -1471,29 +1486,144 @@ describe("a login that is wanted while its access token has ended", () => {
 });
 
 describe("token refusal report", () => {
-  it("sends the account and tool with no token", async () => {
+  it("sends the account, tool and reason with no token", async () => {
     const h = setup();
     const sock = await h.connect();
-    expect(h.sync.reportRefusal({ account: ACC, tool: "claude" })).toBe(true);
-    expect(sock.last("token-rejected")).toEqual({ type: "token-rejected", account: ACC, tool: "claude" });
+    expect(h.sync.reportRefusal({ account: ACC, tool: "claude", reason: "org-refused" })).toBe(true);
+    expect(sock.last("token-rejected")).toEqual({ type: "token-rejected", account: ACC, tool: "claude", reason: "org-refused" });
   });
 
-  it("sends nothing and says so while the channel is down", async () => {
+  it("says false while logged out: there is nothing to move", async () => {
     const h = setup({ connectNull: true });
     h.sync.start();
     await flush();
-    expect(h.sync.reportRefusal({ account: ACC, tool: "claude" })).toBe(false);
+    expect(h.sync.reportRefusal({ account: ACC, tool: "claude", reason: "unauthorized" })).toBe(false);
+    expect(h.sync.notices()).toEqual([]);
   });
 
-  it("says false when the socket is still connecting and refuses the frame", async () => {
+  it("warns at once and sends after the next sync while the channel is down", async () => {
     const h = setup();
+    h.state.value.accounts[ACC] = { tool: "claude", email: "a@x.com", version: 1, blob: claudeBlob("tok") };
+    h.state.value.applied.claude = { account: ACC, email: "a@x.com", version: 1 };
+    h.stores.claude.live = claudeBlob("tok");
     h.sync.start();
     await flush();
     const sock = h.sockets.at(-1)!;
     sock.send = () => {
       throw new Error("InvalidStateError");
     };
-    expect(h.sync.reportRefusal({ account: ACC, tool: "claude" })).toBe(false);
+    expect(h.sync.reportRefusal({ account: ACC, tool: "claude", reason: "org-refused" })).toBe(true);
+    expect(h.sync.notices()).toEqual([{ tool: "claude", kind: "no-account", reason: "offline" }]);
+    const next = await (async () => {
+      sock.close();
+      sock.emit("close", 1006);
+      await vi.advanceTimersByTimeAsync(1_100);
+      const reopened = h.sockets.at(-1)!;
+      reopened.open();
+      await flush();
+      return reopened;
+    })();
+    expect(next.of("token-rejected")).toEqual([]);
+    next.push({ type: "current-result", accounts: {}, request_id: (next.last("current") as { request_id: string }).request_id });
+    await flush();
+    expect(next.of("token-rejected")).toEqual([{ type: "token-rejected", account: ACC, tool: "claude", reason: "org-refused" }]);
+    expect(h.sync.notices()).toEqual([]);
+  });
+
+  async function queued() {
+    const h = setup();
+    h.state.value.accounts[ACC] = { tool: "claude", email: "a@x.com", version: 1, blob: claudeBlob("pool-tok") };
+    h.state.value.applied.claude = { account: ACC, email: "a@x.com", version: 1 };
+    h.stores.claude.live = claudeBlob("pool-tok");
+    h.sync.start();
+    await flush();
+    let sock = h.sockets.at(-1)!;
+    sock.send = () => {
+      throw new Error("InvalidStateError");
+    };
+    h.sync.reportRefusal({ account: ACC, tool: "claude", reason: "org-refused" });
+    const reconnect = async (prepare?: (next: FakeSock) => void) => {
+      sock.emit("close", 1006);
+      await vi.advanceTimersByTimeAsync(31_000);
+      sock = h.sockets.at(-1)!;
+      sock.open();
+      await flush();
+      prepare?.(sock);
+      sock.push({ type: "current-result", accounts: {}, request_id: (sock.last("current") as { request_id: string }).request_id });
+      await flush();
+      return sock;
+    };
+    return { h, reconnect };
+  }
+
+  it("does not send a waiting report when the store holds another login by then", async () => {
+    const { h, reconnect } = await queued();
+    h.stores.claude.live = claudeBlob("personal-tok");
+    const next = await reconnect();
+    expect(next.of("token-rejected")).toEqual([]);
+    expect(h.sync.notices()).toEqual([]);
+  });
+
+  it("does not send a waiting report when another place holds a personal login, though the main one is the pool login", async () => {
+    const { h, reconnect } = await queued();
+    h.stores.claude.extra = [claudeBlob("personal-file")];
+    const next = await reconnect();
+    expect(next.of("token-rejected")).toEqual([]);
+    expect(h.sync.notices()).toEqual([]);
+  });
+
+  it("sends a waiting report when every place holds the pool login", async () => {
+    const { h, reconnect } = await queued();
+    h.stores.claude.extra = [claudeBlob("pool-tok")];
+    const next = await reconnect();
+    expect(next.of("token-rejected")).toHaveLength(1);
+  });
+
+  it("keeps the report and its notice when a store cannot be read, and sends it once it can", async () => {
+    const { h, reconnect } = await queued();
+    h.stores.claude.failRead = true;
+    const first = await reconnect();
+    expect(first.of("token-rejected")).toEqual([]);
+    expect(h.sync.notices()).toEqual([{ tool: "claude", kind: "no-account", reason: "offline" }]);
+    h.stores.claude.failRead = false;
+    const second = await reconnect();
+    expect(second.of("token-rejected")).toHaveLength(1);
+  });
+
+  it("keeps a waiting report when the socket refuses the frame, and sends it at the next sync", async () => {
+    const { h, reconnect } = await queued();
+    const first = await reconnect((sock) => {
+      sock.send = () => {
+        throw new Error("InvalidStateError");
+      };
+    });
+    expect(first.of("token-rejected")).toEqual([]);
+    expect(h.sync.notices()).toEqual([{ tool: "claude", kind: "no-account", reason: "offline" }]);
+    const second = await reconnect();
+    expect(second.of("token-rejected")).toEqual([{ type: "token-rejected", account: ACC, tool: "claude", reason: "org-refused" }]);
+  });
+
+  it("drops a waiting report when the tool uses another account by then", async () => {
+    const h = setup();
+    h.state.value.accounts[ACC] = { tool: "claude", email: "a@x.com", version: 1, blob: claudeBlob("tok") };
+    h.state.value.applied.claude = { account: ACC, email: "a@x.com", version: 1 };
+    h.sync.start();
+    await flush();
+    const sock = h.sockets.at(-1)!;
+    sock.send = () => {
+      throw new Error("InvalidStateError");
+    };
+    h.sync.reportRefusal({ account: ACC, tool: "claude", reason: "unauthorized" });
+    h.state.value.applied.claude = { account: ACC2, email: "b@x.com", version: 1 };
+    sock.emit("close", 1006);
+    await vi.advanceTimersByTimeAsync(1_100);
+    const next = h.sockets.at(-1)!;
+    next.open();
+    await flush();
+    next.push({ type: "current-result", accounts: {}, request_id: (next.last("current") as { request_id: string }).request_id });
+    await flush();
+    expect(next.of("token-rejected")).toEqual([]);
+    expect(h.sync.notices()).toEqual([]);
   });
 
   it("names the applied account and its recorded login from one state read", async () => {
@@ -1525,5 +1655,173 @@ describe("quota report", () => {
     h.sync.start();
     await flush();
     expect(h.sync.reportQuota({ account: ACC, tool: "claude", state: "ok", observedAt: T0 })).toBe(false);
+  });
+});
+
+describe("a refused account leaves the device", () => {
+  async function applied(over: { live?: LoginBlob | null } = {}) {
+    const h = setup();
+    h.state.value.accounts[ACC] = { tool: "claude", email: "a@x.com", version: 1, blob: claudeBlob("pool-tok") };
+    h.state.value.accounts[ACC2] = { tool: "claude", email: "b@x.com", version: 1, blob: claudeBlob("pool-tok-2") };
+    h.state.value.applied.claude = { account: ACC, email: "a@x.com", version: 1, deliveryId: "d1" };
+    h.state.value.appliedDeliveries.claude = "d1";
+    h.stores.claude.live = over.live === undefined ? claudeBlob("pool-tok") : over.live;
+    const sock = await h.connect();
+    sock.push({ type: "current-result", accounts: {}, request_id: (sock.last("current") as { request_id: string }).request_id });
+    await flush();
+    return { h, sock };
+  }
+
+  it("an unsolicited assign-none removes the pool login and the assignment of that tool only", async () => {
+    const { h, sock } = await applied();
+    h.state.value.applied.codex = { account: CODEX, email: "c@x.com", version: 1 };
+    sock.push({ type: "assign-none", tool: "claude", earliest_reset_at: null, reason: "refused" });
+    await flush();
+    expect(h.stores.claude.removed).toBe(1);
+    expect(h.stores.codex.removed).toBe(0);
+    expect(h.state.value.applied.claude).toBeUndefined();
+    expect(h.state.value.appliedDeliveries.claude).toBeUndefined();
+    expect(h.state.value.applied.codex).toBeDefined();
+    expect(h.sync.notices()).toEqual([{ tool: "claude", kind: "no-account", reason: "refused" }]);
+  });
+
+  it("keeps a personal login in the store and still drops the assignment when refused", async () => {
+    const { h, sock } = await applied({ live: claudeBlob("personal-tok") });
+    sock.push({ type: "assign-none", tool: "claude", earliest_reset_at: null, reason: "refused" });
+    await flush();
+    expect(h.stores.claude.removed).toBe(0);
+    expect(h.state.value.applied.claude).toBeUndefined();
+    expect(h.sync.notices()).toEqual([{ tool: "claude", kind: "no-account", reason: "refused" }]);
+  });
+
+  it.each([["exhausted"], ["none_usable"], ["something-else"], [undefined]])("an unsolicited assign-none with reason %s keeps the login and the assignment and tells the user", async (reason) => {
+    const { h, sock } = await applied();
+    sock.push({ type: "assign-none", tool: "claude", earliest_reset_at: null, ...(reason ? { reason } : {}) });
+    await flush();
+    expect(h.stores.claude.removed).toBe(0);
+    expect(h.state.value.applied.claude?.account).toBe(ACC);
+    const known = reason === "exhausted" || reason === "none_usable";
+    expect(h.sync.notices()).toEqual([{ tool: "claude", kind: "no-account", ...(known ? { reason } : {}) }]);
+  });
+
+  it("a tool that never had a pool account shows no notice, for either kind of assign-none", async () => {
+    const { h, sock } = await applied();
+    const pending = h.sync.assign("codex");
+    await flush();
+    sock.push({ type: "assign-none", tool: "codex", earliest_reset_at: null, reason: "none_usable", request_id: (sock.last("assign") as { request_id: string }).request_id });
+    sock.push({ type: "assign-none", tool: "agy", earliest_reset_at: null, reason: "refused" });
+    await flush();
+    expect(await pending).toMatchObject({ kind: "none" });
+    expect(h.sync.notices()).toEqual([]);
+    expect(h.stores.agy.removed).toBe(0);
+  });
+
+  it.each([["remove", "failRemove"], ["read", "failRead"]] as const)("keeps the assignment and tries again when the store %s fails", async (_name, flag) => {
+    const { h, sock } = await applied();
+    h.stores.claude[flag] = true;
+    sock.push({ type: "assign-none", tool: "claude", earliest_reset_at: null, reason: "refused" });
+    await flush();
+    expect(h.state.value.applied.claude?.account).toBe(ACC);
+    expect(h.stores.claude.removed).toBe(0);
+    expect(h.logs.join("\n")).not.toMatch(/taken off the device/);
+    expect(h.logs.join("\n")).toMatch(/could not be removed; it is tried again/);
+    h.stores.claude[flag] = false;
+    await vi.advanceTimersByTimeAsync(61_000);
+    expect(h.stores.claude.removed).toBe(1);
+    expect(h.state.value.applied.claude).toBeUndefined();
+    expect(h.logs.join("\n")).toMatch(/taken off the device/);
+  });
+
+  it("the watcher writes nothing back for a tool whose refused login is still being removed, and the retry still runs", async () => {
+    const { h, sock } = await applied();
+    const file = withFile(h.stores.claude);
+    file.value = claudeBlob("pool-tok");
+    let deleteWorks = false;
+    // The keychain item cannot be deleted, the file is cleaned: what a failed removal leaves behind.
+    h.stores.claude.remove = async () => {
+      file.value = null;
+      if (!deleteWorks) throw new Error("delete_failed");
+      h.stores.claude.live = null;
+    };
+    sock.push({ type: "assign-none", tool: "claude", earliest_reset_at: null, reason: "refused" });
+    await flush();
+    expect(h.state.value.applied.claude?.account).toBe(ACC);
+    await vi.advanceTimersByTimeAsync(61_000);
+    expect(file.writes).toEqual([]);
+    expect(file.value).toBeNull();
+    expect(h.state.value.applied.claude?.account).toBe(ACC);
+    deleteWorks = true;
+    await vi.advanceTimersByTimeAsync(61_000);
+    expect(file.writes).toEqual([]);
+    expect(h.state.value.applied.claude).toBeUndefined();
+  });
+
+  it("a use that arrives before the retry cancels the removal", async () => {
+    const { h, sock } = await applied();
+    h.stores.claude.failRemove = true;
+    sock.push({ type: "assign-none", tool: "claude", earliest_reset_at: null, reason: "refused" });
+    await flush();
+    sock.push({ type: "use", tool: "claude", account: ACC2, email: "b@x.com", version: 1, delivery_id: "d2" });
+    await flush();
+    h.stores.claude.failRemove = false;
+    await vi.advanceTimersByTimeAsync(61_000);
+    expect(h.stores.claude.removed).toBe(0);
+    expect(h.state.value.applied.claude?.account).toBe(ACC2);
+  });
+
+  it("an answer to a question keeps the login and the assignment, and still tells the user", async () => {
+    const { h, sock } = await applied();
+    const pending = h.sync.assign("claude");
+    await flush();
+    const asked = sock.last("assign") as { request_id: string };
+    sock.push({ type: "assign-none", tool: "claude", earliest_reset_at: 99, reason: "exhausted", request_id: asked.request_id });
+    await flush();
+    expect(await pending).toEqual({ kind: "none", earliestResetAt: 99, reason: "exhausted" });
+    expect(h.stores.claude.removed).toBe(0);
+    expect(h.state.value.applied.claude?.account).toBe(ACC);
+    expect(h.sync.notices()).toEqual([{ tool: "claude", kind: "no-account", reason: "exhausted" }]);
+  });
+
+  it("shows no reason that is not in the fixed list", async () => {
+    const { h, sock } = await applied();
+    sock.push({ type: "assign-none", tool: "claude", earliest_reset_at: null, reason: "<b>sk-leak</b>" });
+    await flush();
+    expect(h.sync.notices()).toEqual([{ tool: "claude", kind: "no-account" }]);
+    expect(h.state.value.applied.claude?.account).toBe(ACC);
+  });
+
+  it("a use after a refusal clears the notice and asks to restart the sessions", async () => {
+    const { h, sock } = await applied();
+    expect(h.sync.reportRefusal({ account: ACC, tool: "claude", reason: "org-refused" })).toBe(true);
+    sock.push({ type: "use", tool: "claude", account: ACC2, email: "b@x.com", version: 1, delivery_id: "d2" });
+    await flush();
+    expect(h.state.value.applied.claude?.account).toBe(ACC2);
+    expect(h.sync.notices()).toEqual([{ tool: "claude", kind: "restart", email: "b@x.com" }]);
+  });
+
+  it("a move that no refusal caused asks for no restart", async () => {
+    const { h, sock } = await applied();
+    sock.push({ type: "use", tool: "claude", account: ACC2, email: "b@x.com", version: 1, delivery_id: "d2" });
+    await flush();
+    expect(h.sync.notices()).toEqual([]);
+  });
+
+  it("a notice ends after its time", async () => {
+    const { h, sock } = await applied();
+    sock.push({ type: "assign-none", tool: "claude", earliest_reset_at: null, reason: "refused" });
+    await flush();
+    await vi.advanceTimersByTimeAsync(6 * 3_600_000 + 1);
+    expect(h.sync.notices()).toEqual([]);
+  });
+
+  it("frames and logs of a refusal carry no login material", async () => {
+    const { h, sock } = await applied();
+    h.sync.reportRefusal({ account: ACC, tool: "claude", reason: "org-refused" });
+    sock.push({ type: "assign-none", tool: "claude", earliest_reset_at: null, reason: "refused" });
+    await flush();
+    const text = JSON.stringify(sock.sent) + h.logs.join("\n") + JSON.stringify(h.sync.notices());
+    expect(text).not.toContain("pool-tok");
+    expect(text).not.toContain("personal-tok");
+    expect(text).not.toContain("Bearer");
   });
 });

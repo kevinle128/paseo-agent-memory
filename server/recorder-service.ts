@@ -884,7 +884,9 @@ export function createRecorderService(deps: RecorderServiceDeps) {
         // On Windows the recorder is checked even when the restart reported a failure: the task is started although the old
         // process could not be stopped, and a recorder of ours that answers then must not be replaced by a forced rebuild.
         // Elsewhere a failed restart means the service is not loaded, and a recorder that answers outside it is rebuilt.
-        const ours = (restarted || deps.platform === "win32") && (await within(health(), signal, false, deps.healthLimitMs ?? HEALTH_CALL_MS));
+        // The task was just started and the recorder needs a moment to bind its port, so a Windows check after a failed stop waits
+        // for it within the same bound as the other waits; one call right after the restart would miss a recorder that is coming up.
+        const ours = restarted ? await within(health(), signal, false, deps.healthLimitMs ?? HEALTH_CALL_MS) : deps.platform === "win32" && (await waitFor(health, wait, signal));
         if (signal.aborted) return false;
         if (ours && !restarted && (await ensureBundle(signal, wait))) return (recoveryFailed = false), true;
         if (signal.aborted) return false;

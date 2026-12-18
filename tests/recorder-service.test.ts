@@ -1495,6 +1495,28 @@ describe("a recovery leaves alone what a restart cannot fix", () => {
   });
 });
 
+describe("a Windows recorder that is still binding its port", () => {
+  it("is waited for within the recovery wait and not rebuilt when its first health call after the start fails", async () => {
+    const home = await scratch();
+    const calls: string[] = [];
+    let started = false;
+    let afterStart = 0;
+    // The stop fails (a hidden command line), the task starts, and the recorder answers only from the second call on.
+    const exec: Exec = async (_f, args) => {
+      const cmd = args.join(" ");
+      calls.push(cmd);
+      if (cmd.includes("Start-ScheduledTask")) return (started = true), { ok: true, out: "" };
+      return { ok: true, out: JSON.stringify({ ok: true, listen: [], procs: [], hidden: [1] }) };
+    };
+    const health = async () => started && afterStart++ >= 1;
+    const service = createRecorderService({ dir: join(home, "data"), home, platform: "win32", port: 1, pluginDir, exec, exists: () => true, settleMs: 1, recoverWaitMs: 1000, setTimer: () => () => {}, fault: async () => null, findBinary: async () => null, health, probe: async () => ({ http: true, upgrade: true }), bundleExists: async () => true, log: () => {} });
+    for (let i = 0; i < 3; i++) await service.tick();
+    expect(afterStart, "the first call failed and a later one passed").toBeGreaterThanOrEqual(2);
+    expect(calls.some((c) => /-File|Register-ScheduledTask|Unregister-ScheduledTask/.test(c)), "no forced rebuild").toBe(false);
+    expect(service.status().recoveryFailed).toBe(false);
+  });
+});
+
 describe("a recovery that waits for the trust bundle is retried", () => {
   it("an answering recorder does not end the retry state while the bundle is unusable, and the retry comes after the back-off", async () => {
     const sys = launchd({ loaded: true, answers: true });

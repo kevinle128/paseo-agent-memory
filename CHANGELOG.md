@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.1](https://github.com/kevinle128/paseo-agent-memory/compare/v0.7.0...v0.7.1) (2026-12-18)
+
+
+### Bug Fixes
+
+* **capture:** record full codex and Windows history, task-bound turn marks, and gzip uploads ([#59](https://github.com/kevinle128/paseo-agent-memory/issues/59)) ([593189c](https://github.com/kevinle128/paseo-agent-memory/commit/593189c81e77f4ea5d4db7af3c84d9d788aeb485))
+
 ## [0.7.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.6.0...v0.7.0) (2026-12-18)
 
 

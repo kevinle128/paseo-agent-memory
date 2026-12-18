@@ -26,6 +26,7 @@ export const HarnessErrorCode = z.enum([
   "no_models",
   "write_failed",
   "installer_failed",
+  "codex_hooks_untrusted",
 ]);
 export type HarnessErrorCode = z.infer<typeof HarnessErrorCode>;
 

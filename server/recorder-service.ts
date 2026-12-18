@@ -5,16 +5,18 @@ import { existsSync } from "node:fs";
 import http from "node:http";
 import { homedir } from "node:os";
 import net from "node:net";
-import { dirname, join } from "node:path";
+import { dirname, join, win32 } from "node:path";
 import tls from "node:tls";
 import type { RecorderProfile } from "./account-env";
 import { pluginInstallDir } from "./data-dir";
 import { writeAtomic } from "./harness-files";
+import { gitForWindowsRoots } from "./harness-paths";
+import { taskkillExe } from "./hooks-installer";
 import type { Tool } from "./login-store";
 import { launchdPlist, systemdUnit } from "./watchdog";
 
 /**
- * The recorder is a separate OS service (launchd agent or systemd user unit) so that a crash of the plugin or of Paseo
+ * The recorder is a separate OS service (launchd agent, systemd user unit or Windows Scheduled Task) so that a crash of the plugin or of Paseo
  * does not take the network of the tools down. The plugin copies its files, keeps the service installed, checks that it
  * answers, and decides per tool whether the tool is sent through it. The recorder itself is plain JavaScript in
  * `recorder/` and has no dependency on this code.
@@ -61,7 +63,7 @@ export async function notifyRecorderApplied(o: { dir: string; port?: number; too
   }
 }
 
-export const RECORDER_FILES = ["recorder.mjs", "http-parser.mjs", "pki.mjs", "quota.mjs", "rewrite.mjs", "ws.mjs"] as const;
+export const RECORDER_FILES = ["recorder.mjs", "http-parser.mjs", "netstat.mjs", "pki.mjs", "quota.mjs", "rewrite.mjs", "ws.mjs"] as const;
 /**
  * The queue module, shared by the recorder and the uploader. It lives in `server/` (the plugin compiler takes no other
  * folder for code the server imports); the recorder reaches it as `../server/recorder-queue.mjs`, so the installed copy
@@ -74,6 +76,8 @@ const LABEL = "com.vtc.agent-memory-recorder";
 const UNIT = "agent-memory-recorder";
 const PROBE_HOST = "probe.agent-memory.invalid";
 const TOOLS: readonly Tool[] = ["claude", "codex", "agy"];
+/** One tool's own probe runs 25 s; the check never waits longer than this for it. */
+const TOOL_CHECK_MS = 45_000;
 const PROVIDER_TOOL: Record<string, Tool> = { claude: "claude", codex: "codex", antigravity: "agy" };
 
 export function recorderPaths(dir: string, home = homedir()) {
@@ -89,11 +93,14 @@ export function recorderPaths(dir: string, home = homedir()) {
     log: join(dir, "recorder.log"),
     plist: join(home, "Library", "LaunchAgents", `${LABEL}.plist`),
     unit: join(home, ".config", "systemd", "user", `${UNIT}.service`),
+    /** Windows: the script that registers the Scheduled Task, and the file in which the recorder writes its pid. */
+    task: join(dir, "recorder-task.ps1"),
+    pidFile: join(data, "recorder.json"),
   };
 }
 
 export type Exec = (file: string, args: string[]) => Promise<{ ok: boolean; out: string }>;
-const defaultExec: Exec = (file, args) => new Promise((resolve) => execFile(file, args, { timeout: 20_000, maxBuffer: 8 << 20 }, (error, stdout, stderr) => resolve({ ok: !error, out: `${stdout}${stderr}` })));
+const defaultExec: Exec = (file, args) => new Promise((resolve) => execFile(file, args, { timeout: 20_000, maxBuffer: 8 << 20, windowsHide: true }, (error, stdout, stderr) => resolve({ ok: !error, out: `${stdout}${stderr}` })));
 
 export interface RecorderInstallDeps {
   /** The plugin's private data directory. */
@@ -107,7 +114,114 @@ export interface RecorderInstallDeps {
   pluginDir?: string;
   env?: NodeJS.ProcessEnv;
   exec?: Exec;
+  /** Windows: does this file exist (Git's openssl). Tests give an answer. */
+  exists?(file: string): boolean;
+  /** Windows: the wait between two looks at a recorder process that is ending. */
+  settleMs?: number;
   log(message: string): void;
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Windows: the recorder is a Scheduled Task. A logon trigger plus a trigger that repeats every minute replace KeepAlive and
+// Restart=always (the task setting RestartCount does not restart it); IgnoreNew keeps one copy running.
+
+const TASK = "AgentMemoryRecorder";
+const q = (value: string) => value.replace(/'/g, "''");
+const psArgs = (script: string) => ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script];
+/** PowerShell 5.1 reads a script without a byte order mark as ANSI, which breaks a profile path with non-ASCII letters. */
+const BOM = "\uFEFF";
+
+/** The first openssl.exe of Git for Windows (it is the only openssl a Windows machine is likely to have). */
+function opensslBin(vars: NodeJS.ProcessEnv, exists: (file: string) => boolean): string | null {
+  for (const root of gitForWindowsRoots(vars)) {
+    for (const sub of [["usr", "bin"], ["mingw64", "bin"]]) {
+      const file = win32.join(root, ...sub, "openssl.exe");
+      if (exists(file)) return file;
+    }
+  }
+  return null;
+}
+
+/**
+ * conhost --headless hides the console window. The task runs cmd, which sets the variables the recorder needs and appends its
+ * output to the log.
+ */
+function winTaskScript(o: { exe: string; script: string; config: string; log: string; openssl: string | null }): string {
+  const set = (name: string, value: string) => `set "${name}=${value}"&& `;
+  const cmd = `/d /s /c "${set("ELECTRON_RUN_AS_NODE", "1")}${o.openssl ? set("OPENSSL_BIN", o.openssl) : ""}"${o.exe}" "${o.script}" "${o.config}" >> "${o.log}" 2>&1"`;
+  return [
+    `$a=New-ScheduledTaskAction -Execute 'conhost.exe' -Argument '--headless cmd.exe ${q(cmd)}'`,
+    `$t=@((New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME),(New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 1) -RepetitionDuration (New-TimeSpan -Days 3650)))`,
+    `$s=New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries`,
+    `$p=New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited`,
+    `Register-ScheduledTask -TaskName ${TASK} -Action $a -Trigger $t -Settings $s -Principal $p -Force|Out-Null`,
+    `Start-ScheduledTask -TaskName ${TASK}`,
+    "",
+  ].join("\r\n");
+}
+
+/** Who listens on the port, and every process that runs a recorder.mjs (not its cmd, conhost or PowerShell wrapper), with the start time in epoch ms. */
+const OWNER_SCRIPT = (port: number) =>
+  [
+    `$l=@(Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort ${port} -State Listen -ErrorAction SilentlyContinue|ForEach-Object{[int]$_.OwningProcess})`,
+    `$p=@(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue|Where-Object{$_.CommandLine -like '*recorder.mjs*' -and $_.Name -notmatch '^(cmd|conhost|powershell|pwsh)\\.exe$'}|ForEach-Object{[pscustomobject]@{pid=[int]$_.ProcessId;created=[int64]([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds();cmd=$_.CommandLine}})`,
+    `[pscustomobject]@{listen=$l;procs=$p}|ConvertTo-Json -Compress -Depth 4`,
+  ].join(";");
+
+/** The recorder writes its start time after it made its CA, so its process is older than the file says, never younger. */
+const STARTED_BEFORE_MS = 120_000;
+const STARTED_AFTER_MS = 5_000;
+
+export type RecorderOwner = { state: "ours"; pid: number } | { state: "none" } | { state: "unsure" };
+const list = <T>(value: T | T[] | null | undefined): T[] => (value == null ? [] : Array.isArray(value) ? value : [value]);
+
+/**
+ * The one check before the plugin stops a recorder process. The pid in `recorder.json` is the recorder only when it
+ * listens on the recorder's port, started when the file says, and runs this plugin's recorder.mjs with this plugin's
+ * config.json. A recorder process that this does not prove (still starting, a stale file, a reused pid) is "unsure", and
+ * nothing is stopped. "none" means no process of the plugin's recorder exists.
+ */
+export async function ownsRecorder(run: Exec, p: ReturnType<typeof recorderPaths>, port: number): Promise<RecorderOwner> {
+  const got = await run("powershell.exe", psArgs(OWNER_SCRIPT(port)));
+  const line = got.out.split(/\r?\n/).reverse().find((l) => l.startsWith("{"));
+  if (!got.ok || !line) return { state: "unsure" };
+  type Proc = { pid: number; created: number; cmd: string };
+  let seen: { listen?: number | number[]; procs?: Proc | Proc[] };
+  try {
+    seen = JSON.parse(line);
+  } catch {
+    return { state: "unsure" };
+  }
+  const config = p.config.toLowerCase();
+  const mine = list(seen.procs).filter((proc) => proc.cmd.toLowerCase().includes(config) && proc.cmd.toLowerCase().includes("recorder.mjs"));
+  if (mine.length === 0) return { state: "none" };
+  const file = await readFile(p.pidFile, "utf8").then((text) => JSON.parse(text) as { pid?: number; port?: number; startedAt?: number }, () => null);
+  const only = mine[0]!;
+  const proven =
+    mine.length === 1 &&
+    file?.pid === only.pid &&
+    file.port === port &&
+    typeof file.startedAt === "number" &&
+    list(seen.listen).includes(only.pid) &&
+    only.created <= file.startedAt + STARTED_AFTER_MS &&
+    only.created >= file.startedAt - STARTED_BEFORE_MS;
+  return proven ? { state: "ours", pid: only.pid } : { state: "unsure" };
+}
+
+/**
+ * Ends the recorder process and waits until it is gone. `conhost --headless` leaves the recorder alive when the task stops,
+ * so it is ended by its pid, and only when `ownsRecorder` proves it is the recorder. Returns false when a recorder process is
+ * left that was not stopped or did not end: the caller keeps the files it would have deleted.
+ */
+async function stopRecorder(d: { run: Exec; paths: ReturnType<typeof recorderPaths>; port: number; vars?: NodeJS.ProcessEnv; settleMs?: number; log(message: string): void }, tries = 4): Promise<boolean> {
+  for (let i = 0; i < tries; i++) {
+    const owner = await ownsRecorder(d.run, d.paths, d.port);
+    if (owner.state === "none") return true;
+    if (owner.state === "ours") await d.run(taskkillExe(d.vars ?? process.env), ["/PID", String(owner.pid), "/T", "/F"]);
+    else if (i === 0) d.log("a recorder process could not be identified as the plugin's own; it is not stopped");
+    await new Promise((r) => setTimeout(r, d.settleMs ?? 1000));
+  }
+  return false;
 }
 
 const target = (d: RecorderInstallDeps) => `gui/${d.uid ?? process.getuid?.() ?? 501}`;
@@ -117,7 +231,7 @@ const target = (d: RecorderInstallDeps) => `gui/${d.uid ?? process.getuid?.() ??
  * a changed file restarts a running service, and an unchanged install does nothing.
  */
 export async function installRecorder(d: RecorderInstallDeps): Promise<"installed" | "unsupported"> {
-  if (d.platform !== "darwin" && d.platform !== "linux") return "unsupported";
+  if (d.platform !== "darwin" && d.platform !== "linux" && d.platform !== "win32") return "unsupported";
   const run = d.exec ?? defaultExec;
   const p = recorderPaths(d.dir, d.home);
   const root = d.pluginDir ?? (await pluginInstallDir(d.env));
@@ -157,6 +271,18 @@ export async function installRecorder(d: RecorderInstallDeps): Promise<"installe
     if (!loaded.ok) {
       if (!(await run("/bin/launchctl", ["bootstrap", target(d), p.plist])).ok) d.log("recorder service could not be loaded");
     } else if (changed && before === text) await run("/bin/launchctl", ["kickstart", "-k", `${target(d)}/${LABEL}`]);
+  } else if (d.platform === "win32") {
+    const openssl = opensslBin(d.env ?? process.env, d.exists ?? existsSync);
+    // Without it the recorder cannot make its CA and stops; the tools then show recorder_down and go direct.
+    if (!openssl) d.log("openssl of Git for Windows was not found; the recorder cannot start");
+    const before = await readFile(p.task, "utf8").catch(() => null);
+    const text = BOM + winTaskScript({ exe: node, script, config: p.config, log: p.log, openssl });
+    await writeAtomic(p.task, text);
+    const registered = (await run("powershell.exe", psArgs(`Get-ScheduledTask -TaskName ${TASK} -ErrorAction Stop|Out-Null`))).ok;
+    if (!registered || before !== text || changed) {
+      if (registered) await stopRecorder({ run, paths: p, port: d.port ?? RECORDER_PORT, vars: d.env, settleMs: d.settleMs, log: d.log });
+      if (!(await run("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", p.task])).ok) d.log("recorder task could not be registered");
+    }
   } else {
     const before = await readFile(p.unit, "utf8").catch(() => null);
     const text = systemdUnit({ node, script, config: p.config, path, description: "Agent-Memory recorder: sits between the coding tools and their providers", restartSec: 2 });
@@ -180,13 +306,22 @@ export async function installRecorder(d: RecorderInstallDeps): Promise<"installe
  * sessions that Paseo starts with this CA in their environment, so keeping it adds little exposure. The trust bundle is
  * not kept: the next start builds it again with the same CA.
  */
-export async function removeRecorder(d: Omit<RecorderInstallDeps, "pluginDir" | "env" | "node" | "port">): Promise<void> {
-  if (d.platform !== "darwin" && d.platform !== "linux") return;
+export async function removeRecorder(d: Omit<RecorderInstallDeps, "pluginDir" | "node" | "port">): Promise<void> {
+  if (d.platform !== "darwin" && d.platform !== "linux" && d.platform !== "win32") return;
   const run = d.exec ?? defaultExec;
   const p = recorderPaths(d.dir, d.home);
   if (d.platform === "darwin") {
     await run("/bin/launchctl", ["bootout", `${target(d)}/${LABEL}`]);
     await rm(p.plist, { force: true });
+  } else if (d.platform === "win32") {
+    // The task goes first, so its repeat trigger cannot start a new recorder while this one is stopped. Nothing is deleted
+    // under a recorder that is still running: its queue and its files stay until a later removal finds it ended.
+    await run("powershell.exe", psArgs(`Unregister-ScheduledTask -TaskName ${TASK} -Confirm:$false -ErrorAction SilentlyContinue`));
+    if (!(await stopRecorder({ run, paths: p, port: RECORDER_PORT, vars: d.env, settleMs: d.settleMs, log: d.log }, 15))) {
+      d.log("the recorder is still running; its files are kept");
+      throw new Error("recorder_still_running");
+    }
+    await rm(p.task, { force: true });
   } else {
     await run("systemctl", ["--user", "disable", "--now", `${UNIT}.service`]);
     await rm(p.unit, { force: true });
@@ -245,11 +380,19 @@ export async function buildCaBundle(o: {
   readFile(file: string): Promise<string>;
 }): Promise<void> {
   let roots = "";
-  if (o.platform === "darwin") {
+  if (o.platform === "win32") {
+    // Node reads the Windows certificate store itself; a Node without the call gets the Mozilla roots.
+    const t = tls as unknown as { getCACertificates?: (type: string) => string[] };
+    try {
+      roots = (t.getCACertificates?.("system") ?? tls.rootCertificates).join("\n");
+    } catch {
+      roots = tls.rootCertificates.join("\n");
+    }
+  } else if (o.platform === "darwin") {
     const got = await o.exec("security", ["find-certificate", "-a", "-p", "/System/Library/Keychains/SystemRootCertificates.keychain", "/Library/Keychains/System.keychain"]);
     if (got.ok) roots = got.out;
   }
-  for (const file of roots ? [] : LINUX_ROOT_FILES) {
+  for (const file of roots || o.platform === "win32" ? [] : LINUX_ROOT_FILES) {
     roots = await o.readFile(file).catch(() => "");
     if (roots) break;
   }
@@ -338,29 +481,43 @@ export function createRecorderHealth(deps: HealthDeps) {
   let restarts = 0;
   let stopTimer: (() => void) | undefined;
   let busy = false;
-  async function tick() {
-    if (busy) return;
-    busy = true;
-    try {
-      const ok = await deps.check().catch(() => false);
-      failures = ok ? 0 : failures + 1;
-      if (!ok && failures >= limit) {
-        failures = 0;
-        restarts += 1;
-        await deps.restart().catch(() => undefined);
-      }
-      if (healthy !== ok) {
-        healthy = ok;
-        deps.onChange?.(ok);
-      }
-      await deps.extra?.().catch(() => undefined);
-    } finally {
-      busy = false;
+  let halted = false;
+  let current: Promise<void> | undefined;
+  async function step() {
+    const ok = await deps.check().catch(() => false);
+    // After halt() nothing restarts the recorder or runs a check: a log out is removing it.
+    if (halted) return;
+    failures = ok ? 0 : failures + 1;
+    if (!ok && failures >= limit) {
+      failures = 0;
+      restarts += 1;
+      await deps.restart().catch(() => undefined);
     }
+    if (healthy !== ok) {
+      healthy = ok;
+      deps.onChange?.(ok);
+    }
+    if (!halted) await deps.extra?.().catch(() => undefined);
+  }
+  function tick() {
+    if (busy || halted) return Promise.resolve();
+    busy = true;
+    current = step().finally(() => {
+      busy = false;
+    });
+    return current;
   }
   return {
     tick,
+    /** Stops the timer, forbids any later tick until start(), and waits for the tick that is running. */
+    async halt() {
+      halted = true;
+      stopTimer?.();
+      stopTimer = undefined;
+      await current?.catch(() => undefined);
+    },
     start() {
+      halted = false;
       stopTimer?.();
       const set = deps.setTimer ?? ((fn, ms) => {
         const id = setInterval(fn, ms);
@@ -431,7 +588,9 @@ export interface RecorderServiceDeps extends RecorderInstallDeps {
   probe?(): Promise<{ http: boolean; upgrade: boolean }>;
   bundleExists?(): Promise<boolean>;
   /** Runs the real tool against the recorder's probe host (no login, no provider). Without it only the generic probe runs. */
-  toolProbe?(tool: Tool, binary: string): Promise<{ ok: boolean }>;
+  toolProbe?(tool: Tool, binary: string, signal?: AbortSignal): Promise<{ ok: boolean }>;
+  /** The longest the check waits for one tool's probe before it counts as failed. */
+  probeLimitMs?: number;
   /** The reason the recorder gives when it is up but cannot write its queue (for example ENOSPC), or null. */
   fault?(): Promise<string | null>;
   setTimer?(fn: () => void, ms: number): () => void;
@@ -460,39 +619,66 @@ export function createRecorderService(deps: RecorderServiceDeps) {
   const probe = deps.probe ?? (async () => probeRecorder({ port, ca: await readFile(paths.ca, "utf8").catch(() => "") }));
   const bundleExists = deps.bundleExists ?? (() => stat(paths.bundle).then(() => true, () => false));
   let tools = Object.fromEntries(TOOLS.map((t) => [t, { proxied: false, reason: "not_checked" } as ToolCapability])) as Record<Tool, ToolCapability>;
-  let supported = deps.platform === "darwin" || deps.platform === "linux";
+  let supported = deps.platform === "darwin" || deps.platform === "linux" || deps.platform === "win32";
   let lastHealthy: boolean | null = null;
   const listeners = new Set<() => void>();
 
+  // One controller per run between a start and the next log out. A log out aborts it: the probes stop, and a check or a
+  // start that began before it neither publishes nor starts anything afterwards.
+  let life = new AbortController();
+  let starting: Promise<void> | null = null;
   let checking: Promise<void> | null = null;
-  const check = () => (checking ??= doCheck().finally(() => (checking = null)));
+  const check = () => (checking ??= doCheck(life.signal).finally(() => (checking = null)));
 
-  async function doCheck() {
+  /** The probe's answer, or `fallback` when it does not come within the limit or the run is cancelled. */
+  const within = <T>(work: Promise<T>, signal: AbortSignal, fallback: T) =>
+    new Promise<T>((resolve) => {
+      const done = (value: T) => (clearTimeout(timer), signal.removeEventListener("abort", cancel), resolve(value));
+      const cancel = () => done(fallback);
+      const timer = setTimeout(cancel, deps.probeLimitMs ?? TOOL_CHECK_MS);
+      timer.unref?.();
+      signal.addEventListener("abort", cancel, { once: true });
+      work.then(done, () => done(fallback));
+    });
+
+  async function capabilityOf(tool: Tool, healthy: boolean, probed: { http: boolean; upgrade: boolean }, signal: AbortSignal): Promise<ToolCapability> {
+    const binary = await deps.findBinary(tool);
+    if (!binary) return { proxied: false, reason: "tool_not_found" };
+    if (!healthy) return { proxied: false, reason: "recorder_down" };
+    // Up, but it cannot write its queue, so it serves no provider traffic: a restart would not help.
+    if (lastFault) return { proxied: false, reason: `recorder_cannot_write_${lastFault}` };
+    if (!probed.http || !probed.upgrade) return { proxied: false, reason: "proxy_probe_failed" };
+    if (!(await bundleExists())) return { proxied: false, reason: "bundle_missing" };
+    // The tool itself must get through: its own proxy and trust handling is what a Node client cannot show.
+    if (deps.toolProbe && !(await within(deps.toolProbe(tool, binary, signal), signal, { ok: false })).ok) return { proxied: false, reason: "tool_probe_failed" };
+    return { proxied: true };
+  }
+
+  async function doCheck(signal: AbortSignal) {
     const healthy = await health().catch(() => false);
+    if (signal.aborted) return;
     lastHealthy = healthy;
     lastFault = healthy ? await faultOf().catch(() => null) : null;
     const probed = healthy ? await probe().catch(() => ({ http: false, upgrade: false })) : { http: false, upgrade: false };
-    const next = {} as Record<Tool, ToolCapability>;
-    for (const tool of TOOLS) {
-      const binary = await deps.findBinary(tool);
-      if (!binary) next[tool] = { proxied: false, reason: "tool_not_found" };
-      else if (!healthy) next[tool] = { proxied: false, reason: "recorder_down" };
-      // Up, but it cannot write its queue, so it serves no provider traffic: a restart would not help.
-      else if (lastFault) next[tool] = { proxied: false, reason: `recorder_cannot_write_${lastFault}` };
-      else if (!probed.http || !probed.upgrade) next[tool] = { proxied: false, reason: "proxy_probe_failed" };
-      else if (!(await bundleExists())) next[tool] = { proxied: false, reason: "bundle_missing" };
-      // The tool itself must get through: its own proxy and trust handling is what a Node client cannot show.
-      else if (deps.toolProbe && !(await deps.toolProbe(tool, binary).catch(() => ({ ok: false }))).ok) next[tool] = { proxied: false, reason: "tool_probe_failed" };
-      else next[tool] = { proxied: true };
-    }
-    const changed = JSON.stringify(next) !== JSON.stringify(tools);
-    tools = next;
-    if (changed) for (const cb of listeners) cb();
+    // The tools are probed at the same time and each answer is published when it arrives, so a tool whose probe hangs
+    // never holds the others back.
+    await Promise.all(
+      TOOLS.map(async (tool) => {
+        const answer = await capabilityOf(tool, healthy, probed, signal).catch((): ToolCapability => ({ proxied: false, reason: "tool_probe_failed" }));
+        if (signal.aborted) return;
+        const changed = JSON.stringify(answer) !== JSON.stringify(tools[tool]);
+        tools = { ...tools, [tool]: answer };
+        if (changed) for (const cb of listeners) cb();
+      }),
+    );
   }
 
   const restart = async () => {
     if (deps.platform === "darwin") await run("/bin/launchctl", ["kickstart", "-k", `${target(deps)}/${LABEL}`]);
-    else await run("systemctl", ["--user", "restart", `${UNIT}.service`]);
+    else if (deps.platform === "win32") {
+      await stopRecorder({ run, paths, port, vars: deps.env, settleMs: deps.settleMs, log: deps.log });
+      await run("powershell.exe", psArgs(`Start-ScheduledTask -TaskName ${TASK}`));
+    } else await run("systemctl", ["--user", "restart", `${UNIT}.service`]);
   };
   const monitor = createRecorderHealth({
     check: health,
@@ -505,9 +691,9 @@ export function createRecorderService(deps: RecorderServiceDeps) {
     },
   });
 
-  async function waitFor(ok: () => Promise<boolean>, ms: number) {
+  async function waitFor(ok: () => Promise<boolean>, ms: number, signal: AbortSignal) {
     const end = Date.now() + ms;
-    while (Date.now() < end) {
+    while (Date.now() < end && !signal.aborted) {
       if (await ok()) return true;
       await new Promise((r) => setTimeout(r, 150));
     }
@@ -530,15 +716,31 @@ export function createRecorderService(deps: RecorderServiceDeps) {
     tick: () => monitor.tick(),
     /** Installs the service, builds the trust bundle once the recorder has made its CA, checks the tools, and starts watching. */
     async start() {
-      const result = await installRecorder(deps);
-      supported = result === "installed";
-      if (!supported) return;
-      if (await waitFor(() => stat(paths.ca).then(() => true, () => false), 8000)) {
-        await buildCaBundle({ file: paths.bundle, caPem: await readFile(paths.ca, "utf8"), platform: deps.platform, exec: run, readFile: (f) => readFile(f, "utf8") }).catch(() => deps.log("the trust bundle could not be built"));
+      if (life.signal.aborted) life = new AbortController();
+      const { signal } = life;
+      // A log out while this runs aborts the signal: every wait ends, and nothing is started after the abort.
+      const work = (async () => {
+        const result = await installRecorder(deps);
+        if (signal.aborted) return;
+        supported = result === "installed";
+        if (!supported) return;
+        if (await waitFor(() => stat(paths.ca).then(() => true, () => false), 8000, signal)) {
+          const caPem = await readFile(paths.ca, "utf8");
+          if (signal.aborted) return;
+          await buildCaBundle({ file: paths.bundle, caPem, platform: deps.platform, exec: run, readFile: (f) => readFile(f, "utf8") }).catch(() => deps.log("the trust bundle could not be built"));
+        }
+        await waitFor(health, 5000, signal);
+        if (signal.aborted) return;
+        await check();
+        if (signal.aborted) return;
+        monitor.start();
+      })();
+      starting = work;
+      try {
+        await work;
+      } finally {
+        if (starting === work) starting = null;
       }
-      await waitFor(health, 5000);
-      await check();
-      monitor.start();
     },
     /** The tools that go through the recorder, for the shell profile. */
     profile(): RecorderProfile {
@@ -553,7 +755,11 @@ export function createRecorderService(deps: RecorderServiceDeps) {
       monitor.stop();
     },
     async wipe() {
-      monitor.stop();
+      // Cancel what is running and wait for it, so nothing starts or publishes after the files are gone.
+      life.abort();
+      await monitor.halt();
+      await starting?.catch(() => undefined);
+      await checking?.catch(() => undefined);
       await removeRecorder(deps);
       tools = Object.fromEntries(TOOLS.map((t) => [t, { proxied: false, reason: "not_installed" } as ToolCapability])) as Record<Tool, ToolCapability>;
       lastHealthy = null;

@@ -167,7 +167,10 @@ export function createDeviceAgent(deps: DeviceAgentDeps) {
 
   /** Files outside the plugin's directory: the unset lines of the shell profile and the `/sub` commands. */
   function installLocal(): Promise<void> {
-    installing = installing.then(installNow, installNow);
+    // An install queued before a log out or a stop must not run after it: it would start the recorder again.
+    const queued = generation;
+    const run = () => (queued === generation ? installNow() : undefined);
+    installing = installing.then(run, run);
     return installing;
   }
 
@@ -293,10 +296,11 @@ export function createDeviceAgent(deps: DeviceAgentDeps) {
       await sync.wipe();
       recorderStarted = false;
       recorderStarting = false;
+      // The install that is running ends first: it may be about to start the recorder, which the wipe then has to find.
+      await installing.catch(() => undefined);
       await deps.recorder?.wipe().catch(() => log("recorder wipe failed"));
       await deps.captureWipe?.().catch(() => log("capture wipe failed"));
       // The endpoint file and the recall log go with the login; the next login starts a new endpoint.
-      await installing.catch(() => undefined);
       await endpoint?.close();
       endpoint = undefined;
       endpointStarting = undefined;

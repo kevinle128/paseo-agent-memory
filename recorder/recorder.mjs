@@ -11,6 +11,7 @@ import net from "node:net";
 import { join } from "node:path";
 import tls from "node:tls";
 import { HttpParser, parseHeaders } from "./http-parser.mjs";
+import { pidFromNetstat } from "./netstat.mjs";
 import { createPki } from "./pki.mjs";
 import { classifyHttp, classifyWsFrame, usageSignal } from "./quota.mjs";
 import { openQueue } from "../server/recorder-queue.mjs";
@@ -305,6 +306,11 @@ const LSOF = ["/usr/sbin/lsof", "/usr/bin/lsof", "lsof"];
 
 function pidOfPort(port, which = 0) {
   return new Promise((resolve) => {
+    if (process.platform === "win32") {
+      return execFile("netstat.exe", ["-ano", "-p", "tcp"], { timeout: 1500, windowsHide: true, maxBuffer: 8 << 20 }, (error, stdout) => {
+        resolve(error ? null : pidFromNetstat(stdout, port, server.address()?.port, process.pid));
+      });
+    }
     if (which >= LSOF.length) return resolve(null);
     execFile(LSOF[which], ["-nP", `-iTCP:${port}`, "-sTCP:ESTABLISHED", "-Fp"], { timeout: 1500 }, (error, stdout) => {
       if (error?.code === "ENOENT") return resolve(pidOfPort(port, which + 1));

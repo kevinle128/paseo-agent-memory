@@ -117,7 +117,7 @@ export function resolveBash(
 }
 
 /** `C:\Users\x` and `C:/Users/x` become `/c/Users/x`. A path that is already POSIX is left as it is. */
-function toGitBashPath(value: string): string {
+export function toGitBashPath(value: string): string {
   const unc = /^[/\\]{2}([^/\\].*)$/.exec(value);
   if (unc) return `//${unc[1].replace(/[/\\]+/g, "/")}`;
   const match = /^([A-Za-z]):(?:[/\\](.*))?$/.exec(value);
@@ -175,9 +175,18 @@ function dedupe(items: string[]): string[] {
   return out;
 }
 
-function taskkillExe(env: NodeJS.ProcessEnv): string {
+export function taskkillExe(env: NodeJS.ProcessEnv): string {
   const root = envValue(env, "SYSTEMROOT") ?? envValue(env, "WINDIR") ?? "C:\\Windows";
   return path.win32.join(root, "System32", "taskkill.exe");
+}
+
+/**
+ * A `.cmd` or `.bat` file (the npm shim of Codex) cannot be started without a shell on Windows. The shell splits an unquoted
+ * path at a space, so the path is quoted. The arguments go into the command line here, not into the spawn call: Node
+ * would join them the same way and warn about it. Only fixed arguments of the plugin are passed.
+ */
+export function shimSpawn(file: string, args: string[], platform: NodeJS.Platform = process.platform): { file: string; args: string[]; shell: boolean } {
+  return platform === "win32" && /\.(cmd|bat)$/i.test(file) ? { file: [`"${file}"`, ...args].join(" "), args: [], shell: true } : { file, args, shell: false };
 }
 
 async function download(

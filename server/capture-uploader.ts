@@ -13,8 +13,9 @@ import type { Tool } from "./login-store";
  * A cursor runs over the queue numbers. A batch is the rows after the cursor (at most `batchRows`, at most 4 MiB) and the turn
  * marks whose last row is inside it; its id is made from the stream, the range and the marks, so the same batch has the same id
  * whatever number of times it is sent. The cursor moves only after Core answers that it holds the batch, so a lost answer
- * costs one more send, never a hole and never a second copy. A turn end is first written to the state file (before the
- * short wait that lets the last rows of the turn reach the queue), so a plugin that dies right after a turn still sends it.
+ * costs one more send, never a hole and never a second copy. A turn end is noted in memory at once and written to the state
+ * file through the serial line. Its end number is taken by its own timer (after the short wait that lets the last rows of
+ * the turn reach the queue) or when the agent's next turn starts, whichever is first, so a send in progress never moves it.
  */
 
 export interface CaptureMark {
@@ -28,6 +29,8 @@ export interface CaptureMark {
   /** Git remote and toplevel of the folder of the session. Core turns them into the project of the turn. */
   git_remote?: string;
   git_toplevel?: string;
+  /** The pane's Plane task id, or null when the pane has no link. Absent for a native turn, which has no pane. */
+  task_id?: string | null;
 }
 
 export interface CaptureBatchBody {
@@ -56,10 +59,14 @@ export interface TurnEnd {
   pid?: number | null;
   /** The folder the session ran in; the git identity of the turn comes from it. */
   cwd?: string | null;
+  /** The Plane task id of the pane, `null` when the pane has no link. Left out for a native turn end. */
+  task?: string | null;
 }
 
 interface PendingEnd extends TurnEnd {
   at: number;
+  /** The newest queue number when the turn's wait ended or the agent's next turn started. */
+  end_seq?: number;
 }
 
 interface State {
@@ -92,18 +99,23 @@ const BATCH_BYTES = 4 * 1024 * 1024;
 const BACKOFF_START_MS = 2_000;
 const BACKOFF_MAX_MS = 60_000;
 const BAD_BATCH_TRIES = 5;
+const MARKS_PER_BATCH = 200;
+const MARK_BYTES = 1024 * 1024;
 
 export function createCaptureUploader(deps: CaptureUploaderDeps) {
   const file = join(deps.dir, "capture-state.json");
   const batchRows = deps.batchRows ?? 200;
   const settleMs = deps.settleMs ?? 1500;
   let state: State = { streamId: randomUUID(), cursor: 0, pending: [], marks: [], lastEndAt: {}, turnCount: {} };
-  let loaded = false;
   let failures = 0;
   let nextTryAt = 0;
   let badTries = 0;
   /** Rows in the next batch; cut down after a batch that Core refuses, built up again after each ack. */
   let limit = batchRows;
+  /** Marks in the next batch; cut down the same way as `limit`. */
+  let markCap = MARKS_PER_BATCH;
+  /** After Core refused a batch of rows and marks together, rows and marks go apart so that a bad one cannot hold back a good one. */
+  let mode: "both" | "rows" | "marks" = "both";
   let running: Promise<unknown> = Promise.resolve();
   const settleTimers = new Set<() => void>();
 
@@ -122,15 +134,23 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
     return run;
   };
 
-  async function load() {
-    if (loaded) return;
-    loaded = true;
+  // One load for every caller: a turn end noted outside the serial line must not be overwritten by a second load.
+  let loading: Promise<void> | undefined;
+  const load = () => (loading ??= readState());
+  async function readState() {
     try {
       const parsed = JSON.parse(await readFile(file, "utf8")) as Partial<State>;
       state = { ...state, ...parsed, pending: parsed.pending ?? [], marks: parsed.marks ?? [], lastEndAt: parsed.lastEndAt ?? {}, turnCount: parsed.turnCount ?? {} };
     } catch {
       // no state yet, or an unreadable one: a new stream starts, which Core takes as it is
     }
+  }
+
+  /** Fixes the boundary of a pending end now, synchronously, so rows that arrive later never extend it. A queue that cannot be read leaves it open. */
+  function closeEnd(p: PendingEnd) {
+    if (p.end_seq !== undefined) return;
+    const n = lastSeq(deps.queueDir);
+    if (n !== null) p.end_seq = n;
   }
 
   /** The git identity of the folder of a turn, or nothing: a turn without it gets no project and still uploads. */
@@ -154,24 +174,30 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
     }
   }
 
-  /** Pending ends whose wait is over become marks with the number of the newest queue row. */
+  /** Pending ends whose boundary is fixed (or whose wait is over) become marks. */
   async function finalize(all: boolean) {
-    const due = state.pending.filter((p) => all || deps.now() - p.at >= settleMs);
-    if (due.length === 0) return;
-    const end = lastSeq(deps.queueDir);
-    // A queue that cannot be read now has no known end: the turn ends stay pending and are placed at the next tick.
-    if (end === null) return logOnce("capture: the queue cannot be read; turn ends wait");
-    for (const p of due) {
+    const due: PendingEnd[] = [];
+    for (const p of state.pending) {
+      if (!all && p.end_seq === undefined && deps.now() - p.at < settleMs) continue;
+      closeEnd(p);
+      due.push(p);
+    }
+    // A queue that cannot be read now has no known end: such turn ends stay pending and are placed at the next tick.
+    const ready = due.filter((p) => p.end_seq !== undefined);
+    if (ready.length < due.length) logOnce("capture: the queue cannot be read; turn ends wait");
+    if (ready.length === 0) return;
+    for (const p of ready) {
       const n = (state.turnCount[p.session] ?? 0) + 1;
       state.turnCount[p.session] = n;
       const since = state.lastEndAt[p.session] ?? 0;
       state.marks.push({
         turn_id: `${p.session}:${n}`, session_id: p.session, tool: p.tool, key: p.agent ? { agent: p.agent, pid: null } : { agent: null, pid: p.pid ?? null },
-        end_seq: end, ended_at: p.at, injected: await injectedFor(p.session, since, p.at), ...(await gitMarkOf(p.cwd)),
+        end_seq: p.end_seq!, ended_at: p.at, injected: await injectedFor(p.session, since, p.at), ...(await gitMarkOf(p.cwd)),
+        ...(p.task !== undefined ? { task_id: p.task } : {}),
       });
       state.lastEndAt[p.session] = p.at;
     }
-    state.pending = state.pending.filter((p) => !due.includes(p));
+    state.pending = state.pending.filter((p) => !ready.includes(p));
     await save();
   }
 
@@ -187,15 +213,42 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
 
   const sizeOf = (r: QueueRow) => (r.raw?.length ?? 0) + (r.req?.length ?? 0) + (r.res?.length ?? 0) + 200;
 
-  /** Core holds the batch: the cursor moves, the marks in it are done, and the segments below the cursor can go. */
-  async function acked(to: number, turns: CaptureMark[]) {
-    state.cursor = to;
+  /** Core holds the batch: the cursor moves (never past what Core says it holds), the marks in it are done, and the segments below the cursor can go. */
+  async function acked(to: number, turns: CaptureMark[], through?: number) {
+    state.cursor = through === undefined ? to : Math.min(to, through);
     state.marks = state.marks.filter((m) => !turns.includes(m));
     failures = 0;
     badTries = 0;
     limit = Math.min(batchRows, limit * 2);
+    markCap = Math.min(MARKS_PER_BATCH, markCap * 2);
     await save();
     pruneBelow(deps.queueDir, state.cursor);
+  }
+
+  /**
+   * The marks of the next batch, oldest first, at most `markCap` and 1 MiB. A mark above 1 MiB cannot share a batch: it goes
+   * alone, and only after its rows are stored, so Core never gets a turn end ahead of the rows it closes.
+   */
+  function pickMarks(to: number): { marks: CaptureMark[]; solo: boolean } {
+    const marks: CaptureMark[] = [];
+    let bytes = 0;
+    for (const m of state.marks) {
+      if (m.end_seq > to) continue;
+      const size = JSON.stringify(m).length;
+      if (size > MARK_BYTES) return marks.length === 0 && m.end_seq <= state.cursor ? { marks: [m], solo: true } : { marks, solo: false };
+      if (marks.length >= markCap || bytes + size > MARK_BYTES) break;
+      marks.push(m);
+      bytes += size;
+    }
+    return { marks, solo: false };
+  }
+
+  /** Halves what the next batch carries; false when it is already one row or one mark. */
+  function shrink(rows: number, marks: number): boolean {
+    if (rows > 1) limit = Math.floor(rows / 2);
+    else if (marks > 1) markCap = Math.floor(marks / 2);
+    else return false;
+    return true;
   }
 
   /** Sends batches until nothing is left or one fails. */
@@ -206,19 +259,30 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
     await resetIfQueueStartedOver();
     let sent = false;
     for (;;) {
-      const { rows: all, stalled } = readQueue(deps.queueDir, state.cursor, limit, logOnce);
-      if (stalled) logOnce(`capture: cannot read the queue (${stalled.file}: ${stalled.error}); rows after it wait`);
-      const rows: QueueRow[] = [];
-      let bytes = 0;
-      for (const r of all) {
-        if (rows.length > 0 && bytes + sizeOf(r) > BATCH_BYTES) break;
-        rows.push(r);
-        bytes += sizeOf(r);
+      let rows: QueueRow[] = [];
+      if (mode !== "marks") {
+        const { rows: all, stalled } = readQueue(deps.queueDir, state.cursor, limit, logOnce);
+        if (stalled) logOnce(`capture: cannot read the queue (${stalled.file}: ${stalled.error}); rows after it wait`);
+        let bytes = 0;
+        for (const r of all) {
+          if (rows.length > 0 && bytes + sizeOf(r) > BATCH_BYTES) break;
+          rows.push(r);
+          bytes += sizeOf(r);
+        }
       }
-      const to = rows.at(-1)?.seq ?? state.cursor;
+      let to = rows.at(-1)?.seq ?? state.cursor;
       // A mark rides the batch that holds its last row; one whose rows are already sent goes with the next batch.
-      const turns = state.marks.filter((m) => m.end_seq <= to);
-      if (rows.length === 0 && turns.length === 0) return sent ? "sent" : "idle";
+      const picked = mode === "rows" ? { marks: [], solo: false } : pickMarks(to);
+      const turns = picked.marks;
+      if (picked.solo) {
+        rows = [];
+        to = state.cursor;
+      }
+      if (rows.length === 0 && turns.length === 0) {
+        if (mode === "both") return sent ? "sent" : "idle";
+        mode = "both";
+        continue;
+      }
       const from = state.cursor + 1;
       const marksHash = turns.length ? `:${createHash("sha256").update(turns.map((t) => t.turn_id).join("|")).digest("hex").slice(0, 12)}` : "";
       const batch: CaptureBatchBody = { batch_id: `${state.streamId}:${from}-${to}${marksHash}`, stream_id: state.streamId, from_seq: from, to_seq: to, rows: rows.map(redactRow), turns };
@@ -226,10 +290,17 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
       try {
         reply = await deps.post(batch);
       } catch (error) {
+        // A timeout is no sign that the same batch will pass the next time: send less.
+        shrink(rows.length, turns.length);
         return backoff(`could not reach Core (${(error as Error).message.slice(0, 40)})`);
       }
       if (reply.status === 200) {
-        await acked(to, turns);
+        const before = state.cursor;
+        await acked(to, turns, reply.through);
+        // Core holds less than it was sent, and nothing new: sending again at once would loop.
+        if (rows.length > 0 && state.cursor <= before) return backoff(`Core holds the stream only up to ${reply.through}`);
+        mode = mode === "rows" ? "marks" : "both";
+        sent = true;
         continue;
       }
       if (reply.status === 409 && reply.code === "gap" && typeof reply.through === "number") {
@@ -241,17 +312,18 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
         continue;
       }
       if (reply.status === 400 || reply.status === 413) {
-        // A batch that Core will not take. Cut it down first: one bad row, or a body over the limit, is found by halves.
-        if (rows.length > 1) {
-          limit = Math.max(1, Math.floor(rows.length / 2));
+        // Core checks rows and marks apart. With both in the batch, find out which side it is before anything is cut or dropped.
+        if (rows.length > 0 && turns.length > 0) {
+          mode = "rows";
           continue;
         }
-        if (++badTries >= BAD_BATCH_TRIES) {
-          // One row, or marks alone, that Core refuses whatever is done. A placeholder takes its number so Core's count goes on;
+        if (shrink(rows.length, turns.length)) continue;
+        if (++badTries >= BAD_BATCH_TRIES && rows.length === 1) {
+          // One row that Core refuses whatever is done. A placeholder takes its number so Core's count goes on;
           // the row stays in the local queue. Without it every later batch would be a gap.
-          deps.log(`capture: Core refuses row ${from}${rows.length === 0 ? " (marks)" : ""}; a placeholder is sent for it`);
+          deps.log(`capture: Core refuses row ${from}; a placeholder is sent for it`);
           const holes: QueueRow[] = rows.map((r) => ({ seq: r.seq, t: r.t, kind: "skipped" }));
-          const skipped: CaptureBatchBody = { batch_id: `${state.streamId}:${from}-${to}:skipped`, stream_id: state.streamId, from_seq: from, to_seq: to, rows: holes, turns: rows.length === 0 ? [] : turns };
+          const skipped: CaptureBatchBody = { batch_id: `${state.streamId}:${from}-${to}:skipped`, stream_id: state.streamId, from_seq: from, to_seq: to, rows: holes, turns: [] };
           let answer: CaptureReply;
           try {
             answer = await deps.post(skipped);
@@ -259,11 +331,17 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
             return backoff(`could not reach Core (${(error as Error).message.slice(0, 40)})`);
           }
           if (answer.status === 200) {
-            if (rows.length === 0) state.marks = state.marks.filter((m) => !turns.includes(m));
-            badTries = 0;
-            await acked(to, rows.length === 0 ? [] : turns);
+            await acked(to, [], answer.through);
             continue;
           }
+        } else if (badTries >= BAD_BATCH_TRIES && turns.length === 1) {
+          // One mark that Core refuses on its own: its rows are stored, only the turn end is lost.
+          deps.log(`capture: Core refuses the turn end ${turns[0]!.turn_id}; it is dropped`);
+          state.marks = state.marks.filter((m) => m !== turns[0]);
+          badTries = 0;
+          mode = "both";
+          await save();
+          continue;
         }
       }
       return backoff(`Core answered ${reply.status}`);
@@ -284,20 +362,34 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
       await load();
       await serial(() => finalize(true));
     },
-    /** A turn ended. It is written down now; its end number is taken after the settle wait. */
-    noteTurnEnd(end: TurnEnd) {
-      return serial(async () => {
-        await load();
-        state.pending.push({ ...end, at: deps.now() });
-        await save();
-        if (settleMs > 0 && deps.setTimer) {
-          const cancel = deps.setTimer(() => {
-            settleTimers.delete(cancel);
-            void serial(() => finalize(false)).catch(() => undefined);
-          }, settleMs + 50);
-          settleTimers.add(cancel);
-        } else await finalize(false);
-      });
+    /** A turn ended. It is noted in memory now and written down in turn; its end number is taken by its own timer, outside the send. */
+    async noteTurnEnd(end: TurnEnd) {
+      await load();
+      const p: PendingEnd = { ...end, at: deps.now() };
+      state.pending.push(p);
+      const written = serial(save);
+      if (settleMs > 0 && deps.setTimer) {
+        const cancel = deps.setTimer(() => {
+          settleTimers.delete(cancel);
+          closeEnd(p);
+          void serial(() => finalize(false)).catch(() => undefined);
+        }, settleMs + 50);
+        settleTimers.add(cancel);
+      } else {
+        closeEnd(p);
+        void serial(() => finalize(false)).catch(() => undefined);
+      }
+      await written;
+    },
+    /**
+     * A new turn of the agent begins: the boundary of its pending ends is fixed now, before the new turn's first request,
+     * so the new turn's rows never extend an earlier turn. The boundary is taken before this returns; only the file write queues behind a send.
+     */
+    async noteTurnStart(agent: string) {
+      await load();
+      const open = state.pending.filter((p) => (p.agent ?? p.session) === agent && p.end_seq === undefined);
+      for (const p of open) closeEnd(p);
+      if (open.some((p) => p.end_seq !== undefined)) await serial(save);
     },
     tick: () => serial(pump),
     status: () => ({ cursor: state.cursor, streamId: state.streamId, pendingMarks: state.marks.length + state.pending.length, nextTryInMs: Math.max(0, nextTryAt - deps.now()), failures }),
@@ -314,11 +406,13 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
       settleTimers.clear();
       return serial(async () => {
         state = { streamId: randomUUID(), cursor: 0, pending: [], marks: [], lastEndAt: {}, turnCount: {} };
-        loaded = true;
+        loading = Promise.resolve();
         failures = 0;
         nextTryAt = 0;
         badTries = 0;
         limit = batchRows;
+        markCap = MARKS_PER_BATCH;
+        mode = "both";
         await rm(file, { force: true });
       });
     },

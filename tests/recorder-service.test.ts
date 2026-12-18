@@ -8,11 +8,13 @@ import { profileBlock } from "../server/account-env";
 import {
   RECORDER_FILES,
   RECORDER_PORT,
+  type Exec,
   buildCaBundle,
   createRecorderEnvHook,
   createRecorderHealth,
   createRecorderService,
   installRecorder,
+  ownsRecorder,
   probeRecorder,
   recorderEnv,
   recorderPaths,
@@ -96,7 +98,7 @@ describe("recorder service files", () => {
     expect(await readFile(p.plist, "utf8")).toContain("ELECTRON_RUN_AS_NODE");
   });
 
-  it("does nothing again when nothing changed, and Windows is not supported yet", async () => {
+  it("does nothing again when nothing changed", async () => {
     const home = await scratch();
     const dir = join(home, "data");
     const first = fakeExec();
@@ -104,7 +106,7 @@ describe("recorder service files", () => {
     const second = { calls: [] as string[], exec: async (f: string, a: string[]) => (second.calls.push(`${f} ${a.join(" ")}`), { ok: true, out: "" }) };
     await installRecorder({ dir, platform: "linux", home, node: "/usr/bin/node", exec: second.exec, log: () => {}, pluginDir });
     expect(second.calls.some((c) => /restart|enable/.test(c))).toBe(false);
-    expect(await installRecorder({ dir, platform: "win32", home, exec: first.exec, log: () => {}, pluginDir })).toBe("unsupported");
+    expect(await installRecorder({ dir, platform: "freebsd", home, exec: first.exec, log: () => {}, pluginDir })).toBe("unsupported");
   });
 
   it("a missing recorder source is reported, and nothing is loaded", async () => {
@@ -452,5 +454,305 @@ describe("agy trust bundle", () => {
     const file = join(home, "bundle.pem");
     await expect(buildCaBundle({ file, caPem: "CA-PEM\n", platform: "linux", exec: async () => ({ ok: false, out: "" }), readFile: async () => Promise.reject(new Error("no")) })).rejects.toThrow(/system roots/);
     await expect(stat(file)).rejects.toThrow();
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------
+// Windows
+
+/** Plays PowerShell, schtasks and taskkill: one recorder process, one task, and a list of what was run. */
+function winSystem(start: { registered?: boolean; proc?: { pid: number; created: number; cmd: string } | null; listen?: number[]; killFails?: boolean } = {}) {
+  const state = { registered: start.registered ?? false, proc: start.proc ?? null, listen: start.listen ?? [], killFails: start.killFails ?? false, steps: [] as string[] };
+  const exec = async (file: string, args: string[]) => {
+    const text = `${file.split(/[\\/]/).pop()} ${args.join(" ")}`;
+    if (/Get-ScheduledTask/.test(text)) return { ok: state.registered, out: "" };
+    if (/Get-NetTCPConnection/.test(text)) {
+      state.steps.push("owner");
+      return { ok: true, out: JSON.stringify({ listen: state.listen, procs: state.proc ? [state.proc] : [] }) };
+    }
+    if (/^taskkill/i.test(text)) {
+      state.steps.push(`kill ${args[1]}`);
+      if (!state.killFails) (state.proc = null, (state.listen = []));
+      return { ok: !state.killFails, out: "" };
+    }
+    if (/Unregister-ScheduledTask/.test(text)) return (state.steps.push("unregister"), (state.registered = false), { ok: true, out: "" });
+    if (/-File/.test(text)) return (state.steps.push("register"), (state.registered = true), { ok: true, out: "" });
+    if (/Start-ScheduledTask/.test(text)) return (state.steps.push("start"), { ok: true, out: "" });
+    return { ok: true, out: "" };
+  };
+  return { state, exec };
+}
+
+/** A recorder process the way Windows reports it, with the file the recorder wrote for it. */
+async function runningRecorder(dir: string, home: string, pid = 4321) {
+  const p = recorderPaths(dir, home);
+  const startedAt = Date.now();
+  await mkdir(p.data, { recursive: true });
+  await writeFile(p.pidFile, JSON.stringify({ pid, port: RECORDER_PORT, boot: "abc", startedAt }));
+  return { pid, created: startedAt - 4000, cmd: `"C:\\Paseo\\Paseo.exe" "${join(p.code, "recorder.mjs")}" "${p.config}"` };
+}
+
+const winInstall = (dir: string, home: string, x: { exec: Exec }, extra: Partial<Parameters<typeof installRecorder>[0]> = {}) =>
+  installRecorder({ dir, platform: "win32", home, node: "C:\\Paseo\\Paseo.exe", exec: x.exec, exists: () => true, settleMs: 1, log: () => {}, pluginDir, ...extra });
+
+describe("recorder service on Windows", () => {
+  it("copies the recorder, writes the task script with a byte order mark, registers the task once, and does nothing the second time", async () => {
+    const home = await scratch();
+    const dir = join(home, "Đ x", "data");
+    const x = winSystem();
+    expect(await winInstall(dir, home, x)).toBe("installed");
+    const p = recorderPaths(dir, home);
+    for (const name of RECORDER_FILES) expect((await stat(join(p.code, name))).isFile()).toBe(true);
+    const script = await readFile(p.task, "utf8");
+    expect(script.charCodeAt(0)).toBe(0xfeff);
+    expect(script).toContain("-AtLogOn");
+    expect(script).toContain("-RepetitionInterval (New-TimeSpan -Minutes 1)");
+    expect(script).toContain("-MultipleInstances IgnoreNew");
+    expect(script).toContain("-ExecutionTimeLimit ([TimeSpan]::Zero)");
+    expect(script).toContain("-LogonType Interactive -RunLevel Limited");
+    expect(script).toContain("conhost.exe");
+    expect(script).toContain("--headless");
+    expect(script).toContain('set "ELECTRON_RUN_AS_NODE=1"');
+    expect(script).toContain(join(p.code, "recorder.mjs"));
+    expect(x.state.steps).toEqual(["register"]);
+    x.state.steps.length = 0;
+    await winInstall(dir, home, x);
+    expect(x.state.steps).toEqual([]);
+  });
+
+  it("a changed recorder file ends the owned recorder and registers the task again", async () => {
+    const home = await scratch();
+    const dir = join(home, "data");
+    const x = winSystem();
+    await winInstall(dir, home, x);
+    const p = recorderPaths(dir, home);
+    x.state.proc = await runningRecorder(dir, home);
+    x.state.listen = [4321];
+    x.state.steps.length = 0;
+    await writeFile(join(p.code, "ws.mjs"), "// edited");
+    await winInstall(dir, home, x);
+    expect(x.state.steps).toEqual(["owner", "kill 4321", "owner", "register"]);
+  });
+
+  it("names Git's openssl in the task: the first one that exists under a Git root, also a per-user install", async () => {
+    const home = await scratch();
+    const dir = join(home, "data");
+    const x = winSystem();
+    const wanted = "C:\\Users\\me\\AppData\\Local\\Programs\\Git\\mingw64\\bin\\openssl.exe";
+    await winInstall(dir, home, x, { env: { LOCALAPPDATA: "C:\\Users\\me\\AppData\\Local" }, exists: (f) => f === wanted });
+    expect(await readFile(recorderPaths(dir, home).task, "utf8")).toContain(`set "OPENSSL_BIN=${wanted}"`);
+  });
+
+  it("logs one line and installs anyway when Git has no openssl", async () => {
+    const home = await scratch();
+    const logs: string[] = [];
+    const x = winSystem();
+    expect(await winInstall(join(home, "data"), home, x, { exists: () => false, log: (m) => logs.push(m) })).toBe("installed");
+    expect(logs.filter((l) => /openssl/.test(l))).toHaveLength(1);
+    expect(await readFile(recorderPaths(join(home, "data"), home).task, "utf8")).not.toContain("OPENSSL_BIN");
+  });
+
+  it("removal unregisters the task before it ends the recorder, deletes the script and the files, and keeps the CA", async () => {
+    const home = await scratch();
+    const dir = join(home, "data");
+    const x = winSystem();
+    await winInstall(dir, home, x);
+    const p = recorderPaths(dir, home);
+    x.state.proc = await runningRecorder(dir, home);
+    x.state.listen = [4321];
+    await mkdir(join(p.data, "ca"), { recursive: true });
+    await mkdir(join(p.data, "queue"), { recursive: true });
+    await writeFile(join(p.data, "ca", "ca.key"), "key");
+    await writeFile(join(p.data, "ca", "ca.pem"), "pem");
+    await writeFile(join(p.data, "queue", "seg-000000000001.jsonl"), "{}\n");
+    x.state.steps.length = 0;
+    await removeRecorder({ dir, platform: "win32", home, exec: x.exec, settleMs: 1, log: () => {} });
+    expect(x.state.steps.slice(0, 3)).toEqual(["unregister", "owner", "kill 4321"]);
+    for (const f of [p.task, p.code, p.shared, join(p.data, "queue")]) await expect(stat(f)).rejects.toThrow();
+    expect(await readFile(p.ca, "utf8")).toBe("pem");
+  });
+
+  it("removal keeps every file and says so when the recorder process cannot be ended or is not proven to be the recorder", async () => {
+    const home = await scratch();
+    const dir = join(home, "data");
+    const p = recorderPaths(dir, home);
+    for (const why of ["taskkill fails", "owner not proven", "recorder still starting"]) {
+      const logs: string[] = [];
+      const x = winSystem();
+      await winInstall(dir, home, x);
+      x.state.proc = await runningRecorder(dir, home);
+      x.state.listen = [4321];
+      if (why === "taskkill fails") x.state.killFails = true;
+      // A process that listens on the port but started long after the file says: a reused pid.
+      if (why === "owner not proven") x.state.proc = { ...x.state.proc, created: Date.now() + 60_000 };
+      // The recorder is up but has not written its file yet.
+      if (why === "recorder still starting") await rm(p.pidFile);
+      await mkdir(join(p.data, "queue"), { recursive: true });
+      await writeFile(join(p.data, "queue", "seg-000000000001.jsonl"), "{}\n");
+      x.state.steps.length = 0;
+      await expect(removeRecorder({ dir, platform: "win32", home, exec: x.exec, settleMs: 1, log: (m) => logs.push(m) }), why).rejects.toThrow(/recorder_still_running/);
+      expect(await readFile(join(p.data, "queue", "seg-000000000001.jsonl"), "utf8"), why).toBe("{}\n");
+      expect((await stat(p.code)).isDirectory(), why).toBe(true);
+      expect(x.state.steps[0], why).toBe("unregister");
+      expect(logs.some((l) => /files are kept/.test(l)), why).toBe(true);
+      if (why !== "taskkill fails") expect(x.state.steps.some((s) => s.startsWith("kill")), why).toBe(false);
+    }
+  });
+
+  it("ownsRecorder: ours only when the pid listens on the port, started when the file says and runs this plugin's recorder", async () => {
+    const home = await scratch();
+    const dir = join(home, "data");
+    const p = recorderPaths(dir, home);
+    const proc = await runningRecorder(dir, home);
+    const ask = async (change: { proc?: typeof proc; listen?: number[]; noFile?: boolean; execFails?: boolean }) => {
+      const x = winSystem({ proc: change.proc ?? proc, listen: change.listen ?? [proc.pid] });
+      if (change.noFile) await rm(p.pidFile);
+      return ownsRecorder(change.execFails ? async () => ({ ok: false, out: "" }) : x.exec, p, RECORDER_PORT);
+    };
+    expect(await ask({})).toEqual({ state: "ours", pid: 4321 });
+    expect(await ask({ listen: [999] })).toEqual({ state: "unsure" });
+    expect(await ask({ listen: [] })).toEqual({ state: "unsure" });
+    expect(await ask({ proc: { ...proc, created: proc.created + 600_000 } })).toEqual({ state: "unsure" });
+    expect(await ask({ proc: { ...proc, created: proc.created - 600_000 } })).toEqual({ state: "unsure" });
+    expect(await ask({ proc: { ...proc, cmd: '"node" "other.mjs"' } })).toEqual({ state: "none" });
+    expect(await ask({ proc: { ...proc, cmd: `"node" "${join(p.code, "recorder.mjs")}" "/another/config.json"` } })).toEqual({ state: "none" });
+    expect(await ask({ noFile: true })).toEqual({ state: "unsure" });
+    expect(await ask({ execFails: true })).toEqual({ state: "unsure" });
+    // A single process comes back as an object, not an array, from PowerShell's JSON.
+    const single = async () => ({ ok: true, out: `noise\r\n${JSON.stringify({ listen: proc.pid, procs: proc })}` });
+    await writeFile(p.pidFile, JSON.stringify({ pid: proc.pid, port: RECORDER_PORT, startedAt: proc.created + 4000 }));
+    expect(await ownsRecorder(single, p, RECORDER_PORT)).toEqual({ state: "ours", pid: 4321 });
+  });
+
+  it("the health restart ends the owned recorder and starts the task, and ends nothing it does not own", async () => {
+    const home = await scratch();
+    const dir = join(home, "data");
+    const proc = await runningRecorder(dir, home);
+    for (const owned of [true, false]) {
+      const x = winSystem({ proc: owned ? proc : { ...proc, created: proc.created + 600_000 }, listen: [proc.pid] });
+      const service = createRecorderService({ dir, home, platform: "win32", port: RECORDER_PORT, pluginDir, exec: x.exec, settleMs: 1, findBinary: async () => null, health: async () => false, probe: async () => ({ http: false, upgrade: false }), bundleExists: async () => true, log: () => {} });
+      for (let i = 0; i < 3; i++) await service.tick();
+      expect(x.state.steps.some((s) => s === "kill 4321"), String(owned)).toBe(owned);
+      expect(x.state.steps.includes("start"), String(owned)).toBe(true);
+    }
+  });
+
+  it("the trust bundle on Windows is the system roots plus the recorder CA, and never reads the Linux root files", async () => {
+    const home = await scratch();
+    const file = join(home, "bundle.pem");
+    await buildCaBundle({ file, caPem: "CA-PEM\n", platform: "win32", exec: async () => ({ ok: false, out: "" }), readFile: async () => Promise.reject(new Error("must not be read")) });
+    const text = await readFile(file, "utf8");
+    expect(text).toContain("-----BEGIN CERTIFICATE-----");
+    expect(text.endsWith("CA-PEM\n")).toBe(true);
+  });
+});
+
+describe("log out while the recorder service runs", () => {
+  const winService = (extra: Partial<Parameters<typeof createRecorderService>[0]> = {}) => {
+    const x = winSystem();
+    return { x, make: async (dir: string, home: string) => createRecorderService({ dir, home, platform: "win32", port: RECORDER_PORT, pluginDir, exec: x.exec, exists: () => true, settleMs: 1, fault: async () => null, findBinary: async (t) => `C:\\bin\\${t}.exe`, log: () => {}, ...extra }) };
+  };
+
+  it("a log out during the wait for the CA ends the start: no monitor, no check, the task is unregistered", async () => {
+    const home = await scratch();
+    const dir = join(home, "data");
+    const timers: (() => void)[] = [];
+    let checks = 0;
+    const { x, make } = winService({ health: async () => (checks++, true), probe: async () => ({ http: true, upgrade: true }), bundleExists: async () => true, setTimer: (fn) => (timers.push(fn), () => {}) });
+    const service = await make(dir, home);
+    const started = service.start();
+    await new Promise((r) => setTimeout(r, 200));
+    await service.wipe();
+    await started;
+    expect(timers).toEqual([]);
+    expect(checks).toBe(0);
+    expect(x.state.steps).toContain("unregister");
+    await expect(stat(recorderPaths(dir, home).task)).rejects.toThrow();
+  });
+
+  it("a log out during a probe that never ends stops that probe and waits for the check", async () => {
+    const home = await scratch();
+    const dir = join(home, "data");
+    const signals: AbortSignal[] = [];
+    const { make } = winService({ health: async () => true, probe: async () => ({ http: true, upgrade: true }), bundleExists: async () => true, toolProbe: (_t, _b, signal) => (signals.push(signal!), new Promise(() => {})), probeLimitMs: 60_000 });
+    const service = await make(dir, home);
+    const checked = service.check();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(signals).toHaveLength(3);
+    await service.wipe();
+    await checked;
+    expect(signals.every((s) => s.aborted)).toBe(true);
+    expect(Object.values(service.status().tools).every((t) => !t.proxied)).toBe(true);
+  });
+
+  it("a check that a health tick started is cancelled too, and an old check never publishes", async () => {
+    const home = await scratch();
+    const dir = join(home, "data");
+    let release!: (value: { ok: boolean }) => void;
+    const gate = new Promise<{ ok: boolean }>((resolve) => (release = resolve));
+    const changes: number[] = [];
+    const { make } = winService({ health: async () => true, probe: async () => ({ http: true, upgrade: true }), bundleExists: async () => true, toolProbe: () => gate, probeLimitMs: 60_000 });
+    const service = await make(dir, home);
+    service.subscribe(() => changes.push(1));
+    void service.tick();
+    await new Promise((r) => setTimeout(r, 50));
+    await service.wipe();
+    release({ ok: true });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(changes).toEqual([]);
+    expect(Object.values(service.status().tools).every((t) => !t.proxied)).toBe(true);
+  });
+
+  it("a health tick that is about to restart the recorder does not do it once the log out began", async () => {
+    const home = await scratch();
+    const dir = join(home, "data");
+    const waiting: ((ok: boolean) => void)[] = [];
+    let gated = false;
+    const { x, make } = winService({ health: () => (gated ? new Promise<boolean>((resolve) => waiting.push(resolve)) : Promise.resolve(false)), probe: async () => ({ http: false, upgrade: false }), setTimer: () => () => {} });
+    const service = await make(dir, home);
+    // Two failed checks are counted; the third is the one that decides a restart, and it is still waiting.
+    await service.tick();
+    await service.tick();
+    gated = true;
+    const third = service.tick();
+    await new Promise((r) => setTimeout(r, 5));
+    const wiped = service.wipe();
+    await new Promise((r) => setTimeout(r, 5));
+    waiting.shift()!(false);
+    await third;
+    await wiped;
+    expect(x.state.steps).not.toContain("start");
+    expect(x.state.steps.filter((s) => s.startsWith("kill"))).toEqual([]);
+  });
+
+  it("a restart after a log out starts a fresh run", async () => {
+    const home = await scratch();
+    const dir = join(home, "data");
+    await mkdir(join(recorderPaths(dir, home).data, "ca"), { recursive: true });
+    await writeFile(recorderPaths(dir, home).ca, "pem");
+    const { make } = winService({ health: async () => true, probe: async () => ({ http: true, upgrade: true }), bundleExists: async () => true, toolProbe: async () => ({ ok: true }), setTimer: () => () => {} });
+    const service = await make(dir, home);
+    await service.wipe();
+    await service.check();
+    expect(service.status().tools.claude).toEqual({ proxied: false, reason: "not_installed" });
+    await service.start();
+    expect(service.status().tools.claude).toEqual({ proxied: true });
+  });
+});
+
+describe("capability check with tools that hang", () => {
+  const make = (toolProbe: (tool: string, binary: string, signal?: AbortSignal) => Promise<{ ok: boolean }>, probeLimitMs = 40) =>
+    createRecorderService({ dir: "/data", home: "/h", platform: "linux", port: 18463, pluginDir, exec: async () => ({ ok: true, out: "" }), findBinary: async (t) => `/bin/${t}`, health: async () => true, probe: async () => ({ http: true, upgrade: true }), bundleExists: async () => true, toolProbe: toolProbe as never, probeLimitMs, log: () => {} });
+
+  it.each(["claude", "codex", "agy"])("a probe of %s that never settles does not keep the other two from proxied, and each answer is told at once", async (hung) => {
+    const told: string[][] = [];
+    const service = make((tool) => (tool === hung ? new Promise(() => {}) : Promise.resolve({ ok: true })));
+    service.subscribe(() => told.push(Object.entries(service.status().tools).filter(([, c]) => c.proxied).map(([t]) => t)));
+    await service.check();
+    const tools = service.status().tools;
+    for (const tool of ["claude", "codex", "agy"] as const) expect(tools[tool], tool).toEqual(tool === hung ? { proxied: false, reason: "tool_probe_failed" } : { proxied: true });
+    // The two good answers were told before the hung one gave up.
+    expect(told[0]).toHaveLength(1);
+    expect(told[1]).toHaveLength(2);
   });
 });

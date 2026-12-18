@@ -1485,6 +1485,17 @@ describe("token refusal report", () => {
     expect(h.sync.reportRefusal({ account: ACC, tool: "claude" })).toBe(false);
   });
 
+  it("says false when the socket is still connecting and refuses the frame", async () => {
+    const h = setup();
+    h.sync.start();
+    await flush();
+    const sock = h.sockets.at(-1)!;
+    sock.send = () => {
+      throw new Error("InvalidStateError");
+    };
+    expect(h.sync.reportRefusal({ account: ACC, tool: "claude" })).toBe(false);
+  });
+
   it("names the applied account and its recorded login from one state read", async () => {
     const h = setup();
     h.state.value.accounts[ACC] = { tool: "claude", email: "a@x.com", version: 1, blob: claudeBlob("tok") };

@@ -1445,6 +1445,36 @@ describe("a recovery leaves alone what a restart cannot fix", () => {
     expect(sys.count("kickstart")).toBe(0);
     expect(sys.count("bootstrap")).toBe(0);
   });
+
+  it("another home's recorder that starts answering after the restart is not replaced by a rebuild", async () => {
+    // Nothing answers when the recovery begins; the kickstart brings up the recorder of another home on the shared port.
+    const sys = launchd({ loaded: true, answers: false });
+    const owner = async () => (sys.st.answers ? "0123456789abcdef" : null);
+    const { service, logs } = await base(sys, { health: async () => false, owner, bundleExists: async () => true });
+    for (let i = 0; i < 3; i++) await service.tick();
+    expect(sys.count("kickstart")).toBe(1);
+    expect(sys.count("bootout")).toBe(0);
+    expect(sys.count("bootstrap")).toBe(0);
+    expect(service.status().recoveryFailed).toBe(true);
+    expect(logs).toContain("recorder recovery: the port is held by the recorder of another Paseo home; it is not replaced");
+  });
+
+  it("a recorder that comes back after the restart with its CA is not rebuilt when only the bundle fails", async () => {
+    const sys = launchd({ loaded: true, answers: false });
+    const exec: Exec = async (f, a) => (f === "security" ? { ok: true, out: "-----BEGIN CERTIFICATE-----\nROOT\n-----END CERTIFICATE-----\n" } : sys.exec(f, a));
+    const { service, logs, home, dir } = await base(sys, { exec, health: async () => sys.st.loaded && sys.st.answers });
+    const p = recorderPaths(dir, home);
+    await mkdir(dirname(p.ca), { recursive: true });
+    await writeFile(p.ca, "CA-PEM\n");
+    // A folder where the bundle file goes: every write of the bundle fails.
+    await mkdir(join(p.bundle, "blocked"), { recursive: true });
+    for (let i = 0; i < 3; i++) await service.tick();
+    expect(sys.count("kickstart")).toBe(1);
+    expect(sys.count("bootout")).toBe(0);
+    expect(sys.count("bootstrap")).toBe(0);
+    expect(service.status().recoveryFailed).toBe(true);
+    expect(logs).toContain("recorder recovery: the trust bundle could not be built");
+  });
 });
 
 describe("a recovery that waits for the trust bundle is retried", () => {

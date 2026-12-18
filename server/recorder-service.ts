@@ -847,6 +847,14 @@ export function createRecorderService(deps: RecorderServiceDeps) {
       if (!signal.aborted) deps.log("recorder recovery: the trust bundle is not usable");
       return false;
     };
+    const caExists = () => stat(paths.ca).then(() => true, () => false);
+    /** True when the recorder that answers on the port is another Paseo home's: it is left alone. */
+    const foreign = async () => {
+      const owner = await within(ownerOf(), signal, null, deps.healthLimitMs ?? HEALTH_CALL_MS).catch(() => null);
+      if (!owner || owner === tag) return false;
+      deps.log("recorder recovery: the port is held by the recorder of another Paseo home; it is not replaced");
+      return true;
+    };
     try {
       // The recorder answers and only the bundle is unusable: building the bundle is enough, nothing is restarted.
       let restart = true;
@@ -855,18 +863,14 @@ export function createRecorderService(deps: RecorderServiceDeps) {
         if (signal.aborted) return false;
         // A recorder that answers and has its CA is not restarted: a restart cannot read the system roots or write the file.
         // The bundle is tried again after the back-off. Only a missing CA needs the recorder to start again.
-        if (await stat(paths.ca).then(() => true, () => false)) {
+        if (await caExists()) {
           deps.log("recorder recovery: the trust bundle could not be built");
           restart = false;
         }
-      } else {
+      } else if (await foreign()) {
         // Every Paseo home shares the service name and the port: a recorder that answers with another home's tag belongs to
         // that home and is left alone, or the two homes would replace each other's recorder for ever.
-        const owner = await within(ownerOf(), signal, null, deps.healthLimitMs ?? HEALTH_CALL_MS).catch(() => null);
-        if (owner && owner !== tag) {
-          deps.log("recorder recovery: the port is held by the recorder of another Paseo home; it is not replaced");
-          restart = false;
-        }
+        restart = false;
       }
       // A stop or a log out during the calls above starts nothing.
       if (signal.aborted) return false;
@@ -875,9 +879,18 @@ export function createRecorderService(deps: RecorderServiceDeps) {
         note("restart", restarted ? "ok" : "failed");
         if (restarted && (await answered())) return (recoveryFailed = false), true;
         if (signal.aborted) return false;
-        const built = await installRecorder({ ...deps, identity: id, force: true });
-        note("rebuild", built === "installed" ? "ok" : "failed");
-        if (built === "installed" && !signal.aborted && (await answered())) return (recoveryFailed = false), true;
+        // After the restart the same two cases are left alone: a recorder of ours that answers and has its CA (only the bundle
+        // failed, a rebuild cannot fix that), and another home's recorder that the restart brought up on the shared port.
+        const ours = restarted && (await within(health(), signal, false, deps.healthLimitMs ?? HEALTH_CALL_MS));
+        if (signal.aborted) return false;
+        const leave = ours ? await caExists() : await foreign();
+        if (ours && leave) deps.log("recorder recovery: the trust bundle could not be built");
+        if (signal.aborted) return false;
+        if (!leave) {
+          const built = await installRecorder({ ...deps, identity: id, force: true });
+          note("rebuild", built === "installed" ? "ok" : "failed");
+          if (built === "installed" && !signal.aborted && (await answered())) return (recoveryFailed = false), true;
+        }
       }
     } catch (error) {
       // Only the kind of error is logged: a message can carry a path or command output.

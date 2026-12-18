@@ -1,4 +1,4 @@
-import { appendFileSync, chmodSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -325,7 +325,10 @@ describe("a queue that cannot be read", () => {
     const dir = join(h.recorderData, "queue");
     const files = readdirSync(dir).filter((f) => f.endsWith(".jsonl")).sort();
     expect(files.length).toBeGreaterThan(2);
-    chmodSync(join(dir, files[1]!), 0o000);
+    // A directory in place of the segment fails to read for every user, root included.
+    const seg = join(dir, files[1]!);
+    renameSync(seg, `${seg}.away`);
+    mkdirSync(seg);
     await up.tick();
     await up.tick();
     const before = h.core.allRowSeqs();
@@ -335,7 +338,8 @@ describe("a queue that cannot be read", () => {
     expect(cursor).toBe(before.length);
     expect(cursor).toBeLessThan(18);
     expect(h.logs.filter((l) => l.includes("cannot read the queue"))).toHaveLength(1);
-    chmodSync(join(dir, files[1]!), 0o600);
+    rmSync(seg, { recursive: true });
+    renameSync(`${seg}.away`, seg);
     await up.tick();
     expect(h.core.allRowSeqs()).toEqual(Array.from({ length: 18 }, (_, i) => i + 1));
     expect(up.status().cursor).toBe(18);

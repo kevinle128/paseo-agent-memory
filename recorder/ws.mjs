@@ -5,6 +5,7 @@ import zlib from "node:zlib";
 
 const TAIL = Buffer.from([0, 0, 0xff, 0xff]);
 const EMPTY = Buffer.alloc(0);
+const WINDOW = 32 * 1024;
 
 export class WsDecoder {
   /**
@@ -16,6 +17,8 @@ export class WsDecoder {
     this.deflate = !!opts.deflate;
     this.noTakeover = !!opts.noTakeover;
     this.inf = null;
+    // The last 32 KiB this direction decoded: the window a new deflate stream starts from under context takeover.
+    this.window = EMPTY;
     // With context takeover one message that cannot be inflated breaks the context for every later compressed message.
     this.broken = false;
     this.frames = [];
@@ -24,8 +27,13 @@ export class WsDecoder {
   }
 
   async inflate(payload) {
-    if (!this.inf || this.noTakeover) this.inf = zlib.createInflateRaw();
+    if (!this.inf || this.noTakeover) {
+      // A deflate stream that a final block ended goes on in a new stream over the same window (RFC 7692 7.2.3.3).
+      this.inf = this.window.length ? zlib.createInflateRaw({ dictionary: this.window }) : zlib.createInflateRaw();
+    }
     const inf = this.inf;
+    const input = Buffer.concat([payload, TAIL]);
+    const before = inf.bytesWritten;
     const out = [];
     const on = (d) => out.push(d);
     let fail;
@@ -34,7 +42,7 @@ export class WsDecoder {
       inf.on("data", on);
       inf.on("error", fail);
       try {
-        inf.write(Buffer.concat([payload, TAIL]), (e) => e && bad(e));
+        inf.write(input, (e) => e && bad(e));
         inf.flush(zlib.constants.Z_SYNC_FLUSH, ok);
       } catch (e) {
         bad(e);
@@ -44,7 +52,19 @@ export class WsDecoder {
       inf.off("error", fail);
       if (this.noTakeover) inf.close();
     });
-    return Buffer.concat(out);
+    const data = Buffer.concat(out);
+    const left = input.length - (inf.bytesWritten - before);
+    if (left > 0) {
+      // The stream ended inside this message: anything past the end other than the flush tail cannot be read.
+      if (!this.noTakeover) inf.close();
+      this.inf = null;
+      if (left > TAIL.length) throw new Error("data after the end of the deflate stream");
+    }
+    if (!this.noTakeover) {
+      const all = this.window.length ? Buffer.concat([this.window, data]) : data;
+      this.window = all.length > WINDOW ? Buffer.from(all.subarray(all.length - WINDOW)) : all;
+    }
+    return data;
   }
 
   /**

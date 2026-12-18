@@ -1,6 +1,6 @@
-import { appendFileSync, chmodSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { createDeflateRaw } from "node:zlib";
+import { createDeflateRaw, deflateRawSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { tmp } from "./support/recorder-harness";
@@ -114,9 +114,13 @@ describe("record queue", () => {
     for (let i = 0; i < 10; i++) q.append({ kind: "req", pad: "x".repeat(60) });
     q.close();
     const files = readdirSync(join(dir, "queue")).sort();
-    chmodSync(join(dir, "queue", files[1]!), 0o000);
+    // A directory in place of the segment fails to read for every user, root included.
+    const seg = join(dir, "queue", files[1]!);
+    renameSync(seg, `${seg}.away`);
+    mkdirSync(seg);
     const stopped = readQueue(dir, 0, 100);
-    chmodSync(join(dir, "queue", files[1]!), 0o600);
+    rmSync(seg, { recursive: true });
+    renameSync(`${seg}.away`, seg);
     expect(stopped.stalled).toMatchObject({ file: files[1] });
     expect(stopped.rows.length).toBeGreaterThan(0);
     expect(stopped.rows.map((r: { seq: number }) => r.seq)).toEqual(Array.from({ length: stopped.rows.length }, (_, i) => i + 1));
@@ -206,6 +210,23 @@ describe("WebSocket frame decoder", () => {
     const z = deflater();
     const dec = new WsDecoder({ deflate: true });
     for (const m of [msg, msg, `${msg} again`]) expect(decoded(await dec.feed(frame(await z(m), { rsv1: true })))).toEqual([`1:${m}`]);
+  });
+
+  it("context takeover over messages that each end with a final deflate block decodes every message", async () => {
+    const dec = new WsDecoder({ deflate: true });
+    const first = deflateRawSync(Buffer.from("abc"));
+    const second = deflateRawSync(Buffer.from("def"));
+    // The third message refers back into the window that the earlier messages left.
+    const window = Buffer.from("abcdef");
+    const third = deflateRawSync(Buffer.from(`abcdef ${msg}`), { dictionary: window });
+    const big = "x".repeat(70_000) + msg;
+    const fourth = deflateRawSync(Buffer.from(big), { dictionary: Buffer.from(`abcdef ${msg}`) });
+    const items: Item[] = await dec.feed(Buffer.concat([first, second, third].map((p) => frame(p, { rsv1: true }))));
+    expect(decoded(items)).toEqual(["1:abc", "1:def", `1:abcdef ${msg}`]);
+    expect(items.some((i) => i.failed)).toBe(false);
+    const last: Item[] = await dec.feed(frame(fourth, { rsv1: true }));
+    expect(decoded(last)).toEqual([`1:${big}`]);
+    expect(decoded(await dec.feed(frame(await deflater()(msg), { rsv1: true })))).toEqual([`1:${msg}`]);
   });
 
   it("client_no_context_takeover and server_no_context_takeover decode each message", async () => {

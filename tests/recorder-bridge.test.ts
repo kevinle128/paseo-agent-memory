@@ -112,6 +112,13 @@ describe("recorder bridge: a refused token", () => {
     expect(h.reports).toEqual([]);
   });
 
+  it("does not report when the pool login is gone from every place by the second read", async () => {
+    const h = setup();
+    (h.stores.claude as { readAll?: () => Promise<LoginBlob[]> }).readAll = async () => [];
+    await h.bridge.handle(rejected);
+    expect(h.reports).toEqual([]);
+  });
+
   it("reports when every place the tool keeps a login holds the pool login", async () => {
     const h = setup();
     (h.stores.claude as { readAll?: () => Promise<LoginBlob[]> }).readAll = async () => [h.stores.claude.current!, blobs.claude("old-claude")];

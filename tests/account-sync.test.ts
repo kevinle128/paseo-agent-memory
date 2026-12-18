@@ -1785,6 +1785,20 @@ describe("a refused account leaves the device", () => {
     expect(h.state.value.applied.claude).toBeUndefined();
   });
 
+  it("removes the pool login applied before a restart when the first newer login could not be written", async () => {
+    const { h, sock } = await applied();
+    h.stores.claude.live = undefined;
+    h.stores.claude.writes.push(claudeBlob("pool-tok"));
+    h.stores.claude.failWrite = true;
+    sock.push({ type: "login", account: ACC, version: 2, blob: claudeBlob("pool-tok-b") });
+    await flush();
+    expect(h.state.value.needsApply.claude).toEqual({ account: ACC });
+    sock.push({ type: "assign-none", tool: "claude", earliest_reset_at: null, reason: "refused" });
+    await flush();
+    expect(h.stores.claude.removed).toBe(1);
+    expect(h.state.value.applied.claude).toBeUndefined();
+  });
+
   it("a use that arrives before the retry cancels the removal", async () => {
     const { h, sock } = await applied();
     h.stores.claude.failRemove = true;

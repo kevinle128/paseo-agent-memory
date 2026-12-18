@@ -318,6 +318,12 @@ export function createAccountSync(deps: AccountSyncDeps) {
     if (!check.ok) return void deps.log(`login refused (${check.reason})`);
     const held = state.accounts[msg.account];
     if (held && held.version >= msg.version) return;
+    // The store of a tool that uses this account holds the cached login (also when it was applied before a restart): it is
+    // remembered before the cache is replaced, so a refusal cleanup after a failed write still removes it.
+    const previous = latestBlob(state, msg.account);
+    if (state.applied[tool]?.account === msg.account && previous && written.get(tool)?.account !== msg.account) {
+      written.set(tool, { account: msg.account, blob: previous });
+    }
     state.accounts[msg.account] = { tool, email: held?.email ?? "", version: msg.version, blob };
     state.needsLogin = state.needsLogin.filter((id) => id !== msg.account);
     // Core holds a newer version than the base of a result this machine still keeps: that result is settled (Core took it,

@@ -98,7 +98,7 @@ export function createRecorderBridge(deps: RecorderBridgeDeps) {
     // Every place the tool keeps a login must hold the pool login: a personal login next to it (the file beside the
     // keychain item) would be overwritten by the replacement Core sends. A place that cannot be read reports nothing.
     const all = await (deps.stores[t].readAll?.() ?? Promise.resolve([live!])).catch(() => null);
-    if (!all || !all.every((login) => accountFields(t, login).authorization === liveAuth)) return null;
+    if (!all || all.length === 0 || !all.every((login) => accountFields(t, login).authorization === liveAuth)) return null;
     return { account: held.account, authorization: liveAuth };
   }
 

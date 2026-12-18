@@ -215,7 +215,7 @@ describe.skipIf(!E2E)("capture: recorder queue to Core, L0 and retention", () =>
 
   it("a batch sent again is acked as a duplicate and makes no new rows", async () => {
     const before = (await coreCall("/_e2e/counts", {})).json;
-    const again = await coreCall("/v1/devices/capture", posted.at(-1), { "x-tdai-user-key": info.deviceKey });
+    const again = await coreCall("/v1/devices/capture", posted.at(-1), { "x-tdai-user-key": info.deviceKey, "x-tdai-install-id": "install-1234" });
     expect(again.json.data).toMatchObject({ ack: true, duplicate: true, stored: 0 });
     expect((await coreCall("/_e2e/counts", {})).json).toEqual(before);
   });

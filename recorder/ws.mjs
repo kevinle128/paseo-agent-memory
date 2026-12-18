@@ -1,45 +1,58 @@
 // WebSocket frame reader (RFC 6455) with permessage-deflate (RFC 7692). It only observes: the raw bytes of every frame
-// are returned unchanged, so a caller can forward them as they came.
+// are returned unchanged, so a caller can forward them as they came. Next to each frame it returns the rows to record:
+// a whole decoded message, or the raw frames of a message that could not be decoded.
 import zlib from "node:zlib";
 
 const TAIL = Buffer.from([0, 0, 0xff, 0xff]);
 const EMPTY = Buffer.alloc(0);
 
 export class WsDecoder {
-  /** @param {boolean} noTakeover server_no_context_takeover was negotiated. @param {{inflate?: boolean}} [opts] */
-  constructor(noTakeover, opts = {}) {
+  /**
+   * @param {{deflate?: boolean, noTakeover?: boolean}} [opts] deflate: permessage-deflate was negotiated.
+   * noTakeover: this direction resets its deflate context for every message (the matching *_no_context_takeover parameter).
+   */
+  constructor(opts = {}) {
     this.buf = EMPTY;
-    this.noTakeover = noTakeover;
-    this.canInflate = opts.inflate !== false;
+    this.deflate = !!opts.deflate;
+    this.noTakeover = !!opts.noTakeover;
     this.inf = null;
-    this.frags = [];
+    // With context takeover one message that cannot be inflated breaks the context for every later compressed message.
+    this.broken = false;
+    this.frames = [];
     this.comp = false;
     this.op = 0;
   }
 
   async inflate(payload) {
-    if (!this.inf || this.noTakeover) {
-      this.inf = zlib.createInflateRaw();
-      this.inf.on("error", () => {
-        this.inf = null;
-      });
-    }
+    if (!this.inf || this.noTakeover) this.inf = zlib.createInflateRaw();
     const inf = this.inf;
     const out = [];
     const on = (d) => out.push(d);
-    inf.on("data", on);
-    try {
-      await new Promise((ok, bad) => {
+    let fail;
+    await new Promise((ok, bad) => {
+      fail = bad;
+      inf.on("data", on);
+      inf.on("error", fail);
+      try {
         inf.write(Buffer.concat([payload, TAIL]), (e) => e && bad(e));
         inf.flush(zlib.constants.Z_SYNC_FLUSH, ok);
-      });
-    } finally {
+      } catch (e) {
+        bad(e);
+      }
+    }).finally(() => {
       inf.off("data", on);
-    }
+      inf.off("error", fail);
+      if (this.noTakeover) inf.close();
+    });
     return Buffer.concat(out);
   }
 
-  /** @returns {Promise<{raw: Buffer, text: string | null, fragment?: boolean, late?: boolean}[]>} */
+  /**
+   * @returns {Promise<{raw: Buffer, rows: ({op: number, data: Buffer} | {raw: Buffer, undecoded: true})[], late?: boolean, failed?: boolean}[]>}
+   * `rows` is empty for a frame inside an unfinished message and for ping and pong; `late` marks the last frame of a message
+   * that came in several frames; `failed` marks a compressed message that could not be inflated (later messages
+   * skipped because of it are written raw without it).
+   */
   async feed(chunk) {
     this.buf = this.buf.length ? Buffer.concat([this.buf, chunk]) : chunk;
     const res = [];
@@ -64,35 +77,49 @@ export class WsDecoder {
       if (masked) off += 4;
       if (b.length < off + len) break;
       const raw = b.subarray(0, off + len);
-      const payload = b.subarray(off, off + len);
+      let payload = b.subarray(off, off + len);
+      if (masked) {
+        const key = b.subarray(off - 4, off);
+        const plain = Buffer.allocUnsafe(len);
+        for (let i = 0; i < len; i++) plain[i] = payload[i] ^ key[i & 3];
+        payload = plain;
+      }
       this.buf = b.subarray(off + len);
       if (op >= 8) {
-        res.push({ raw, text: null });
+        res.push({ raw, rows: op === 8 ? [{ op, data: payload }] : [] });
         continue;
       }
       if (op !== 0) {
-        this.frags = [];
+        this.frames = [];
         this.comp = rsv1;
         this.op = op;
       }
-      this.frags.push(payload);
+      this.frames.push({ raw, payload });
       if (!fin) {
-        res.push({ raw, text: null, fragment: true });
+        res.push({ raw, rows: [] });
         continue;
       }
-      const single = this.frags.length === 1;
-      const full = Buffer.concat(this.frags);
-      this.frags = [];
-      let text = null;
-      if (this.op === 1 && !masked && (!this.comp || this.canInflate)) {
+      const frames = this.frames;
+      this.frames = [];
+      const full = frames.length === 1 ? frames[0].payload : Buffer.concat(frames.map((f) => f.payload));
+      const late = frames.length > 1;
+      if (!this.comp) {
+        res.push({ raw, rows: [{ op: this.op, data: full }], late });
+        continue;
+      }
+      let data = null;
+      let failed = false;
+      if (this.deflate && !this.broken) {
         try {
-          text = (this.comp ? await this.inflate(full) : full).toString();
+          data = await this.inflate(full);
         } catch {
-          text = null;
+          failed = true;
+          this.inf = null;
+          if (!this.noTakeover) this.broken = true;
         }
       }
-      // A message that came in several frames is reported on its last frame only: the earlier frames are already forwarded.
-      res.push({ raw, text, late: !single });
+      if (data) res.push({ raw, rows: [{ op: this.op, data }], late });
+      else res.push({ raw, rows: frames.map((f) => ({ raw: f.raw, undecoded: true })), late, failed });
     }
     return res;
   }

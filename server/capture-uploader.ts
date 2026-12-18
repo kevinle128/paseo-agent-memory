@@ -107,6 +107,14 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
   let running: Promise<unknown> = Promise.resolve();
   const settleTimers = new Set<() => void>();
 
+  /** A line about a fault that stays (a damaged line, an unreadable segment) is logged once, not at every tick. */
+  const logged = new Set<string>();
+  const logOnce = (line: string) => {
+    if (!logged.has(line)) {
+      logged.add(line);
+      deps.log(line);
+    }
+  };
   const save = () => writeAtomic(file, JSON.stringify(state), true);
   const serial = <T>(fn: () => Promise<T>): Promise<T> => {
     const run = running.then(fn, fn);
@@ -151,6 +159,8 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
     const due = state.pending.filter((p) => all || deps.now() - p.at >= settleMs);
     if (due.length === 0) return;
     const end = lastSeq(deps.queueDir);
+    // A queue that cannot be read now has no known end: the turn ends stay pending and are placed at the next tick.
+    if (end === null) return logOnce("capture: the queue cannot be read; turn ends wait");
     for (const p of due) {
       const n = (state.turnCount[p.session] ?? 0) + 1;
       state.turnCount[p.session] = n;
@@ -167,7 +177,8 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
 
   async function resetIfQueueStartedOver() {
     const newest = lastSeq(deps.queueDir);
-    if (newest < state.cursor) {
+    // Only a queue that was read and is empty or behind the cursor started over; a failed read keeps the stream and the marks.
+    if (newest !== null && newest < state.cursor) {
       deps.log("capture: the queue starts again from 1; a new stream begins");
       state = { ...state, streamId: randomUUID(), cursor: 0, marks: [], pending: state.pending };
       await save();
@@ -195,7 +206,8 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
     await resetIfQueueStartedOver();
     let sent = false;
     for (;;) {
-      const all = readQueue(deps.queueDir, state.cursor, limit);
+      const { rows: all, stalled } = readQueue(deps.queueDir, state.cursor, limit, logOnce);
+      if (stalled) logOnce(`capture: cannot read the queue (${stalled.file}: ${stalled.error}); rows after it wait`);
       const rows: QueueRow[] = [];
       let bytes = 0;
       for (const r of all) {

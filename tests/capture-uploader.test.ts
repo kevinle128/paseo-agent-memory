@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
+import { appendFileSync, chmodSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -59,6 +59,7 @@ function setup(over: { git?: (cwd: string) => Promise<{ toplevel: string | null;
   const recorderData = join(dir, "recorder-data");
   const queue = openQueue(recorderData, over.segmentBytes ? { segmentBytes: over.segmentBytes } : undefined);
   const core = new FakeCore();
+  const logs: string[] = [];
   const clock = { now: Date.parse("2026-12-09T04:00:00Z") };
   const timers: { fn: () => void; at: number }[] = [];
   const make = () =>
@@ -71,7 +72,7 @@ function setup(over: { git?: (cwd: string) => Promise<{ toplevel: string | null;
       batchRows: over.batchRows ?? 200,
       ...(over.git ? { git: over.git } : {}),
       settleMs: over.settleMs ?? 0,
-      log: () => {},
+      log: (line) => logs.push(line),
       setTimer: (fn, ms) => (timers.push({ fn, at: clock.now + ms }), () => {}),
     });
   const exchange = (agent: string, n = 1) => {
@@ -83,7 +84,7 @@ function setup(over: { git?: (cwd: string) => Promise<{ toplevel: string | null;
     }
     return seqs;
   };
-  return { dir, recorderData, queue, core, clock, make, exchange, timers };
+  return { dir, recorderData, queue, core, clock, make, exchange, timers, logs };
 }
 
 const TURN = { tool: "claude" as const, session: "ag1", agent: "ag1" };
@@ -316,6 +317,70 @@ describe("the queue on disk", () => {
   });
 });
 
+describe("a queue that cannot be read", () => {
+  it("a segment that fails to read once is sent after it becomes readable, and nothing after it is acked before it", async () => {
+    const h = setup({ segmentBytes: 600 });
+    const up = h.make();
+    for (let i = 0; i < 6; i++) h.exchange(`ag${i}`);
+    const dir = join(h.recorderData, "queue");
+    const files = readdirSync(dir).filter((f) => f.endsWith(".jsonl")).sort();
+    expect(files.length).toBeGreaterThan(2);
+    chmodSync(join(dir, files[1]!), 0o000);
+    await up.tick();
+    await up.tick();
+    const before = h.core.allRowSeqs();
+    const cursor = up.status().cursor;
+    expect(before.length).toBeGreaterThan(0);
+    expect(before).toEqual(Array.from({ length: before.length }, (_, i) => i + 1));
+    expect(cursor).toBe(before.length);
+    expect(cursor).toBeLessThan(18);
+    expect(h.logs.filter((l) => l.includes("cannot read the queue"))).toHaveLength(1);
+    chmodSync(join(dir, files[1]!), 0o600);
+    await up.tick();
+    expect(h.core.allRowSeqs()).toEqual(Array.from({ length: 18 }, (_, i) => i + 1));
+    expect(up.status().cursor).toBe(18);
+  });
+
+  it("a malformed line is skipped, logged once with its place, and the rows around it are sent", async () => {
+    const h = setup();
+    const up = h.make();
+    h.exchange("ag1");
+    appendFileSync(join(h.recorderData, "queue", readdirSync(join(h.recorderData, "queue"))[0]!), "{broken\n");
+    h.exchange("ag2");
+    await up.tick();
+    h.exchange("ag3");
+    await up.tick();
+    expect(h.core.allRowSeqs()).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    expect(h.logs.filter((l) => /malformed line 4 in seg-/.test(l))).toHaveLength(1);
+  });
+
+  it("a failed queue listing keeps the stream and the marks", async () => {
+    const h = setup();
+    const up = h.make();
+    h.exchange("ag1");
+    await up.tick();
+    const stream = up.status().streamId;
+    expect(up.status().cursor).toBe(3);
+    h.exchange("ag2");
+    h.core.down = 1;
+    await up.noteTurnEnd({ tool: "claude", session: "ag2", agent: "ag2" });
+    await up.tick();
+    expect(up.status().pendingMarks).toBe(1);
+    // The queue directory cannot be listed: a file stands in its place.
+    const queueDir = join(h.recorderData, "queue");
+    renameSync(queueDir, `${queueDir}-away`);
+    writeFileSync(queueDir, "not a directory");
+    h.clock.now += 120_000;
+    await up.tick();
+    expect(up.status()).toMatchObject({ streamId: stream, cursor: 3, pendingMarks: 1 });
+    rmSync(queueDir);
+    renameSync(`${queueDir}-away`, queueDir);
+    await up.tick();
+    expect(up.status()).toMatchObject({ streamId: stream, cursor: 6, pendingMarks: 0 });
+    expect(h.core.marks).toMatchObject([{ session_id: "ag2", end_seq: 6 }]);
+  });
+});
+
 describe("a batch that Core refuses", () => {
   const poisonRow = (h: ReturnType<typeof setup>) => h.queue.append({ kind: "req", ex: "p", tool: "claude", agent: "agp", pid: null, raw: Buffer.from("POISON").toString("base64") });
 
@@ -404,5 +469,12 @@ describe("redaction", () => {
     const open = redactRow({ seq: 3, t: 1, kind: "ws-open", req, res: Buffer.from("HTTP/1.1 101 x\r\nSet-Cookie: a=b\r\n\r\n").toString("base64") });
     expect(Buffer.from(String(open.req), "base64").toString("latin1")).not.toContain("Bearer abc");
     expect(Buffer.from(String(open.res), "base64").toString("latin1")).toContain("Set-Cookie: [redacted]");
+  });
+
+  it("a decoded message that contains a blank line is uploaded unchanged", () => {
+    const text = '{"input":"Authorization: Bearer abc\\r\\n\\r\\ncookie: x"}';
+    const raw = Buffer.from(`GET / HTTP/1.1\r\nauthorization: Bearer abc\r\n\r\n${text}`).toString("base64");
+    const row = { seq: 5, t: 1, kind: "ws-msg", dir: "c2s" as const, op: 1, raw };
+    expect(redactRow(row)).toEqual(row);
   });
 });

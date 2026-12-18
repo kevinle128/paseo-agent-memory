@@ -22,9 +22,9 @@ function redactHead(b64: string): string {
   return Buffer.concat([Buffer.from(out.join("\r\n"), "latin1"), raw.subarray(end)]).toString("base64");
 }
 
-/** A queue row for upload. A frame is not an HTTP message and stays as it is. */
+/** A queue row for upload. A frame or a decoded message is not an HTTP message and stays as it is. */
 export function redactRow(row: QueueRow): QueueRow {
-  if (row.kind === "ws-frame") return row;
+  if (row.kind === "ws-frame" || row.kind === "ws-msg") return row;
   const out: QueueRow = { ...row };
   if (typeof out.raw === "string") out.raw = redactHead(out.raw);
   if (typeof out.req === "string") out.req = redactHead(out.req);

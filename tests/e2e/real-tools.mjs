@@ -196,7 +196,7 @@ function compare() {
   const allS = Buffer.concat(tapS.map((c) => c.buf));
   const reqs = rows.filter((r) => r.kind === "req" || r.kind === "ws-open");
   const ress = rows.filter((r) => r.kind === "res");
-  const frames = rows.filter((r) => r.kind === "ws-frame");
+  const frames = rows.filter((r) => r.kind === "ws-frame" || r.kind === "ws-msg");
   const byTool = {};
   for (const r of reqs) byTool[r.tool] = (byTool[r.tool] ?? 0) + 1;
   lines.push(`queue: ${rows.length} rows, seq contiguous ${rows.every((r, i) => r.seq === i + 1)}`);

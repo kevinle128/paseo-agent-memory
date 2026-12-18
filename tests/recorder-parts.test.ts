@@ -229,6 +229,18 @@ describe("WebSocket frame decoder", () => {
     expect(decoded(await dec.feed(frame(await deflater()(msg), { rsv1: true })))).toEqual([`1:${msg}`]);
   });
 
+  it("a final deflate block followed by an empty stored block decodes, and the next message uses its window", async () => {
+    const dec = new WsDecoder({ deflate: true });
+    // RFC 7692 7.2.3.3: "Hello" in a final block, then the header byte of an empty stored block.
+    const hello = Buffer.from([0xf3, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00, 0x00]);
+    const next = deflateRawSync(Buffer.from(`Hello ${msg}`), { dictionary: Buffer.from("Hello") });
+    const items: Item[] = await dec.feed(Buffer.concat([frame(hello, { rsv1: true }), frame(next, { rsv1: true })]));
+    expect(decoded(items)).toEqual(["1:Hello", `1:Hello ${msg}`]);
+    expect(items.some((i) => i.failed)).toBe(false);
+    const extra: Item[] = await new WsDecoder({ deflate: true }).feed(frame(Buffer.concat([hello, Buffer.from([1])]), { rsv1: true }));
+    expect(extra[0].failed).toBe(true);
+  });
+
   it("client_no_context_takeover and server_no_context_takeover decode each message", async () => {
     const z = deflater(true);
     const dec = new WsDecoder({ deflate: true, noTakeover: true });

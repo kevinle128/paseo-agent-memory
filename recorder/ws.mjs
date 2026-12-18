@@ -58,7 +58,10 @@ export class WsDecoder {
       // The stream ended inside this message: anything past the end other than the flush tail cannot be read.
       if (!this.noTakeover) inf.close();
       this.inf = null;
-      if (left > TAIL.length) throw new Error("data after the end of the deflate stream");
+      // Past the end may also stand an empty stored block with BFINAL unset: its header byte, then the tail as its
+      // LEN and NLEN (RFC 7692 7.2.3.3).
+      const rest = input.subarray(input.length - left);
+      if (left > TAIL.length && !(left === TAIL.length + 1 && rest[0] === 0)) throw new Error("data after the end of the deflate stream");
     }
     if (!this.noTakeover) {
       const all = this.window.length ? Buffer.concat([this.window, data]) : data;

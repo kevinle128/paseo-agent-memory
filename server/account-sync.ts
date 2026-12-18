@@ -880,6 +880,17 @@ export function createAccountSync(deps: AccountSyncDeps) {
       return true;
     },
     freshLogin,
+    /** The account a tool uses and its recorded login, from one state read. */
+    appliedLogin: heldFor,
+    /**
+     * The provider refused the access token of this account (401). Core checks the token itself and decides; the device
+     * never says the token is bad. An older Core answers `invalid_message`, which the channel logs. False when the channel is down.
+     */
+    reportRefusal(report: { account: string; tool: Tool }): boolean {
+      if (!sock) return false;
+      send({ type: "token-rejected", account: report.account, tool: report.tool });
+      return true;
+    },
     /**
      * What the provider said about an account's quota (from the recorder). `observedAt` is this device's time of that reply;
      * Core ignores a report older than the newest one it has. False when the channel is down and nothing was sent.

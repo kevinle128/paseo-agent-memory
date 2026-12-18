@@ -1470,6 +1470,30 @@ describe("a login that is wanted while its access token has ended", () => {
   });
 });
 
+describe("token refusal report", () => {
+  it("sends the account and tool with no token", async () => {
+    const h = setup();
+    const sock = await h.connect();
+    expect(h.sync.reportRefusal({ account: ACC, tool: "claude" })).toBe(true);
+    expect(sock.last("token-rejected")).toEqual({ type: "token-rejected", account: ACC, tool: "claude" });
+  });
+
+  it("sends nothing and says so while the channel is down", async () => {
+    const h = setup({ connectNull: true });
+    h.sync.start();
+    await flush();
+    expect(h.sync.reportRefusal({ account: ACC, tool: "claude" })).toBe(false);
+  });
+
+  it("names the applied account and its recorded login from one state read", async () => {
+    const h = setup();
+    h.state.value.accounts[ACC] = { tool: "claude", email: "a@x.com", version: 1, blob: claudeBlob("tok") };
+    h.state.value.applied.claude = { account: ACC, email: "a@x.com", version: 1 };
+    expect(await h.sync.appliedLogin("claude")).toEqual({ account: ACC, blob: claudeBlob("tok") });
+    expect(await h.sync.appliedLogin("codex")).toBeNull();
+  });
+});
+
 describe("quota report", () => {
   it("sends the quota message with the time the provider answered", async () => {
     const h = setup();

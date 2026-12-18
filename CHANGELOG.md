@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.2](https://github.com/kevinle128/paseo-agent-memory/compare/v0.7.1...v0.7.2) (2026-12-18)
+
+
+### Bug Fixes
+
+* **recorder:** rebuild a missing recorder service and keep tests off the live one ([#62](https://github.com/kevinle128/paseo-agent-memory/issues/62)) ([078316f](https://github.com/kevinle128/paseo-agent-memory/commit/078316ffae6a8e689616e95697046cb873e071ab))
+
 ## [0.7.1](https://github.com/kevinle128/paseo-agent-memory/compare/v0.7.0...v0.7.1) (2026-12-18)
 
 

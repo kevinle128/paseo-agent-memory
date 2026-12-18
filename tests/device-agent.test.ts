@@ -416,6 +416,32 @@ describe("device agent", () => {
     await agent.stop();
   });
 
+  it("a log out with installs still queued never starts the recorder after its removal", async () => {
+    const events: string[] = [];
+    const recorder = {
+      start: async () => void events.push("start"),
+      stop: () => undefined,
+      wipe: async () => void events.push("wipe"),
+      subscribe: () => undefined,
+      profile: () => ({ port: 18463, tools: [] }),
+    };
+    const { agent, opened } = await setup({}, recorder as never);
+    await agent.start();
+    await until(() => opened.length === 1);
+    opened[0]!.sock.open();
+    await until(() => opened[0]!.sock.sent.some((m) => m.type === "current"));
+    opened[0]!.sock.answerSync();
+    await until(() => events.includes("start"));
+    // Two more syncs queue two installs behind the one that ran; the log out comes before they run.
+    opened[0]!.sock.answerSync();
+    opened[0]!.sock.answerSync();
+    await agent.wipeLocal();
+    await settle();
+    await settle();
+    expect(events.slice(events.indexOf("wipe") + 1)).toEqual([]);
+    await agent.stop();
+  });
+
   it("answers the recorder's request on the local endpoint", async () => {
     const { agent, dir, opened } = await setup();
     await agent.start();

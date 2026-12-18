@@ -35,6 +35,7 @@ import {
   ompAgentDir,
   type Paths,
 } from "./harness-paths";
+import type { CodexHooksState } from "./codex-hooks";
 import type { RunInstaller } from "./hooks-installer";
 import { fetchProxyOrigin } from "./proxy-endpoint";
 import type { CredentialFile, HarnessFile, Store } from "./store";
@@ -56,8 +57,13 @@ export interface HarnessSetupDeps {
   /** Ends in-flight requests and installer processes when the plugin stops. */
   signal: AbortSignal;
   fetch?: typeof fetch;
-  /** Runs after the Codex installer wrote its hooks into config.toml: they belong in hooks.json. A failure is logged only. */
-  afterCodexHooks?: () => Promise<unknown>;
+  /**
+   * Runs after the Codex installer wrote its hooks into config.toml: they belong in hooks.json. It answers whether Codex
+   * trusts both hooks at the end. Anything but `trusted` or `none` (or a throw) leaves the Codex entry `partial`.
+   */
+  afterCodexHooks?: () => Promise<CodexHooksState>;
+  /** Takes the Agent-Memory hooks the move put into hooks.json, and their trust, out again. A failure fails the removal. */
+  removeCodexHooks?: (paths: Paths) => Promise<unknown>;
 }
 
 export interface HarnessView {
@@ -136,6 +142,14 @@ export function createHarnessSetup(deps: HarnessSetupDeps) {
     agyMcpCreated: boolean;
   };
 
+  /** The hooks are moved and checked with Codex; a move that throws is not proven, so it counts as untrusted. */
+  async function codexHooksState(): Promise<CodexHooksState | undefined> {
+    return deps.afterCodexHooks?.().catch((): CodexHooksState => {
+      console.error("codex hooks move failed");
+      return "untrusted";
+    });
+  }
+
   async function installHook(
     id: HarnessId,
     route: string,
@@ -155,7 +169,7 @@ export function createHarnessSetup(deps: HarnessSetupDeps) {
     });
     const base = { id, route, ...mcp };
     if (hook.ok) {
-      if (id === "codex") await deps.afterCodexHooks?.().catch(() => console.error("codex hooks move failed"));
+      if (id === "codex" && (await codexHooksState()) === "untrusted") failures.push({ step: "hook", error: "codex_hooks_untrusted" });
       return failures.length > 0
         ? { ...base, state: "partial", error: failures[0].error, failures }
         : { ...base, state: "configured" };
@@ -343,6 +357,8 @@ export function createHarnessSetup(deps: HarnessSetupDeps) {
       if (entry.id === "claude") {
         outcome = await removeClaude(claudeSettingsFile(paths), entry.route, rec.keyDigest, deps.now());
       } else if (entry.id === "codex") {
+        // The hooks the plugin moved into hooks.json go first: the installer's uninstall knows only config.toml.
+        await deps.removeCodexHooks?.(paths);
         outcome = await removeCodex(codexConfigFile(paths), entry.route, rec.keyDigest, deps.now());
       } else if (entry.id === "omp") {
         const results: Removal[] = [];
@@ -542,6 +558,38 @@ export function createHarnessSetup(deps: HarnessSetupDeps) {
           await dropRoute(id, `${rec.proxyOrigin}/${INSTALLER_CLIENT[id]}/${rec.instanceId}`);
         }
       }).catch(() => console.error("proxy route check failed"));
+    },
+
+    /**
+     * Runs the installer again for each client whose last result was `installer_failed`: the same run as the Try again
+     * button, once per start. It never throws. Returns the clients it queued.
+     */
+    retryFailedInstalls(credential: CredentialFile): HarnessId[] {
+      const failed = (record?.harnesses ?? []).filter((entry) => entry.error === "installer_failed").map((entry) => entry.id);
+      return failed.filter((id) => this.install(credential, id));
+    },
+
+    /**
+     * Moves the Codex hooks into hooks.json at start, and keeps the Codex entry true to what Codex says: `partial` with
+     * `codex_hooks_untrusted` while it does not trust both hooks, `configured` again once it does. It runs behind the
+     * other jobs, so it never writes beside an install, and it never throws.
+     */
+    reconcileCodexHooks(): Promise<void> {
+      return serial(async () => {
+        const state = await codexHooksState();
+        const entry = record?.harnesses.find((item) => item.id === "codex");
+        if (!record || !entry || removals > 0 || !state) return;
+        let next: HarnessFile["harnesses"][number] | undefined;
+        if (state === "untrusted" && entry.state === "configured") {
+          next = { ...entry, state: "partial", error: "codex_hooks_untrusted", failures: [{ step: "hook", error: "codex_hooks_untrusted" }] };
+        } else if (state === "trusted" && entry.error === "codex_hooks_untrusted") {
+          const { error: _error, failures: _failures, ...rest } = entry;
+          next = { ...rest, state: "configured" };
+        }
+        if (!next) return;
+        record = { ...record, harnesses: record.harnesses.map((item) => (item.id === "codex" ? next! : item)) };
+        await save();
+      }).catch(() => console.error("codex hooks check failed"));
     },
 
     /** The key id of the removal resumed by `init`, if any. */

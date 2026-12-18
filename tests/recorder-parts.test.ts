@@ -8,6 +8,8 @@ import { tmp } from "./support/recorder-harness";
 import { classifyHttp, classifyWsFrame, resetFrom, usageSignal } from "../recorder/quota.mjs";
 import { openQueue, readQueue } from "../server/recorder-queue.mjs";
 // @ts-expect-error plain ESM without types
+import { pidFromNetstat } from "../recorder/netstat.mjs";
+// @ts-expect-error plain ESM without types
 import { WsDecoder } from "../recorder/ws.mjs";
 // @ts-expect-error plain ESM without types
 import { HttpParser, dechunk } from "../recorder/http-parser.mjs";
@@ -295,5 +297,31 @@ describe("chunked body", () => {
     const parser = new HttpParser("response");
     parser.feed(Buffer.from("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n" + "f".repeat(300) + "\r\nxyz"));
     expect(parser.broken).toBe(true);
+  });
+});
+
+describe("calling process on Windows (netstat)", () => {
+  const out = [
+    "Active Connections",
+    "",
+    "  Proto  Local Address          Foreign Address        State           PID",
+    "  TCP    127.0.0.1:18463        0.0.0.0:0              LISTENING       4321",
+    "  TCP    127.0.0.1:51234        127.0.0.1:18463        ESTABLISHED     7788",
+    "  TCP    127.0.0.1:18463        127.0.0.1:51234        ESTABLISHED     4321",
+    "  TCP    127.0.0.1:51300        127.0.0.1:9229         ESTABLISHED     9001",
+    "  TCP    127.0.0.1:51301        127.0.0.1:18463        TIME_WAIT       0",
+    "  TCP    127.0.0.1:51302        127.0.0.1:18463        HERGESTELLT     5566",
+    "",
+  ].join("\r\n");
+  it("finds the client's pid on the line of its own local port, whatever language the state word is in", () => {
+    expect(pidFromNetstat(out, 51234, 18463, 4321)).toBe(7788);
+    expect(pidFromNetstat(out, 51302, 18463, 4321)).toBe(5566);
+  });
+  it("answers nothing for the recorder's own pid, a closing socket, another recorder port or an unknown port", () => {
+    expect(pidFromNetstat(out, 18463, 51234, 4321)).toBeNull();
+    expect(pidFromNetstat(out, 51301, 18463, 4321)).toBeNull();
+    expect(pidFromNetstat(out, 51300, 18463, 4321)).toBeNull();
+    expect(pidFromNetstat(out, 60000, 18463, 4321)).toBeNull();
+    expect(pidFromNetstat("", 51234, 18463, 4321)).toBeNull();
   });
 });

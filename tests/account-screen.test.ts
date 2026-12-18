@@ -148,6 +148,27 @@ describe("AccountScreen", () => {
     expect(field()?.value).toBe("");
   });
 
+  it("shows Codex hooks that Codex does not trust with their own message and a Try again button that runs the installer", async () => {
+    statusMode = "connected";
+    ops.length = 0;
+    const saved = connected.setup.harnesses;
+    connected.setup.harnesses = [{ id: "codex", state: "partial", error: "codex_hooks_untrusted", failures: [{ step: "hook", error: "codex_hooks_untrusted" }] }] as never;
+    try {
+      const rendered = renderSurface(createElement(AccountScreen, props));
+      const text = rendered.texts.join("\n");
+      expect(text).toContain("harnessErrors.codex_hooks_untrusted");
+      expect(text).toContain("harnessFixes.codex_hooks_untrusted");
+      expect(rendered.press.map((item) => item.label)).toContain("tryAgain");
+      expect(rendered.press.map((item) => item.label)).not.toContain("installHook");
+      rpcInputs.length = 0;
+      await rendered.press.find((item) => item.label === "tryAgain")?.onPress?.();
+      expect(ops).toContain("rpc:account.install-hook");
+      expect(rpcInputs).toEqual([{ id: "codex" }]);
+    } finally {
+      connected.setup.harnesses = saved;
+    }
+  });
+
   it("has no add-account card and no account-in-use card: accounts come from the team pool", async () => {
     statusMode = "connected";
     ops.length = 0;

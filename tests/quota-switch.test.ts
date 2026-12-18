@@ -223,6 +223,8 @@ describe("shared move path", () => {
       sync: {
         applied: async () => ({ claude: { account, email: "x", version: 1 } }),
         reportQuota: (r) => (reports.push(r as unknown as Record<string, unknown>), true),
+        appliedLogin: async () => null,
+        reportRefusal: () => true,
         freshLogin: async () => null,
         assign: async (tool: Tool) => {
           assigns.push(1);

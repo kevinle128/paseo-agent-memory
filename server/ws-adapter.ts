@@ -12,10 +12,14 @@ export function channelUrl(origin: string): string {
 }
 
 interface WebSocketLike {
+  readonly readyState: number;
   send(data: string): void;
   close(code?: number): void;
   addEventListener(event: string, cb: (event: { data?: unknown; code?: number }) => void): void;
 }
+
+/** `WebSocket.OPEN`: the only state in which the platform socket transmits a frame. */
+const OPEN = 1;
 
 /** No `open` or `close` within this time: the connect is given up and reported as a close. */
 export const OPEN_TIMEOUT_MS = 8_000;
@@ -55,7 +59,11 @@ export function openWebSocket(url: string, headers: Record<string, string>): Soc
     errorTimer ??= setTimeout(giveUp, ERROR_CLOSE_GRACE_MS);
   });
   return {
-    send: (data) => ws.send(data),
+    // The platform drops a frame silently while CLOSING or CLOSED: refuse it, so the caller knows it was not sent.
+    send: (data) => {
+      if (ws.readyState !== OPEN) throw new Error(`device channel socket not open (state ${ws.readyState})`);
+      ws.send(data);
+    },
     close: (code) => ws.close(code),
     on(event: string, cb: (arg?: never) => void) {
       const call = cb as (arg: unknown) => void;

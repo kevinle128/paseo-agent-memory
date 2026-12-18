@@ -191,11 +191,15 @@ export function createAccountSync(deps: AccountSyncDeps) {
     queue = run.catch(() => undefined);
     return run;
   };
-  const send = (message: Frame) => {
+  /** False when there is no socket or it refused the frame (a socket that is still connecting throws). */
+  const send = (message: Frame): boolean => {
+    if (!sock) return false;
     try {
-      sock?.send(JSON.stringify(message));
+      sock.send(JSON.stringify(message));
+      return true;
     } catch {
       deps.log("device channel send failed");
+      return false;
     }
   };
   const notifyFresh = () => {
@@ -880,6 +884,16 @@ export function createAccountSync(deps: AccountSyncDeps) {
       return true;
     },
     freshLogin,
+    /** The account a tool uses and its recorded login, from one state read. */
+    appliedLogin: heldFor,
+    /**
+     * The provider refused the access token of this account (401). Core checks the token itself and decides; the device
+     * never says the token is bad. An older Core answers `invalid_message`, which the channel logs. False when the channel is
+     * down or the frame was not sent (a socket still connecting), so the caller does not count it as reported.
+     */
+    reportRefusal(report: { account: string; tool: Tool }): boolean {
+      return send({ type: "token-rejected", account: report.account, tool: report.tool });
+    },
     /**
      * What the provider said about an account's quota (from the recorder). `observedAt` is this device's time of that reply;
      * Core ignores a report older than the newest one it has. False when the channel is down and nothing was sent.

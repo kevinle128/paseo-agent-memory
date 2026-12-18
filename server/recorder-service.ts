@@ -162,13 +162,15 @@ function winTaskScript(o: { exe: string; script: string; config: string; log: st
 
 /**
  * Who listens on the port, and every process that runs a recorder.mjs (not its cmd, conhost or PowerShell wrapper), with the
- * start time in epoch ms. `ok` is false when the process list could not be read, and `hidden` names the listeners whose
- * command line could not be read: in both cases the inventory cannot prove that no recorder runs.
+ * start time in epoch ms. `ok` is false when the listeners or the process list could not be read (no listener at all is
+ * ObjectNotFound, which is a read), and `hidden` names the listeners whose command line could not be read: in these cases
+ * the inventory cannot prove that no recorder runs.
  */
 const OWNER_SCRIPT = (port: number) =>
   [
-    `$l=@(Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort ${port} -State Listen -ErrorAction SilentlyContinue|ForEach-Object{[int]$_.OwningProcess})`,
     `$ok=$true`,
+    `$l=@()`,
+    `try{$l=@(Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort ${port} -State Listen -ErrorAction Stop|ForEach-Object{[int]$_.OwningProcess})}catch{if($_.CategoryInfo.Category -ne 'ObjectNotFound'){$ok=$false}}`,
     `$all=@()`,
     `try{$all=@(Get-CimInstance Win32_Process -ErrorAction Stop)}catch{$ok=$false}`,
     `$p=@($all|Where-Object{$_.CommandLine -like '*recorder.mjs*' -and $_.Name -notmatch '^(cmd|conhost|powershell|pwsh)\\.exe$'}|ForEach-Object{[pscustomobject]@{pid=[int]$_.ProcessId;created=[int64]([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds();cmd=$_.CommandLine}})`,
@@ -200,7 +202,7 @@ export async function ownsRecorder(run: Exec, p: ReturnType<typeof recorderPaths
   } catch {
     return { state: "unsure" };
   }
-  // A process list that could not be read, or a listener whose command line is hidden, proves nothing.
+  // A listener or process list that could not be read, or a listener whose command line is hidden, proves nothing.
   if (seen.ok === false || list(seen.hidden).length > 0) return { state: "unsure" };
   const config = p.config.toLowerCase();
   const mine = list(seen.procs).filter((proc) => proc.cmd.toLowerCase().includes(config) && proc.cmd.toLowerCase().includes("recorder.mjs"));

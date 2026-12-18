@@ -641,6 +641,23 @@ describe("recorder service on Windows", () => {
     expect(await readFile(join(p.data, "queue", "seg-000000000001.jsonl"), "utf8")).toBe("{}\n");
   });
 
+  it("removal keeps the queue when the listener query fails and the recorder's command line is hidden", async () => {
+    const home = await scratch();
+    const dir = join(home, "data");
+    const p = recorderPaths(dir, home);
+    await mkdir(join(p.data, "queue"), { recursive: true });
+    await writeFile(join(p.data, "queue", "seg-000000000001.jsonl"), "{}\n");
+    const scripts: string[] = [];
+    // The listener query failed, so no listener and no hidden one is known, and the recorder is not in procs.
+    const exec = async (file: string, args: string[]) =>
+      /Get-NetTCPConnection/.test(args.join(" ")) ? (scripts.push(args.join(" ")), { ok: true, out: JSON.stringify({ ok: false, listen: [], procs: [], hidden: [] }) }) : { ok: true, out: "" };
+    await expect(removeRecorder({ dir, platform: "win32", home, exec, settleMs: 1, log: () => {} })).rejects.toThrow(/recorder_still_running/);
+    expect(await readFile(join(p.data, "queue", "seg-000000000001.jsonl"), "utf8")).toBe("{}\n");
+    // A failed listener query sets ok to false; only "no listener" (ObjectNotFound) is a successful empty read.
+    expect(scripts[0]).toMatch(/Get-NetTCPConnection [^|]*-ErrorAction Stop/);
+    expect(scripts[0]).toMatch(/catch\{if\(\$_\.CategoryInfo\.Category -ne 'ObjectNotFound'\)\{\$ok=\$false\}\}/);
+  });
+
   it("the health restart ends the owned recorder and starts the task, and ends nothing it does not own", async () => {
     const home = await scratch();
     const dir = join(home, "data");

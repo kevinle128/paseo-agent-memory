@@ -127,7 +127,17 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
       deps.log(line);
     }
   };
-  const save = () => writeAtomic(file, JSON.stringify(state), true);
+  /**
+   * The state file has its own line, apart from the send line: a write never waits for Core. Writes run one at a time and
+   * each one takes the state as it is when it runs, so the newest write always holds the newest state.
+   */
+  let writing: Promise<unknown> = Promise.resolve();
+  const onDisk = <T>(fn: () => Promise<T>): Promise<T> => {
+    const run = writing.then(fn, fn);
+    writing = run.catch(() => undefined);
+    return run;
+  };
+  const save = () => onDisk(() => writeAtomic(file, JSON.stringify(state), true));
   const serial = <T>(fn: () => Promise<T>): Promise<T> => {
     const run = running.then(fn, fn);
     running = run.catch(() => undefined);
@@ -186,17 +196,24 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
     const ready = due.filter((p) => p.end_seq !== undefined);
     if (ready.length < due.length) logOnce("capture: the queue cannot be read; turn ends wait");
     if (ready.length === 0) return;
+    // Everything that waits is looked up first; the state then changes in one step, so a write from outside the send line
+    // never holds a mark whose pending end is still there.
+    const since: Record<string, number> = { ...state.lastEndAt };
+    const extra: Pick<CaptureMark, "injected" | "git_remote" | "git_toplevel">[] = [];
     for (const p of ready) {
+      extra.push({ injected: await injectedFor(p.session, since[p.session] ?? 0, p.at), ...(await gitMarkOf(p.cwd)) });
+      since[p.session] = p.at;
+    }
+    ready.forEach((p, i) => {
       const n = (state.turnCount[p.session] ?? 0) + 1;
       state.turnCount[p.session] = n;
-      const since = state.lastEndAt[p.session] ?? 0;
       state.marks.push({
         turn_id: `${p.session}:${n}`, session_id: p.session, tool: p.tool, key: p.agent ? { agent: p.agent, pid: null } : { agent: null, pid: p.pid ?? null },
-        end_seq: p.end_seq!, ended_at: p.at, injected: await injectedFor(p.session, since, p.at), ...(await gitMarkOf(p.cwd)),
+        end_seq: p.end_seq!, ended_at: p.at, ...extra[i]!,
         ...(p.task !== undefined ? { task_id: p.task } : {}),
       });
       state.lastEndAt[p.session] = p.at;
-    }
+    });
     state.pending = state.pending.filter((p) => !ready.includes(p));
     await save();
   }
@@ -384,14 +401,14 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
     },
     /**
      * A new turn of the agent begins: the boundary of its pending ends is fixed now, before the new turn's first request,
-     * so the new turn's rows never extend an earlier turn. The boundary is taken before this returns. The file write queues
-     * behind a send and is not waited for: the turn must not wait for Core.
+     * so the new turn's rows never extend an earlier turn. The boundary is taken and written down before this returns; the
+     * write goes in the file's own line, not behind a send, so the turn never waits for Core and a restart keeps the boundary.
      */
     async noteTurnStart(agent: string) {
       await load();
       const open = state.pending.filter((p) => (p.agent ?? p.session) === agent && p.end_seq === undefined);
       for (const p of open) closeEnd(p);
-      if (open.some((p) => p.end_seq !== undefined)) void serial(save).catch(() => deps.log("capture: the turn boundary could not be written"));
+      if (open.some((p) => p.end_seq !== undefined)) await save().catch(() => deps.log("capture: the turn boundary could not be written"));
     },
     tick: () => serial(pump),
     status: () => ({ cursor: state.cursor, streamId: state.streamId, pendingMarks: state.marks.length + state.pending.length, nextTryInMs: Math.max(0, nextTryAt - deps.now()), failures }),
@@ -415,7 +432,7 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
         limit = batchRows;
         markCap = MARKS_PER_BATCH;
         mode = "both";
-        await rm(file, { force: true });
+        await onDisk(() => rm(file, { force: true }));
       });
     },
   };

@@ -1,7 +1,7 @@
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { openQueue } from "../server/recorder-queue.mjs";
 import { createCaptureUploader, type CaptureBatchBody, type CaptureReply } from "../server/capture-uploader";
 import { redactRow } from "../server/capture-redact";
@@ -461,9 +461,8 @@ describe("turn boundary and task", () => {
     await up.noteTurnEnd(TURN);
     const sending = up.tick(); // the post is held
     await new Promise((r) => setTimeout(r, 5));
-    let started = false;
-    void up.noteTurnStart("ag1").then(() => (started = true));
-    await new Promise((r) => setTimeout(r, 5));
+    // The turn start ends (its file write included) while the post is still held.
+    const started = await Promise.race([up.noteTurnStart("ag1").then(() => true), new Promise<boolean>((r) => setTimeout(() => r(false), 2_000))]);
     expect(started).toBe(true);
     h.exchange("ag1");
     release();
@@ -538,13 +537,35 @@ describe("turn boundary and task", () => {
     const first = h.make();
     await first.noteTurnEnd(TURN);
     await first.noteTurnStart("ag1");
-    // The write of the boundary is not waited for by the turn start; the restart comes after it.
-    await vi.waitFor(() => expect((JSON.parse(readFileSync(join(h.dir, "capture-state.json"), "utf8")) as { pending: { end_seq?: number }[] }).pending[0]?.end_seq).toBe(3));
     h.exchange("ag1");
     const second = h.make();
     await second.start();
     await second.tick();
     expect(h.core.marks[0]!.end_seq).toBe(3);
+  });
+
+  it("a restart while a post is still held keeps the boundary the turn start took", async () => {
+    const h = setup({ settleMs: 5_000 });
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const post = h.core.post;
+    h.core.post = async (b) => (await gate, post(b));
+    h.exchange("ag1");
+    const first = h.make();
+    await first.noteTurnEnd(TURN);
+    const sending = first.tick(); // the post is held and never ends before the restart
+    await new Promise((r) => setTimeout(r, 5));
+    await first.noteTurnStart("ag1");
+    h.exchange("ag1"); // the next turn's rows
+    expect((JSON.parse(readFileSync(join(h.dir, "capture-state.json"), "utf8")) as { pending: { end_seq?: number }[] }).pending[0]?.end_seq).toBe(3);
+    h.core.post = post;
+    const second = h.make();
+    await second.start();
+    await second.tick();
+    expect(h.core.marks[0]!.end_seq).toBe(3);
+    first.stop();
+    release();
+    await sending;
   });
 });
 

@@ -103,6 +103,8 @@ const contextFor = (host) => {
   return ctx;
 };
 
+/** Not a secret: a digest of a folder path. */
+const recorderTag = (dir) => createHash("sha256").update(dir).digest("hex").slice(0, 16);
 const fingerprint = (value) => (value ? createHash("sha256").update(value).digest("hex").slice(0, 12) : null);
 const headersOfHead = (raw) => {
   const end = raw.indexOf("\r\n\r\n");
@@ -674,7 +676,8 @@ probe.on("upgrade", (req, socket) => {
 const server = http.createServer((req, res) => {
   if (req.method === "GET" && req.url === "/healthz") {
     recover();
-    res.writeHead(fault ? 503 : 200, { "content-type": "text/plain" });
+    // The tag names this recorder's data folder, so the plugin can tell its own recorder from any other listener on the port.
+    res.writeHead(fault ? 503 : 200, { "content-type": "text/plain", "x-pam-recorder": recorderTag(DIR) });
     return res.end(fault ? `queue_unwritable ${fault}` : "ok");
   }
   if (req.method === "GET" && req.url === "/probe-hits") {

@@ -56,7 +56,7 @@ import { createCaptureTurnHook, createCaptureTurnStartHook } from "./server/capt
 import { createQuotaTurnHook } from "./server/quota-switch";
 import { createCapturePost } from "./server/capture-transport";
 import { createCaptureUploader } from "./server/capture-uploader";
-import { RECORDER_PORT, createRecorderEnvHook, createRecorderService, recorderPaths } from "./server/recorder-service";
+import { RECORDER_ID_ENV, createRecorderEnvHook, createRecorderService, recorderIdentity, recorderPaths } from "./server/recorder-service";
 import { fetchProbeHits, probeTool, removeScratch, runTool, writePrivate } from "./server/tool-probe";
 import { installWatchdog, readWatchdogState, watchdogStateFile } from "./server/watchdog";
 import { createMcpAttachHook } from "./server/mcp-attach";
@@ -221,8 +221,10 @@ export default function contribute(server: PluginServerContext) {
   // One runner for the whole run, so it remembers a probe child that did not end and starts no second one for that tool.
   const toolRun = runTool(25_000, searchDirs(process.env, paths).join(delimiter), { log: (message) => console.error(message) });
   // The recorder is an OS service of its own (macOS, Linux and Windows). The agent starts it once Core has answered.
+  // One recorder per machine, with the fixed names and port; only a test that sets the id variable gets names of its own.
   const recorder = createRecorderService({
     dir,
+    identity: recorderIdentity(process.env[RECORDER_ID_ENV]),
     platform: process.platform,
     home: paths.home,
     findBinary: (tool) => findCliBinary(tool, process.env, paths),
@@ -232,12 +234,12 @@ export default function contribute(server: PluginServerContext) {
       try {
         return await probeTool(tool, binary, {
           dir,
-          port: RECORDER_PORT,
+          port: recorder.port,
           home: paths.home,
           scratch,
           signal,
           run: toolRun,
-          hits: () => fetchProbeHits(RECORDER_PORT),
+          hits: () => fetchProbeHits(recorder.port),
           writeFile: writePrivate,
           log: (message) => console.error(message),
         });
@@ -288,6 +290,7 @@ export default function contribute(server: PluginServerContext) {
     recall: (body) => recallForNativeHook(injection, body),
     paths,
     recorder,
+    recorderPort: recorder.port,
     sessionQueueDir: recorderPaths(dir, paths.home).data,
     captureWipe: () => capture.wipe(),
     captureTurnEnd: async (body) => {
@@ -393,7 +396,7 @@ export default function contribute(server: PluginServerContext) {
   // The last step removes API keys and custom base URLs, including the Antigravity gateway URL, from every session.
   const openWithRecorder = chainOpenSteps(
     chainOpenSteps(deviceAgent.sessionOpenHook, attachMcp),
-    createRecorderEnvHook({ status: () => recorder.status().tools, dir, port: RECORDER_PORT, home: paths.home, log: (message) => console.error(message) }),
+    createRecorderEnvHook({ status: () => recorder.status().tools, dir, port: recorder.port, home: paths.home, log: (message) => console.error(message) }),
   );
   // Before Paseo checks that the provider is available: Antigravity's check needs a login that has not ended.
   server.addHook("agent.create.before", deviceAgent.agentCreateHook);
@@ -475,7 +478,7 @@ export default function contribute(server: PluginServerContext) {
     const status = recorder.status();
     return {
       accounts: Object.fromEntries(Object.entries(applied).filter(([, a]) => a).map(([tool, a]) => [tool, { email: a!.email }])),
-      recorder: status.supported ? { healthy: status.healthy, tools: status.tools } : undefined,
+      recorder: status.supported ? { healthy: status.healthy, recoveryFailed: status.recoveryFailed, tools: status.tools } : undefined,
     };
   });
   server.handle(switchAccountRpc, async (input) => {
@@ -613,11 +616,12 @@ export default function contribute(server: PluginServerContext) {
   const captureTimer = setInterval(() => void capture.tick().catch(() => undefined), 5_000);
   captureTimer.unref?.();
 
-  return () => {
+  return async () => {
     clearInterval(captureTimer);
     capture.stop();
     void taskSessions.stop();
     machine.stop();
-    void deviceAgent.stop();
+    // Awaited, so the recorder's recovery is cancelled and drained before the plugin is gone.
+    await deviceAgent.stop().catch(() => console.error("device agent stop failed"));
   };
 }

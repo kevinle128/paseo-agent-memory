@@ -21,7 +21,7 @@ import {
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import type { HarnessId } from "../shared/harness";
-import { watchdogRpc, installHookRpc, loginRpc, loginKeyRpc, logoutRpc, pollRpc, statusRpc } from "../shared/rpc";
+import { accountsRpc, watchdogRpc, installHookRpc, loginRpc, loginKeyRpc, logoutRpc, pollRpc, statusRpc } from "../shared/rpc";
 import { connection, mcp } from "../shared/settings";
 import type { AccountStatus } from "../shared/status";
 import { mcpEnabled, refetchIntervalFor } from "../shared/view";
@@ -494,6 +494,18 @@ function WatchdogNotice({ styles }: { styles: Styles }) {
   ) : null;
 }
 
+/** Shown when the recorder service was restarted and built again and still does not answer. */
+function RecorderNotice({ styles }: { styles: Styles }) {
+  const { t } = useTranslation(messages);
+  const read = useRpc(accountsRpc);
+  const query = useQuery({ queryKey: ["recorder-health"], queryFn: () => read({}), refetchInterval: 30_000 });
+  return query.data?.recorder?.recoveryFailed ? (
+    <View style={styles.banner}>
+      <Text style={styles.error}>{t("recorderDown")}</Text>
+    </View>
+  ) : null;
+}
+
 function ConnectedCard({
   status,
   actions,
@@ -541,6 +553,7 @@ function ConnectedCard({
       ) : null}
       <McpSwitch styles={styles} />
       <WatchdogNotice styles={styles} />
+      <RecorderNotice styles={styles} />
       {status.setup ? <SetupSummary setup={status.setup} actions={actions} styles={styles} /> : null}
       <TextLink label={t("logout")} onPress={logout} styles={styles} />
     </View>

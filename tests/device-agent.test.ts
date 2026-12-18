@@ -416,6 +416,27 @@ describe("device agent", () => {
     await agent.stop();
   });
 
+  it("a stop waits for the recorder to finish stopping", async () => {
+    let release!: () => void;
+    const events: string[] = [];
+    const recorder = {
+      start: async () => undefined,
+      stop: () => new Promise<void>((resolve) => (release = () => (events.push("recorder stopped"), resolve()))),
+      wipe: async () => undefined,
+      subscribe: () => undefined,
+      profile: () => ({ port: 18463, tools: [] }),
+    };
+    const { agent } = await setup({}, recorder as never);
+    await agent.start();
+    const stopped = agent.stop().then(() => events.push("agent stopped"));
+    await settle();
+    await settle();
+    expect(events).toEqual([]);
+    release();
+    await stopped;
+    expect(events).toEqual(["recorder stopped", "agent stopped"]);
+  });
+
   it("a log out with installs still queued never starts the recorder after its removal", async () => {
     const events: string[] = [];
     const recorder = {

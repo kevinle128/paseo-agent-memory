@@ -517,6 +517,7 @@
     "notice": "Updated to version {{version}} · by {{by}} · {{time}} · \"{{note}}\"",
     "noticeNoNote": "Updated to version {{version}} · by {{by}} · {{time}}"
   },
+  "recorderDown": "The Agent-Memory recorder is down and could not be restarted. New agent sessions are not recorded. Reload the plugin in Paseo settings, then check the plugin log.",
   "watchdogGaveUp": "The Agent-Memory plugin crashed and could not be restarted automatically. Reload it in Paseo settings, then check the plugin log.",
   "compare": {
     "title": "{{plugin}} · my copy compared with version {{version}}",

@@ -1,13 +1,15 @@
 import { execFile, spawn } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createRecorderService, recorderEnv, removeRecorder, RECORDER_PORT, type RecorderService } from "../../server/recorder-service";
+import { createRecorderService, recorderEnv, recorderIdentity, recorderPaths, type RecorderIdentity, type RecorderService } from "../../server/recorder-service";
 import { fetchProbeHits, probeTool, removeScratch, runTool as probeRun, writePrivate } from "../../server/tool-probe";
 import { createSubEndpoint } from "../../server/sub-endpoint";
 import { findCliBinary, resolvePaths } from "../../server/harness-paths";
+import { liveRecorderPid } from "./support/live-recorder";
+import { removeIsolatedRecorder, removeRunDir } from "./support/isolated-recorder";
 import { connectVia, makePki, readQueueFiles, sleep, startStub, type Pki, type Stub } from "../support/recorder-harness";
 
 /**
@@ -15,7 +17,8 @@ import { connectVia, makePki, readQueueFiles, sleep, startStub, type Pki, type S
  * real tools, against a loopback provider that answers quota errors with the bodies seen in the field. The logins are
  * made-up values, so no real account is used; the owner's real logins are never read or changed.
  *   PAM_E2E=1 npx vitest run tests/e2e/recorder.e2e.test.ts
- * It installs the service on the fixed recorder port and removes it again at the end.
+ * It installs the service under a label and port of its own (derived from a throw-away Paseo home), so the machine's live
+ * recorder is never replaced, restarted or removed; it removes only that service at the end.
  */
 const run = promisify(execFile);
 const E2E = process.env.PAM_E2E === "1";
@@ -35,7 +38,10 @@ const SSE = (text: string) =>
     .map(([event, data]) => `event: ${event as string}\ndata: ${JSON.stringify(data)}\n\n`)
     .join("");
 
-/** Codex 0.174 can leave a daemon behind for a CODEX_HOME. Processes that appeared during the run, with no parent left, are ours. */
+/**
+ * Codex 0.174 can leave a daemon behind for a CODEX_HOME. The teardown only reports processes that appeared during the run and
+ * have no parent left; it never ends one, because the test cannot prove it started them.
+ */
 async function codexProcesses() {
   const { stdout } = await run("ps", ["-Ao", "pid=,ppid=,command="]);
   return stdout
@@ -71,19 +77,27 @@ function runTool(file: string, args: string[], env: Record<string, string>, ms: 
   });
 }
 
+/** The name every folder of a run starts with; the teardown deletes only a folder under the temp folder with this name. */
+const RUN_PREFIX = "am-recorder-e2e-run-";
+
 describe.skipIf(!E2E)("recorder as an OS service with the real tools", () => {
   let root = "";
   let dir = "";
   let pki: Pki;
   let stub: Stub;
   let service: RecorderService;
+  let identity: RecorderIdentity;
+  /** Set only when the setup passed its checks; the teardown does nothing without it. */
+  let isolated: RecorderIdentity | undefined;
   let endpoint: Awaited<ReturnType<typeof createSubEndpoint>>;
   const moves: Record<string, unknown>[] = [];
   const platform = process.platform;
   let caPem = "";
-  let codexBefore = new Set<number>();
+  let codexBefore: Set<number> | undefined;
   /** Set when the machine already runs a recorder: nothing was installed, so nothing is removed or stopped. */
   let refused = false;
+  /** The pid of the machine's live recorder job before the run; the run must leave it as it is. */
+  let liveBefore = "absent";
 
   const patchConfig = async () => {
     const config = JSON.parse(await readFile(service.paths.config, "utf8")) as Record<string, unknown>;
@@ -91,23 +105,25 @@ describe.skipIf(!E2E)("recorder as an OS service with the real tools", () => {
     await writeFile(service.paths.config, JSON.stringify(config), { mode: 0o600 });
   };
   const restart = async () => {
-    if (platform === "darwin") await run("/bin/launchctl", ["kickstart", "-k", `gui/${process.getuid?.() ?? 501}/com.vtc.agent-memory-recorder`]);
-    else await run("systemctl", ["--user", "restart", "agent-memory-recorder.service"]);
-    for (let i = 0; i < 40 && !(await healthy(RECORDER_PORT)); i++) await sleep(250);
+    if (platform === "darwin") await run("/bin/launchctl", ["kickstart", "-k", `gui/${process.getuid?.() ?? 501}/${identity.label}`]);
+    else await run("systemctl", ["--user", "restart", `${identity.unit}.service`]);
+    for (let i = 0; i < 40 && !(await healthy(identity.port)); i++) await sleep(250);
   };
 
   beforeAll(async () => {
-    // The run installs the service under the real label and port and removes it at the end. On a machine whose plugin runs a
-    // recorder, that would replace it and then take it away, and every session that holds the proxy address would lose its
-    // provider. Such a machine is refused before anything is touched.
-    const unit = platform === "darwin" ? join(HOME, "Library", "LaunchAgents", "com.vtc.agent-memory-recorder.plist") : join(HOME, ".config", "systemd", "user", "agent-memory-recorder.service");
+    // The service gets a label, a unit and a port of its own for this run, so the live recorder (its label, its port, its
+    // files) is never touched. The run is refused only when its own names are somehow taken.
+    liveBefore = await liveRecorderPid();
+    identity = recorderIdentity(`e2e${process.pid}x${Date.now().toString(36)}`);
+    const unit = recorderPaths(join(HOME, "unused"), HOME, identity)[platform === "darwin" ? "plist" : "unit"];
     const installed = await readFile(unit, "utf8").then(() => true, () => false);
-    if (installed || (await healthy(RECORDER_PORT))) {
+    if (installed || (await healthy(identity.port))) {
       refused = true;
-      throw new Error(`a recorder is already installed or listening on port ${RECORDER_PORT}; run the e2e suite on a machine without the plugin's recorder`);
+      throw new Error(`the test recorder identity ${identity.label} is already installed or its port ${identity.port} is taken; run again`);
     }
+    isolated = identity;
     codexBefore = new Set((await codexProcesses()).map((p) => p.pid));
-    root = await mkdtemp(join(HOME, "am-recorder-e2e-run-"));
+    root = await mkdtemp(join(tmpdir(), RUN_PREFIX));
     dir = join(root, "data");
     await mkdir(dir, { recursive: true, mode: 0o700 });
     pki = makePki(join(root, "stub-pki"));
@@ -129,12 +145,12 @@ describe.skipIf(!E2E)("recorder as an OS service with the real tools", () => {
       },
     });
     const paths = resolvePaths();
-    service = createRecorderService({ dir, platform, home: HOME, pluginDir: join(__dirname, "..", ".."), findBinary: (tool) => findCliBinary(tool, { ...process.env, PATH }, paths),
+    service = createRecorderService({ dir, identity, platform, home: HOME, pluginDir: join(__dirname, "..", ".."), findBinary: (tool) => findCliBinary(tool, { ...process.env, PATH }, paths),
       // The real tools, each run once against the recorder's probe host.
       toolProbe: async (tool, binary) => {
         const scratch = join(root, `probe-${tool}`);
         try {
-          return await probeTool(tool, binary, { dir, port: RECORDER_PORT, home: HOME, scratch, run: probeRun(25_000, PATH), hits: () => fetchProbeHits(RECORDER_PORT), writeFile: writePrivate, log: (m) => console.log(m) });
+          return await probeTool(tool, binary, { dir, port: identity.port, home: HOME, scratch, run: probeRun(25_000, PATH), hits: () => fetchProbeHits(identity.port), writeFile: writePrivate, log: (m) => console.log(m) });
         } finally {
           await removeScratch(scratch);
         }
@@ -148,20 +164,16 @@ describe.skipIf(!E2E)("recorder as an OS service with the real tools", () => {
   }, 120_000);
 
   afterAll(async () => {
-    if (refused) return;
-    for (const p of await codexProcesses()) {
-      if (codexBefore.has(p.pid) || p.ppid !== 1) continue;
-      try {
-        process.kill(p.pid, "SIGTERM");
-      } catch {
-        // already gone
-      }
-    }
-    service?.stop();
-    await removeRecorder({ dir, platform, home: HOME, log: () => {} }).catch(() => undefined);
+    // Nothing destructive unless the setup got as far as taking an isolated identity and a snapshot of the running processes.
+    if (refused || !isolated || !codexBefore) return;
+    const left = (await codexProcesses()).filter((p) => !codexBefore!.has(p.pid) && p.ppid === 1).map((p) => p.pid);
+    if (left.length) console.log(`codex processes left behind and not ended by this test: ${left.join(", ")}`);
+    await service?.stop();
+    await removeIsolatedRecorder({ dir, identity: isolated, platform, home: HOME, log: () => {} }).catch(() => undefined);
     await endpoint?.close();
     await stub?.close();
-    if (root) await rm(root, { recursive: true, force: true });
+    if (root) await removeRunDir(root, RUN_PREFIX);
+    expect(await liveRecorderPid(), "the live recorder job was not touched").toBe(liveBefore);
   });
 
   it("the service is up, the per-tool check passes, and the agy bundle holds the system roots and the CA", async () => {
@@ -181,9 +193,9 @@ describe.skipIf(!E2E)("recorder as an OS service with the real tools", () => {
     const t0 = Date.now();
     // The tool's side while it is down is a connection error. launchd may start the next copy within a fraction of a second
     // (its throttle only holds back a copy that died soon after it started), so the gap is not always long enough to hit.
-    const gap = await connectVia(RECORDER_PORT, "api.anthropic.com", caPem).then((s) => (s.destroy(), "served"), (e: Error) => e.message.slice(0, 40));
+    const gap = await connectVia(identity.port, "api.anthropic.com", caPem).then((s) => (s.destroy(), "served"), (e: Error) => e.message.slice(0, 40));
     console.log(`a connection in the gap: ${gap}`);
-    while (!(await healthy(RECORDER_PORT))) {
+    while (!(await healthy(identity.port))) {
       if (Date.now() - t0 > 15_000) throw new Error("the recorder did not come back");
       await sleep(100);
     }
@@ -215,7 +227,7 @@ describe.skipIf(!E2E)("recorder as an OS service with the real tools", () => {
     const home = join(root, "claude-home");
     await mkdir(home, { recursive: true });
     // A Paseo session: the agent id is in the proxy user name.
-    const env = { HOME: home, CLAUDE_CODE_OAUTH_TOKEN: "fake-oauth-token-A", ...recorderEnv("claude", { dir, port: RECORDER_PORT, agent: "e2e-agent-1", home: HOME }) };
+    const env = { HOME: home, CLAUDE_CODE_OAUTH_TOKEN: "fake-oauth-token-A", ...recorderEnv("claude", { dir, port: identity.port, agent: "e2e-agent-1", home: HOME }) };
     const claude = await findCliBinary("claude", { ...process.env, PATH }, resolvePaths());
     expect(claude).toBeTruthy();
     const result = await runTool(claude!, ["-p", "say hello", "--output-format", "text"], env, 90_000);
@@ -245,7 +257,7 @@ describe.skipIf(!E2E)("recorder as an OS service with the real tools", () => {
     stub.onHttp = () => ({ status: 200, headers: { "content-type": "application/json" }, body: "{}" });
     const codex = await findCliBinary("codex", { ...process.env, PATH }, resolvePaths());
     expect(codex).toBeTruthy();
-    const env = { HOME: join(root, "codex-user"), CODEX_HOME: codexHome, ...recorderEnv("codex", { dir, port: RECORDER_PORT, home: HOME }) };
+    const env = { HOME: join(root, "codex-user"), CODEX_HOME: codexHome, ...recorderEnv("codex", { dir, port: identity.port, home: HOME }) };
     await mkdir(env.HOME, { recursive: true });
     await runTool(codex!, ["exec", "--skip-git-repo-check", "say hello"], env, 60_000);
     const urls = stub.requests.map((r) => r.url.split("?")[0]);
@@ -294,7 +306,7 @@ describe.skipIf(!E2E)("recorder as an OS service with the real tools", () => {
     stub.onHttp = (r) => ({ status: 200, headers: { "content-type": "application/json" }, body: r.url.includes("/accounts/check") ? JSON.stringify(accountsCheckFor(r.headers.authorization)) : r.url.includes("/codex/models") ? '{"models":[]}' : "{}" });
     const codex = await findCliBinary("codex", { ...process.env, PATH }, resolvePaths());
     console.log(`codex binary: ${codex}`);
-    const env = { HOME: join(root, "codex-user-ws"), CODEX_HOME: codexHome, ...recorderEnv("codex", { dir, port: RECORDER_PORT, home: HOME }) };
+    const env = { HOME: join(root, "codex-user-ws"), CODEX_HOME: codexHome, ...recorderEnv("codex", { dir, port: identity.port, home: HOME }) };
     await mkdir(env.HOME, { recursive: true });
     const result = await runTool(codex!, ["exec", "--skip-git-repo-check", "say hello"], env, 90_000);
     const seen = stub.upgrades.map((u) => `${String(u.headers.authorization).includes("fake-codex-token-B") ? "B" : "A"}:${String(u.headers["chatgpt-account-id"])}`);
@@ -320,13 +332,13 @@ describe.skipIf(!E2E)("recorder as an OS service with the real tools", () => {
 
   it("with the service stopped a tool fails with a connection error and does not go to the provider directly", async () => {
     // A bypass would reach the real api.anthropic.com with a made-up token and come back as an authentication error.
-    service.stop();
-    await removeRecorder({ dir, platform, home: HOME, log: () => {} });
-    for (let i = 0; i < 40 && (await healthy(RECORDER_PORT)); i++) await sleep(250);
-    expect(await healthy(RECORDER_PORT)).toBe(false);
+    await service.stop();
+    await removeIsolatedRecorder({ dir, identity: isolated, platform, home: HOME, log: () => {} });
+    for (let i = 0; i < 40 && (await healthy(identity.port)); i++) await sleep(250);
+    expect(await healthy(identity.port)).toBe(false);
     const home = join(root, "claude-home-down");
     await mkdir(home, { recursive: true });
-    const env = { HOME: home, CLAUDE_CODE_OAUTH_TOKEN: "fake-oauth-token-A", ...recorderEnv("claude", { dir, port: RECORDER_PORT, home: HOME }) };
+    const env = { HOME: home, CLAUDE_CODE_OAUTH_TOKEN: "fake-oauth-token-A", ...recorderEnv("claude", { dir, port: identity.port, home: HOME }) };
     const claude = await findCliBinary("claude", { ...process.env, PATH }, resolvePaths());
     // Claude Code retries a connection error for a while, so the run is cut after 25 s (exit null). A direct call would
     // have come back within seconds, as an authentication error.

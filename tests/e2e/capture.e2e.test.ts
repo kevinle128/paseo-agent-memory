@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createCapturePost } from "../../server/capture-transport";
+import { createCaptureTransport } from "../../server/capture-transport";
 import { createCaptureUploader, type CaptureBatchBody, type CaptureUploader } from "../../server/capture-uploader";
 import { findCliBinary, resolvePaths } from "../../server/harness-paths";
 import { createInjectionLog } from "../../server/injection";
@@ -94,11 +94,12 @@ describe.skipIf(!E2E)("capture: recorder queue to Core, L0 and retention", () =>
     stub = await startStub(pki);
     await mkdir(join(root, "recorder-data"), { recursive: true });
     recorder = await startRecorder({ dir: join(root, "recorder-data"), stubPort: stub.port, stubCa: pki.caPem });
-    const post = createCapturePost({ readCredential: async () => ({ origin: base(), key: info.deviceKey, instanceId: "default", installId: "install-1234" }), env: {} });
+    const transport = createCaptureTransport({ readCredential: async () => ({ origin: base(), key: info.deviceKey, instanceId: "default", installId: "install-1234" }), env: {} });
     uploader = createCaptureUploader({
       dir: root,
       queueDir: join(root, "recorder-data"),
-      post: async (batch) => (posted.push(batch), post(batch)),
+      post: async (batch) => (posted.push(batch), transport.post(batch)),
+      postPart: transport.postPart,
       injections: createInjectionLog({ dir: root }),
       now: Date.now,
       settleMs: 0,

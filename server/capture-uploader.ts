@@ -362,8 +362,9 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
   }
 
   /**
-   * The marks of the next batch, oldest first, at most `markCap` and 64 KiB. A mark above 64 KiB sends its text as parts; only
-   * one item of a batch goes as parts, so it is taken only when the rows hold none, and it is the last mark of the batch.
+   * The marks of the next batch, oldest first, at most `markCap` and 64 KiB. A mark above 64 KiB, or above the part size once a
+   * slow route made the parts smaller, sends its text as parts; only one item of a batch goes as parts, so it is taken only when
+   * the rows hold none, and it is the last mark of the batch.
    */
   function pickMarks(to: number, partsTaken: boolean): { marks: CaptureMark[]; big: CaptureMark | null } {
     const marks: CaptureMark[] = [];
@@ -372,7 +373,7 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
       if (m.end_seq > to) continue;
       // Bytes on the wire, not UTF-16 code units: injected text may hold any letters.
       const size = Buffer.byteLength(JSON.stringify(m), "utf8");
-      if (size > MARK_BYTES && typeof m.injected === "string") return partsTaken || marks.length >= markCap ? { marks, big: null } : { marks: [...marks, m], big: m };
+      if (size > Math.min(MARK_BYTES, partBytes) && typeof m.injected === "string") return partsTaken || marks.length >= markCap ? { marks, big: null } : { marks: [...marks, m], big: m };
       if (marks.length >= markCap || bytes + size > MARK_BYTES) break;
       marks.push(m);
       bytes += size;
@@ -515,14 +516,16 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
       const marksHash = turns.length ? `:${createHash("sha256").update(turns.map((t) => t.turn_id).join("|")).digest("hex").slice(0, 12)}` : "";
       const batch: CaptureBatchBody = { batch_id: `${state.streamId}:${from}-${to}${marksHash}`, stream_id: state.streamId, from_seq: from, to_seq: to, ...refs };
       const single = rows.length === 1 && turns.length === 0;
+      // One inline item alone, row or mark: two transfer failures in a row make the parts smaller, so it goes as parts next.
+      const oneInline = !item && (single || (rows.length === 0 && turns.length === 1));
       let reply: CaptureReply;
       try {
         reply = await deps.post(batch);
       } catch (error) {
-        // A timeout is no sign that the same batch will pass the next time: send less.
-        shrink(rows.length, turns.length);
+        // A timeout is no sign that the same batch will pass the next time: send less, or the rows and the marks apart.
+        if (!shrink(rows.length, turns.length) && rows.length > 0 && turns.length > 0) mode = "rows";
         if (item && big!.inline) big!.inline = false;
-        return transferBackoff(single && !item, `could not reach Core (${(error as Error).message.slice(0, 40)})`);
+        return transferBackoff(oneInline, `could not reach Core (${(error as Error).message.slice(0, 40)})`);
       }
       if (reply.status === 200) {
         const before = state.cursor;
@@ -573,6 +576,8 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
             big!.inlineSince = deps.now();
             continue;
           }
+          // The inline marks ahead of the reference may be what does not pass: fewer marks first, the parts stay acked.
+          if (shrink(rows.length, turns.length) && !transfer) continue;
           return backoff(`Core answered ${reply.status}`);
         }
         if (shrink(rows.length, turns.length)) {
@@ -580,7 +585,7 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
           continue;
         }
         if (tooBig && single) halve();
-        else if (transfer && single && !item) return transferBackoff(true, `Core answered ${reply.status}`);
+        else if (transfer && oneInline) return transferBackoff(true, `Core answered ${reply.status}`);
         // Only a row that Core itself finds invalid is ever replaced: not a failure of the route, not a size.
         else if (refused && !wasInline && ++badTries >= BAD_BATCH_TRIES && single) {
           // One row that Core refuses whatever is done. A placeholder takes its number so Core's count goes on;
@@ -612,9 +617,9 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
     }
   }
 
-  /** A failure of the route on one inline row twice in a row: the row goes as parts next. */
-  function transferBackoff(oneInlineRow: boolean, why: string): "failed" {
-    if (oneInlineRow && ++transferFails >= 2) halve() || (transferFails = 0);
+  /** A failure of the route on one inline row or mark twice in a row: it goes as parts next. */
+  function transferBackoff(oneInline: boolean, why: string): "failed" {
+    if (oneInline && ++transferFails >= 2) halve() || (transferFails = 0);
     return backoff(why);
   }
 

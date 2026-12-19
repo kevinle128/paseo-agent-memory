@@ -992,6 +992,56 @@ describe("big rows and marks go up in parts", () => {
     expect(h.core.marks).toHaveLength(1);
   });
 
+  it("a batch of one row and one mark that keeps timing out is split, and each side arrives alone", async () => {
+    const h = setup();
+    small(h, 1);
+    seedMarks(h, [mark(0, 1, "recalled")]);
+    h.core.refuse = (b) => {
+      if (b.rows.length > 0 && b.turns.length > 0) throw new Error("timeout");
+      return null;
+    };
+    const up = h.make();
+    await run(up, h, () => up.status().cursor === 1 && up.status().pendingMarks === 0, 10);
+    expect(up.status()).toMatchObject({ cursor: 1, pendingMarks: 0 });
+    expect(h.core.marks.map((m) => m.injected)).toEqual(["recalled"]);
+    expect(stored(h)).toEqual(expected(h));
+  });
+
+  for (const [name, answer] of [["a timeout", "throw"], ["502", 502]] as const) {
+    it(`a 50 KiB mark that a route refuses whole (${name}) goes as parts once the parts are smaller than it`, async () => {
+      const h = setup();
+      const text = random(37 * KiB);
+      seedMarks(h, [mark(0, 0, text)]);
+      // The route lets only small bodies through, as the batch went on the wire (a reference is small).
+      h.core.refuse = () => {
+        if (JSON.stringify(h.core.wire.at(-1)).length <= 30_000) return null;
+        if (answer === "throw") throw new Error("timeout");
+        return answer;
+      };
+      const up = h.make();
+      await run(up, h, () => up.status().pendingMarks === 0, 30);
+      expect(up.status().pendingMarks).toBe(0);
+      expect(h.core.marks.map((m) => m.injected)).toEqual([text]);
+      expect(h.core.partCalls.length).toBeGreaterThan(0);
+      expect(h.core.partCalls.every((p) => bytesOf(p) <= 32 * KiB)).toBe(true);
+    });
+  }
+
+  for (const answer of [413, 502]) {
+    it(`a ${answer} on marks ahead of a multipart mark sends fewer marks, and the parts already acked are not sent again`, async () => {
+      const h = setup();
+      const text = random(60 * KiB);
+      seedMarks(h, [mark(1, 0, "a"), mark(2, 0, "b"), mark(3, 0, "c"), mark(4, 0, text)]);
+      h.core.refuse = (b) => (b.turns.length > 1 && b.turns.some((m) => m.injected === text) ? answer : null);
+      const up = h.make();
+      await run(up, h, () => up.status().pendingMarks === 0, 20);
+      expect(up.status().pendingMarks).toBe(0);
+      expect(h.core.marks.map((m) => m.injected)).toEqual(["a", "b", "c", text]);
+      expect(new Set(h.core.partCalls.map((p) => p.upload_id)).size).toBe(1);
+      expect(h.core.partCalls).toHaveLength(1);
+    });
+  }
+
   it("a batch holds one multipart item: two 200 KiB rows go in two batches, and a failed part of the second keeps the first stored", async () => {
     const h = setup();
     h.queue.append({ kind: "req", ex: "a", tool: "claude", agent: "e2e-agent", pid: null, raw: random(150 * KiB) });

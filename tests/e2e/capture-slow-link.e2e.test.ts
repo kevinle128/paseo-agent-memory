@@ -178,8 +178,12 @@ describe.skipIf(!E2E)("capture over a slow route", () => {
     const { up } = uploaderFor(w.root, w.queueDir, `http://127.0.0.1:${proxy.port}`, info.deviceKey);
     await up.noteTurnEnd({ tool: "claude", session: AGENT, agent: AGENT });
     expect(await drain(up, w.queueDir, 60_000)).toBe(true);
-    expect(proxy.seen.every((r) => r.bytes <= 300_000)).toBe(true);
     expect(proxy.seen.some((r) => r.url.endsWith("/part"))).toBe(true);
+    // A row queued after the mark's boundary arrives too.
+    const next = row(w.queue, "next", Buffer.from("POST /v1/messages HTTP/1.1\r\n\r\n{}").toString("base64"));
+    expect(await drain(up, w.queueDir, 30_000)).toBe(true);
+    expect(proxy.seen.every((r) => r.bytes <= 300_000)).toBe(true);
+    sameRow(await exportedRows(core), w.queueDir, next);
   }, 90_000);
 
   it.skipIf(!OLD)("an old Core with no part route gets a 400 KiB text row whole, because it fits", async () => {

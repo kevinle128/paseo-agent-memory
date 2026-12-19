@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { spawn } from "node:child_process";
@@ -7,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createCaptureTurnHook, createCaptureTurnStartHook } from "../server/capture-hook";
-import { captureTimeoutMs, createCapturePost } from "../server/capture-transport";
+import { captureTimeoutMs, createCaptureTransport } from "../server/capture-transport";
 import { createSubEndpoint } from "../server/sub-endpoint";
 
 const closers: (() => Promise<void>)[] = [];
@@ -37,7 +38,7 @@ describe("capture transport", () => {
 
   it("posts the batch with the device key and reads Core's ack", async () => {
     const core = await fakeCore((_r, _b, res) => envelope(res, 200, { code: 0, message: "ok", data: { ack: true, duplicate: true, through: 3 } }));
-    const post = createCapturePost({ readCredential: credential(core.url), env: {} });
+    const { post } = createCaptureTransport({ readCredential: credential(core.url), env: {} });
     expect(await post(batch)).toEqual({ status: 200, duplicate: true, through: 3 });
     expect(core.seen[0]!.url).toBe("/v1/devices/capture");
     expect(core.seen[0]!.headers["x-tdai-user-key"]).toBe("device-key-value");
@@ -48,48 +49,73 @@ describe("capture transport", () => {
 
   it("a capture post is gzip with content-encoding gzip", async () => {
     const core = await fakeCore((_r, _b, res) => envelope(res, 200, { code: 0, message: "ok", data: { ack: true } }));
-    await createCapturePost({ readCredential: credential(core.url), env: {} })(batch);
+    await createCaptureTransport({ readCredential: credential(core.url), env: {} }).post(batch);
     expect(core.seen[0]!.headers["content-encoding"]).toBe("gzip");
   });
 
-  it("the timeout of a 4 MiB batch is longer than that of a small one", () => {
-    expect(captureTimeoutMs(4 * 1024 * 1024)).toBe(30_000 + 60_000);
+  it("the timeout allows 60 s per MiB: about 47 s for the largest request and 270 s for 4 MiB", () => {
+    expect(captureTimeoutMs(300_000)).toBe(30_000 + 17_167);
+    expect(captureTimeoutMs(4 * 1024 * 1024)).toBe(270_000);
     expect(captureTimeoutMs(1024)).toBeLessThan(captureTimeoutMs(4 * 1024 * 1024));
   });
 
   it("a failed post logs its range, rows, marks, bytes and time, and no secret", async () => {
     const lines: string[] = [];
     const core = await fakeCore((_r, _b, res) => envelope(res, 503, { code: 503, message: "core_unavailable: x", data: null }));
-    await createCapturePost({ readCredential: credential(core.url), env: {}, log: (l) => lines.push(l) })(batch);
+    await createCaptureTransport({ readCredential: credential(core.url), env: {}, log: (l) => lines.push(l) }).post(batch);
     expect(lines[0]).toMatch(/post 1-3 rows=0 marks=0 bytes=\d+ ms=\d+ status=503/);
     expect(lines.join()).not.toContain("device-key-value");
   });
 
   it("reads a gap answer with the number Core holds, and any other error as its status", async () => {
     const core = await fakeCore((_r, _b, res) => envelope(res, 409, { code: 409, message: "gap: rows are missing before this batch", data: { through: 7 } }));
-    const post = createCapturePost({ readCredential: credential(core.url), env: {} });
+    const { post } = createCaptureTransport({ readCredential: credential(core.url), env: {} });
     expect(await post(batch)).toEqual({ status: 409, code: "gap", through: 7 });
     const other = await fakeCore((_r, _b, res) => envelope(res, 503, { code: 503, message: "core_unavailable: x", data: null }));
-    expect(await createCapturePost({ readCredential: credential(other.url), env: {} })(batch)).toEqual({ status: 503, code: "core_unavailable" });
+    expect(await createCaptureTransport({ readCredential: credential(other.url), env: {} }).post(batch)).toEqual({ status: 503, code: "core_unavailable" });
   });
 
   it("throws on a 200 that is not Core's ack, and reads a JSON null error as its status", async () => {
     for (const body of [{}, [], null, { code: 500, data: null }, { data: {} }, { code: 0, data: {} }, { data: { ack: true } }]) {
       const core = await fakeCore((_r, _b, res) => envelope(res, 200, body));
-      await expect(createCapturePost({ readCredential: credential(core.url), env: {} })(batch)).rejects.toThrow(/invalid capture ack/);
+      await expect(createCaptureTransport({ readCredential: credential(core.url), env: {} }).post(batch)).rejects.toThrow(/invalid capture ack/);
     }
     const bad = await fakeCore((_r, _b, res) => envelope(res, 400, null));
-    expect(await createCapturePost({ readCredential: credential(bad.url), env: {} })(batch)).toEqual({ status: 400 });
+    expect(await createCaptureTransport({ readCredential: credential(bad.url), env: {} }).post(batch)).toEqual({ status: 400 });
+  });
+
+  it("posts a part to the part route with gzip and the device headers, and takes only Core's ack", async () => {
+    const part = { stream_id: "s", seq: 4, upload_id: "u1", sha256: "a".repeat(64), total: 2, index: 1, data: "abc" };
+    const core = await fakeCore((_r, _b, res) => envelope(res, 200, { code: 0, message: "ok", data: { ack: true } }));
+    const { postPart } = createCaptureTransport({ readCredential: credential(core.url), env: {} });
+    expect(await postPart(part)).toMatchObject({ status: 200 });
+    expect(core.seen[0]!.url).toBe("/v1/devices/capture/part");
+    expect(core.seen[0]!.headers["content-encoding"]).toBe("gzip");
+    expect(core.seen[0]!.headers["x-tdai-user-key"]).toBe("device-key-value");
+    expect(JSON.parse(core.seen[0]!.body)).toEqual(part);
+    const noAck = await fakeCore((_r, _b, res) => envelope(res, 200, { code: 0, data: {} }));
+    await expect(createCaptureTransport({ readCredential: credential(noAck.url), env: {} }).postPart(part)).rejects.toThrow(/invalid capture ack/);
+    const gone = await fakeCore((_r, _b, res) => envelope(res, 403, { code: 403, message: "forbidden: route", data: null }));
+    expect(await createCaptureTransport({ readCredential: credential(gone.url), env: {} }).postPart(part)).toEqual({ status: 403, code: "forbidden" });
+  });
+
+  it("a request whose gzip body is above 300,000 bytes is not sent, for a batch and for a part alike", async () => {
+    const doFetch = vi.fn();
+    const { post, postPart } = createCaptureTransport({ readCredential: credential("http://127.0.0.1:1"), env: {}, fetch: doFetch as never });
+    const noise = randomBytes(330_000).toString("base64");
+    expect(await post({ ...batch, rows: [{ seq: 1, t: 1, kind: "req", raw: noise }] })).toEqual({ status: 413, code: "too_large_local" });
+    expect(await postPart({ stream_id: "s", seq: 1, upload_id: "u", sha256: "a".repeat(64), total: 1, index: 0, data: noise })).toEqual({ status: 413, code: "too_large_local" });
+    expect(doFetch).not.toHaveBeenCalled();
   });
 
   it("uses AGENT_MEMORY_CORE_URL instead of the address of the login, and throws when there is no login or no answer", async () => {
     const core = await fakeCore((_r, _b, res) => envelope(res, 200, { code: 0, message: "ok", data: { ack: true } }));
-    const post = createCapturePost({ readCredential: credential("http://127.0.0.1:1"), env: { AGENT_MEMORY_CORE_URL: core.url } });
+    const { post } = createCaptureTransport({ readCredential: credential("http://127.0.0.1:1"), env: { AGENT_MEMORY_CORE_URL: core.url } });
     expect((await post(batch)).status).toBe(200);
-    await expect(createCapturePost({ readCredential: async () => null, env: {} })(batch)).rejects.toThrow(/login/);
-    await expect(createCapturePost({ readCredential: credential("http://127.0.0.1:1"), env: {} })(batch)).rejects.toThrow();
+    await expect(createCaptureTransport({ readCredential: async () => null, env: {} }).post(batch)).rejects.toThrow(/login/);
+    await expect(createCaptureTransport({ readCredential: credential("http://127.0.0.1:1"), env: {} }).post(batch)).rejects.toThrow();
     const hang = await fakeCore(() => undefined);
-    await expect(createCapturePost({ readCredential: credential(hang.url), env: {}, timeoutMs: 100 })(batch)).rejects.toThrow();
+    await expect(createCaptureTransport({ readCredential: credential(hang.url), env: {}, timeoutMs: 100 }).post(batch)).rejects.toThrow();
   });
 });
 

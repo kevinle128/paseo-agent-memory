@@ -627,7 +627,9 @@ function handle(cli, host, agent, pid) {
   function recWs(f, dir, extra = {}) {
     if (f.failed) log("ws-undecoded", { ex: conn.wsEx, dir });
     for (const r of f.rows) {
-      const row = r.undecoded ? { kind: "ws-frame", ex: conn.wsEx, dir, undecoded: true, raw: r.raw.toString("base64"), ...extra } : { kind: "ws-msg", ex: conn.wsEx, dir, op: r.op, raw: r.data.toString("base64"), ...extra };
+      // A message has no size limit on the wire; the queue keeps the first KEEP_LIMIT bytes of it, as it does of an HTTP body.
+      const keep = (buf) => ({ raw: buf.subarray(0, KEEP_LIMIT).toString("base64"), ...(buf.length > KEEP_LIMIT ? { truncated: true } : {}) });
+      const row = r.undecoded ? { kind: "ws-frame", ex: conn.wsEx, dir, undecoded: true, ...keep(r.raw), ...extra } : { kind: "ws-msg", ex: conn.wsEx, dir, op: r.op, ...keep(r.data), ...extra };
       if (!rec(row)) return false;
     }
     return true;

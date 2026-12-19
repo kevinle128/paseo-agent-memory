@@ -54,7 +54,7 @@ import { chainOpenSteps } from "./server/agy-gateway-env";
 import { createDeviceAgent } from "./server/device-agent";
 import { createCaptureTurnHook, createCaptureTurnStartHook } from "./server/capture-hook";
 import { createQuotaTurnHook } from "./server/quota-switch";
-import { createCapturePost } from "./server/capture-transport";
+import { createCaptureTransport } from "./server/capture-transport";
 import { createCaptureUploader } from "./server/capture-uploader";
 import { RECORDER_ID_ENV, createRecorderEnvHook, createRecorderService, recorderIdentity, recorderPaths } from "./server/recorder-service";
 import { fetchProbeHits, probeTool, removeScratch, runTool, writePrivate } from "./server/tool-probe";
@@ -250,11 +250,13 @@ export default function contribute(server: PluginServerContext) {
     log: (message) => console.error(message),
   });
   // What the recorder kept goes to Core: a cursor over its queue, the turn ends of Paseo and of native tools, the recall that was injected.
+  const captureTransport = createCaptureTransport({ readCredential: () => store.readCredential(), env: process.env, log: (message) => console.error(message) });
   const capture = createCaptureUploader({
     dir,
     queueDir: recorderPaths(dir, paths.home).data,
     paused: () => recorder.removalPending(),
-    post: createCapturePost({ readCredential: () => store.readCredential(), env: process.env, log: (message) => console.error(message) }),
+    post: captureTransport.post,
+    postPart: captureTransport.postPart,
     injections: createInjectionLog({ dir }),
     git: gitIdentity,
     now: Date.now,

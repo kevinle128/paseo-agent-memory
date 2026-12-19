@@ -178,6 +178,25 @@ describe("byte-exact forwarding", () => {
     expect(Buffer.from(String(msgs[0]!.raw), "base64").toString()).toBe('{"type":"response.create"}');
     expect(Buffer.from(String(msgs[1]!.raw), "base64").toString()).toBe('{"type":"response.completed"}');
   });
+  it("Codex WebSocket: a message above the keep limit is stored cut to it and marked truncated, and still reaches the client whole", async () => {
+    const keep = 64 * 1024 * 1024;
+    const big = Buffer.alloc(keep + 10, 0x61);
+    stub.onWs = (ws) => ws.on("message", () => ws.send(big, { binary: true }));
+    const { rec, ca, dir } = await boot({}, false);
+    const tunnel = await connectVia(rec.port, "chatgpt.com", ca);
+    const ws = new WebSocket("wss://chatgpt.com/backend-api/codex/responses", { createConnection: () => tunnel, headers: { Authorization: "Bearer cdxA", "chatgpt-account-id": "a" }, maxPayload: keep * 2 });
+    const back: number[] = [];
+    ws.on("message", (m) => back.push((m as Buffer).length));
+    await new Promise<void>((r) => ws.once("open", () => r()));
+    ws.send("go");
+    await until(() => back.length > 0, 20_000);
+    ws.close();
+    await sleep(300);
+    expect(back).toEqual([keep + 10]);
+    const row = readQueueFiles(dir).find((r) => r.kind === "ws-msg" && r.dir === "s2c")!;
+    expect(row.truncated).toBe(true);
+    expect(Buffer.from(String(row.raw), "base64").length).toBe(keep);
+  }, 60_000);
 });
 
 describe("in-flight account move", () => {

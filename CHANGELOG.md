@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.7.3](https://github.com/kevinle128/paseo-agent-memory/compare/v0.7.2...v0.7.3) (2026-12-19)
+
+
+### Bug Fixes
+
+* **capture:** upload big rows in small parts so a slow link never stalls the queue ([#66](https://github.com/kevinle128/paseo-agent-memory/issues/66)) ([589f61f](https://github.com/kevinle128/paseo-agent-memory/commit/589f61f6bb9653ae1d078460060610456213c8c1))
+* report a refused pool account so the device moves to another one ([#64](https://github.com/kevinle128/paseo-agent-memory/issues/64)) ([e5be71f](https://github.com/kevinle128/paseo-agent-memory/commit/e5be71fe37c50fe9ccab6105fd1ecacb77128203))
+
 ## [0.7.2](https://github.com/kevinle128/paseo-agent-memory/compare/v0.7.1...v0.7.2) (2026-12-18)
 
 

@@ -584,7 +584,7 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
           if (transfer) return backoff(`Core answered ${reply.status}`);
           continue;
         }
-        if (tooBig && single) halve();
+        if (tooBig && (single || oneInline)) halve();
         else if (transfer && oneInline) return transferBackoff(true, `Core answered ${reply.status}`);
         // Only a row that Core itself finds invalid is ever replaced: not a failure of the route, not a size.
         else if (refused && !wasInline && ++badTries >= BAD_BATCH_TRIES && single) {

@@ -1007,7 +1007,7 @@ describe("big rows and marks go up in parts", () => {
     expect(stored(h)).toEqual(expected(h));
   });
 
-  for (const [name, answer] of [["a timeout", "throw"], ["502", 502]] as const) {
+  for (const [name, answer] of [["a timeout", "throw"], ["502", 502], ["413", 413]] as const) {
     it(`a 50 KiB mark that a route refuses whole (${name}) goes as parts once the parts are smaller than it`, async () => {
       const h = setup();
       const text = random(37 * KiB);

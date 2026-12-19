@@ -130,6 +130,10 @@ export const accountsRpc = defineRpc({
     recorder: z
       .object({ healthy: z.boolean().nullable(), recoveryFailed: z.boolean().optional(), tools: z.partialRecord(SwitchTool, z.object({ proxied: z.boolean(), reason: z.string().optional() })) })
       .optional(),
+    /** What the user is told about a tool: no other account to use, or running sessions to restart after a move. */
+    notices: z
+      .array(z.object({ tool: SwitchTool, kind: z.enum(["no-account", "restart"]), reason: z.enum(["refused", "exhausted", "none_usable", "offline"]).optional(), email: z.string().optional() }))
+      .optional(),
   }),
 });
 /** The same move as `/sub <email>`. */

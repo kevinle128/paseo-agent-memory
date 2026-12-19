@@ -5,11 +5,17 @@
 const EMPTY = Buffer.alloc(0);
 const MAX_HEAD = 256 * 1024;
 
+// A body coding sent in several header lines applies as one list (RFC 9110), so these are joined; any other repeated header keeps its last value.
+const LIST_HEADERS = new Set(["transfer-encoding", "content-encoding"]);
+
 export function parseHeaders(lines) {
   const headers = {};
   for (const line of lines) {
     const i = line.indexOf(":");
-    if (i > 0) headers[line.slice(0, i).trim().toLowerCase()] = line.slice(i + 1).trim();
+    if (i <= 0) continue;
+    const name = line.slice(0, i).trim().toLowerCase();
+    const value = line.slice(i + 1).trim();
+    headers[name] = LIST_HEADERS.has(name) && name in headers ? `${headers[name]}, ${value}` : value;
   }
   return headers;
 }

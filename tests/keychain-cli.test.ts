@@ -21,6 +21,12 @@ describe("securityKeychain", () => {
     expect(calls[0]!.stdin).toContain("add-generic-password");
   });
 
+  it("a delete that is refused is an error, and an item that is already gone is not", async () => {
+    expect(await securityKeychain(async () => ({ code: 44, stdout: "" })).remove("svc", "a")).toBeUndefined();
+    expect(await securityKeychain(async () => ({ code: 0, stdout: "" })).remove("svc", "a")).toBeUndefined();
+    await expect(securityKeychain(async () => ({ code: 36, stdout: "" })).remove("svc", "a")).rejects.toThrow("keychain_delete_failed");
+  });
+
   it("returns null for a missing item and the value otherwise", async () => {
     const missing = securityKeychain(async () => ({ code: 44, stdout: "" }));
     expect(await missing.read("svc")).toBeNull();

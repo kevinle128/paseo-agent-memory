@@ -518,6 +518,15 @@
     "noticeNoNote": "Đã cập nhật lên version {{version}} · bởi {{by}} · {{time}}"
   },
   "recorderDown": "Recorder của Agent-Memory đang dừng và không khởi động lại được. Các phiên agent mới không được ghi lại. Hãy tải lại plugin trong cài đặt Paseo, rồi xem nhật ký plugin.",
+  "noAccount": "Pool không còn tài khoản {{tool}} nào khác: {{reason}}",
+  "noAccountReason": {
+    "refused": "nhà cung cấp từ chối tài khoản mà thiết bị này đang dùng.",
+    "exhausted": "mọi tài khoản đã hết hạn mức.",
+    "none_usable": "hiện không có tài khoản nào dùng được.",
+    "offline": "thiết bị này không kết nối được với Agent-Memory. Báo cáo sẽ được gửi khi có kết nối lại.",
+    "unknown": "Agent-Memory không nêu lý do."
+  },
+  "restartSessions": "Tài khoản {{tool}} đã đổi sang {{email}}. Hãy khởi động lại các phiên {{tool}} đang chạy: mỗi phiên giữ tài khoản cũ cho đến khi khởi động lại.",
   "watchdogGaveUp": "Plugin Agent-Memory bị dừng và không tự khởi động lại được. Hãy tải lại plugin trong cài đặt Paseo, rồi xem nhật ký plugin.",
   "compare": {
     "title": "{{plugin}} · bản của tôi so với version {{version}}",

@@ -67,7 +67,7 @@ describe("recorder bridge: a refused token", () => {
   it("reports once when the header is the recorded pool login and the live login", async () => {
     const h = setup();
     expect(await h.bridge.handle(rejected)).toEqual({ ok: true });
-    expect(h.reports).toEqual([{ account: "claude:a@x.com", tool: "claude" }]);
+    expect(h.reports).toEqual([{ account: "claude:a@x.com", tool: "claude", reason: "unauthorized" }]);
     expect(h.logs.join("\n")).not.toContain("old-claude");
   });
 
@@ -95,6 +95,37 @@ describe("recorder bridge: a refused token", () => {
     expect(h.reports).toEqual([]);
   });
 
+  it("does not report while another place the tool keeps a login holds a personal login", async () => {
+    const h = setup();
+    const personal = blobs.claude("personal-login");
+    (h.stores.claude as { readAll?: () => Promise<LoginBlob[]> }).readAll = async () => [h.stores.claude.current!, personal];
+    await h.bridge.handle(rejected);
+    expect(h.reports).toEqual([]);
+  });
+
+  it("does not report when the other places the tool keeps a login cannot be read", async () => {
+    const h = setup();
+    (h.stores.claude as { readAll?: () => Promise<LoginBlob[]> }).readAll = async () => {
+      throw new Error("keychain_locked");
+    };
+    await h.bridge.handle(rejected);
+    expect(h.reports).toEqual([]);
+  });
+
+  it("does not report when the pool login is gone from every place by the second read", async () => {
+    const h = setup();
+    (h.stores.claude as { readAll?: () => Promise<LoginBlob[]> }).readAll = async () => [];
+    await h.bridge.handle(rejected);
+    expect(h.reports).toEqual([]);
+  });
+
+  it("reports when every place the tool keeps a login holds the pool login", async () => {
+    const h = setup();
+    (h.stores.claude as { readAll?: () => Promise<LoginBlob[]> }).readAll = async () => [h.stores.claude.current!, blobs.claude("old-claude")];
+    await h.bridge.handle(rejected);
+    expect(h.reports).toHaveLength(1);
+  });
+
   it("answers ok and reports nothing when no account is applied", async () => {
     const h = setup({ recorded: { claude: null } });
     expect(await h.bridge.handle(rejected)).toEqual({ ok: true });
@@ -108,10 +139,31 @@ describe("recorder bridge: a refused token", () => {
     expect(h.calls).toEqual(["refusal", "refusal"]);
   });
 
-  it("refuses a bad tool or an empty header", async () => {
+  it("refuses a bad tool, an empty header or an unknown reason", async () => {
     const h = setup();
     expect(await h.bridge.handle({ ...rejected, tool: "nope" })).toEqual({ ok: false, reason: "bad_request" });
     expect(await h.bridge.handle({ ...rejected, authorization: "" })).toEqual({ ok: false, reason: "bad_request" });
+    expect(await h.bridge.handle({ ...rejected, reason: "whatever" })).toEqual({ ok: false, reason: "bad_request" });
+    expect(h.reports).toEqual([]);
+  });
+
+  it("passes an organisation refusal on with its reason", async () => {
+    const h = setup();
+    await h.bridge.handle({ ...rejected, reason: "org-refused" });
+    expect(h.reports).toEqual([{ account: "claude:a@x.com", tool: "claude", reason: "org-refused" }]);
+  });
+
+  it("a 401 and a 403 of the same account share the throttle", async () => {
+    const h = setup();
+    await h.bridge.handle({ ...rejected, reason: "unauthorized" });
+    await h.bridge.handle({ ...rejected, reason: "org-refused" });
+    expect(h.reports).toHaveLength(1);
+  });
+
+  it("frames, logs and replies carry no login", async () => {
+    const h = setup();
+    const reply = await h.bridge.handle({ ...rejected, reason: "org-refused" });
+    expect(JSON.stringify([h.reports, h.logs, reply])).not.toMatch(/old-claude|Bearer/);
   });
 });
 

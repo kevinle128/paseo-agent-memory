@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { gunzipSync, gzipSync } from "node:zlib";
+import { brotliCompressSync, gunzipSync, gzipSync } from "node:zlib";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
 import { recorderAppliedProof } from "../server/recorder-service";
@@ -445,7 +445,47 @@ describe("provider 401 report", () => {
     expect(first.toString()).toContain("authentication_error");
     const rejected = bridge.calls.filter((c) => c.state === "rejected");
     expect(rejected).toHaveLength(1);
-    expect(rejected[0]).toMatchObject({ tool: "claude", authorization: "Bearer tokA" });
+    expect(rejected[0]).toMatchObject({ tool: "claude", authorization: "Bearer tokA", reason: "unauthorized" });
+  });
+
+  const orgRefused = JSON.stringify({ type: "error", error: { type: "oauth_org_not_allowed", message: "no" } });
+
+  it("tells the plugin about a 403 whose Brotli body is the organisation refusal, and passes the reply on unchanged", async () => {
+    const body = brotliCompressSync(Buffer.from(orgRefused));
+    stub.onHttp = () => ({ status: 403, headers: { "content-type": "application/json", "content-encoding": "br" }, body });
+    const { rec, ca, bridge } = await boot();
+    const sock = await connectVia(rec.port, "api.anthropic.com", ca);
+    const first = await rawExchange(sock, claudeRequest("tokA"));
+    await rawExchange(sock, claudeRequest("tokA"));
+    sock.destroy();
+    await sleep(200);
+    expect(statusOf(first)).toBe(403);
+    expect(first.subarray(first.indexOf("\r\n\r\n") + 4).equals(body)).toBe(true);
+    const rejected = bridge.calls.filter((c) => c.state === "rejected");
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0]).toMatchObject({ tool: "claude", authorization: "Bearer tokA", reason: "org-refused" });
+  });
+
+  it("tells the plugin about a plain 403 organisation refusal", async () => {
+    stub.onHttp = () => ({ status: 403, headers: { "content-type": "application/json" }, body: orgRefused });
+    const { rec, ca, bridge } = await boot();
+    const sock = await connectVia(rec.port, "api.anthropic.com", ca);
+    await rawExchange(sock, claudeRequest("tokA"));
+    sock.destroy();
+    await sleep(200);
+    expect(bridge.calls.filter((c) => c.state === "rejected")).toMatchObject([{ reason: "org-refused" }]);
+  });
+
+  it("ignores a 403 that is another error, a body that is cut off, and one that is not JSON", async () => {
+    const { rec, ca, bridge } = await boot();
+    for (const body of ['{"error":{"type":"permission_error"}}', orgRefused.slice(0, 30), "oauth_org_not_allowed"]) {
+      stub.onHttp = () => ({ status: 403, headers: { "content-type": "application/json" }, body });
+      const sock = await connectVia(rec.port, "api.anthropic.com", ca);
+      expect(statusOf(await rawExchange(sock, claudeRequest("tokA")))).toBe(403);
+      sock.destroy();
+    }
+    await sleep(200);
+    expect(bridge.calls.filter((c) => c.state === "rejected")).toHaveLength(0);
   });
 
   it("makes no rejected call for a served reply", async () => {

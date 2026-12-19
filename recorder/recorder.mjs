@@ -15,7 +15,7 @@ import { pidFromNetstat } from "./netstat.mjs";
 import { createPki } from "./pki.mjs";
 import { classifyHttp, classifyWsFrame, usageSignal } from "./quota.mjs";
 import { openQueue } from "../server/recorder-queue.mjs";
-import { carriesOldLogin, newOlds, replyText, rewriteRequest } from "./rewrite.mjs";
+import { carriesOldLogin, isOrgRefusal, newOlds, replyText, rewriteRequest } from "./rewrite.mjs";
 import { WsDecoder } from "./ws.mjs";
 
 const cfg = JSON.parse(readFileSync(process.argv[2], "utf8"));
@@ -39,6 +39,8 @@ const APPLIED_BODY_LIMIT = 4096;
 const APPLIED_FRESH_MS = 30_000;
 const HOLD_LIMIT = 1024 * 1024;
 const KEEP_LIMIT = 64 * 1024 * 1024;
+/** A provider error body is small; a larger 403 is not decoded. */
+const ORG_REFUSED_BODY_LIMIT = 64 * 1024;
 const MOVE_BUDGET_MS = 25_000;
 const EMPTY = Buffer.alloc(0);
 /** Tools whose request waits for the plugin when its access token has ended. Codex has its own refresh endpoint. */
@@ -259,16 +261,17 @@ function reportOk(tool) {
 }
 
 /**
- * The provider refused the access token this request carried. The plugin decides whether that login is the applied pool
- * account's and tells Core, which checks the token itself. Fire and forget; the reply to the client is unchanged. The
- * header goes only to the local plugin, once a minute per login.
+ * The provider refused the access token this request carried (`unauthorized`: 401, `org-refused`: 403 for an organisation
+ * that is not allowed). The plugin decides whether that login is the applied pool account's and tells Core, which checks
+ * the token itself. Fire and forget; the reply to the client is unchanged. The header goes only to the local plugin,
+ * once a minute per login.
  */
-function reportRejected(tool, authorization) {
+function reportRejected(tool, authorization, reason) {
   if (!cfg.bridgeFile || !/^Bearer \S/i.test(authorization ?? "")) return;
   const key = fingerprint(authorization);
   if (Date.now() - (lastRejected[`${tool}:${key}`] ?? 0) < OK_TO_REPORT_EVERY_MS) return;
   lastRejected[`${tool}:${key}`] = Date.now();
-  void bridgeCall({ tool, state: "rejected", authorization }, 5000);
+  void bridgeCall({ tool, state: "rejected", authorization, reason }, 5000);
 }
 
 /** The plugin's applied account is the truth: a move to another account is dropped, a refreshed token replaces the old one. */
@@ -556,6 +559,13 @@ function handle(cli, host, agent, pid) {
     rec({ kind: "res", ex: x.ex, status: x.res.status, raw: raw.toString("base64"), ...(x.res.truncated ? { truncated: true } : {}), ...extra });
   };
 
+  /** A small Claude 403 whose decoded body is the provider's `oauth_org_not_allowed` error. A body that is cut off, too large or not JSON is not. */
+  function orgRefused(r) {
+    if (tool !== "claude" || r.truncated || r.size > ORG_REFUSED_BODY_LIMIT) return false;
+    const raw = Buffer.concat(r.chunks);
+    return isOrgRefusal(r.headers, raw.subarray(raw.indexOf("\r\n\r\n") + 4));
+  }
+
   async function finishReply(x) {
     const r = x.res;
     if (r.held) {
@@ -594,7 +604,8 @@ function handle(cli, host, agent, pid) {
       toCli(raw);
     }
     recordRes(x);
-    if (x.watched && !x.exempt && r.status === 401) reportRejected(tool, x.wire.authorization);
+    if (x.watched && !x.exempt && r.status === 401) reportRejected(tool, x.wire.authorization, "unauthorized");
+    else if (x.watched && !x.exempt && r.status === 403 && orgRefused(r)) reportRejected(tool, x.wire.authorization, "org-refused");
     if (x.watched && r.status < 300 && INFERENCE_PATH[tool].test(x.path) && (tool !== "claude" || usageSignal(tool, r.headers))) reportOk(tool);
     conn.pending.shift();
   }

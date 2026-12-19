@@ -518,6 +518,15 @@
     "noticeNoNote": "Updated to version {{version}} · by {{by}} · {{time}}"
   },
   "recorderDown": "The Agent-Memory recorder is down and could not be restarted. New agent sessions are not recorded. Reload the plugin in Paseo settings, then check the plugin log.",
+  "noAccount": "There is no other {{tool}} account in the pool: {{reason}}",
+  "noAccountReason": {
+    "refused": "the provider refused the account this device used.",
+    "exhausted": "all accounts are out of quota.",
+    "none_usable": "no account can be used now.",
+    "offline": "this device cannot reach Agent-Memory. It sends the report when the link is back.",
+    "unknown": "Agent-Memory gave no reason."
+  },
+  "restartSessions": "The {{tool}} account changed to {{email}}. Restart the running {{tool}} sessions: a session keeps the old account until it restarts.",
   "watchdogGaveUp": "The Agent-Memory plugin crashed and could not be restarted automatically. Reload it in Paseo settings, then check the plugin log.",
   "compare": {
     "title": "{{plugin}} · my copy compared with version {{version}}",

@@ -2,6 +2,7 @@ import { mkdir, mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { securityKeychain } from "../server/keychain-cli";
 import { AGY_KEYCHAIN_PREFIX, createLoginStores, type Keychain } from "../server/login-store";
 
 class FakeKeychain implements Keychain {
@@ -251,6 +252,90 @@ describe("claude store", () => {
     const saved = JSON.parse(keychain.items.get("Claude Code-credentials")!);
     expect(saved.mcpOAuth).toEqual({ s: 1 });
     expect(saved.claudeAiOauth.accessToken).toBe("kc");
+  });
+});
+
+describe("removing only a matching login", () => {
+  const poolToken = "pool-tok";
+  const isPool = (blob: Record<string, unknown>) => JSON.stringify(blob).includes(poolToken);
+
+  it("Claude: takes the pool login out of its keychain item and leaves a personal login in another item and in the file", async () => {
+    const { home, keychain, stores } = await setup("darwin");
+    const file = join(home, ".claude", ".credentials.json");
+    await mkdir(join(home, ".claude"), { recursive: true });
+    await writeFile(file, JSON.stringify(claudeBlob("personal-file")));
+    keychain.items.set("Claude Code-credentials/dale", JSON.stringify(claudeBlob(poolToken)));
+    keychain.items.set("Claude Code-credentials/other", JSON.stringify({ mcpOAuth: { s: 1 }, ...claudeBlob("personal-item") }));
+    await stores.claude.remove(isPool);
+    expect(keychain.items.has("Claude Code-credentials/dale")).toBe(false);
+    expect(JSON.parse(keychain.items.get("Claude Code-credentials/other")!)).toEqual({ mcpOAuth: { s: 1 }, ...claudeBlob("personal-item") });
+    expect(JSON.parse(await readFile(file, "utf8"))).toEqual(claudeBlob("personal-file"));
+  });
+
+  it("Claude: takes the pool login out of the file and leaves a personal login in the keychain", async () => {
+    const { home, keychain, stores } = await setup("darwin");
+    const file = join(home, ".claude", ".credentials.json");
+    await mkdir(join(home, ".claude"), { recursive: true });
+    await writeFile(file, JSON.stringify({ keep: 1, ...claudeBlob(poolToken) }));
+    keychain.items.set("Claude Code-credentials/dale", JSON.stringify(claudeBlob("personal-item")));
+    await stores.claude.remove(isPool);
+    expect(JSON.parse(keychain.items.get("Claude Code-credentials/dale")!)).toEqual(claudeBlob("personal-item"));
+    expect(JSON.parse(await readFile(file, "utf8"))).toEqual({ keep: 1 });
+  });
+
+  it("Claude: removes the pool login from every place that holds it", async () => {
+    const { home, keychain, stores } = await setup("darwin");
+    const file = join(home, ".claude", ".credentials.json");
+    await mkdir(join(home, ".claude"), { recursive: true });
+    await writeFile(file, JSON.stringify(claudeBlob(poolToken)));
+    keychain.items.set("Claude Code-credentials/dale", JSON.stringify(claudeBlob(poolToken)));
+    keychain.items.set("Claude Code-credentials/other", JSON.stringify(claudeBlob(poolToken)));
+    await stores.claude.remove(isPool);
+    expect([...keychain.items.keys()]).toEqual([]);
+    await expect(stat(file)).rejects.toThrow();
+  });
+
+  it("agy: takes the pool login out of the file and leaves a personal login in the keychain", async () => {
+    const { home, keychain, stores } = await setup("darwin");
+    const file = join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token");
+    await mkdir(join(home, ".gemini", "antigravity-cli"), { recursive: true });
+    await writeFile(file, JSON.stringify({ ...agyBlob(poolToken), other: 7 }));
+    keychain.items.set(`gemini/antigravity`, AGY_KEYCHAIN_PREFIX + Buffer.from(JSON.stringify(agyBlob("personal-key"))).toString("base64"));
+    await stores.agy.remove(isPool);
+    expect(keychain.items.size).toBe(1);
+    expect(JSON.parse(await readFile(file, "utf8"))).toEqual({ other: 7 });
+  });
+
+  it("agy: takes the pool login out of the keychain and leaves a personal login in the file", async () => {
+    const { home, keychain, stores } = await setup("darwin");
+    const file = join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token");
+    await mkdir(join(home, ".gemini", "antigravity-cli"), { recursive: true });
+    await writeFile(file, JSON.stringify(agyBlob("personal-file")));
+    keychain.items.set(`gemini/antigravity`, AGY_KEYCHAIN_PREFIX + Buffer.from(JSON.stringify(agyBlob(poolToken))).toString("base64"));
+    await stores.agy.remove(isPool);
+    expect(keychain.items.size).toBe(0);
+    expect(JSON.parse(await readFile(file, "utf8")).token.access_token).toBe("personal-file");
+  });
+
+  it("agy on Linux: a personal login in the file stays even when the marker names an applied login", async () => {
+    const { home, stores } = await setup("linux");
+    const file = join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token");
+    await stores.agy.write(pooled(poolToken));
+    await writeFile(file, JSON.stringify(agyBlob("personal-file")));
+    await stores.agy.remove(isPool);
+    expect(JSON.parse(await readFile(file, "utf8")).token.access_token).toBe("personal-file");
+  });
+
+  it("Codex: a personal login stays, a matching one goes", async () => {
+    const { home, stores } = await setup("linux");
+    const file = join(home, ".codex", "auth.json");
+    await mkdir(join(home, ".codex"), { recursive: true });
+    await writeFile(file, JSON.stringify(codexBlob("personal")));
+    await stores.codex.remove(isPool);
+    expect(JSON.parse(await readFile(file, "utf8")).tokens.access_token).toBe("personal");
+    await writeFile(file, JSON.stringify(codexBlob(poolToken)));
+    await stores.codex.remove(isPool);
+    await expect(stat(file)).rejects.toThrow();
   });
 });
 
@@ -686,7 +771,7 @@ describe("Claude keychain with more than one item of the service", () => {
     expect(logs).toEqual(["claude keychain: other items not listed (keychain_read_failed)"]);
   });
 
-  it("logs and goes on at log out when another item cannot be read", async () => {
+  it("goes on at log out when another item cannot be read, then fails so the caller tries again", async () => {
     const { keychain, stores } = await setupMulti();
     keychain.items.set(`${SVC}/dale`, item("a"));
     keychain.items.set(`${SVC}/unknown`, item("b"));
@@ -695,7 +780,7 @@ describe("Claude keychain with more than one item of the service", () => {
       if (account === "unknown") throw new Error("keychain_read_failed");
       return read(service, account);
     };
-    await stores.claude.remove();
+    await expect(stores.claude.remove()).rejects.toThrow("keychain_read_failed");
     expect(keychain.items.has(`${SVC}/dale`)).toBe(false);
     expect(logs).toEqual(["claude keychain: other item not cleaned (keychain_read_failed)"]);
   });
@@ -722,3 +807,107 @@ describe("Claude keychain with more than one item of the service", () => {
     expect(keychain.items.has(`${SVC}/unknown`)).toBe(false);
   });
 });
+
+describe("every place a login is kept", () => {
+  const poolToken = "pool-tok";
+  const isPool = (blob: Record<string, unknown>) => JSON.stringify(blob).includes(poolToken);
+
+  it("Claude lists the keychain items and the file", async () => {
+    const { home, keychain, stores } = await setup("darwin");
+    await mkdir(join(home, ".claude"), { recursive: true });
+    await writeFile(join(home, ".claude", ".credentials.json"), JSON.stringify(claudeBlob("file-tok")));
+    keychain.items.set("Claude Code-credentials/dale", JSON.stringify(claudeBlob(poolToken)));
+    keychain.items.set("Claude Code-credentials/other", JSON.stringify({ mcpOAuth: { s: 1 } }));
+    const all = await stores.claude.readAll!();
+    expect(all.map((blob) => (blob.claudeAiOauth as { accessToken: string }).accessToken)).toEqual([poolToken, "file-tok"]);
+  });
+
+  it("agy lists the keychain item and the file, and a keychain that cannot be read is an error", async () => {
+    const { home, keychain, stores } = await setup("darwin");
+    await mkdir(join(home, ".gemini", "antigravity-cli"), { recursive: true });
+    await writeFile(join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token"), JSON.stringify(agyBlob("file-tok")));
+    keychain.items.set("gemini/antigravity", AGY_KEYCHAIN_PREFIX + Buffer.from(JSON.stringify(agyBlob(poolToken))).toString("base64"));
+    expect((await stores.agy.readAll!()).map((blob) => (blob.token as { access_token: string }).access_token)).toEqual([poolToken, "file-tok"]);
+    keychain.readError = new Error("keychain_read_failed");
+    await expect(stores.agy.readAll!()).rejects.toThrow("keychain_read_failed");
+    await expect(stores.agy.remove(isPool)).rejects.toThrow("keychain_read_failed");
+  });
+
+  it("agy on Linux removes the file login only when the marker owns it and it matches, judged on one read", async () => {
+    const { home, stores } = await setup("linux");
+    const file = join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token");
+    await stores.agy.write(pooled(poolToken));
+    const seen: Record<string, unknown>[] = [];
+    await stores.agy.remove((blob) => (seen.push(blob), isPool(blob)));
+    expect(seen).toHaveLength(1);
+    await expect(stat(file)).rejects.toThrow();
+  });
+});
+
+// The real keychain code over a command runner that fails, as `security` does for a locked keychain.
+describe("the keychain command failing", () => {
+  const SVC = "Claude Code-credentials";
+  const dump = (accounts: string[]) => accounts.map((a) => `keychain: "/k"\n    "acct"<blob>="${a}"\n    "svce"<blob>="${SVC}"\n`).join("");
+  function runner(items: Map<string, string>, fail: { read?: string; delete?: string; dump?: boolean } = {}) {
+    const deleted: string[] = [];
+    const exec = async (args: string[]) => {
+      const flag = (name: string) => args[args.indexOf(name) + 1];
+      if (args[0] === "dump-keychain") return fail.dump ? { code: 1, stdout: "" } : { code: 0, stdout: dump([...items.keys()]) };
+      if (args[0] === "find-generic-password") {
+        const account = flag("-a");
+        if (account === fail.read) return { code: 36, stdout: "" };
+        const value = items.get(account);
+        return value === undefined ? { code: 44, stdout: "" } : { code: 0, stdout: `${value}\n` };
+      }
+      if (args[0] === "delete-generic-password") {
+        const account = flag("-a");
+        if (account === fail.delete) return { code: 36, stdout: "" };
+        deleted.push(account);
+        items.delete(account);
+        return { code: 0, stdout: "" };
+      }
+      return { code: 0, stdout: "" };
+    };
+    return { exec, deleted };
+  }
+  async function build(items: Map<string, string>, fail?: Parameters<typeof runner>[1]) {
+    const home = await mkdtemp(join(tmpdir(), "pam-stores-"));
+    const run = runner(items, fail);
+    return { home, run, stores: createLoginStores({ home, platform: "darwin", keychain: securityKeychain(run.exec), user: "dale", env: {} }) };
+  }
+
+  it("a refused delete is an error, and the personal item is not touched", async () => {
+    const items = new Map([["dale", JSON.stringify(claudeBlob("pool-tok"))], ["other", JSON.stringify(claudeBlob("personal"))]]);
+    const { stores } = await build(items, { delete: "dale" });
+    await expect(stores.claude.remove(isPoolLogin)).rejects.toThrow("keychain_delete_failed");
+    expect(items.has("other")).toBe(true);
+  });
+
+  it("a failing secondary item is an error after the others went", async () => {
+    const items = new Map([["dale", JSON.stringify(claudeBlob("pool-tok"))], ["other", JSON.stringify(claudeBlob("pool-tok"))]]);
+    const { stores, run } = await build(items, { read: "other" });
+    await expect(stores.claude.remove(isPoolLogin)).rejects.toThrow("keychain_read_failed");
+    expect(run.deleted).toEqual(["dale"]);
+  });
+
+  it("a keychain listing that fails is an error", async () => {
+    const items = new Map([["dale", JSON.stringify(claudeBlob("pool-tok"))]]);
+    const { stores } = await build(items, { dump: true });
+    await expect(stores.claude.remove(isPoolLogin)).rejects.toThrow("keychain_read_failed");
+    await expect(stores.claude.readAll!()).rejects.toThrow("keychain_read_failed");
+  });
+
+  it("an item that is already gone is not an error", async () => {
+    const { stores } = await build(new Map());
+    await expect(stores.claude.remove(isPoolLogin)).resolves.toBeUndefined();
+  });
+
+  it("agy: a keychain read that fails is an error, not an empty keychain", async () => {
+    const { stores } = await build(new Map(), {});
+    const failing = createLoginStores({ home: await mkdtemp(join(tmpdir(), "pam-stores-")), platform: "darwin", keychain: securityKeychain(async () => ({ code: 36, stdout: "" })), user: "dale", env: {} });
+    await expect(failing.agy.remove(isPoolLogin)).rejects.toThrow("keychain_read_failed");
+    expect(await stores.agy.read()).toBeNull();
+  });
+});
+
+const isPoolLogin = (blob: Record<string, unknown>) => JSON.stringify(blob).includes("pool-tok");

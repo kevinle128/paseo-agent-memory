@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.1](https://github.com/kevinle128/paseo-agent-memory/compare/v0.8.0...v0.8.1) (2026-12-20)
+
+
+### Bug Fixes
+
+* **claude:** reload sessions after pool credential rotation ([#69](https://github.com/kevinle128/paseo-agent-memory/issues/69)) ([8716164](https://github.com/kevinle128/paseo-agent-memory/commit/871616480986e30b015abca5322c3e774d0f2602))
+
 ## [0.8.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.7.3...v0.8.0) (2026-12-20)
 
 

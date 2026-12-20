@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { createGitSpool, type GitBlobRef, type GitMark, type PaneGit, type TakeInput, type TakeResult } from "../server/capture-git";
+import { createGitSpool, type GitBlob, type GitBlobRef, type GitManifest, type GitMark, type PaneGit, type TakeInput, type TakeResult } from "../server/capture-git";
 import { setup, TURN } from "./support/capture-harness";
 
 const HASH = "f".repeat(64);
@@ -25,6 +25,8 @@ const journalHas = (h: ReturnType<typeof setup>, text: string) => {
   const file = join(h.recorderData, "queue", "capture-marks.jsonl");
   return existsSync(file) && readFileSync(file, "utf8").includes(text);
 };
+/** The manifest of a stored mark, as a replay reads it back from Core. */
+const manifestOf = (h: ReturnType<typeof setup>, mark: { git?: GitMark }) => JSON.parse(h.core.gitBlobs.get(mark.git!.manifest!.sha256)!.toString("utf8")) as GitManifest;
 const linked = { ...TURN, cwd: "/work/task", task: "task-1" };
 
 /** A git capture whose answers the test writes. The spool is the real one, so chunks are read from files. */
@@ -38,13 +40,26 @@ function scripted(h: ReturnType<typeof setup>) {
   const capture = {
     take: async (input: TakeInput) => (calls.push(input), plan(input)),
     link: async (input: { cwd: string; task: string; prev: PaneGit | undefined }): Promise<PaneGit> => (links.push(input), { task: input.task, n: input.prev?.n ?? 0, repos: {}, subs: {}, changes: null, link: { at: 5, anchors: { ".": "b".repeat(40) } } }),
+    blobs: async (git: GitMark | null | undefined) => (git?.manifest ? [git.manifest, ...(await spool.refsOf(git.manifest.sha256).catch(() => [] as GitBlobRef[]))] : []),
     chunk: spool.chunk,
     keep: spool.keep,
     clear: async () => void (stat.n += 1, await spool.clear()),
   };
   const state = (n: number, over: Partial<PaneGit> = {}): PaneGit => ({ task: "task-1", n, repos: { ".": "a".repeat(40) }, subs: {}, changes: `digest-${n}`, ...over });
-  const changed = (n: number, diff = "AAAA"): TakeResult => ({ git: { pane: "ag1", changes: { repos: [{ path: ".", diff, untracked: [] }] }, tree_hash: HASH }, next: state(n) });
-  return { capture, spool, spoolDir, calls, links, stat, state, changed, plan: (f: typeof plan) => void (plan = f) };
+  /** A mark whose manifest is spooled with the values it names, as the real capture does. */
+  const mark = async (manifest: GitManifest): Promise<GitMark> => {
+    const ref = await spool.putBytes(Buffer.from(JSON.stringify(manifest)));
+    const found = new Map<string, GitBlobRef>();
+    const add = (b: GitBlob | undefined) => void (b !== undefined && typeof b !== "string" && found.set(b.sha256, b));
+    for (const r of manifest.changes?.repos ?? []) {
+      add(r.diff);
+      for (const u of r.untracked) add(u.data);
+    }
+    await spool.nameRefs(ref.sha256, [...found.values()]);
+    return { pane: "ag1", manifest: ref, tree_hash: HASH };
+  };
+  const changed = async (n: number, diff = "AAAA"): Promise<TakeResult> => ({ git: await mark({ changes: { repos: [{ path: ".", diff, untracked: [] }] } }), next: state(n) });
+  return { capture, spool, spoolDir, calls, links, stat, state, changed, mark, plan: (f: typeof plan) => void (plan = f) };
 }
 
 const stream = async function* (bytes: Buffer) {
@@ -65,7 +80,8 @@ describe("capture uploader: git state of a pane", () => {
 
     await drain(h, withGit, 2);
     expect(h.core.marks).toHaveLength(2);
-    expect(h.core.marks[0]!.git).toEqual({ pane: "ag1", changes: { repos: [{ path: ".", diff: "AAAA", untracked: [] }] }, tree_hash: HASH });
+    expect(h.core.marks[0]!.git).toEqual({ pane: "ag1", manifest: expect.objectContaining({ total: 1 }), tree_hash: HASH });
+    expect(manifestOf(h, h.core.marks[0]!)).toEqual({ changes: { repos: [{ path: ".", diff: "AAAA", untracked: [] }] } });
     expect(g.calls.map((c) => [c.cwd, c.task, c.pane, c.prev?.n])).toEqual([["/work/task", "task-1", "ag1", undefined], ["/work/task", "task-1", "ag1", 1]]);
     expect(h.core.marks[0]!.d).toBeDefined();
   });
@@ -118,7 +134,7 @@ describe("capture uploader: git state of a pane", () => {
     head = "v2";
 
     await drain(h, up, 1);
-    expect(h.core.marks[0]!.git!.changes!.repos[0]!.diff).toBe("v1");
+    expect(manifestOf(h, h.core.marks[0]!).changes!.repos[0]!.diff).toBe("v1");
   });
 
   it("the mark waits for its snapshot; the agent's next turn is not held", async () => {
@@ -212,9 +228,10 @@ describe("capture uploader: git state of a pane", () => {
     const second = h.make(g2.capture);
     await second.start();
     await second.tick();
-    expect(h.core.marks[0]!.git!.changes!.repos[0]!.diff).toBe("kept");
+    expect(manifestOf(h, h.core.marks[0]!).changes!.repos[0]!.diff).toBe("kept");
     h.exchange("ag1");
     await second.noteTurnEnd(linked);
+    await until(() => g2.calls.length > 0);
     expect(g2.calls[0]!.prev!.n).toBe(1);
   });
 
@@ -225,7 +242,7 @@ describe("capture uploader: git state of a pane", () => {
     let ref!: GitBlobRef;
     g.plan(async (i) => {
       ref = (await g.spool.put(stream(bytes), { left: 0 })) as GitBlobRef;
-      return { git: { pane: "ag1", changes: { repos: [{ path: ".", diff: ref, untracked: [] }] }, tree_hash: HASH }, next: g.state((i.prev?.n ?? 0) + 1) };
+      return { git: await g.mark({ changes: { repos: [{ path: ".", diff: ref, untracked: [] }] } }), next: g.state((i.prev?.n ?? 0) + 1) };
     });
     const up = h.make(g.capture);
     for (let i = 0; i < 2; i++) {
@@ -238,8 +255,11 @@ describe("capture uploader: git state of a pane", () => {
     expect(h.core.marks).toHaveLength(2);
     expect(h.core.gitBlobs.get(sha)!.equals(bytes)).toBe(true);
     // Four chunks of at most 48 KiB, sent once for both turns.
-    expect(h.core.partCalls.map((p) => p.index)).toEqual([0, 1, 2, 3]);
-    expect(h.core.partCalls.every((p) => p.upload_id === sha && p.sha256 === sha && p.total === 4)).toBe(true);
+    const own = h.core.partCalls.filter((p) => p.upload_id === sha);
+    expect(own.map((p) => p.index)).toEqual([0, 1, 2, 3]);
+    expect(own.every((p) => p.sha256 === sha && p.total === 4)).toBe(true);
+    // The manifest goes up first, in one chunk, once for both turns.
+    expect(h.core.partCalls).toHaveLength(5);
     expect(h.core.wireSizes.every((s) => s <= 64 * 1024)).toBe(true);
     await until(() => readdirSync(g.spoolDir).length === 0);
     expect(readdirSync(g.spoolDir)).toEqual([]);
@@ -252,7 +272,7 @@ describe("capture uploader: git state of a pane", () => {
     let ref!: GitBlobRef;
     g.plan(async () => {
       ref = (await g.spool.put(stream(bytes), { left: 0 })) as GitBlobRef;
-      return { git: { pane: "ag1", changes: { repos: [{ path: ".", diff: ref, untracked: [] }] }, tree_hash: HASH }, next: g.state(1) };
+      return { git: await g.mark({ changes: { repos: [{ path: ".", diff: ref, untracked: [] }] } }), next: g.state(1) };
     });
     h.core.gitRestarts = 1;
     const up = h.make(g.capture);
@@ -261,7 +281,9 @@ describe("capture uploader: git state of a pane", () => {
 
     await drain(h, up, 1);
     expect(h.core.marks).toHaveLength(1);
-    expect(h.core.partCalls).toHaveLength(6);
+    // Core drops the staged manifest once and asks for all of it again (one chunk), then takes the value (three chunks).
+    expect(h.core.partCalls).toHaveLength(5);
+    expect(h.core.partCalls.filter((p) => p.upload_id === ref.sha256)).toHaveLength(3);
     expect(h.core.gitBlobs.get(ref.sha256)!.equals(bytes)).toBe(true);
   });
 
@@ -272,16 +294,17 @@ describe("capture uploader: git state of a pane", () => {
     let ref!: GitBlobRef;
     g.plan(async () => {
       ref = (await g.spool.put(stream(bytes), { left: 0 })) as GitBlobRef;
-      return { git: { pane: "ag1", changes: { repos: [{ path: ".", diff: ref, untracked: [] }] }, tree_hash: HASH }, next: g.state(1) };
+      return { git: await g.mark({ changes: { repos: [{ path: ".", diff: ref, untracked: [] }] } }), next: g.state(1) };
     });
     let cut = 12;
     h.core.refusePart = () => (cut-- > 0 ? 502 : null);
     const up = h.make(g.capture);
     h.exchange("ag1");
     await up.noteTurnEnd(linked);
-    for (let i = 0; i < 80 && h.core.marks.length < 1; i++) {
+    for (let i = 0; i < 200 && h.core.marks.length < 1; i++) {
       await up.tick();
       h.clock.now += 120_000;
+      await sleep(10);
     }
     expect(h.core.marks).toHaveLength(1);
     expect(h.core.marks[0]!.git).not.toHaveProperty("error");
@@ -297,7 +320,7 @@ describe("capture uploader: git state of a pane", () => {
       if (!first) return g.changed(2);
       first = false;
       ref = (await g.spool.put(stream(randomBytes(100_000)), { left: 0 })) as GitBlobRef;
-      return { git: { pane: "ag1", changes: { repos: [{ path: ".", diff: ref, untracked: [] }] }, tree_hash: HASH }, next: g.state(1) };
+      return { git: await g.mark({ changes: { repos: [{ path: ".", diff: ref, untracked: [] }] } }), next: g.state(1) };
     });
     const up = h.make(g.capture);
     h.exchange("ag1");
@@ -312,39 +335,45 @@ describe("capture uploader: git state of a pane", () => {
     expect(g.calls[1]!.prev).toBeUndefined();
   });
 
-  it("a mark with a large git state goes alone and does not hold back the marks after it", async () => {
+  it("a large git state goes up as a manifest and the mark stays small, so it never holds back the marks after it", async () => {
     const h = setup();
     const g = scripted(h);
     const many = Array.from({ length: 400 }, (_, i) => ({ path: `src/file-${i}.ts`, mode: 0o644, data: "AAAA" }));
     let n = 0;
-    g.plan(() => (++n === 1 ? { git: { pane: "ag1", changes: { repos: [{ path: ".", diff: "", untracked: many }] }, tree_hash: HASH }, next: g.state(1) } : {}));
+    g.plan(async () => (++n === 1 ? { git: await g.mark({ changes: { repos: [{ path: ".", diff: "", untracked: many }] } }), next: g.state(1) } : {}));
     const up = h.make(g.capture);
     for (let i = 0; i < 3; i++) {
       h.exchange("ag1");
       await up.noteTurnEnd(linked);
-
     }
     await drain(h, up, 3);
     expect(h.core.marks).toHaveLength(3);
-    expect(JSON.stringify(h.core.marks[0]!.git).length).toBeGreaterThan(12 * 1024);
+    expect(Object.keys(h.core.marks[0]!.git!).sort()).toEqual(["manifest", "pane", "tree_hash"]);
+    expect(JSON.stringify(h.core.marks[0]!.git).length).toBeLessThan(400);
+    expect(manifestOf(h, h.core.marks[0]!).changes!.repos[0]!.untracked).toHaveLength(400);
   });
 
-  it("a git state that cannot fit one capture message is the turn's error, and the pane state does not move", async () => {
+  it("a state of 20,000 untracked files is stored whole: the manifest goes up in chunks, then the file values it names", async () => {
     const h = setup();
     const g = scripted(h);
-    const many = Array.from({ length: 9000 }, () => ({ path: `src/${randomBytes(24).toString("hex")}.ts`, mode: 0o644, link: randomBytes(24).toString("hex") }));
-    g.plan(() => ({ git: { pane: "ag1", changes: { repos: [{ path: ".", diff: "", untracked: many }] }, tree_hash: HASH }, next: g.state(1) }));
+    const bytes = randomBytes(130_000);
+    let big!: GitBlobRef;
+    const many = Array.from({ length: 20_000 }, (_, i) => ({ path: `src/${i}/${randomBytes(12).toString("hex")}.ts`, mode: 0o644, data: "AAAA" as GitBlob }));
+    g.plan(async () => {
+      big = (await g.spool.put(stream(bytes), { left: 0 })) as GitBlobRef;
+      return { git: await g.mark({ changes: { repos: [{ path: ".", diff: "", untracked: [...many, { path: "big.bin", mode: 0o644, data: big }] }] } }), next: g.state(1) };
+    });
     const up = h.make(g.capture);
     h.exchange("ag1");
     await up.noteTurnEnd(linked);
-
-    h.exchange("ag1");
-    await up.noteTurnEnd(linked);
-
-    await drain(h, up, 2);
-    expect(h.core.marks[0]!.git).toMatchObject({ pane: "ag1", error: expect.stringContaining("does not fit") });
-    expect(g.calls[1]!.prev).toBeUndefined();
-  });
+    await drain(h, up, 1);
+    const mark = h.core.marks[0]!;
+    expect(mark.git!.error).toBeUndefined();
+    expect(mark.git!.manifest!.total).toBeGreaterThan(20);
+    expect(manifestOf(h, mark).changes!.repos[0]!.untracked).toHaveLength(20_001);
+    expect(h.core.gitBlobs.get(big.sha256)!.equals(bytes)).toBe(true);
+    expect(Math.max(...h.core.wireSizes)).toBeLessThanOrEqual(64 * 1024);
+  }, 60_000);
 
   it("the spool keeps only what a mark or a turn end names, also after a restart, and a wipe removes it with the pane states", async () => {
     const h = setup({ settleMs: 60_000 });
@@ -352,7 +381,7 @@ describe("capture uploader: git state of a pane", () => {
     let kept!: GitBlobRef;
     g.plan(async () => {
       kept = (await g.spool.put(stream(randomBytes(5000)), { left: 0 })) as GitBlobRef;
-      return { git: { pane: "ag1", changes: { repos: [{ path: ".", diff: kept, untracked: [] }] }, tree_hash: HASH }, next: g.state(1) };
+      return { git: await g.mark({ changes: { repos: [{ path: ".", diff: kept, untracked: [] }] } }), next: g.state(1) };
     });
     const up = h.make(g.capture);
     h.exchange("ag1");
@@ -362,8 +391,10 @@ describe("capture uploader: git state of a pane", () => {
     writeFileSync(join(g.spoolDir, stray.sha256), "left behind");
     const second = h.make(g.capture);
     await second.start();
-    await until(() => readdirSync(g.spoolDir).length === 1 && !existsSync(join(g.spoolDir, stray.sha256)));
-    expect(readdirSync(g.spoolDir)).toEqual([kept.sha256]);
+    await until(() => !existsSync(join(g.spoolDir, stray.sha256)));
+    // The value, the manifest that names it, and the list of values kept next to the manifest.
+    expect(readdirSync(g.spoolDir)).toHaveLength(3);
+    expect(readdirSync(g.spoolDir)).toContain(kept.sha256);
     expect(existsSync(join(g.spoolDir, stray.sha256))).toBe(false);
     writeFileSync(join(h.dir, "capture-git-panes.json"), "{}");
     await second.wipe();

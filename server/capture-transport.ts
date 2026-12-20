@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import { gzip } from "node:zlib";
 import type { CaptureResultFrame } from "./account-sync";
-import { GIT_MESSAGE_BYTES } from "./capture-git";
 import { CaptureBusy, type CaptureBatchBody, type CapturePart, type CaptureReply, type Range } from "./capture-uploader";
 
 /** The part of the device channel that capture needs. */
@@ -115,7 +114,7 @@ export function createCaptureTransport(deps: CaptureTransportDeps) {
     });
   }
 
-  async function send(kind: 1 | 2, body: unknown, label: string, limit = CAPTURE_MESSAGE_BYTES): Promise<CaptureReply> {
+  async function send(kind: 1 | 2, body: unknown, label: string): Promise<CaptureReply> {
     const channel = deps.channel();
     if (!channel) throw new Error("no device channel");
     wire(channel);
@@ -128,7 +127,7 @@ export function createCaptureTransport(deps: CaptureTransportDeps) {
     const frame = Buffer.concat([header, payload]);
     const started = now();
     const describe = (outcome: string) => `capture: post ${label} bytes=${frame.length} ms=${now() - started} ${outcome}`;
-    if (frame.length > limit) {
+    if (frame.length > CAPTURE_MESSAGE_BYTES) {
       deps.log?.(describe("not sent, above the message limit"));
       return { status: 413, code: "too_large_local" };
     }
@@ -179,8 +178,7 @@ export function createCaptureTransport(deps: CaptureTransportDeps) {
   }
 
   return {
-    // A batch that carries git state may be bigger: the list of untracked files of a busy repo is a few hundred KiB.
-    post: (batch: CaptureBatchBody) => send(1, batch, `${batch.from_seq}-${batch.to_seq} rows=${batch.rows.length} marks=${batch.turns.length}`, batch.turns.some((m) => m.git) ? GIT_MESSAGE_BYTES : CAPTURE_MESSAGE_BYTES),
+    post: (batch: CaptureBatchBody) => send(1, batch, `${batch.from_seq}-${batch.to_seq} rows=${batch.rows.length} marks=${batch.turns.length}`),
     postPart: (part: CapturePart) => send(2, part, `part seq=${part.seq} ${part.index + 1}/${part.total}`),
   };
 }

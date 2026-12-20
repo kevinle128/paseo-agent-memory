@@ -2,8 +2,7 @@ import { randomBytes, randomUUID, createHash } from "node:crypto";
 import { readdirSync } from "node:fs";
 import { mkdir, readFile, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
-import { gzipSync } from "node:zlib";
-import { GIT_JSON_BYTES, GIT_MESSAGE_BYTES, blobsOf, type GitBlobRef, type GitCapture, type GitMark, type PaneGit } from "./capture-git";
+import { type GitBlobRef, type GitCapture, type GitMark, type PaneGit } from "./capture-git";
 import { lastSeq, pruneBelow, readQueue, type QueueRow } from "./recorder-queue.mjs";
 import { createJournal, type JournalOp } from "./capture-journal";
 import { redactRow } from "./capture-redact";
@@ -193,7 +192,7 @@ export interface CaptureUploaderDeps {
   /** The git remote and toplevel of a folder. Without it no turn gets a project. */
   git?(cwd: string): Promise<{ toplevel: string | null; remote: string | null }>;
   /** Takes the git state of a pane at its turn end and gives the spooled values to Core. Without it no turn carries git state. */
-  gitCapture?: Pick<GitCapture, "take" | "link" | "chunk" | "keep" | "clear">;
+  gitCapture?: Pick<GitCapture, "take" | "link" | "chunk" | "keep" | "clear" | "blobs">;
 }
 
 /** What one capture message may carry (see `CAPTURE_MESSAGE_BYTES`): rows and marks apart, in UTF-8 bytes of JSON before the gzip. */
@@ -214,7 +213,6 @@ const MARKS_PER_BATCH = 200;
 /** Ticks in a row that a segment cannot be read before the plugin sends what lies after it. */
 const STALL_TICKS = 3;
 /** The room the rest of a batch (its header, rows and other marks) may take next to the git state of one mark in one message. */
-const GIT_BATCH_ROOM = 16 * 1024;
 const HEALTH_MS = 60_000;
 
 const sha256 = (text: string | Buffer) => createHash("sha256").update(text).digest("hex");
@@ -290,6 +288,7 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
   const panesFile = join(deps.dir, "capture-git-panes.json");
   /** Turn ends whose snapshot is being taken, and the tail of each pane's snapshots (a pane's snapshots run one after the other). */
   const snapshots = new Set<string>();
+  let snapshotGen = 0;
   const paneChain = new Map<string, Promise<unknown>>();
   let sweeping: Promise<void> | null = null;
   /** Chunk uploads that Core asked for and then asked for again, for the batch that is out. */
@@ -417,22 +416,21 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
     await sweepSpool();
   }
 
-  /** The git state of one mark must go in one message: under the size Core inflates, and gzipped under the message limit. */
-  function fitsOneMessage(git: GitMark): boolean {
-    const json = JSON.stringify(git);
-    return Buffer.byteLength(json) <= GIT_JSON_BYTES && gzipSync(json).length + GIT_BATCH_ROOM <= GIT_MESSAGE_BYTES;
-  }
-
-  /** The values of a mark's git state that the spool must keep. */
-  const spooled = (git: GitMark | null | undefined) => blobsOf(git).map((b) => b.sha256);
+  /** The values of a mark's git state that the spool must keep: its manifest and what the manifest names. */
+  const spooled = async (git: GitMark | null | undefined) => (deps.gitCapture ? (await deps.gitCapture.blobs(git)).map((b) => b.sha256) : []);
 
   /** Deletes the spool files that no mark or turn end names. Not while a snapshot runs: its files are not in the journal yet. */
   function sweepSpool(): Promise<void> {
     if (!deps.gitCapture || snapshots.size > 0 || sweeping) return sweeping ?? Promise.resolve();
-    const keep = new Set<string>();
-    for (const m of marks) for (const sha of spooled(m.git)) keep.add(sha);
-    for (const p of pending) for (const sha of spooled(p.git)) keep.add(sha);
-    const run: Promise<void> = deps.gitCapture.keep(keep).catch(() => undefined).finally(() => void (sweeping = null));
+    const keepNow = async () => {
+      const gen = snapshotGen;
+      const keep = new Set<string>();
+      for (const m of marks) for (const sha of await spooled(m.git)) keep.add(sha);
+      for (const p of pending) for (const sha of await spooled(p.git)) keep.add(sha);
+      // A snapshot that began while the list was read has files that are not in the list yet.
+      if (snapshots.size === 0 && gen === snapshotGen) await deps.gitCapture!.keep(keep);
+    };
+    const run: Promise<void> = keepNow().catch(() => undefined).finally(() => void (sweeping = null));
     sweeping = run;
     return run;
   }
@@ -463,13 +461,13 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
   function startSnapshot(p: PendingEnd) {
     const pane = p.agent!;
     snapshots.add(p.turn_id);
+    snapshotGen += 1;
     const run = (paneChain.get(pane) ?? Promise.resolve())
       .then(async () => {
         await sweeping;
         let out: { git?: GitMark; next?: PaneGit };
         try {
           out = await deps.gitCapture!.take({ cwd: p.cwd!, task: p.task!, pane, prev: panes.get(pane) });
-          if (out.git && !fitsOneMessage(out.git)) out = { git: { pane, error: "the git state does not fit one capture message" } };
         } catch (error) {
           out = { git: { pane, error: ((error as Error).message || "snapshot failed").slice(0, 300) } };
         }
@@ -710,7 +708,7 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
       // Bytes on the wire, not UTF-16 code units: injected text may hold any letters.
       const size = Buffer.byteLength(JSON.stringify(m), "utf8");
       if (size > Math.min(MARK_BYTES, partBytes) && typeof m.injected === "string") return partsTaken || picked.length >= markCap ? { marks: picked, big: null } : { marks: [...picked, m], big: m };
-      // A mark above the byte budget (its git state) goes alone, as the first of a batch.
+      // A mark above the byte budget goes alone, as the first of a batch.
       if (picked.length >= markCap || (picked.length > 0 && bytes + size > MARK_BYTES)) break;
       picked.push(m);
       bytes += size;
@@ -940,7 +938,7 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
       }
       if (reply.status === 409 && reply.code === "parts_missing" && reply.blobsMissing?.length) {
         // Core asks for chunks of git values: they go up from the spool, then the same batch goes again.
-        const named = turns.flatMap((m) => blobsOf(m.git).map((b) => ({ ref: b, seq: m.end_seq })));
+        const named = (await Promise.all(turns.map(async (m) => (await deps.gitCapture!.blobs(m.git)).map((b) => ({ ref: b, seq: m.end_seq }))))).flat();
         const limit = BAD_BATCH_TRIES + Math.ceil(Math.max(0, ...named.map((n) => n.ref.total)) / 1000);
         // Only a round that went up whole and still left Core asking counts; a round cut short by the network is tried again.
         const sent = blobTries >= limit ? "lost" : await sendBlobs(reply.blobsMissing, named);
@@ -948,7 +946,7 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
         if (sent === "ok") blobTries += 1;
         else {
           blobTries = 0;
-          await dropGit(turns.filter((m) => m.git && blobsOf(m.git).length > 0), "the spooled git values could not be given to Core");
+          await dropGit(turns.filter((m) => m.git?.manifest), "the spooled git values could not be given to Core");
         }
         continue;
       }

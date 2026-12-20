@@ -1,9 +1,9 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync, chmodSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createGitCapture } from "../../server/capture-git";
 import { createCaptureUploader } from "../../server/capture-uploader";
@@ -12,12 +12,14 @@ import { sleep } from "../support/recorder-harness";
 import { openCaptureChannel } from "./support/capture-channel";
 
 /**
- * Opt-in end-to-end run of the git state of a pane against Core's capture side from its branch: the real device channel, the real
- * uploader and git capture, a real repo in a temp folder. A 50 MB untracked file goes up as chunks and comes back byte for byte.
+ * Opt-in end-to-end run of the git state of a pane against Core's capture side (master, with the manifest): the real device channel,
+ * the real uploader and git capture, a real repo in a temp folder. 20,000 untracked files and a 50 MB file go up as a manifest and
+ * chunks, come back through the blob route, and a replay from the remote and Core's answers hashes to the recorded `tree_hash`.
  *   PAM_E2E=1 PAM_E2E_CORE_DIR=<Agent-Memory checkout> npx vitest run tests/e2e/capture-git.e2e.test.ts
  */
 const E2E = process.env.PAM_E2E === "1" && !!process.env.PAM_E2E_CORE_DIR;
-const BIG = 50 * 1024 * 1024;
+const BIG = Number(process.env.PAM_E2E_BIG ?? 50 * 1024 * 1024);
+const FILES = Number(process.env.PAM_E2E_FILES ?? 20_000);
 
 describe.skipIf(!E2E)("capture: git state of a pane, from the repo to Core", () => {
   let root = "";
@@ -67,6 +69,9 @@ describe.skipIf(!E2E)("capture: git state of a pane, from the repo to Core", () 
     git(ws, "add", "-A");
     git(ws, "commit", "-qm", "init");
     git(ws, "push", "-q", "origin", "HEAD:main");
+    // As in a clone of a remote that has a default branch: the anchor of the first checkpoint is the merge base with it.
+    git(ws, "fetch", "-q", "origin");
+    git(ws, "remote", "set-head", "origin", "main");
 
     Object.assign(process.env, { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: join(root, "empty-gitconfig") });
     const uploader = createCaptureUploader({
@@ -93,9 +98,25 @@ describe.skipIf(!E2E)("capture: git state of a pane, from the repo to Core", () 
       }
     };
     const turns = async () => ((await coreCall("/v1/devices/history", { limit: 10 })).json.data!.turns as { turn_id: string; git?: any }[]).sort((a, b) => a.turn_id.localeCompare(b.turn_id));
+    /** A blob of a turn as a replay reads it: through the blob route, in slices. */
+    const blob = async (turn_id: string, ref: { sha256: string; size: number }) => {
+      const parts: Buffer[] = [];
+      for (let offset = 0; offset < ref.size; ) {
+        const slice = (await coreCall("/v1/devices/history-git-blob", { turn_id, sha256: ref.sha256, offset, length: 4 * 1024 * 1024 })).json.data!;
+        const bytes = Buffer.from(slice.data as string, "base64");
+        expect(bytes.length).toBeGreaterThan(0);
+        parts.push(bytes);
+        offset += bytes.length;
+      }
+      const all = Buffer.concat(parts);
+      expect(createHash("sha256").update(all).digest("hex")).toBe(ref.sha256);
+      return all;
+    };
+    const bytesOf = async (turn_id: string, v: string | { sha256: string; size: number } | undefined) => (v === undefined ? Buffer.alloc(0) : typeof v === "string" ? Buffer.from(v, "base64") : blob(turn_id, v));
 
-    // Hundreds of untracked files: the changes of the first turn are a mark far above the 64 KiB of an ordinary message.
-    for (let i = 0; i < 600; i++) await writeFile(join(ws, `notes/n-${i}.md`.replace("notes/", "")), i % 3 === 0 ? randomBytes(9000) : `note ${i}\n`);
+    // 20,000 untracked files: far above what one capture message of 64 KiB could hold as a list.
+    for (let d = 0; d < 100; d++) mkdirSync(join(ws, `d${d}`), { recursive: true });
+    for (let i = 0; i < FILES; i++) writeFileSync(join(ws, `d${i % 100}/f-${i}.txt`), i % 100 === 0 ? randomBytes(9000) : `note ${i}\n`);
     const big = randomBytes(BIG);
     await writeFile(join(ws, "big.bin"), big);
     await turn(1);
@@ -106,26 +127,34 @@ describe.skipIf(!E2E)("capture: git state of a pane, from the repo to Core", () 
 
     const held = await turns();
     expect(held).toHaveLength(3);
-    const first = held.find((t) => t.git?.checkpoint)!;
-    expect(first.git).toMatchObject({ pane: "pane-1", tree_hash: expect.stringMatching(/^[0-9a-f]{64}$/) });
-    expect(first.git.checkpoint.repos[0]).toMatchObject({ path: ".", anchor: expect.any(String) });
-    expect(first.git.changes.repos[0].untracked).toHaveLength(601);
-    const file = first.git.changes.repos[0].untracked.find((u: { path: string }) => u.path === "big.bin");
+    const first = held.find((t) => t.git?.manifest)!;
+    // The mark is small: the manifest by reference, the pane and the hash, nothing else.
+    expect(first.git).toMatchObject({ pane: "pane-1", tree_hash: expect.stringMatching(/^[0-9a-f]{64}$/), manifest: { sha256: expect.any(String), size: expect.any(Number) } });
+    expect(first.git.checkpoint).toBeUndefined();
+    const manifest = JSON.parse((await blob(first.turn_id, first.git.manifest)).toString("utf8"));
+    expect(manifest.checkpoint.repos[0]).toMatchObject({ path: ".", anchor: expect.any(String) });
+    expect(manifest.changes.repos[0].untracked).toHaveLength(FILES + 1);
+    const file = manifest.changes.repos[0].untracked.find((u: { path: string }) => u.path === "big.bin");
     expect(file.data).toMatchObject({ sha256: createHash("sha256").update(big).digest("hex"), size: BIG });
     // The quiet turn stores no git state; the commit stores a checkpoint with no anchor.
     expect(held.filter((t) => !t.git)).toHaveLength(1);
-    expect(held.filter((t) => t.git?.checkpoint)).toHaveLength(2);
-    expect(held.find((t) => t.git?.checkpoint && t !== first)!.git.checkpoint.repos[0].anchor).toBeUndefined();
+    expect(held.filter((t) => t.git?.manifest)).toHaveLength(2);
+    const second = held.find((t) => t.git?.manifest && t !== first)!;
+    expect(JSON.parse((await blob(second.turn_id, second.git.manifest)).toString("utf8")).checkpoint.repos[0].anchor).toBeUndefined();
 
-    // The blob route gives the file back in slices, byte for byte.
-    const hash = createHash("sha256");
-    for (let offset = 0; offset < BIG; ) {
-      const slice = (await coreCall("/v1/devices/history-git-blob", { turn_id: first.turn_id, sha256: file.data.sha256, offset, length: 4 * 1024 * 1024 })).json.data!;
-      const bytes = Buffer.from(slice.data as string, "base64");
-      expect(bytes.length).toBeGreaterThan(0);
-      hash.update(bytes);
-      offset += bytes.length;
+    // A replay from the remote and Core's answers alone: the anchor, the patch, the changes. Its hash is the recorded one.
+    const dest = join(root, "replay");
+    git(root, "clone", "-q", bare, dest);
+    git(dest, "checkout", "-q", manifest.checkpoint.repos[0].anchor);
+    const patch = await bytesOf(first.turn_id, manifest.checkpoint.repos[0].patch);
+    if (patch.length > 0) execFileSync("git", ["-C", dest, "apply", "--binary", "-"], { input: patch, env: env() });
+    for (const u of manifest.changes.repos[0].untracked) {
+      const full = join(dest, u.path);
+      mkdirSync(dirname(full), { recursive: true });
+      writeFileSync(full, await bytesOf(first.turn_id, u.data));
+      chmodSync(full, u.mode);
     }
-    expect(hash.digest("hex")).toBe(file.data.sha256);
-  }, 600_000);
+    const replayed = await createGitCapture({ dir: join(root, "replay-spool"), now: Date.now }).take({ cwd: dest, task: "r", pane: "r", prev: undefined });
+    expect(replayed.git!.tree_hash).toBe(first.git.tree_hash);
+  }, 900_000);
 });

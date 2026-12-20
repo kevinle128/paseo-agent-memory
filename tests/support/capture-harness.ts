@@ -6,7 +6,7 @@ import { gzipSync } from "node:zlib";
 import { afterEach } from "vitest";
 import { openQueue } from "../../server/recorder-queue.mjs";
 import { CAPTURE_MESSAGE_BYTES } from "../../server/capture-transport";
-import { GIT_MESSAGE_BYTES, blobsOf, type GitCapture } from "../../server/capture-git";
+import { type GitBlob, type GitBlobRef, type GitCapture, type GitManifest } from "../../server/capture-git";
 import { createCaptureUploader, type CaptureBatchBody, type CapturePart, type CaptureReply, type PartRef, type Range, type RowRef, type WireMark } from "../../server/capture-uploader";
 
 const dirs: string[] = [];
@@ -72,7 +72,7 @@ export class FakeCore {
   private tooLarge(body: unknown): boolean {
     const size = wireBytes(body);
     this.wireSizes.push(size);
-    return size > ((body as CaptureBatchBody).turns?.some((m) => m.git) ? GIT_MESSAGE_BYTES : CAPTURE_MESSAGE_BYTES);
+    return size > CAPTURE_MESSAGE_BYTES;
   }
   stream = (id: string): Stream => {
     let s = this.streams.get(id);
@@ -109,13 +109,13 @@ export class FakeCore {
     return bytes.length === ref.size && createHash("sha256").update(bytes).digest("hex") === ref.sha256 ? { text } : { reply: { status: 409, code: "parts_missing", restart: true } };
   }
 
-  /** Core's rule for git values: a value it holds needs no chunks; the others must be fully staged, else it names what lacks. */
-  private gitMissing(b: CaptureBatchBody): CaptureReply | null {
+  /** Core's rule for one round of git values: a value it holds needs no chunks; the others must be fully staged, else it names what lacks. */
+  private blobsLacking(streamId: string, refs: GitBlobRef[]): NonNullable<CaptureReply["blobsMissing"]> {
     const report: NonNullable<CaptureReply["blobsMissing"]> = [];
-    for (const ref of b.turns.flatMap((m) => blobsOf(m.git))) {
+    for (const ref of refs) {
       if (this.gitBlobs.has(ref.sha256) || report.some((r) => r.sha256 === ref.sha256)) continue;
       const have = new Map<number, string>();
-      for (const [key, chunks] of this.staged) if (key.startsWith(`${b.stream_id}:`) && key.endsWith(`:${ref.sha256}`)) for (const [i, d] of chunks) have.set(i, d);
+      for (const [key, chunks] of this.staged) if (key.startsWith(`${streamId}:`) && key.endsWith(`:${ref.sha256}`)) for (const [i, d] of chunks) have.set(i, d);
       const missing = Array.from({ length: ref.total }, (_, i) => i).filter((i) => !have.has(i));
       if (missing.length > 0) {
         report.push({ sha256: ref.sha256, missing });
@@ -129,6 +129,26 @@ export class FakeCore {
         continue;
       }
       this.gitBlobs.set(ref.sha256, bytes);
+    }
+    return report;
+  }
+
+  /** Core asks for the manifests first; only when it holds them does it read them and ask for the values they name. */
+  private gitMissing(b: CaptureBatchBody): CaptureReply | null {
+    const manifests = b.turns.flatMap((m) => (m.git?.manifest ? [m.git.manifest] : []));
+    let report = this.blobsLacking(b.stream_id, manifests);
+    if (report.length === 0) {
+      const inner: GitBlobRef[] = [];
+      const add = (v: GitBlob | undefined) => void (v !== undefined && typeof v !== "string" && inner.push(v));
+      for (const ref of manifests) {
+        const m = JSON.parse(this.gitBlobs.get(ref.sha256)!.toString("utf8")) as GitManifest;
+        for (const r of m.checkpoint?.repos ?? []) add(r.patch);
+        for (const r of m.changes?.repos ?? []) {
+          add(r.diff);
+          for (const u of r.untracked) add(u.data);
+        }
+      }
+      report = this.blobsLacking(b.stream_id, inner);
     }
     return report.length > 0 ? { status: 409, code: "parts_missing", blobsMissing: report } : null;
   }
@@ -256,7 +276,7 @@ export interface HarnessOptions {
   segmentBytes?: number;
   partBytes?: number;
   injections?: { session: string; text: string; at: string }[];
-  gitCapture?: Pick<GitCapture, "take" | "link" | "chunk" | "keep" | "clear">;
+  gitCapture?: Pick<GitCapture, "take" | "link" | "chunk" | "keep" | "clear" | "blobs">;
 }
 
 export function setup(over: HarnessOptions = {}) {

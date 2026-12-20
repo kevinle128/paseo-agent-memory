@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { lstat, mkdir, open, readdir, readlink, realpath, rename, rm, stat } from "node:fs/promises";
+import { lstat, mkdir, open, readFile, readdir, readlink, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { isAbsolute, join, relative, sep } from "node:path";
 
 /**
@@ -28,8 +28,8 @@ export interface GitUntracked {
   data?: GitBlob;
 }
 
-export interface GitMark {
-  pane: string;
+/** The git state of one turn: the checkpoint and the uncommitted changes. It goes to Core as a blob (`GitMark.manifest`), never inside the mark. */
+export interface GitManifest {
   checkpoint?: {
     taken_at: number;
     top_remote: string;
@@ -37,6 +37,12 @@ export interface GitMark {
     submodules: Record<string, string>;
   };
   changes?: { repos: { path: string; diff: GitBlob; untracked: GitUntracked[] }[] };
+}
+
+/** What a turn mark carries: the manifest by reference and the workspace hash, so the mark is small however large the workspace is. */
+export interface GitMark {
+  pane: string;
+  manifest?: GitBlobRef;
   tree_hash?: string;
   error?: string;
 }
@@ -75,20 +81,14 @@ export interface TakeResult {
  */
 export const CHUNK_BYTES = 48 * 1024;
 /**
- * A value up to this size goes inline, as long as the inline text of the checkpoint, and that of the changes, each stay within
- * `INLINE_BUDGET` (base64 characters). An inline value saves the part messages a spooled value costs.
+ * A value up to this size goes inline in the manifest; a bigger one is a spooled blob. The manifest has no size limit, so the
+ * inline text has none either: a tiny value never costs a part message of its own.
  */
 const INLINE_BYTES = 4096;
-const INLINE_BUDGET = 96 * 1024;
-/**
- * What one capture message with git state may take. A batch that carries git is allowed more than `CAPTURE_MESSAGE_BYTES` because
- * the list of untracked files of a busy repo is a few hundred KiB of JSON. Core takes a frame up to 512 KiB and a body of 1 MiB
- * inflated; the limits here leave room for the rest of the batch.
- */
-export const GIT_MESSAGE_BYTES = 256 * 1024;
-export const GIT_JSON_BYTES = 896 * 1024;
+const INLINE_BUDGET = Number.POSITIVE_INFINITY;
 const GIT_TIMEOUT_MS = 120_000;
 const FILE_BATCH = 32;
+const REFS_SUFFIX = ".refs";
 
 const GIT_ENV = { GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" };
 /** A patch that `git apply` reads on any machine, whatever the user's git configuration says. */
@@ -207,8 +207,28 @@ export function createGitSpool(dir: string) {
     }
   }
 
+  /** Keeps `bytes` whole as a spool file, however small: the value of a manifest is always a reference. */
+  async function putBytes(bytes: Buffer): Promise<GitBlobRef> {
+    const sha = sha256Of(bytes);
+    await ensure();
+    if (!(await stat(file(sha)).then((s) => s.size === bytes.length, () => false))) {
+      const path = join(dir, `.tmp-${randomBytes(6).toString("hex")}`);
+      await writeFile(path, bytes, { mode: 0o600 });
+      await rename(path, file(sha));
+    }
+    return { sha256: sha, size: bytes.length, total: Math.max(1, Math.ceil(bytes.length / CHUNK_BYTES)) };
+  }
+
   return {
     put,
+    putBytes,
+    /** The spooled values that a manifest names, kept next to it so that no turn has to parse the manifest again. */
+    async nameRefs(manifest: string, refs: GitBlobRef[]): Promise<void> {
+      const path = join(dir, `.tmp-${randomBytes(6).toString("hex")}`);
+      await writeFile(path, JSON.stringify(refs), { mode: 0o600 });
+      await rename(path, `${file(manifest)}${REFS_SUFFIX}`);
+    },
+    refsOf: (manifest: string) => readFile(`${file(manifest)}${REFS_SUFFIX}`, "utf8").then((t) => JSON.parse(t) as GitBlobRef[]),
     has: (ref: { sha256: string; size: number }) => stat(file(ref.sha256)).then((s) => s.size === ref.size, () => false),
     /** The base64 of one chunk of a spooled value. Throws when the file is gone or too short. */
     async chunk(ref: GitBlobRef, index: number): Promise<string> {
@@ -226,22 +246,25 @@ export function createGitSpool(dir: string) {
     },
     /** Deletes every spool file whose name is not in `keep`, and every temporary file. */
     async keep(keep: ReadonlySet<string>): Promise<void> {
-      for (const name of await readdir(dir).catch(() => [] as string[])) if (!keep.has(name)) await rm(join(dir, name), { force: true });
+      for (const name of await readdir(dir).catch(() => [] as string[])) {
+        const owner = name.endsWith(REFS_SUFFIX) ? name.slice(0, -REFS_SUFFIX.length) : name;
+        if (!keep.has(owner)) await rm(join(dir, name), { force: true });
+      }
     },
     clear: () => rm(dir, { recursive: true, force: true }),
   };
 }
 
-/** Every value of a mark that went to the spool. */
-export function blobsOf(git: GitMark | undefined | null): GitBlobRef[] {
-  const out: GitBlobRef[] = [];
-  const add = (b: GitBlob | undefined) => void (b !== undefined && typeof b !== "string" && out.push(b));
-  for (const r of git?.checkpoint?.repos ?? []) add(r.patch);
-  for (const r of git?.changes?.repos ?? []) {
+/** Every value of a manifest that went to the spool. */
+function innerRefs(manifest: GitManifest): GitBlobRef[] {
+  const found = new Map<string, GitBlobRef>();
+  const add = (b: GitBlob | undefined) => void (b !== undefined && typeof b !== "string" && found.set(b.sha256, b));
+  for (const r of manifest.checkpoint?.repos ?? []) add(r.patch);
+  for (const r of manifest.changes?.repos ?? []) {
     add(r.diff);
     for (const u of r.untracked) add(u.data);
   }
-  return out;
+  return [...found.values()];
 }
 
 interface Repo {
@@ -361,7 +384,7 @@ export function createGitCapture(deps: { dir: string; now(): number }) {
   }
 
   async function checkpointOf(repos: Repo[], heads: Record<string, string>, subs: Record<string, string>, prev: PaneGit | undefined, link: PaneGit["link"], budget: { left: number }) {
-    const out: NonNullable<GitMark["checkpoint"]>["repos"] = [];
+    const out: NonNullable<GitManifest["checkpoint"]>["repos"] = [];
     for (const repo of repos) {
       const head = heads[repo.path]!;
       const base = prev?.repos[repo.path];
@@ -378,7 +401,7 @@ export function createGitCapture(deps: { dir: string; now(): number }) {
    * again); `store` copies it to the spool, and is called only when the changes are to be sent.
    */
   async function changesOf(repos: Repo[], others: Repo[], heads: Record<string, string>, budget: { left: number }) {
-    const value: NonNullable<GitMark["changes"]> = { repos: [] };
+    const value: NonNullable<GitManifest["changes"]> = { repos: [] };
     const later: (() => Promise<void>)[] = [];
     const keys: unknown[] = [];
     for (const repo of [...repos, ...others]) {
@@ -461,10 +484,18 @@ export function createGitCapture(deps: { dir: string; now(): number }) {
       await changes.store();
       const top = repos[0]!;
       const tree_hash = await treeHash(top, subs);
+      const manifest: GitManifest = { ...(checkpoint ? { checkpoint } : {}), changes: changes.value };
+      const ref = await spool.putBytes(Buffer.from(JSON.stringify(manifest)));
+      await spool.nameRefs(ref.sha256, innerRefs(manifest));
       return {
-        git: { pane: input.pane, ...(checkpoint ? { checkpoint } : {}), changes: changes.value, tree_hash },
+        git: { pane: input.pane, manifest: ref, tree_hash },
         next: { task: input.task, n: (input.prev?.n ?? 0) + 1, repos: heads, subs, changes: changes.digest },
       };
+    },
+    /** Every spooled value of a mark: its manifest and the values the manifest names. */
+    async blobs(git: GitMark | undefined | null): Promise<GitBlobRef[]> {
+      if (!git?.manifest) return [];
+      return [git.manifest, ...(await spool.refsOf(git.manifest.sha256).catch(() => [] as GitBlobRef[]))];
     },
     chunk: spool.chunk,
     keep: spool.keep,

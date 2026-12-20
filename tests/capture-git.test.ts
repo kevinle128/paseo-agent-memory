@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { CHUNK_BYTES, GitSnapshotError, blobsOf, createGitCapture, createGitSpool, type GitBlob, type GitMark, type PaneGit } from "../server/capture-git";
+import { CHUNK_BYTES, GitSnapshotError, createGitCapture, createGitSpool, type GitBlob, type GitManifest, type GitMark, type PaneGit } from "../server/capture-git";
 
 /** A git that depends on nothing of this machine: no user or system configuration, a fixed author, local transports allowed. */
 const saved = { ...process.env };
@@ -61,20 +61,29 @@ function capture() {
   return { c, dir };
 }
 
+/** A turn mark with its manifest read back from the spool, as a replay reads it from Core. */
+type Seen = GitMark & GitManifest;
+
+async function resolved(c: Parameters<typeof bytesOf>[0], git: GitMark): Promise<Seen> {
+  return { ...git, ...(git.manifest ? (JSON.parse((await bytesOf(c, git.manifest)).toString("utf8")) as GitManifest) : {}) };
+}
+
 /** A pane that takes a snapshot at each turn, as the uploader does: the state moves only when a snapshot was made. */
 function pane(cwd: string, task = "task-1") {
   const { c, dir } = capture();
   let prev: PaneGit | undefined;
-  const marks: GitMark[] = [];
+  const marks: Seen[] = [];
   return {
     c,
     dir,
     marks,
-    async turn(): Promise<GitMark | undefined> {
+    async turn(): Promise<Seen | undefined> {
       const out = await c.take({ cwd, task, pane: "pane-1", prev });
       if (out.next) prev = out.next;
-      if (out.git) marks.push(out.git);
-      return out.git;
+      if (!out.git) return undefined;
+      const seen = await resolved(c, out.git);
+      marks.push(seen);
+      return seen;
     },
   };
 }
@@ -98,7 +107,7 @@ const apply = (dir: string, patch: Buffer) => {
  * Rebuilds the workspace of the pane at its newest mark from the remote alone: the anchor, every patch after it, then the changes
  * of that mark's turn. Its hash, taken the way the plugin takes it, must be the hash the mark carries.
  */
-async function replayHash(c: ReturnType<typeof capture>["c"], bare: string, marks: GitMark[]): Promise<string> {
+async function replayHash(c: ReturnType<typeof capture>["c"], bare: string, marks: Seen[]): Promise<string> {
   const dest = fresh("replay");
   git(root, "clone", "-q", bare, dest);
   const checkpoints = marks.filter((m) => m.checkpoint);
@@ -126,11 +135,11 @@ async function replayHash(c: ReturnType<typeof capture>["c"], bare: string, mark
  * point to a commit that a squash removed), at its anchor with every patch after it; the other submodules at the pinned commits;
  * then the changes of every repo. Gives the workspace hash, taken the way the plugin takes it.
  */
-async function replayChain(c: ReturnType<typeof capture>["c"], marks: GitMark[], bares: Record<string, string>): Promise<string> {
+async function replayChain(c: ReturnType<typeof capture>["c"], marks: Seen[], bares: Record<string, string>): Promise<string> {
   const dest = fresh("replay");
   const checkpoints = marks.filter((m) => m.checkpoint);
   const last = checkpoints.at(-1)!.checkpoint!;
-  const part = (m: GitMark, path: string) => m.checkpoint!.repos.find((r) => r.path === path);
+  const part = (m: Seen, path: string) => m.checkpoint!.repos.find((r) => r.path === path);
   const dirOf = (path: string) => (path === "." ? dest : join(dest, path));
   for (const { path } of last.repos) {
     git(root, "clone", "-q", bares[path]!, dirOf(path));
@@ -166,7 +175,7 @@ describe("git snapshot of a pane", () => {
   it("every kind of change in a repo replays to the workspace hash recorded at that turn", async () => {
     const { bare, ws } = repoWithOrigin();
     const p = pane(ws);
-    const turns: { label: string; mark: GitMark | undefined; marks: number }[] = [];
+    const turns: { label: string; mark: Seen | undefined; marks: number }[] = [];
     const turn = async (label: string) => void turns.push({ label, mark: await p.turn(), marks: p.marks.length });
 
     await turn("start");
@@ -252,15 +261,16 @@ describe("git snapshot of a pane", () => {
   it("the remote of the top repo is sent without user info; many files give the same changes digest on a quiet turn", async () => {
     const { ws } = repoWithOrigin();
     git(ws, "remote", "set-url", "origin", "https://user:secret@example.com/team/repo.git");
-    // 70 files of 3 KiB use up the inline budget, so some values are inline and some are spooled.
+    // 70 files of 3 KiB are all inline (the manifest has no size limit); one file above 4 KiB is a spooled value.
     for (let i = 0; i < 70; i++) write(join(ws, `notes/n-${i}.md`), randomBytes(3000));
+    write(join(ws, "notes/large.bin"), randomBytes(5000));
     const p = pane(ws);
     const first = (await p.turn())!;
     expect(first.checkpoint!.top_remote).toBe("https://example.com/team/repo.git");
     const untracked = first.changes!.repos[0]!.untracked;
-    expect(untracked).toHaveLength(70);
-    expect(untracked.some((u) => typeof u.data === "string")).toBe(true);
-    expect(untracked.some((u) => typeof u.data === "object")).toBe(true);
+    expect(untracked).toHaveLength(71);
+    expect(untracked.filter((u) => typeof u.data === "string")).toHaveLength(70);
+    expect(untracked.filter((u) => typeof u.data === "object")).toHaveLength(1);
     expect(await p.turn()).toBeUndefined();
   });
 
@@ -281,10 +291,10 @@ describe("git snapshot of a pane", () => {
     git(ws, "commit", "-qm", "work");
     git(ws, "push", "-q", "origin", "HEAD:main");
     const out = await c.take({ cwd: ws, task: "t", pane: "p", prev: linkedState });
-    const repo = out.git!.checkpoint!.repos[0]!;
+    const repo = (await resolved(c, out.git!)).checkpoint!.repos[0]!;
     // The remote's default branch holds the new commit by now, so a merge base taken at the turn end would be HEAD itself.
     expect(repo).toMatchObject({ anchor: base, head: git(ws, "rev-parse", "HEAD") });
-    expect(out.git!.checkpoint!.taken_at).toBe(linkedState.link!.at);
+    expect((await resolved(c, out.git!)).checkpoint!.taken_at).toBe(linkedState.link!.at);
     expect(out.next!.link).toBeUndefined();
     const dest = fresh("anchor-replay");
     git(root, "clone", "-q", bare, dest);
@@ -292,7 +302,7 @@ describe("git snapshot of a pane", () => {
     apply(dest, await bytesOf(c, repo.patch));
     expect(readFileSync(join(dest, "work.txt"), "utf8")).toBe("work\n");
     // The same task linked again does not move the chain; a state with a link and no checkpoint is not a chain yet.
-    expect((await c.take({ cwd: ws, task: "other", pane: "p", prev: linkedState })).git!.checkpoint!.repos[0]!.anchor).toBe(git(ws, "rev-parse", "HEAD"));
+    expect((await resolved(c, (await c.take({ cwd: ws, task: "other", pane: "p", prev: linkedState })).git!)).checkpoint!.repos[0]!.anchor).toBe(git(ws, "rev-parse", "HEAD"));
   });
 
   it("a master repo with a task submodule replays to the recorded workspace hash at each turn", async () => {
@@ -455,7 +465,7 @@ describe("git snapshot of a pane", () => {
     const same = await c.take({ cwd: ws, task: "a", pane: "p", prev: one.next });
     const other = await c.take({ cwd: ws, task: "b", pane: "p", prev: one.next });
     expect(same).toEqual({});
-    expect(other.git!.checkpoint!.repos[0]!.anchor).toBeDefined();
+    expect((await resolved(c, other.git!)).checkpoint!.repos[0]!.anchor).toBeDefined();
     expect(other.next!.n).toBe(2);
     await expect(c.take({ cwd: join(root, "not-a-repo"), task: "a", pane: "p", prev: undefined })).rejects.toBeInstanceOf(GitSnapshotError);
     const empty = fresh("unborn");
@@ -584,10 +594,20 @@ describe("git spool", () => {
     expect(existsSync(join(dir, b.sha256))).toBe(false);
   });
 
-  it("blobsOf lists the values of a mark that went to the spool", () => {
-    const ref = { sha256: "a".repeat(64), size: 5, total: 1 };
-    const git: GitMark = { pane: "p", checkpoint: { taken_at: 1, top_remote: "", repos: [{ path: ".", head: "b".repeat(40), patch: ref }], submodules: {} }, changes: { repos: [{ path: ".", diff: "", untracked: [{ path: "f", mode: 0o644, data: ref }, { path: "g", mode: 0o644, data: "AA==" }] }] } };
-    expect(blobsOf(git)).toEqual([ref, ref]);
-    expect(blobsOf(undefined)).toEqual([]);
+  it("blobs lists the manifest and the values it names once, and the spool keeps them together", async () => {
+    const { ws } = repoWithOrigin();
+    write(join(ws, "big.bin"), randomBytes(CHUNK_BYTES * 2 + 5));
+    write(join(ws, "copy.bin"), readFileSync(join(ws, "big.bin")));
+    const { c, dir } = capture();
+    const mark = (await c.take({ cwd: ws, task: "t", pane: "p", prev: undefined })).git!;
+    expect(Object.keys(mark).sort()).toEqual(["manifest", "pane", "tree_hash"]);
+    const listed = await c.blobs(mark);
+    expect(listed[0]).toEqual(mark.manifest);
+    expect(listed.filter((b) => b.total === 3)).toHaveLength(1);
+    await c.keep(new Set(listed.map((b) => b.sha256)));
+    expect(readdirSync(dir).sort()).toEqual([...listed.map((b) => b.sha256), `${mark.manifest!.sha256}.refs`].sort());
+    expect(await c.blobs(undefined)).toEqual([]);
+    await c.keep(new Set());
+    expect(readdirSync(dir)).toEqual([]);
   });
 });

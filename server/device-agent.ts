@@ -53,6 +53,7 @@ export interface DeviceAgentDeps {
   captureTurnEnd?(body: Record<string, unknown>): Promise<Record<string, unknown>>;
   /** The recall for a native tool's hook, served on the local endpoint. */
   recall?: Parameters<typeof createSubEndpoint>[0]["recall"];
+  credentialApplied?(tool: Tool): void;
 }
 
 /**
@@ -151,6 +152,7 @@ export function createDeviceAgent(deps: DeviceAgentDeps) {
     onSynced: () => void installLocal().catch(() => log("device agent local setup failed")),
     // The first Codex account of this machine: Codex's refresh address is made known to the shells and sessions.
     onApplied: (tool, account) => {
+      deps.credentialApplied?.(tool);
       // Not awaited: a quota move waits for the plugin, and the recorder waits for that move before it reads this event.
       void notifyRecorderApplied({ dir: deps.dir, port: deps.recorderPort, tool, account, log });
       if (tool === "codex") void publishCodexUrl().catch(() => log("codex refresh address failed"));

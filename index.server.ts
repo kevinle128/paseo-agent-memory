@@ -76,6 +76,7 @@ import { scanLocatedSkills } from "./server/skill-scanner";
 import { createPluginChange } from "./server/plugin-change";
 import { createStore } from "./server/store";
 import { createWorkQueue } from "./server/work-queue";
+import { createCredentialSessionReload } from "./server/credential-session-reload";
 
 // Under the 2 s the Paseo fork gives one plugin for the hook.
 const RECALL_BUDGET_MS = 1_500;
@@ -124,6 +125,7 @@ export default function contribute(server: PluginServerContext) {
 
   const store = createStore(dir);
   const paths = resolvePaths();
+  const credentialSessionReload = createCredentialSessionReload((message) => console.error(message));
   const readSettings = async () => toMachineSettings(await settings.read());
   const enqueue = createWorkQueue();
   const managedHome = createManagedHome({
@@ -304,6 +306,7 @@ export default function contribute(server: PluginServerContext) {
     readSettingsOrigin: async () => toMachineSettings(await settings.read()).origin,
     now: Date.now,
     log: (message) => console.error(message),
+    credentialApplied: (tool) => credentialSessionReload.applied(tool),
   });
   const machine = createLoginMachine({
     store,
@@ -388,6 +391,10 @@ export default function contribute(server: PluginServerContext) {
   try {
     (server as unknown as { addHook(name: string, handler: unknown): unknown }).addHook(
       "agent.turn.request",
+      credentialSessionReload.beforeTurn,
+    );
+    (server as unknown as { addHook(name: string, handler: unknown): unknown }).addHook(
+      "agent.turn.request",
       createTurnContextHook(injection),
     );
     hasTurnRecall = true;
@@ -403,6 +410,9 @@ export default function contribute(server: PluginServerContext) {
   );
   // Before Paseo checks that the provider is available: Antigravity's check needs a login that has not ended.
   server.addHook("agent.create.before", deviceAgent.agentCreateHook);
+  server.addHook("agent.open.before", credentialSessionReload.openedSession);
+  server.addHook("agent.close.after", async ({ agent }) => credentialSessionReload.forget(agent.id));
+  server.addHook("agent.archive.after", async ({ agent }) => credentialSessionReload.forget(agent.id));
   // Registered before the hooks below: the plugin host awaits the handlers of one invocation in order, so the reporter
   // handles an event first and is never delayed by the capture handler. It only queues the event and returns.
   const taskSessions = createTaskSessionReporter({

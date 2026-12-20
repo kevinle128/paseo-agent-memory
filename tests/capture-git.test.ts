@@ -121,6 +121,47 @@ async function replayHash(c: ReturnType<typeof capture>["c"], bare: string, mark
   return (await probe.take({ cwd: dest, task: "replay", pane: "replay", prev: undefined })).git!.tree_hash!;
 }
 
+/**
+ * Rebuilds the workspace of a pane at its newest mark from the remotes alone: every tracked repo from its own remote (the parent may
+ * point to a commit that a squash removed), at its anchor with every patch after it; the other submodules at the pinned commits;
+ * then the changes of every repo. Gives the workspace hash, taken the way the plugin takes it.
+ */
+async function replayChain(c: ReturnType<typeof capture>["c"], marks: GitMark[], bares: Record<string, string>): Promise<string> {
+  const dest = fresh("replay");
+  const checkpoints = marks.filter((m) => m.checkpoint);
+  const last = checkpoints.at(-1)!.checkpoint!;
+  const part = (m: GitMark, path: string) => m.checkpoint!.repos.find((r) => r.path === path);
+  const dirOf = (path: string) => (path === "." ? dest : join(dest, path));
+  for (const { path } of last.repos) {
+    git(root, "clone", "-q", bares[path]!, dirOf(path));
+    git(dirOf(path), "checkout", "-q", checkpoints.map((m) => part(m, path)).find((r) => r?.anchor)!.anchor!);
+    for (const m of checkpoints) apply(dirOf(path), await bytesOf(c, part(m, path)?.patch));
+  }
+  const tracked = last.repos.map((r) => r.path);
+  for (const path of tracked) {
+    const parent = tracked.filter((q) => q !== path && (q === "." || path.startsWith(`${q}/`))).sort((a, b) => b.length - a.length)[0];
+    if (parent) git(dirOf(parent), "submodule", "-q", "init", "--", parent === "." ? path : path.slice(parent.length + 1));
+  }
+  for (const path of Object.keys(last.submodules).sort((a, b) => a.split("/").length - b.split("/").length)) {
+    if (tracked.includes(path)) continue;
+    git(dest, "submodule", "-q", "update", "--init", "--", path);
+    git(dirOf(path), "checkout", "-q", last.submodules[path]!);
+  }
+  for (const r of [...marks].reverse().find((m) => m.changes)!.changes!.repos) {
+    apply(dirOf(r.path), await bytesOf(c, r.diff));
+    for (const u of r.untracked) {
+      const full = join(dirOf(r.path), u.path);
+      mkdirSync(dirname(full), { recursive: true });
+      if (u.link !== undefined) symlinkSync(u.link, full);
+      else {
+        writeFileSync(full, await bytesOf(c, u.data));
+        chmodSync(full, u.mode);
+      }
+    }
+  }
+  return (await capture().c.take({ cwd: dest, task: "replay", pane: "replay", prev: undefined })).git!.tree_hash!;
+}
+
 describe("git snapshot of a pane", () => {
   it("every kind of change in a repo replays to the workspace hash recorded at that turn", async () => {
     const { bare, ws } = repoWithOrigin();
@@ -280,36 +321,131 @@ describe("git snapshot of a pane", () => {
     git(master.ws, "commit", "-qm", "bump");
     git(master.ws, "push", "-q", "origin", "HEAD:main");
     await turn();
+    // Uncommitted files of a submodule that is not the task's are part of the workspace: they must be captured too.
+    write(join(master.ws, "libs/other/readme"), "dirty\n");
+    write(join(master.ws, "libs/other/new.txt"), "n\n");
+    await turn();
+    expect(p.marks.at(-1)!.changes!.repos.map((r) => r.path)).toEqual([".", "task", "libs/other"]);
     git(t, "reset", "-q", "--soft", "HEAD~1");
     git(t, "commit", "-qm", "t1 again");
     git(t, "push", "-q", "-f", "origin", "HEAD:main");
     git(task.bare, "gc", "-q", "--prune=now");
     await turn();
 
-    // Replay: the master from its remote, the task repo on its own (the master may point to a commit that a squash removed), the other
-    // submodules at the commits of the checkpoint.
     for (const count of upto) {
       const marks = p.marks.slice(0, count);
-      const dest = fresh("master-replay");
-      git(root, "clone", "-q", master.bare, dest);
-      const checkpoints = marks.filter((m) => m.checkpoint);
-      const anchorOf = (path: string) => checkpoints[0]!.checkpoint!.repos.find((r) => r.path === path)!.anchor!;
-      git(dest, "checkout", "-q", anchorOf("."));
-      for (const m of checkpoints) apply(dest, await bytesOf(p.c, m.checkpoint!.repos.find((r) => r.path === ".")!.patch));
-      git(root, "clone", "-q", task.bare, join(dest, "task"));
-      git(join(dest, "task"), "checkout", "-q", anchorOf("task"));
-      for (const m of checkpoints) apply(join(dest, "task"), await bytesOf(p.c, m.checkpoint!.repos.find((r) => r.path === "task")!.patch));
-      git(dest, "submodule", "-q", "update", "--init", "libs/other");
-      git(join(dest, "libs/other"), "checkout", "-q", checkpoints.at(-1)!.checkpoint!.submodules["libs/other"]!);
-      for (const r of [...marks].reverse().find((m) => m.changes)!.changes!.repos) {
-        const dir = r.path === "." ? dest : join(dest, r.path);
-        apply(dir, await bytesOf(p.c, r.diff));
-        for (const u of r.untracked) write(join(dir, u.path), await bytesOf(p.c, u.data));
-      }
-      const probe = capture().c;
-      const got = (await probe.take({ cwd: dest, task: "replay", pane: "replay", prev: undefined })).git!.tree_hash;
-      expect(got, `after ${count} marks`).toBe(marks.at(-1)!.tree_hash);
+      expect(await replayChain(p.c, marks, { ".": master.bare, task: task.bare }), `after ${count} marks`).toBe(marks.at(-1)!.tree_hash);
     }
+  }, 120_000);
+
+  it("a task repo two submodules deep (top, mid, task) replays at each turn", async () => {
+    const leaf = repoWithOrigin({ readme: "leaf\n" });
+    const mid = repoWithOrigin({ readme: "mid\n" });
+    const top = repoWithOrigin({ readme: "top\n" });
+    git(mid.ws, "submodule", "-q", "add", "-b", "main", leaf.bare, "task");
+    git(mid.ws, "commit", "-qm", "add task");
+    git(mid.ws, "push", "-q", "origin", "HEAD:main");
+    git(top.ws, "submodule", "-q", "add", "-b", "main", mid.bare, "mid");
+    git(top.ws, "submodule", "-q", "update", "--init", "--recursive");
+    git(top.ws, "commit", "-qm", "add mid");
+    git(top.ws, "push", "-q", "origin", "HEAD:main");
+    const t = join(top.ws, "mid/task");
+    git(t, "checkout", "-q", "main");
+    git(join(top.ws, "mid"), "checkout", "-q", "main");
+    const p = pane(t);
+    const upto: number[] = [];
+    const turn = async () => void ((await p.turn()) && upto.push(p.marks.length));
+    await turn();
+    write(join(t, "readme"), "deep edit\n");
+    write(join(top.ws, "mid/notes.md"), "mid uncommitted\n");
+    write(join(top.ws, "top-notes.md"), "top uncommitted\n");
+    await turn();
+    git(t, "commit", "-qam", "d1");
+    git(t, "push", "-q", "origin", "HEAD:main");
+    await turn();
+    git(join(top.ws, "mid"), "add", "-A");
+    git(join(top.ws, "mid"), "commit", "-qm", "mid bump");
+    git(join(top.ws, "mid"), "push", "-q", "origin", "HEAD:main");
+    await turn();
+    git(top.ws, "add", "-A");
+    git(top.ws, "commit", "-qm", "top bump");
+    git(top.ws, "push", "-q", "origin", "HEAD:main");
+    await turn();
+    git(t, "reset", "-q", "--soft", "HEAD~1");
+    git(t, "commit", "-qm", "d1 squashed");
+    git(t, "push", "-q", "-f", "origin", "HEAD:main");
+    git(leaf.bare, "gc", "-q", "--prune=now");
+    await turn();
+    for (const count of upto) {
+      const marks = p.marks.slice(0, count);
+      expect(await replayChain(p.c, marks, { ".": top.bare, mid: mid.bare, "mid/task": leaf.bare }), `after ${count} marks`).toBe(marks.at(-1)!.tree_hash);
+    }
+  }, 120_000);
+
+  it("a linked worktree outside any master, with the pane in a subfolder, replays at each turn through a squash and a force-push", async () => {
+    const { bare, ws: main } = repoWithOrigin();
+    const wt = fresh("worktree");
+    git(main, "worktree", "add", "-q", "-b", "feat/NT-1", wt, "main");
+    mkdirSync(join(wt, "src"), { recursive: true });
+    const p = pane(join(wt, "src"));
+    const upto: number[] = [];
+    const turn = async () => void ((await p.turn()) && upto.push(p.marks.length));
+    await turn();
+    write(join(wt, "readme"), "wt edit\n");
+    write(join(wt, "new.txt"), "n\n");
+    await turn();
+    git(wt, "add", "-A");
+    git(wt, "commit", "-qm", "w1");
+    git(wt, "push", "-q", "origin", "feat/NT-1");
+    await turn();
+    write(join(wt, "readme"), "more\n");
+    git(wt, "commit", "-qam", "w2");
+    await turn();
+    git(wt, "reset", "-q", "--soft", "main");
+    git(wt, "commit", "-qm", "squash");
+    git(wt, "push", "-q", "-f", "origin", "feat/NT-1");
+    git(bare, "gc", "-q", "--prune=now");
+    await turn();
+    for (const count of upto) {
+      const marks = p.marks.slice(0, count);
+      expect(await replayHash(p.c, bare, marks), `after ${count} marks`).toBe(marks.at(-1)!.tree_hash);
+    }
+  }, 120_000);
+
+  it("two panes on two clones of one branch replay on their own after one of them squashes and force-pushes", async () => {
+    const { bare, ws: a } = repoWithOrigin();
+    const b = fresh("clone-b");
+    git(root, "clone", "-q", "-b", "main", bare, b);
+    git(a, "checkout", "-q", "-b", "feat/NT-2");
+    const pa = pane(a);
+    const pb = pane(b);
+    const upto = { a: [] as number[], b: [] as number[] };
+    const turn = async (p: ReturnType<typeof pane>, list: number[]) => void ((await p.turn()) && list.push(p.marks.length));
+    await turn(pa, upto.a);
+    write(join(a, "f.txt"), "a1\n");
+    git(a, "add", "-A");
+    git(a, "commit", "-qm", "a1");
+    git(a, "push", "-q", "origin", "feat/NT-2");
+    await turn(pa, upto.a);
+    write(join(a, "f.txt"), "a2\n");
+    await turn(pa, upto.a);
+    git(b, "fetch", "-q");
+    git(b, "checkout", "-q", "-b", "feat/NT-2", "origin/feat/NT-2");
+    await turn(pb, upto.b);
+    write(join(b, "g.txt"), "b1\n");
+    git(b, "add", "-A");
+    git(b, "commit", "-qm", "b1");
+    await turn(pb, upto.b);
+    git(b, "reset", "-q", "--soft", "main");
+    git(b, "commit", "-qm", "squash a1 and b1");
+    git(b, "push", "-q", "-f", "origin", "feat/NT-2");
+    git(bare, "gc", "-q", "--prune=now");
+    await turn(pb, upto.b);
+    for (const [p, list] of [[pa, upto.a], [pb, upto.b]] as const)
+      for (const count of list) {
+        const marks = p.marks.slice(0, count);
+        expect(await replayHash(p.c, bare, marks), `after ${count} marks`).toBe(marks.at(-1)!.tree_hash);
+      }
   }, 120_000);
 
   it("a new task starts a new chain with an anchor, and a failed snapshot leaves the state to be tried again", async () => {
@@ -365,9 +501,11 @@ describe("git snapshot of a pane", () => {
     const second = (await p.turn())!;
     expect(second.checkpoint).toBeUndefined();
     expect(second.changes!.repos.map((r) => [r.path, r.untracked.map((u) => u.path)])).toEqual([[".", ["plans/p.md"]], ["task", ["src/a.ts"]]]);
-    // A file that appears inside another submodule is not captured: only the commit of such a submodule is pinned.
+    // A file that appears inside another submodule is part of the changes, and its commit is pinned.
     write(join(master.ws, "libs/other/new.txt"), "n\n");
-    expect(await p.turn()).toBeUndefined();
+    const third = (await p.turn())!;
+    expect(third.checkpoint).toBeUndefined();
+    expect(third.changes!.repos.map((r) => [r.path, r.untracked.map((u) => u.path)])).toEqual([[".", ["plans/p.md"]], ["task", ["src/a.ts"]], ["libs/other", ["new.txt"]]]);
     git(join(master.ws, "task"), "add", "-A");
     git(join(master.ws, "task"), "commit", "-qm", "t1");
     const fourth = (await p.turn())!;

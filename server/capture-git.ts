@@ -377,11 +377,11 @@ export function createGitCapture(deps: { dir: string; now(): number }) {
    * The uncommitted changes of every tracked repo. A large untracked file is only hashed here (a file seen before is not read
    * again); `store` copies it to the spool, and is called only when the changes are to be sent.
    */
-  async function changesOf(repos: Repo[], heads: Record<string, string>, budget: { left: number }) {
+  async function changesOf(repos: Repo[], others: Repo[], heads: Record<string, string>, budget: { left: number }) {
     const value: NonNullable<GitMark["changes"]> = { repos: [] };
     const later: (() => Promise<void>)[] = [];
     const keys: unknown[] = [];
-    for (const repo of repos) {
+    for (const repo of [...repos, ...others]) {
       const diff = await patchBlob(repo, [heads[repo.path]!], budget);
       const untracked: GitUntracked[] = [];
       const names = (await gitText(repo.dir, ["ls-files", "--others", "--exclude-standard", "-z"])).split("\0").filter(Boolean);
@@ -406,6 +406,8 @@ export function createGitCapture(deps: { dir: string; now(): number }) {
           }
         }
       }
+      // The other submodules are listed only when they hold uncommitted files; one that is not listed is clean.
+      if (others.includes(repo) && diff === "" && untracked.length === 0) continue;
       value.repos.push({ path: repo.path, diff, untracked });
       // The digest follows the content, never whether a value happened to be inline.
       const what = (b: GitBlob | undefined) => (b === undefined ? null : typeof b === "string" ? sha256Of(b) : b.sha256);
@@ -443,7 +445,17 @@ export function createGitCapture(deps: { dir: string; now(): number }) {
       const moved = !prev || !sameMap(prev.repos, heads) || !sameMap(prev.subs, subs);
       const checkpoint = moved ? await checkpointOf(repos, heads, subs, prev, same?.link, budget) : undefined;
       // The changes have a budget of their own: whether a value is inline never depends on the checkpoint, so the same changes always give the same digest.
-      const changes = await changesOf(repos, heads, { left: INLINE_BUDGET });
+      // Every other initialised submodule of the top repo is part of the workspace: its uncommitted files are captured with the chain's.
+      const others: Repo[] = [];
+      const againstHead = { ...heads };
+      for (const [path, sha] of Object.entries(subs)) {
+        const dir = join(repos[0]!.dir, path);
+        if (heads[path] === undefined && (await stat(join(dir, ".git")).then(() => true, () => false))) {
+          againstHead[path] = sha;
+          others.push({ path, dir });
+        }
+      }
+      const changes = await changesOf(repos, others, againstHead, { left: INLINE_BUDGET });
       // Changes always follow a new checkpoint: the ones stored before would be applied on top of a different commit.
       if (!moved && changes.digest === prev!.changes) return {};
       await changes.store();

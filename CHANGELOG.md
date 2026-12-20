@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.9.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.8.1...v0.9.0) (2026-12-20)
+
+
+### Features
+
+* include uncommitted changes of every submodule in the git snapshot ([88766f7](https://github.com/kevinle128/paseo-agent-memory/commit/88766f7bf2bbada9c9646ec039057c5192302e14))
+* send the git state of a pane with each turn ([ed6c863](https://github.com/kevinle128/paseo-agent-memory/commit/ed6c863fe159df0ba3dfc32bee3a6c8988a9f28d))
+* send the git state of a pane with each turn ([6144df7](https://github.com/kevinle128/paseo-agent-memory/commit/6144df78f991092128b9c8f58fdf980720314412))
+* send the git state of a turn as a manifest blob ([de6a133](https://github.com/kevinle128/paseo-agent-memory/commit/de6a1330e477de8f50a2e6841e0334ea50eaeecd))
+
+
+### Bug Fixes
+
+* **capture:** strip the user from SCP-style remotes ([98777e1](https://github.com/kevinle128/paseo-agent-memory/commit/98777e17b16dd1b0e615229b83bf5b447dfa0bc3))
+
 ## [0.8.1](https://github.com/kevinle128/paseo-agent-memory/compare/v0.8.0...v0.8.1) (2026-12-20)
 
 

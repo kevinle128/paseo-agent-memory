@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.7.3...v0.8.0) (2026-12-20)
+
+
+### Features
+
+* **capture:** upload history over the device channel with tracked delivery ([#67](https://github.com/kevinle128/paseo-agent-memory/issues/67)) ([9ee95af](https://github.com/kevinle128/paseo-agent-memory/commit/9ee95af2914aab3b252412f0b3cc3370376e4e55))
+
 ## [0.7.3](https://github.com/kevinle128/paseo-agent-memory/compare/v0.7.2...v0.7.3) (2026-12-19)
 
 

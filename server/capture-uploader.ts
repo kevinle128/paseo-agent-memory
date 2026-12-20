@@ -2,6 +2,8 @@ import { randomBytes, randomUUID, createHash } from "node:crypto";
 import { readdirSync } from "node:fs";
 import { mkdir, readFile, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
+import { gzipSync } from "node:zlib";
+import { GIT_JSON_BYTES, GIT_MESSAGE_BYTES, blobsOf, type GitBlobRef, type GitCapture, type GitMark, type PaneGit } from "./capture-git";
 import { lastSeq, pruneBelow, readQueue, type QueueRow } from "./recorder-queue.mjs";
 import { createJournal, type JournalOp } from "./capture-journal";
 import { redactRow } from "./capture-redact";
@@ -37,6 +39,8 @@ export interface CaptureMark {
   git_toplevel?: string;
   /** The pane's Plane task id, or null when the pane has no link. Absent for a native turn, which has no pane. */
   task_id?: string | null;
+  /** The git state of the pane at the turn end: only for a pane with a Plane task, and only when something changed (or the snapshot failed). */
+  git?: GitMark;
 }
 
 /** What Core needs to put a row, or the text of a mark, back together from the parts it holds. */
@@ -114,6 +118,8 @@ export interface CaptureReply {
   partsMissing?: number[];
   /** For a 409 `parts_missing`: the cut cannot be right, cut again. */
   restart?: boolean;
+  /** For a 409 `parts_missing`: the git values whose chunks Core lacks (the listed numbers), or all of them after `restart`. */
+  blobsMissing?: { sha256: string; missing?: number[]; restart?: boolean }[];
 }
 
 /** The channel cannot take a capture message now. It is not a failure of the route and counts for nothing. */
@@ -141,6 +147,12 @@ interface PendingEnd extends TurnEnd {
   at: number;
   /** The newest queue number when the turn's wait ended or the agent's next turn started. */
   end_seq?: number;
+  /** The turn belongs to a pane with a Plane task: its git state is taken at the turn end and the mark waits for it. */
+  git_wanted?: true;
+  /** The snapshot: absent until it is taken, null when nothing changed. It is written to the journal together with `git_next`. */
+  git?: GitMark | null;
+  /** The pane state after this snapshot. */
+  git_next?: PaneGit;
 }
 
 /** What the state file holds: cursors and counters only. The turn ends and marks are in the journal. */
@@ -180,6 +192,8 @@ export interface CaptureUploaderDeps {
   setTimer?(fn: () => void, ms: number): () => void;
   /** The git remote and toplevel of a folder. Without it no turn gets a project. */
   git?(cwd: string): Promise<{ toplevel: string | null; remote: string | null }>;
+  /** Takes the git state of a pane at its turn end and gives the spooled values to Core. Without it no turn carries git state. */
+  gitCapture?: Pick<GitCapture, "take" | "link" | "chunk" | "keep" | "clear">;
 }
 
 /** What one capture message may carry (see `CAPTURE_MESSAGE_BYTES`): rows and marks apart, in UTF-8 bytes of JSON before the gzip. */
@@ -199,6 +213,8 @@ const BAD_BATCH_TRIES = 5;
 const MARKS_PER_BATCH = 200;
 /** Ticks in a row that a segment cannot be read before the plugin sends what lies after it. */
 const STALL_TICKS = 3;
+/** The room the rest of a batch (its header, rows and other marks) may take next to the git state of one mark in one message. */
+const GIT_BATCH_ROOM = 16 * 1024;
 const HEALTH_MS = 60_000;
 
 const sha256 = (text: string | Buffer) => createHash("sha256").update(text).digest("hex");
@@ -269,6 +285,15 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
   /** Turn ends that wait for their end number, and marks Core has not confirmed (oldest end first). Both are in the journal. */
   let pending: PendingEnd[] = [];
   let marks: CaptureMark[] = [];
+  /** The git state of each pane after its last stored snapshot. A snapshot moves it in the journal line that holds the snapshot. */
+  let panes = new Map<string, PaneGit>();
+  const panesFile = join(deps.dir, "capture-git-panes.json");
+  /** Turn ends whose snapshot is being taken, and the tail of each pane's snapshots (a pane's snapshots run one after the other). */
+  const snapshots = new Set<string>();
+  const paneChain = new Map<string, Promise<unknown>>();
+  let sweeping: Promise<void> | null = null;
+  /** Chunk uploads that Core asked for and then asked for again, for the batch that is out. */
+  let blobTries = 0;
   let failures = 0;
   let nextTryAt = 0;
   let badTries = 0;
@@ -319,6 +344,7 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
     return run;
   };
   const save = () => onDisk(() => writeAtomic(file, JSON.stringify(state), true));
+  const writePanes = () => onDisk(() => writeAtomic(panesFile, JSON.stringify(Object.fromEntries(panes)), true));
   const writeStream = () => onDisk(() => writeAtomic(streamFile, state.streamId, true)).then(() => void (streamFileWritten = true));
   const serial = <T>(fn: () => Promise<T>): Promise<T> => {
     const run = running.then(fn, fn);
@@ -371,6 +397,99 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
       await journal.append(imported);
       await save();
     }
+    panes = new Map(Object.entries(await readFile(panesFile, "utf8").then((t) => JSON.parse(t) as Record<string, PaneGit>, () => ({}))));
+    // A stop between the journal line and the pane file leaves the file one snapshot behind: the line holds the newer state.
+    // A snapshot that had no journal line yet cannot be taken again at the same moment: the turn says so, never a later HEAD.
+    let behind = false;
+    const lost: PendingEnd[] = [];
+    for (const p of pending) {
+      if (p.agent && p.git_next && (panes.get(p.agent)?.n ?? 0) < p.git_next.n) {
+        panes.set(p.agent, p.git_next);
+        behind = true;
+      }
+      if (p.git_wanted && p.git === undefined) {
+        p.git = { pane: p.agent ?? p.session, error: "lost at restart" };
+        lost.push(p);
+      }
+    }
+    if (lost.length > 0) await journal.append(lost.map(endOp));
+    if (behind) await writePanes();
+    await sweepSpool();
+  }
+
+  /** The git state of one mark must go in one message: under the size Core inflates, and gzipped under the message limit. */
+  function fitsOneMessage(git: GitMark): boolean {
+    const json = JSON.stringify(git);
+    return Buffer.byteLength(json) <= GIT_JSON_BYTES && gzipSync(json).length + GIT_BATCH_ROOM <= GIT_MESSAGE_BYTES;
+  }
+
+  /** The values of a mark's git state that the spool must keep. */
+  const spooled = (git: GitMark | null | undefined) => blobsOf(git).map((b) => b.sha256);
+
+  /** Deletes the spool files that no mark or turn end names. Not while a snapshot runs: its files are not in the journal yet. */
+  function sweepSpool(): Promise<void> {
+    if (!deps.gitCapture || snapshots.size > 0 || sweeping) return sweeping ?? Promise.resolve();
+    const keep = new Set<string>();
+    for (const m of marks) for (const sha of spooled(m.git)) keep.add(sha);
+    for (const p of pending) for (const sha of spooled(p.git)) keep.add(sha);
+    const run: Promise<void> = deps.gitCapture.keep(keep).catch(() => undefined).finally(() => void (sweeping = null));
+    sweeping = run;
+    return run;
+  }
+
+  /** The pane's chain is broken (a snapshot was lost): the next snapshot of the pane starts a new chain. */
+  async function forgetPane(pane: string | undefined) {
+    if (pane && panes.delete(pane)) await writePanes();
+  }
+
+  /** A task was linked to a pane: the chain starts here, before any work of the pane changes the anchors. Runs in the pane's line and never holds the turn. */
+  function startLink(pane: string, link: { cwd: string; task: string }) {
+    const run = (paneChain.get(pane) ?? Promise.resolve())
+      .then(async () => {
+        if (panes.get(pane)?.task === link.task) return;
+        const state = await deps.gitCapture!.link({ ...link, prev: panes.get(pane) });
+        panes.set(pane, state);
+        await writePanes();
+      })
+      // The first turn end takes its anchors itself.
+      .catch(() => undefined);
+    paneChain.set(pane, run);
+  }
+
+  /**
+   * Takes the snapshot of a turn end now and writes it with the new pane state in one journal line; only then may the mark be made.
+   * A failure is the turn's `git.error` and leaves the pane state as it was, so the next turn compares with the old state.
+   */
+  function startSnapshot(p: PendingEnd) {
+    const pane = p.agent!;
+    snapshots.add(p.turn_id);
+    const run = (paneChain.get(pane) ?? Promise.resolve())
+      .then(async () => {
+        await sweeping;
+        let out: { git?: GitMark; next?: PaneGit };
+        try {
+          out = await deps.gitCapture!.take({ cwd: p.cwd!, task: p.task!, pane, prev: panes.get(pane) });
+          if (out.git && !fitsOneMessage(out.git)) out = { git: { pane, error: "the git state does not fit one capture message" } };
+        } catch (error) {
+          out = { git: { pane, error: ((error as Error).message || "snapshot failed").slice(0, 300) } };
+        }
+        // A wipe in the meantime took the turn end away.
+        if (!pending.includes(p)) return;
+        p.git = out.git ?? null;
+        if (out.next) p.git_next = out.next;
+        await journal.append([endOp(p)]);
+        if (out.next) {
+          panes.set(pane, out.next);
+          await writePanes();
+        }
+      })
+      .catch((error) => deps.log(`capture: the git state of a turn could not be kept (${(error as Error).message.slice(0, 80)})`))
+      .finally(() => {
+        snapshots.delete(p.turn_id);
+        void sweepSpool();
+        void serial(() => finalize(false)).catch(() => undefined);
+      });
+    paneChain.set(pane, run);
   }
 
   /** Fixes the boundary of a pending end now, synchronously, so rows that arrive later never extend it. A queue that cannot be read leaves it open. */
@@ -405,6 +524,7 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
   async function finalize(all: boolean) {
     const due: PendingEnd[] = [];
     for (const p of pending) {
+      if (snapshots.has(p.turn_id)) continue;
       if (!all && p.end_seq === undefined && deps.now() - p.at < settleMs) continue;
       closeEnd(p);
       due.push(p);
@@ -425,6 +545,7 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
       turn_id: p.turn_id, session_id: p.session, tool: p.tool, key: p.agent ? { agent: p.agent, pid: null } : { agent: null, pid: p.pid ?? null },
       end_seq: p.end_seq!, ended_at: p.at, ...extra[i]!,
       ...(p.task !== undefined ? { task_id: p.task } : {}),
+      ...(p.git ? { git: p.git } : {}),
     }));
     for (const p of ready) state.lastEndAt[p.session] = p.at;
     pending = pending.filter((p) => !ready.includes(p));
@@ -448,6 +569,10 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
       const gone = marks;
       marks = [];
       await journal.append(ackOps(gone));
+      // The snapshots that were to go with those marks are gone: every pane starts a new chain.
+      panes.clear();
+      await writePanes();
+      void sweepSpool();
     }
     await writeStream();
     await save();
@@ -485,6 +610,7 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
     if (done.length === 0) return;
     marks = marks.filter((m) => !done.includes(m));
     await journal.append(ackOps(done));
+    void sweepSpool();
   }
 
   /** Copies an original to a folder before anything of it is given up. The copy is made once. */
@@ -584,7 +710,8 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
       // Bytes on the wire, not UTF-16 code units: injected text may hold any letters.
       const size = Buffer.byteLength(JSON.stringify(m), "utf8");
       if (size > Math.min(MARK_BYTES, partBytes) && typeof m.injected === "string") return partsTaken || picked.length >= markCap ? { marks: picked, big: null } : { marks: [...picked, m], big: m };
-      if (picked.length >= markCap || bytes + size > MARK_BYTES) break;
+      // A mark above the byte budget (its git state) goes alone, as the first of a batch.
+      if (picked.length >= markCap || (picked.length > 0 && bytes + size > MARK_BYTES)) break;
       picked.push(m);
       bytes += size;
     }
@@ -792,6 +919,7 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
         return transferBackoff(oneAlone, `could not reach Core (${(error as Error).message.slice(0, 40)})`);
       }
       if (reply.status === 200 || reply.status === 202) {
+        blobTries = 0;
         await follow(reply, batchTo);
         if (reply.status === 200) await markDone(turns);
         if (item) {
@@ -808,6 +936,20 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
         // history goes on in a new stream that Core takes from the start.
         await newStream("Core holds other content under the same number", false);
         tried.clear();
+        continue;
+      }
+      if (reply.status === 409 && reply.code === "parts_missing" && reply.blobsMissing?.length) {
+        // Core asks for chunks of git values: they go up from the spool, then the same batch goes again.
+        const named = turns.flatMap((m) => blobsOf(m.git).map((b) => ({ ref: b, seq: m.end_seq })));
+        const limit = BAD_BATCH_TRIES + Math.ceil(Math.max(0, ...named.map((n) => n.ref.total)) / 1000);
+        // Only a round that went up whole and still left Core asking counts; a round cut short by the network is tried again.
+        const sent = blobTries >= limit ? "lost" : await sendBlobs(reply.blobsMissing, named);
+        if (sent === "failed" || sent === "waiting") return sent;
+        if (sent === "ok") blobTries += 1;
+        else {
+          blobTries = 0;
+          await dropGit(turns.filter((m) => m.git && blobsOf(m.git).length > 0), "the spooled git values could not be given to Core");
+        }
         continue;
       }
       if (reply.status === 409 && reply.code === "parts_missing" && item) {
@@ -892,8 +1034,51 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
     if (mark) {
       marks = marks.filter((m) => m !== mark);
       await journal.append(ackOps([mark]));
+      await forgetPane(mark.git?.pane);
+      void sweepSpool();
     }
     return "ok";
+  }
+
+  /**
+   * Uploads the chunks of git values that Core named: the numbers it listed, or every chunk after a restart. They are read from the
+   * spool, one chunk at a time. "lost": a chunk cannot be read, so the values cannot reach Core.
+   */
+  async function sendBlobs(named: NonNullable<CaptureReply["blobsMissing"]>, owners: { ref: GitBlobRef; seq: number }[]): Promise<"ok" | "failed" | "waiting" | "lost"> {
+    for (const n of named) {
+      const owner = owners.find((o) => o.ref.sha256 === n.sha256);
+      if (!owner || !deps.gitCapture) continue;
+      const { ref, seq } = owner;
+      const wanted = n.restart || !n.missing?.length ? Array.from({ length: ref.total }, (_, i) => i) : n.missing.filter((i) => i < ref.total);
+      for (const index of wanted) {
+        let data: string;
+        try {
+          data = await deps.gitCapture.chunk(ref, index);
+        } catch {
+          return "lost";
+        }
+        let reply: CaptureReply;
+        try {
+          reply = await transmit(`part:${ref.sha256}:${index}`, () => deps.postPart({ stream_id: state.streamId, seq, upload_id: ref.sha256, sha256: ref.sha256, total: ref.total, index, data }));
+        } catch (error) {
+          if (error instanceof CaptureBusy) return "waiting";
+          return backoff(`could not reach Core (${(error as Error).message.slice(0, 40)})`);
+        }
+        if (reply.status !== 200) return backoff(`Core answered ${reply.status} to a git chunk`);
+        failures = 0;
+      }
+    }
+    return "ok";
+  }
+
+  /** Marks whose git values cannot reach Core go on without them: the turn says why, and the pane starts a new chain. */
+  async function dropGit(gone: CaptureMark[], why: string) {
+    const changed = gone.map((m): CaptureMark => ({ ...m, git: { pane: m.git!.pane, error: why } }));
+    marks = marks.map((m) => changed.find((c) => c.turn_id === m.turn_id) ?? m);
+    await journal.append(changed.map((m) => ({ op: "mark", id: m.turn_id, mark: m })));
+    for (const m of gone) await forgetPane(m.git!.pane);
+    deps.log(`capture: ${why}; ${gone.length} turn(s) go without git state`);
+    void sweepSpool();
   }
 
   /** A failure of the route on one row or mark alone, twice in a row: it goes as parts next. */
@@ -925,9 +1110,10 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
     async noteTurnEnd(end: TurnEnd) {
       await load();
       const at = deps.now();
-      const p: PendingEnd = { ...end, at, turn_id: turnIdOf(end.session, at) };
+      const p: PendingEnd = { ...end, at, turn_id: turnIdOf(end.session, at), ...(deps.gitCapture && end.task && end.agent && end.cwd ? { git_wanted: true as const } : {}) };
       pending.push(p);
       const written = journal.append([endOp(p)]);
+      if (p.git_wanted) startSnapshot(p);
       if (settleMs > 0 && deps.setTimer) {
         const cancel = deps.setTimer(() => {
           settleTimers.delete(cancel);
@@ -948,8 +1134,9 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
      * so the new turn's rows never extend an earlier turn. The boundary is taken and written down before this returns; the
      * write goes in the journal's own line, not behind a send, so the turn never waits for Core and a restart keeps the boundary.
      */
-    async noteTurnStart(agent: string) {
+    async noteTurnStart(agent: string, link?: { cwd: string; task: string }) {
       await load();
+      if (link && deps.gitCapture) startLink(agent, link);
       const mine = pending.filter((p) => (p.agent ?? p.session) === agent);
       for (const p of mine) closeEnd(p);
       // An end that finalize already moved to the marks may still be in a write on the journal's line: that write is awaited too.
@@ -984,6 +1171,10 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
         state = { streamId: randomUUID(), storedThrough: 0, cursor: 0, through: 0, gaps: [], lastEndAt: {}, turnCount: {} };
         pending = [];
         marks = [];
+        panes = new Map();
+        snapshots.clear();
+        paneChain.clear();
+        blobTries = 0;
         want = [];
         sentHigh = 0;
         buffered = 0;
@@ -1004,6 +1195,8 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
         await onDisk(() => rm(file, { force: true }));
         await journal.clear(() => rm(join(deps.queueDir, "queue", "capture-marks.jsonl"), { force: true }));
         await rm(streamFile, { force: true });
+        await rm(panesFile, { force: true });
+        await deps.gitCapture?.clear().catch(() => undefined);
         for (const folder of ["capture-overflow", "capture-refused"]) await rm(join(deps.dir, folder), { recursive: true, force: true });
       });
     },

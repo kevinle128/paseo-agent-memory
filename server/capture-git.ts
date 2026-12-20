@@ -1,0 +1,461 @@
+import { spawn } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { lstat, mkdir, open, readdir, readlink, realpath, rename, rm, stat } from "node:fs/promises";
+import { isAbsolute, join, relative, sep } from "node:path";
+
+/**
+ * The git state of a pane at a turn end, in the wire format Core stores: a checkpoint (the commits, and the patches that lead to
+ * them) when a commit changed, the uncommitted changes when they changed, and a hash of the whole workspace so that a replay can
+ * check itself. Everything is read raw: no size limit, no content filter. Files that `.gitignore` excludes are never read.
+ *
+ * A value is base64 inline when it is empty or tiny; every other value is kept in a spool folder under the sha256 of its bytes and
+ * named in the mark as `{ sha256, size, total }`. Core asks for the chunks it lacks, and `chunk` reads them from the spool.
+ */
+
+/** A value that went to the spool: `total` chunks of `CHUNK_BYTES` raw bytes (the last one shorter). */
+export interface GitBlobRef {
+  sha256: string;
+  size: number;
+  total: number;
+}
+export type GitBlob = string | GitBlobRef;
+
+export interface GitUntracked {
+  path: string;
+  mode: number;
+  link?: string;
+  data?: GitBlob;
+}
+
+export interface GitMark {
+  pane: string;
+  checkpoint?: {
+    taken_at: number;
+    top_remote: string;
+    repos: { path: string; head: string; anchor?: string; patch: GitBlob }[];
+    submodules: Record<string, string>;
+  };
+  changes?: { repos: { path: string; diff: GitBlob; untracked: GitUntracked[] }[] };
+  tree_hash?: string;
+  error?: string;
+}
+
+/** What the plugin remembers of a pane between turns. `n` grows with every stored snapshot, so a state can be told from an older one. */
+export interface PaneGit {
+  task: string;
+  n: number;
+  /** HEAD of every tracked repo, by path from the top repo. */
+  repos: Record<string, string>;
+  /** The commit of every submodule of the top repo. */
+  subs: Record<string, string>;
+  /** Digest of the changes stored last; null when none are stored since the last checkpoint. */
+  changes: string | null;
+  /** Set when the task was linked and no checkpoint is stored yet: the first checkpoint starts from these anchors and has this time. */
+  link?: { at: number; anchors: Record<string, string> };
+}
+
+export interface TakeInput {
+  cwd: string;
+  task: string;
+  pane: string;
+  prev: PaneGit | undefined;
+}
+
+export interface TakeResult {
+  /** Absent when nothing changed since the pane's last snapshot. */
+  git?: GitMark;
+  /** The pane state after this snapshot. Absent when nothing changed. */
+  next?: PaneGit;
+}
+
+/**
+ * Raw bytes of one chunk. One capture message is at most 64 KiB after gzip, and base64 of binary data barely compresses, so a chunk
+ * of 48 KiB (about 49.5 KiB on the wire) always fits; Core takes chunks up to 192 KiB.
+ */
+export const CHUNK_BYTES = 48 * 1024;
+/**
+ * A value up to this size goes inline, as long as the inline text of the checkpoint, and that of the changes, each stay within
+ * `INLINE_BUDGET` (base64 characters). An inline value saves the part messages a spooled value costs.
+ */
+const INLINE_BYTES = 4096;
+const INLINE_BUDGET = 96 * 1024;
+/**
+ * What one capture message with git state may take. A batch that carries git is allowed more than `CAPTURE_MESSAGE_BYTES` because
+ * the list of untracked files of a busy repo is a few hundred KiB of JSON. Core takes a frame up to 512 KiB and a body of 1 MiB
+ * inflated; the limits here leave room for the rest of the batch.
+ */
+export const GIT_MESSAGE_BYTES = 256 * 1024;
+export const GIT_JSON_BYTES = 896 * 1024;
+const GIT_TIMEOUT_MS = 120_000;
+const FILE_BATCH = 32;
+
+const GIT_ENV = { GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" };
+/** A patch that `git apply` reads on any machine, whatever the user's git configuration says. */
+const PATCH_FLAGS = ["--binary", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/"];
+
+const sha256Of = (text: string | Buffer) => createHash("sha256").update(text).digest("hex");
+const posix = (p: string) => p.split(sep).join("/");
+const sameMap = (a: Record<string, string>, b: Record<string, string>) => {
+  const ka = Object.keys(a);
+  return ka.length === Object.keys(b).length && ka.every((k) => a[k] === b[k]);
+};
+
+/** The reason a snapshot failed, in a few words that fit a mark. */
+export class GitSnapshotError extends Error {}
+
+interface Run {
+  code: number | null;
+  stderr: string;
+}
+
+/** Runs git and hands its stdout to `sink`; throws when git fails or runs out of time. */
+async function runGit(cwd: string, args: string[], sink: (out: AsyncIterable<Buffer>) => Promise<void>, o: { input?: string; ok?: boolean } = {}): Promise<void> {
+  const child = spawn("git", ["-C", cwd, ...args], { env: { ...process.env, ...GIT_ENV }, stdio: ["pipe", "pipe", "pipe"] });
+  let stderr = "";
+  child.stderr.on("data", (c: Buffer) => void (stderr = (stderr + c.toString("utf8")).slice(-400)));
+  const timer = setTimeout(() => child.kill("SIGKILL"), GIT_TIMEOUT_MS);
+  const done = new Promise<Run>((resolve, reject) => {
+    child.on("error", reject);
+    child.on("close", (code) => resolve({ code, stderr }));
+  });
+  done.catch(() => undefined);
+  child.stdin.on("error", () => undefined);
+  child.stdin.end(o.input ?? "");
+  try {
+    await sink(child.stdout);
+    const { code } = await done;
+    // `ok` allows an exit code that says "no": a missing ref or remote. A timeout is never allowed.
+    if (code === null || (code !== 0 && !o.ok)) throw new GitSnapshotError(`git ${args[0]} failed${code === null ? " (timeout)" : ""}: ${stderr.trim().split("\n").at(-1) ?? ""}`.slice(0, 300));
+  } catch (error) {
+    child.kill("SIGKILL");
+    if (error instanceof GitSnapshotError) throw error;
+    throw new GitSnapshotError(`git ${args[0]} failed: ${(error as Error).message.slice(0, 200)}`);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** The stdout of a git command as text; with `ok` a failing command gives "". */
+async function gitText(cwd: string, args: string[], o: { input?: string; ok?: boolean } = {}): Promise<string> {
+  const parts: Buffer[] = [];
+  await runGit(cwd, args, async (out) => void (await collect(out, parts)), o);
+  return Buffer.concat(parts).toString("utf8");
+}
+async function collect(out: AsyncIterable<Buffer>, parts: Buffer[]) {
+  for await (const c of out) parts.push(c);
+}
+
+/**
+ * The spool: values kept by the sha256 of their bytes until Core has them. Every file is written whole under a temporary name and
+ * renamed, so a file that has its hash as name is complete.
+ */
+export function createGitSpool(dir: string) {
+  const file = (sha: string) => join(dir, sha);
+
+  async function ensure() {
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+  }
+
+  /** Hashes `source` while keeping it: inline when it is tiny and the budget allows, else as a spool file. */
+  async function put(source: AsyncIterable<Buffer>, budget: { left: number }): Promise<GitBlob> {
+    const hash = createHash("sha256");
+    const head: Buffer[] = [];
+    let size = 0;
+    let temp: { path: string; handle: Awaited<ReturnType<typeof open>> } | null = null;
+    try {
+      for await (const chunk of source) {
+        hash.update(chunk);
+        size += chunk.length;
+        if (!temp && size <= INLINE_BYTES) {
+          head.push(chunk);
+          continue;
+        }
+        if (!temp) {
+          await ensure();
+          const path = join(dir, `.tmp-${randomBytes(6).toString("hex")}`);
+          temp = { path, handle: await open(path, "w", 0o600) };
+          for (const h of head) await temp.handle.write(h);
+        }
+        await temp.handle.write(chunk);
+      }
+      if (size === 0) return "";
+      const sha = hash.digest("hex");
+      const whole = Buffer.concat(head);
+      if (!temp && size <= INLINE_BYTES && Math.ceil(size / 3) * 4 <= budget.left) {
+        budget.left -= Math.ceil(size / 3) * 4;
+        return whole.toString("base64");
+      }
+      if (!temp) {
+        await ensure();
+        const path = join(dir, `.tmp-${randomBytes(6).toString("hex")}`);
+        temp = { path, handle: await open(path, "w", 0o600) };
+        await temp.handle.write(whole);
+      }
+      await temp.handle.sync();
+      await temp.handle.close();
+      const path = temp.path;
+      temp = null;
+      if (await stat(file(sha)).then((s) => s.size === size, () => false)) await rm(path, { force: true });
+      else await rename(path, file(sha));
+      return { sha256: sha, size, total: Math.ceil(size / CHUNK_BYTES) };
+    } finally {
+      if (temp) {
+        await temp.handle.close().catch(() => undefined);
+        await rm(temp.path, { force: true });
+      }
+    }
+  }
+
+  return {
+    put,
+    has: (ref: { sha256: string; size: number }) => stat(file(ref.sha256)).then((s) => s.size === ref.size, () => false),
+    /** The base64 of one chunk of a spooled value. Throws when the file is gone or too short. */
+    async chunk(ref: GitBlobRef, index: number): Promise<string> {
+      const handle = await open(file(ref.sha256), "r");
+      try {
+        const want = Math.min(CHUNK_BYTES, ref.size - index * CHUNK_BYTES);
+        if (index < 0 || want <= 0) throw new Error("no such chunk");
+        const buf = Buffer.alloc(want);
+        const { bytesRead } = await handle.read(buf, 0, want, index * CHUNK_BYTES);
+        if (bytesRead !== want) throw new Error("spool file is short");
+        return buf.toString("base64");
+      } finally {
+        await handle.close();
+      }
+    },
+    /** Deletes every spool file whose name is not in `keep`, and every temporary file. */
+    async keep(keep: ReadonlySet<string>): Promise<void> {
+      for (const name of await readdir(dir).catch(() => [] as string[])) if (!keep.has(name)) await rm(join(dir, name), { force: true });
+    },
+    clear: () => rm(dir, { recursive: true, force: true }),
+  };
+}
+
+/** Every value of a mark that went to the spool. */
+export function blobsOf(git: GitMark | undefined | null): GitBlobRef[] {
+  const out: GitBlobRef[] = [];
+  const add = (b: GitBlob | undefined) => void (b !== undefined && typeof b !== "string" && out.push(b));
+  for (const r of git?.checkpoint?.repos ?? []) add(r.patch);
+  for (const r of git?.changes?.repos ?? []) {
+    add(r.diff);
+    for (const u of r.untracked) add(u.data);
+  }
+  return out;
+}
+
+interface Repo {
+  /** Path from the top repo; "." for the top repo. */
+  path: string;
+  dir: string;
+}
+
+/** The repos from the top repo down to the repo of `cwd`, by real path. */
+async function trackedRepos(cwd: string): Promise<Repo[]> {
+  const dirs = [await realpath((await gitText(cwd, ["rev-parse", "--show-toplevel"])).trim())];
+  for (;;) {
+    const up = (await gitText(dirs.at(-1)!, ["rev-parse", "--show-superproject-working-tree"])).trim();
+    if (!up) break;
+    dirs.push(await realpath(up));
+    if (dirs.length > 32) throw new GitSnapshotError("submodules are nested too deep");
+  }
+  dirs.reverse();
+  return dirs.map((dir) => {
+    const rel = relative(dirs[0]!, dir);
+    if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) throw new GitSnapshotError("a tracked repo lies outside the top repo");
+    return { path: rel === "" ? "." : posix(rel), dir };
+  });
+}
+
+/** The commit of every submodule (initialised or not) below `top`, by path from `top`. */
+async function submodulesOf(top: string): Promise<Record<string, string>> {
+  const out: Record<string, string> = {};
+  for (const line of (await gitText(top, ["submodule", "status", "--recursive"])).split("\n")) {
+    const m = /^.([0-9a-f]{40,64}) (.+?)(?: \([^()]*\))?$/.exec(line);
+    if (m) out[m[2]!] = m[1]!;
+  }
+  return out;
+}
+
+/** The remote URL of a repo (origin, else the first remote) with the user info removed; "" when it has none. A git failure throws. */
+async function remoteOf(dir: string): Promise<string> {
+  let url = (await gitText(dir, ["remote", "get-url", "origin"], { ok: true })).trim();
+  if (!url) {
+    const first = (await gitText(dir, ["remote"])).split("\n")[0]?.trim();
+    if (first) url = (await gitText(dir, ["remote", "get-url", first])).trim();
+  }
+  return url.replace(/^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/]*@/, "$1");
+}
+
+const hasModules = (dir: string) => stat(join(dir, ".gitmodules")).then(() => true, () => false);
+
+export function createGitCapture(deps: { dir: string; now(): number }) {
+  const spool = createGitSpool(deps.dir);
+  /** What a file hashed to, while its size, times and inode stay the same: a turn then reads only the files that changed. */
+  const seen = new Map<string, { sig: string; sha: string }>();
+
+  async function fileSha(path: string): Promise<{ sha: string; size: number; mode: number }> {
+    const st = await lstat(path, { bigint: true });
+    const sig = `${st.size}:${st.mtimeNs}:${st.ctimeNs}:${st.ino}`;
+    const known = seen.get(path);
+    if (known?.sig === sig) return { sha: known.sha, size: Number(st.size), mode: Number(st.mode) };
+    const hash = createHash("sha256");
+    for await (const c of createReadStream(path)) hash.update(c as Buffer);
+    const sha = hash.digest("hex");
+    seen.set(path, { sig, sha });
+    return { sha, size: Number(st.size), mode: Number(st.mode) };
+  }
+
+  /** The files of a repo that a workspace holds: tracked files that exist and untracked files that are not ignored. A folder (a nested repo) is no file. */
+  async function filesOf(repo: Repo): Promise<{ name: string; full: string }[]> {
+    const names = new Set((await gitText(repo.dir, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"])).split("\0").filter(Boolean));
+    return [...names].map((name) => ({ name, full: join(repo.dir, name) }));
+  }
+
+  /**
+   * Hash of the tracked workspace: the top repo and every submodule, each file as path, kind (`f` file, `x` executable, `l` symlink)
+   * and sha256 of its bytes (the target for a link), sorted by the UTF-8 bytes of the path. No `.git`, no ignored files, and a
+   * folder that holds a nested repo is skipped. A replay computes the same hash from its folder.
+   */
+  async function treeHash(top: Repo, subs: Record<string, string>): Promise<string> {
+    const repos: Repo[] = [top];
+    for (const path of Object.keys(subs)) {
+      const dir = join(top.dir, path);
+      if (await stat(join(dir, ".git")).then(() => true, () => false)) repos.push({ path, dir });
+    }
+    const entries = new Map<string, string>();
+    for (const repo of repos) {
+      const files = await filesOf(repo);
+      for (let i = 0; i < files.length; i += FILE_BATCH) {
+        await Promise.all(
+          files.slice(i, i + FILE_BATCH).map(async ({ name, full }) => {
+            const st = await lstat(full).catch(() => null);
+            if (!st) return;
+            const rel = repo.path === "." ? name : `${repo.path}/${name}`;
+            if (st.isSymbolicLink()) entries.set(rel, `l:${sha256Of(await readlink(full))}`);
+            else if (st.isFile()) entries.set(rel, `${st.mode & 0o100 ? "x" : "f"}:${(await fileSha(full)).sha}`);
+          }),
+        );
+      }
+    }
+    const hash = createHash("sha256");
+    const sorted = [...entries].map(([rel, what]) => [Buffer.from(rel), what] as const).sort((a, b) => Buffer.compare(a[0], b[0]));
+    for (const [rel, what] of sorted) hash.update(Buffer.concat([rel, Buffer.from(`\0${what}\n`)]));
+    return hash.digest("hex");
+  }
+
+  /** The commit a first patch starts from: where HEAD leaves the remote's default branch, or the empty tree when there is none. */
+  async function anchorOf(dir: string, head: string): Promise<string> {
+    const ref = (await gitText(dir, ["rev-parse", "--verify", "-q", "refs/remotes/origin/HEAD"], { ok: true })).trim();
+    const base = ref ? (await gitText(dir, ["merge-base", head, ref], { ok: true })).trim() : "";
+    return base || (await gitText(dir, ["hash-object", "-t", "tree", "--stdin"], { input: "" })).trim();
+  }
+
+  async function patchBlob(repo: Repo, args: string[], budget: { left: number }): Promise<GitBlob> {
+    const extra = (await hasModules(repo.dir)) ? ["--ignore-submodules=all"] : [];
+    let blob: GitBlob = "";
+    await runGit(repo.dir, ["diff", ...PATCH_FLAGS, ...extra, ...args], async (out) => void (blob = await spool.put(out, budget)));
+    return blob;
+  }
+
+  async function checkpointOf(repos: Repo[], heads: Record<string, string>, subs: Record<string, string>, prev: PaneGit | undefined, link: PaneGit["link"], budget: { left: number }) {
+    const out: NonNullable<GitMark["checkpoint"]>["repos"] = [];
+    for (const repo of repos) {
+      const head = heads[repo.path]!;
+      const base = prev?.repos[repo.path];
+      if (base === undefined) {
+        const anchor = link?.anchors[repo.path] ?? (await anchorOf(repo.dir, head));
+        out.push({ path: repo.path, head, anchor, patch: await patchBlob(repo, [anchor, head], budget) });
+      } else out.push({ path: repo.path, head, patch: base === head ? "" : await patchBlob(repo, [base, head], budget) });
+    }
+    return { taken_at: link?.at ?? deps.now(), top_remote: await remoteOf(repos[0]!.dir), repos: out, submodules: subs };
+  }
+
+  /**
+   * The uncommitted changes of every tracked repo. A large untracked file is only hashed here (a file seen before is not read
+   * again); `store` copies it to the spool, and is called only when the changes are to be sent.
+   */
+  async function changesOf(repos: Repo[], heads: Record<string, string>, budget: { left: number }) {
+    const value: NonNullable<GitMark["changes"]> = { repos: [] };
+    const later: (() => Promise<void>)[] = [];
+    const keys: unknown[] = [];
+    for (const repo of repos) {
+      const diff = await patchBlob(repo, [heads[repo.path]!], budget);
+      const untracked: GitUntracked[] = [];
+      const names = (await gitText(repo.dir, ["ls-files", "--others", "--exclude-standard", "-z"])).split("\0").filter(Boolean);
+      for (const name of names) {
+        const full = join(repo.dir, name);
+        const st = await lstat(full).catch(() => null);
+        if (!st) continue;
+        const mode = st.mode & 0o777;
+        if (st.isSymbolicLink()) untracked.push({ path: name, mode, link: await readlink(full) });
+        else if (st.isFile()) {
+          const entry: GitUntracked = { path: name, mode };
+          untracked.push(entry);
+          if (st.size <= INLINE_BYTES) entry.data = await spool.put(createReadStream(full), budget);
+          else {
+            const known = await fileSha(full);
+            entry.data = { sha256: known.sha, size: known.size, total: Math.ceil(known.size / CHUNK_BYTES) };
+            later.push(async () => {
+              if (await spool.has(entry.data as GitBlobRef)) return;
+              const copied = await spool.put(createReadStream(full), { left: 0 });
+              if (typeof copied !== "string") entry.data = copied;
+            });
+          }
+        }
+      }
+      value.repos.push({ path: repo.path, diff, untracked });
+      // The digest follows the content, never whether a value happened to be inline.
+      const what = (b: GitBlob | undefined) => (b === undefined ? null : typeof b === "string" ? sha256Of(b) : b.sha256);
+      keys.push([repo.path, what(diff), untracked.map((u) => [u.path, u.mode, u.link, what(u.data)])]);
+    }
+    const store = async () => {
+      for (let i = 0; i < later.length; i += FILE_BATCH) await Promise.all(later.slice(i, i + FILE_BATCH).map((f) => f()));
+    };
+    return { value, digest: sha256Of(JSON.stringify(keys)), store };
+  }
+
+  return {
+    /**
+     * The task was linked to the pane: where the chain starts is fixed now, so that work done before the first turn end (a commit,
+     * a push) cannot move the anchor. Throws when git fails; the first checkpoint then takes its anchor at the turn end.
+     */
+    async link(input: { cwd: string; task: string; prev: PaneGit | undefined }): Promise<PaneGit> {
+      const anchors: Record<string, string> = {};
+      for (const repo of await trackedRepos(input.cwd)) anchors[repo.path] = await anchorOf(repo.dir, (await gitText(repo.dir, ["rev-parse", "HEAD"])).trim());
+      return { task: input.task, n: input.prev?.n ?? 0, repos: {}, subs: {}, changes: null, link: { at: deps.now(), anchors } };
+    },
+    /**
+     * The snapshot of a pane now. It reads HEAD and the files at this moment, so it runs when the turn ends, not when the mark is
+     * sent. Throws `GitSnapshotError` when git fails; the caller then keeps the pane state as it was.
+     */
+    async take(input: TakeInput): Promise<TakeResult> {
+      const budget = { left: INLINE_BUDGET };
+      const repos = await trackedRepos(input.cwd);
+      const heads: Record<string, string> = {};
+      for (const repo of repos) heads[repo.path] = (await gitText(repo.dir, ["rev-parse", "HEAD"])).trim();
+      const subs = await submodulesOf(repos[0]!.dir);
+      // A new task starts a new chain: the first checkpoint carries an anchor again. A state with only a link has no checkpoint yet.
+      const same = input.prev?.task === input.task ? input.prev : undefined;
+      const prev = same && Object.keys(same.repos).length > 0 ? same : undefined;
+      const moved = !prev || !sameMap(prev.repos, heads) || !sameMap(prev.subs, subs);
+      const checkpoint = moved ? await checkpointOf(repos, heads, subs, prev, same?.link, budget) : undefined;
+      // The changes have a budget of their own: whether a value is inline never depends on the checkpoint, so the same changes always give the same digest.
+      const changes = await changesOf(repos, heads, { left: INLINE_BUDGET });
+      // Changes always follow a new checkpoint: the ones stored before would be applied on top of a different commit.
+      if (!moved && changes.digest === prev!.changes) return {};
+      await changes.store();
+      const top = repos[0]!;
+      const tree_hash = await treeHash(top, subs);
+      return {
+        git: { pane: input.pane, ...(checkpoint ? { checkpoint } : {}), changes: changes.value, tree_hash },
+        next: { task: input.task, n: (input.prev?.n ?? 0) + 1, repos: heads, subs, changes: changes.digest },
+      };
+    },
+    chunk: spool.chunk,
+    keep: spool.keep,
+    clear: spool.clear,
+  };
+}
+
+export type GitCapture = ReturnType<typeof createGitCapture>;

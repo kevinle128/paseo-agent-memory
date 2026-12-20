@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import { gzip } from "node:zlib";
 import type { CaptureResultFrame } from "./account-sync";
+import { GIT_MESSAGE_BYTES } from "./capture-git";
 import { CaptureBusy, type CaptureBatchBody, type CapturePart, type CaptureReply, type Range } from "./capture-uploader";
 
 /** The part of the device channel that capture needs. */
@@ -44,6 +45,13 @@ const asObject = (v: unknown): Record<string, unknown> => (typeof v === "object"
 const ranges = (v: unknown): Range[] =>
   Array.isArray(v) ? v.flatMap((r) => (isInt(asObject(r).from) && isInt(asObject(r).to) && (r as Range).to >= (r as Range).from ? [{ from: (r as Range).from, to: (r as Range).to }] : [])) : [];
 
+/** One git value Core lacks chunks of: the chunk numbers it lists, or `restart` when the staged chunks cannot be right. */
+function blobMissing(v: unknown): NonNullable<CaptureReply["blobsMissing"]> {
+  const b = asObject(v);
+  if (typeof b.sha256 !== "string") return [];
+  return [{ sha256: b.sha256, ...(Array.isArray(b.missing) ? { missing: b.missing.filter(isInt) } : {}), ...(b.restart === true ? { restart: true } : {}) }];
+}
+
 /** Core's answer as the uploader reads it. An ack that does not carry what the uploader moves its cursors by is no ack: it throws, and the message is sent again. */
 function toReply(f: CaptureResultFrame, kind: 1 | 2): CaptureReply {
   if (!isInt(f.status)) throw new Error("invalid capture answer");
@@ -70,6 +78,7 @@ function toReply(f: CaptureResultFrame, kind: 1 | 2): CaptureReply {
     ...(isInt(data.through) ? { through: data.through } : {}),
     ...(Array.isArray(data.missing) ? { partsMissing: data.missing.filter(isInt) } : {}),
     ...(data.restart === true ? { restart: true } : {}),
+    ...(Array.isArray(data.blobs) ? { blobsMissing: data.blobs.flatMap(blobMissing) } : {}),
   };
 }
 
@@ -106,7 +115,7 @@ export function createCaptureTransport(deps: CaptureTransportDeps) {
     });
   }
 
-  async function send(kind: 1 | 2, body: unknown, label: string): Promise<CaptureReply> {
+  async function send(kind: 1 | 2, body: unknown, label: string, limit = CAPTURE_MESSAGE_BYTES): Promise<CaptureReply> {
     const channel = deps.channel();
     if (!channel) throw new Error("no device channel");
     wire(channel);
@@ -119,7 +128,7 @@ export function createCaptureTransport(deps: CaptureTransportDeps) {
     const frame = Buffer.concat([header, payload]);
     const started = now();
     const describe = (outcome: string) => `capture: post ${label} bytes=${frame.length} ms=${now() - started} ${outcome}`;
-    if (frame.length > CAPTURE_MESSAGE_BYTES) {
+    if (frame.length > limit) {
       deps.log?.(describe("not sent, above the message limit"));
       return { status: 413, code: "too_large_local" };
     }
@@ -170,7 +179,8 @@ export function createCaptureTransport(deps: CaptureTransportDeps) {
   }
 
   return {
-    post: (batch: CaptureBatchBody) => send(1, batch, `${batch.from_seq}-${batch.to_seq} rows=${batch.rows.length} marks=${batch.turns.length}`),
+    // A batch that carries git state may be bigger: the list of untracked files of a busy repo is a few hundred KiB.
+    post: (batch: CaptureBatchBody) => send(1, batch, `${batch.from_seq}-${batch.to_seq} rows=${batch.rows.length} marks=${batch.turns.length}`, batch.turns.some((m) => m.git) ? GIT_MESSAGE_BYTES : CAPTURE_MESSAGE_BYTES),
     postPart: (part: CapturePart) => send(2, part, `part seq=${part.seq} ${part.index + 1}/${part.total}`),
   };
 }

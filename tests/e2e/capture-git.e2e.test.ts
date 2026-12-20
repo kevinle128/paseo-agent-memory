@@ -1,0 +1,131 @@
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { createGitCapture } from "../../server/capture-git";
+import { createCaptureUploader } from "../../server/capture-uploader";
+import { openQueue } from "../../server/recorder-queue.mjs";
+import { sleep } from "../support/recorder-harness";
+import { openCaptureChannel } from "./support/capture-channel";
+
+/**
+ * Opt-in end-to-end run of the git state of a pane against Core's capture side from its branch: the real device channel, the real
+ * uploader and git capture, a real repo in a temp folder. A 50 MB untracked file goes up as chunks and comes back byte for byte.
+ *   PAM_E2E=1 PAM_E2E_CORE_DIR=<Agent-Memory checkout> npx vitest run tests/e2e/capture-git.e2e.test.ts
+ */
+const E2E = process.env.PAM_E2E === "1" && !!process.env.PAM_E2E_CORE_DIR;
+const BIG = 50 * 1024 * 1024;
+
+describe.skipIf(!E2E)("capture: git state of a pane, from the repo to Core", () => {
+  let root = "";
+  let core: ChildProcess;
+  let info: { port: number; bearer: string; deviceKey: string; ownerKey: string };
+  let channel: Awaited<ReturnType<typeof openCaptureChannel>>;
+  const env = () => ({ ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: join(root, "empty-gitconfig"), GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" });
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, ...args], { env: env(), encoding: "utf8" }).trim();
+  const coreCall = async (path: string, body: unknown) => {
+    const res = await fetch(`http://127.0.0.1:${info.port}${path}`, { method: "POST", headers: { "content-type": "application/json", "x-tdai-service-id": "default", "x-tdai-user-key": info.ownerKey, authorization: info.bearer }, body: JSON.stringify(body) });
+    return { status: res.status, json: (await res.json()) as { data?: Record<string, any> } };
+  };
+
+  beforeAll(async () => {
+    root = await mkdtemp(join(tmpdir(), "am-capture-git-e2e-"));
+    const coreWork = join(root, "core");
+    const coreDir = existsSync(join(process.env.PAM_E2E_CORE_DIR!, "MemoryCore")) ? join(process.env.PAM_E2E_CORE_DIR!, "MemoryCore") : process.env.PAM_E2E_CORE_DIR!;
+    core = spawn("npx", ["tsx", "src/device-capture/e2e-server.ts", coreWork], { cwd: coreDir, stdio: "ignore" });
+    for (let i = 0; i < 300 && !info; i++) {
+      try {
+        info = JSON.parse(await readFile(join(coreWork, "core.json"), "utf8"));
+      } catch {
+        await sleep(100);
+      }
+    }
+    if (!info) throw new Error("Core harness did not start");
+    channel = await openCaptureChannel({ port: info.port, key: info.deviceKey });
+    await channel.waitSynced();
+  }, 180_000);
+
+  afterAll(async () => {
+    channel?.close();
+    core?.kill("SIGTERM");
+    await sleep(300);
+    if (root) await rm(root, { recursive: true, force: true });
+  });
+
+  it("a linked pane sends its checkpoint and changes with the turn; a 50 MB untracked file comes back byte for byte; a quiet turn sends no git", async () => {
+    const data = join(root, "recorder-data");
+    await mkdir(data, { recursive: true });
+    const queue = openQueue(data);
+    const bare = join(root, "origin.git");
+    git(root, "init", "-q", "--bare", "-b", "main", bare);
+    const ws = join(root, "ws");
+    git(root, "clone", "-q", bare, ws);
+    await writeFile(join(ws, "readme"), "hello\n");
+    git(ws, "add", "-A");
+    git(ws, "commit", "-qm", "init");
+    git(ws, "push", "-q", "origin", "HEAD:main");
+
+    Object.assign(process.env, { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: join(root, "empty-gitconfig") });
+    const uploader = createCaptureUploader({
+      dir: root,
+      queueDir: data,
+      post: channel.transport.post,
+      postPart: channel.transport.postPart,
+      injections: { list: async () => [] },
+      gitCapture: createGitCapture({ dir: join(root, "git-spool"), now: Date.now }),
+      now: Date.now,
+      settleMs: 0,
+      log: () => {},
+    });
+    await uploader.start();
+    const turn = async (n: number) => {
+      const agent = "pane-1";
+      queue.append({ kind: "open", ex: `${agent}-${n}`, tool: "claude", agent, pid: null });
+      queue.append({ kind: "req", ex: `${agent}-${n}`, tool: "claude", host: "api.anthropic.com", agent, pid: null, raw: Buffer.from("POST /v1/messages HTTP/1.1\r\n\r\n{}").toString("base64") });
+      queue.append({ kind: "res", ex: `${agent}-${n}`, tool: "claude", agent, pid: null, status: 200, raw: Buffer.from("HTTP/1.1 200 OK\r\n\r\n{}").toString("base64") });
+      await uploader.noteTurnEnd({ tool: "claude", session: agent, agent, cwd: ws, task: "task-1" });
+      for (let i = 0; i < 600 && uploader.status().pendingMarks > 0; i++) {
+        await uploader.tick();
+        await sleep(100);
+      }
+    };
+    const turns = async () => ((await coreCall("/v1/devices/history", { limit: 10 })).json.data!.turns as { turn_id: string; git?: any }[]).sort((a, b) => a.turn_id.localeCompare(b.turn_id));
+
+    // Hundreds of untracked files: the changes of the first turn are a mark far above the 64 KiB of an ordinary message.
+    for (let i = 0; i < 600; i++) await writeFile(join(ws, `notes/n-${i}.md`.replace("notes/", "")), i % 3 === 0 ? randomBytes(9000) : `note ${i}\n`);
+    const big = randomBytes(BIG);
+    await writeFile(join(ws, "big.bin"), big);
+    await turn(1);
+    await turn(2);
+    await writeFile(join(ws, "readme"), "edited\n");
+    git(ws, "commit", "-qam", "c1");
+    await turn(3);
+
+    const held = await turns();
+    expect(held).toHaveLength(3);
+    const first = held.find((t) => t.git?.checkpoint)!;
+    expect(first.git).toMatchObject({ pane: "pane-1", tree_hash: expect.stringMatching(/^[0-9a-f]{64}$/) });
+    expect(first.git.checkpoint.repos[0]).toMatchObject({ path: ".", anchor: expect.any(String) });
+    expect(first.git.changes.repos[0].untracked).toHaveLength(601);
+    const file = first.git.changes.repos[0].untracked.find((u: { path: string }) => u.path === "big.bin");
+    expect(file.data).toMatchObject({ sha256: createHash("sha256").update(big).digest("hex"), size: BIG });
+    // The quiet turn stores no git state; the commit stores a checkpoint with no anchor.
+    expect(held.filter((t) => !t.git)).toHaveLength(1);
+    expect(held.filter((t) => t.git?.checkpoint)).toHaveLength(2);
+    expect(held.find((t) => t.git?.checkpoint && t !== first)!.git.checkpoint.repos[0].anchor).toBeUndefined();
+
+    // The blob route gives the file back in slices, byte for byte.
+    const hash = createHash("sha256");
+    for (let offset = 0; offset < BIG; ) {
+      const slice = (await coreCall("/v1/devices/history-git-blob", { turn_id: first.turn_id, sha256: file.data.sha256, offset, length: 4 * 1024 * 1024 })).json.data!;
+      const bytes = Buffer.from(slice.data as string, "base64");
+      expect(bytes.length).toBeGreaterThan(0);
+      hash.update(bytes);
+      offset += bytes.length;
+    }
+    expect(hash.digest("hex")).toBe(file.data.sha256);
+  }, 600_000);
+});

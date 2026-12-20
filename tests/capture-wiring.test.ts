@@ -252,6 +252,9 @@ describe("turn end task", () => {
     const started = vi.fn(async (_agent: string) => undefined);
     await createCaptureTurnStartHook({ noteTurnStart: started })({ agent: { id: "a1" }, turnId: "t" } as never, {} as never);
     expect(started).toHaveBeenCalledWith("a1");
+    const linkedStart = vi.fn(async () => undefined);
+    await createCaptureTurnStartHook({ noteTurnStart: linkedStart })({ agent: { id: "a2", cwd: "/work/t", metadata: { plane: { work_item_id: "wi-1", host: "https://plane.example.com", workspace_slug: "w", key: "NT-1", url: "https://plane.example.com/w/browse/NT-1", title: "t" } } }, turnId: "t" } as never, {} as never);
+    expect(linkedStart).toHaveBeenCalledWith("a2", { cwd: "/work/t", task: "wi-1" });
     await expect(createCaptureTurnStartHook({ noteTurnStart: async () => { throw new Error("x"); } })({ agent: { id: "a1" } } as never, {} as never)).resolves.toBeUndefined();
   });
 });

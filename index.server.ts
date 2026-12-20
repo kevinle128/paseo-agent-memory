@@ -56,6 +56,7 @@ import { createCaptureTurnHook, createCaptureTurnStartHook } from "./server/capt
 import { createQuotaTurnHook } from "./server/quota-switch";
 import { createCaptureTransport } from "./server/capture-transport";
 import { createCaptureUploader } from "./server/capture-uploader";
+import { createGitCapture } from "./server/capture-git";
 import { RECORDER_ID_ENV, createRecorderEnvHook, createRecorderService, recorderIdentity, recorderPaths } from "./server/recorder-service";
 import { fetchProbeHits, probeTool, removeScratch, runTool, writePrivate } from "./server/tool-probe";
 import { installWatchdog, readWatchdogState, watchdogStateFile } from "./server/watchdog";
@@ -262,6 +263,7 @@ export default function contribute(server: PluginServerContext) {
     postPart: captureTransport.postPart,
     injections: createInjectionLog({ dir }),
     git: gitIdentity,
+    gitCapture: createGitCapture({ dir: join(dir, "capture-git-spool"), now: Date.now }),
     now: Date.now,
     log: (message) => console.error(message),
     setTimer: (fn, ms) => {
@@ -449,7 +451,7 @@ export default function contribute(server: PluginServerContext) {
   server.addHook("agent.close.after", async (payload) => deviceAgent.agentEnded(payload.agent.id));
   server.addHook("agent.archive.after", async (payload) => deviceAgent.agentEnded(payload.agent.id));
   server.addHook("agent.turn.after", createCaptureTurnHook({ noteTurnEnd }));
-  server.addHook("agent.turn.before", createCaptureTurnStartHook({ noteTurnStart: (agent) => capture.noteTurnStart(agent) }));
+  server.addHook("agent.turn.before", createCaptureTurnStartHook({ noteTurnStart: (agent, link) => capture.noteTurnStart(agent, link) }));
   // A turn that failed on the account's quota moves the tool to the next account and sends the message again, for sessions the recorder does not see too.
   server.addHook(
     "agent.turn.after",

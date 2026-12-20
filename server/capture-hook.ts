@@ -19,10 +19,13 @@ export function createCaptureTurnHook(deps: { noteTurnEnd(end: TurnEnd): Promise
 }
 
 /** Handler for `agent.turn.before`: the agent's earlier turn ends get their boundary before this turn sends a request. Never throws. */
-export function createCaptureTurnStartHook(deps: { noteTurnStart(agent: string): Promise<unknown> }) {
+export function createCaptureTurnStartHook(deps: { noteTurnStart(agent: string, link?: { cwd: string; task: string }): Promise<unknown> }) {
   return async (payload: PluginHookPayload<"agent.turn.before">, _context: PluginHookContext): Promise<void> => {
     try {
-      await deps.noteTurnStart(payload.agent.id);
+      const link = PlaneLink.safeParse(payload.agent.metadata?.plane);
+      // A pane that has a Plane link tells where its chain of git state starts.
+      if (link.success && payload.agent.cwd) await deps.noteTurnStart(payload.agent.id, { cwd: payload.agent.cwd, task: link.data.work_item_id });
+      else await deps.noteTurnStart(payload.agent.id);
     } catch {
       // the boundary is then taken by the turn's own timer
     }

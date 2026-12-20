@@ -6,6 +6,7 @@ import { gzipSync } from "node:zlib";
 import { afterEach } from "vitest";
 import { openQueue } from "../../server/recorder-queue.mjs";
 import { CAPTURE_MESSAGE_BYTES } from "../../server/capture-transport";
+import { type GitBlob, type GitBlobRef, type GitCapture, type GitManifest } from "../../server/capture-git";
 import { createCaptureUploader, type CaptureBatchBody, type CapturePart, type CaptureReply, type PartRef, type Range, type RowRef, type WireMark } from "../../server/capture-uploader";
 
 const dirs: string[] = [];
@@ -59,6 +60,10 @@ export class FakeCore {
   refusePart: (p: CapturePart) => number | "throw" | { status: number; code?: string } | null = () => null;
   /** Size of every request as the transport would send it (header and gzip); one above the message limit is refused as the transport does. */
   wireSizes: number[] = [];
+  /** The git values Core holds, by hash (bytes put back together from the chunks). */
+  gitBlobs = new Map<string, Buffer>();
+  /** The next batches that find a staged git value wrong: Core drops its chunks and asks for all of them again. */
+  gitRestarts = 0;
   /** The ranges Core names as lost buffered pieces, until the plugin sends them again. */
   resend: Range[] = [];
   /** Every ack Core gave, in order. */
@@ -104,9 +109,55 @@ export class FakeCore {
     return bytes.length === ref.size && createHash("sha256").update(bytes).digest("hex") === ref.sha256 ? { text } : { reply: { status: 409, code: "parts_missing", restart: true } };
   }
 
+  /** Core's rule for one round of git values: a value it holds needs no chunks; the others must be fully staged, else it names what lacks. */
+  private blobsLacking(streamId: string, refs: GitBlobRef[]): NonNullable<CaptureReply["blobsMissing"]> {
+    const report: NonNullable<CaptureReply["blobsMissing"]> = [];
+    for (const ref of refs) {
+      if (this.gitBlobs.has(ref.sha256) || report.some((r) => r.sha256 === ref.sha256)) continue;
+      const have = new Map<number, string>();
+      for (const [key, chunks] of this.staged) if (key.startsWith(`${streamId}:`) && key.endsWith(`:${ref.sha256}`)) for (const [i, d] of chunks) have.set(i, d);
+      const missing = Array.from({ length: ref.total }, (_, i) => i).filter((i) => !have.has(i));
+      if (missing.length > 0) {
+        report.push({ sha256: ref.sha256, missing });
+        continue;
+      }
+      const bytes = Buffer.concat(Array.from({ length: ref.total }, (_, i) => Buffer.from(have.get(i)!, "base64")));
+      if (this.gitRestarts > 0 || bytes.length !== ref.size || createHash("sha256").update(bytes).digest("hex") !== ref.sha256) {
+        this.gitRestarts = Math.max(0, this.gitRestarts - 1);
+        for (const key of [...this.staged.keys()]) if (key.endsWith(`:${ref.sha256}`)) this.staged.delete(key);
+        report.push({ sha256: ref.sha256, restart: true });
+        continue;
+      }
+      this.gitBlobs.set(ref.sha256, bytes);
+    }
+    return report;
+  }
+
+  /** Core asks for the manifests first; only when it holds them does it read them and ask for the values they name. */
+  private gitMissing(b: CaptureBatchBody): CaptureReply | null {
+    const manifests = b.turns.flatMap((m) => (m.git?.manifest ? [m.git.manifest] : []));
+    let report = this.blobsLacking(b.stream_id, manifests);
+    if (report.length === 0) {
+      const inner: GitBlobRef[] = [];
+      const add = (v: GitBlob | undefined) => void (v !== undefined && typeof v !== "string" && inner.push(v));
+      for (const ref of manifests) {
+        const m = JSON.parse(this.gitBlobs.get(ref.sha256)!.toString("utf8")) as GitManifest;
+        for (const r of m.checkpoint?.repos ?? []) add(r.patch);
+        for (const r of m.changes?.repos ?? []) {
+          add(r.diff);
+          for (const u of r.untracked) add(u.data);
+        }
+      }
+      report = this.blobsLacking(b.stream_id, inner);
+    }
+    return report.length > 0 ? { status: 409, code: "parts_missing", blobsMissing: report } : null;
+  }
+
   post = async (wire: CaptureBatchBody): Promise<CaptureReply> => {
     this.wire.push(wire);
     if (this.tooLarge(wire)) return { status: 413, code: "too_large_local" };
+    const lacking = this.gitMissing(wire);
+    if (lacking) return lacking;
     let b = wire;
     const rowRef = wire.rows.find((r) => (r as RowRef).parts) as RowRef | undefined;
     const markRef = wire.turns.find((m) => typeof m.injected === "object" && m.injected !== null);
@@ -225,6 +276,7 @@ export interface HarnessOptions {
   segmentBytes?: number;
   partBytes?: number;
   injections?: { session: string; text: string; at: string }[];
+  gitCapture?: Pick<GitCapture, "take" | "link" | "chunk" | "keep" | "clear" | "blobs">;
 }
 
 export function setup(over: HarnessOptions = {}) {
@@ -236,7 +288,7 @@ export function setup(over: HarnessOptions = {}) {
   const logs: string[] = [];
   const clock = { now: Date.parse("2026-12-09T04:00:00Z") };
   const timers: { fn: () => void; at: number }[] = [];
-  const make = () =>
+  const make = (gitCapture?: HarnessOptions["gitCapture"]) =>
     createCaptureUploader({
       dir,
       queueDir: recorderData,
@@ -247,6 +299,7 @@ export function setup(over: HarnessOptions = {}) {
       batchRows: over.batchRows ?? 200,
       ...(over.partBytes ? { partBytes: over.partBytes } : {}),
       ...(over.git ? { git: over.git } : {}),
+      ...((gitCapture ?? over.gitCapture) ? { gitCapture: (gitCapture ?? over.gitCapture)! } : {}),
       settleMs: over.settleMs ?? 0,
       log: (line) => logs.push(line),
       setTimer: (fn, ms) => (timers.push({ fn, at: clock.now + ms }), () => {}),

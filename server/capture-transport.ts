@@ -44,6 +44,13 @@ const asObject = (v: unknown): Record<string, unknown> => (typeof v === "object"
 const ranges = (v: unknown): Range[] =>
   Array.isArray(v) ? v.flatMap((r) => (isInt(asObject(r).from) && isInt(asObject(r).to) && (r as Range).to >= (r as Range).from ? [{ from: (r as Range).from, to: (r as Range).to }] : [])) : [];
 
+/** One git value Core lacks chunks of: the chunk numbers it lists, or `restart` when the staged chunks cannot be right. */
+function blobMissing(v: unknown): NonNullable<CaptureReply["blobsMissing"]> {
+  const b = asObject(v);
+  if (typeof b.sha256 !== "string") return [];
+  return [{ sha256: b.sha256, ...(Array.isArray(b.missing) ? { missing: b.missing.filter(isInt) } : {}), ...(b.restart === true ? { restart: true } : {}) }];
+}
+
 /** Core's answer as the uploader reads it. An ack that does not carry what the uploader moves its cursors by is no ack: it throws, and the message is sent again. */
 function toReply(f: CaptureResultFrame, kind: 1 | 2): CaptureReply {
   if (!isInt(f.status)) throw new Error("invalid capture answer");
@@ -70,6 +77,7 @@ function toReply(f: CaptureResultFrame, kind: 1 | 2): CaptureReply {
     ...(isInt(data.through) ? { through: data.through } : {}),
     ...(Array.isArray(data.missing) ? { partsMissing: data.missing.filter(isInt) } : {}),
     ...(data.restart === true ? { restart: true } : {}),
+    ...(Array.isArray(data.blobs) ? { blobsMissing: data.blobs.flatMap(blobMissing) } : {}),
   };
 }
 

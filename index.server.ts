@@ -410,7 +410,6 @@ export default function contribute(server: PluginServerContext) {
   );
   // Before Paseo checks that the provider is available: Antigravity's check needs a login that has not ended.
   server.addHook("agent.create.before", deviceAgent.agentCreateHook);
-  server.addHook("agent.open.before", credentialSessionReload.openedSession);
   server.addHook("agent.close.after", async ({ agent }) => credentialSessionReload.forget(agent.id));
   server.addHook("agent.archive.after", async ({ agent }) => credentialSessionReload.forget(agent.id));
   // Registered before the hooks below: the plugin host awaits the handlers of one invocation in order, so the reporter
@@ -442,6 +441,8 @@ export default function contribute(server: PluginServerContext) {
       deviceAgent.stripHook,
     ),
   );
+  // After the open chain: its account step may apply a login, and a session must not count that one as a later rotation.
+  server.addHook("agent.open.before", credentialSessionReload.openedSession);
   // Its own callback: the open chain above is not touched, and a failure here never stops a session from opening.
   server.addHook("agent.open.before", createTeamToolHook(createTeamAgentTool({ store, send: (input) => teamChanges.send(input) })));
   // A closed or archived Paseo agent no longer counts as a running session of its Client Type.

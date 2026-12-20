@@ -250,7 +250,8 @@ export default function contribute(server: PluginServerContext) {
     log: (message) => console.error(message),
   });
   // What the recorder kept goes to Core: a cursor over its queue, the turn ends of Paseo and of native tools, the recall that was injected.
-  const captureTransport = createCaptureTransport({ readCredential: () => store.readCredential(), env: process.env, log: (message) => console.error(message) });
+  // The device channel is made below with the device agent, so it is asked for at each send.
+  const captureTransport = createCaptureTransport({ channel: () => deviceAgent.sync, log: (message) => console.error(message) });
   const capture = createCaptureUploader({
     dir,
     queueDir: recorderPaths(dir, paths.home).data,

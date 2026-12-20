@@ -1,144 +1,21 @@
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createHash, randomBytes, randomInt } from "node:crypto";
-import { gzipSync } from "node:zlib";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { openQueue, readQueue } from "../server/recorder-queue.mjs";
-import { createCaptureUploader, type CaptureBatchBody, type CapturePart, type CaptureReply, type PartRef, type RowRef, type WireMark } from "../server/capture-uploader";
+import { createCaptureUploader, type CapturePart, type RowRef } from "../server/capture-uploader";
 import { redactRow } from "../server/capture-redact";
+import { CAPTURE_MESSAGE_BYTES } from "../server/capture-transport";
+import { setup, TURN } from "./support/capture-harness";
 
-const dirs: string[] = [];
-afterEach(() => {
-  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
-});
-
-/** What Core does with a batch, as far as the uploader can tell: one batch id once, a gap refused, a mark kept. */
-class FakeCore {
-  batches = new Map<string, CaptureBatchBody>();
-  rows = new Map<string, number[]>();
-  marks: (Omit<WireMark, "tool" | "key" | "ended_at"> & Partial<WireMark>)[] = [];
-  through = new Map<string, number>();
-  down = 0;
-  /** A 400 without the code Core gives a row it finds invalid: a body broken on the way. */
-  codeless = false;
-  /** The next answers that never come back after the batch was stored (a lost ack). */
-  loseAcks = 0;
-  calls = 0;
-  /** An answer for a batch that Core refuses, or null to take it. */
-  refuse: (b: CaptureBatchBody) => number | null = () => null;
-  /** Parts staged by the part route, by `stream:seq:upload_id`, then by index. */
-  staged = new Map<string, Map<number, string>>();
-  partCalls: CapturePart[] = [];
-  /** Every body that reached the batch route, as sent (references not yet resolved). */
-  wire: CaptureBatchBody[] = [];
-  /** An answer for a part that Core refuses, "throw" for a lost connection, or null to take it. */
-  refusePart: (p: CapturePart) => number | "throw" | { status: number; code?: string } | null = () => null;
-  /** gzip size of every request, as the transport would send it; it refuses one above the limit, as the transport does. */
-  wireSizes: number[] = [];
-  private tooLarge(body: unknown): boolean {
-    const size = gzipSync(JSON.stringify(body)).length;
-    this.wireSizes.push(size);
-    return size > 300_000;
-  }
-  postPart = async (p: CapturePart): Promise<CaptureReply> => {
-    this.partCalls.push(p);
-    if (this.tooLarge(p)) return { status: 413, code: "too_large_local" };
-    const refused = this.refusePart(p);
-    if (refused === "throw") throw new Error("offline");
-    if (refused !== null) return typeof refused === "number" ? { status: refused } : refused;
-    const key = `${p.stream_id}:${p.seq}:${p.upload_id}`;
-    const have = this.staged.get(key) ?? new Map<number, string>();
-    have.set(p.index, p.data);
-    this.staged.set(key, have);
-    return { status: 200 };
-  };
-  /** Puts a reference back together as Core does: every part there, the size and the hash right. Null when it cannot. */
-  private rebuild(stream: string, seq: number, ref: PartRef): string | null {
-    const have = this.staged.get(`${stream}:${seq}:${ref.upload_id}`);
-    if (!have || have.size !== ref.total) return null;
-    const text = Array.from({ length: ref.total }, (_, i) => have.get(i) ?? "").join("");
-    const bytes = Buffer.from(text, "utf8");
-    return bytes.length === ref.size && createHash("sha256").update(bytes).digest("hex") === ref.sha256 ? text : null;
-  }
-  post = async (wire: CaptureBatchBody): Promise<CaptureReply> => {
-    this.wire.push(wire);
-    if (this.tooLarge(wire)) return { status: 413, code: "too_large_local" };
-    let b = wire;
-    if (wire.rows.some((r) => (r as RowRef).parts) || wire.turns.some((m) => typeof m.injected === "object" && m.injected !== null)) {
-      const rows = wire.rows.map((r) => ((r as RowRef).parts ? JSON.parse(this.rebuild(wire.stream_id, r.seq, (r as RowRef).parts) ?? "null") : r));
-      const turns = wire.turns.map((m) => (typeof m.injected === "object" && m.injected !== null ? { ...m, injected: this.rebuild(wire.stream_id, m.end_seq, m.injected.parts) } : m));
-      if (rows.includes(null) || turns.some((m) => m.injected === null && wire.turns.find((w) => w.turn_id === m.turn_id)?.injected !== null)) return { status: 409, code: "parts_missing" };
-      b = { ...wire, rows, turns } as CaptureBatchBody;
-    }
-    return this.accept(b);
-  };
-  private accept = async (b: CaptureBatchBody): Promise<CaptureReply> => {
-    this.calls += 1;
-    if (this.down > 0) {
-      this.down -= 1;
-      throw new Error("offline");
-    }
-    const refused = this.refuse(b);
-    if (refused !== null) return { status: refused, code: refused === 400 && !this.codeless ? "invalid_param" : undefined };
-    const dup = this.batches.has(b.batch_id);
-    const through = this.through.get(b.stream_id) ?? 0;
-    if (!dup && b.rows.length > 0 && b.from_seq > through + 1) return { status: 409, code: "gap", through };
-    if (!dup) {
-      this.batches.set(b.batch_id, b);
-      const seen = this.rows.get(b.stream_id) ?? [];
-      for (const r of b.rows) if (!seen.includes(r.seq)) seen.push(r.seq);
-      this.rows.set(b.stream_id, seen);
-      // An accepted batch moves the stream up to its last number, whatever holes the device's pruned queue has.
-      this.through.set(b.stream_id, b.rows.length > 0 ? Math.max(through, b.to_seq) : through);
-      this.marks.push(...b.turns);
-    }
-    if (this.loseAcks > 0) {
-      this.loseAcks -= 1;
-      throw new Error("connection reset");
-    }
-    return { status: 200, duplicate: dup, through: this.through.get(b.stream_id) ?? 0 };
-  };
-  allRowSeqs = () => [...this.batches.values()].flatMap((b) => b.rows.map((r) => r.seq));
-}
-
-function setup(over: { git?: (cwd: string) => Promise<{ toplevel: string | null; remote: string | null }>; batchRows?: number; settleMs?: number; segmentBytes?: number; partBytes?: number; injections?: { session: string; text: string; at: string }[] } = {}) {
-  const dir = mkdtempSync(join(tmpdir(), "cap-"));
-  dirs.push(dir);
-  const recorderData = join(dir, "recorder-data");
-  const queue = openQueue(recorderData, over.segmentBytes ? { segmentBytes: over.segmentBytes } : undefined);
-  const core = new FakeCore();
-  const logs: string[] = [];
-  const clock = { now: Date.parse("2026-12-09T04:00:00Z") };
-  const timers: { fn: () => void; at: number }[] = [];
-  const make = () =>
-    createCaptureUploader({
-      dir,
-      queueDir: recorderData,
-      post: core.post,
-      postPart: core.postPart,
-      injections: { list: async (session) => (over.injections ?? []).filter((i) => i.session === session).map((i, n) => ({ session, tool: "claude" as const, turn: n, text: i.text, position: "trailing-text-part" as const, at: i.at })) },
-      now: () => clock.now,
-      batchRows: over.batchRows ?? 200,
-      ...(over.partBytes ? { partBytes: over.partBytes } : {}),
-      ...(over.git ? { git: over.git } : {}),
-      settleMs: over.settleMs ?? 0,
-      log: (line) => logs.push(line),
-      setTimer: (fn, ms) => (timers.push({ fn, at: clock.now + ms }), () => {}),
-    });
-  const exchange = (agent: string, n = 1) => {
-    const seqs: number[] = [];
-    for (let i = 0; i < n; i++) {
-      seqs.push(queue.append({ kind: "open", ex: `${agent}-${i}`, tool: "claude", agent, pid: null }));
-      seqs.push(queue.append({ kind: "req", ex: `${agent}-${i}`, tool: "claude", host: "api.anthropic.com", agent, pid: null, raw: Buffer.from("POST /v1/messages HTTP/1.1\r\nauthorization: Bearer SECRET-TOKEN\r\ncookie: sid=SECRET-COOKIE\r\n\r\n{}").toString("base64") }));
-      seqs.push(queue.append({ kind: "res", ex: `${agent}-${i}`, tool: "claude", agent, pid: null, status: 200, raw: Buffer.from("HTTP/1.1 200 OK\r\nset-cookie: s=SECRET-SET\r\n\r\n{}").toString("base64") }));
-    }
-    return seqs;
-  };
-  return { dir, recorderData, queue, core, clock, make, exchange, timers, logs };
-}
-
-const TURN = { tool: "claude" as const, session: "ag1", agent: "ag1" };
+/** The end number the journal holds for the first pending turn end. */
+const journalBoundary = (h: ReturnType<typeof setup>) =>
+  readFileSync(join(h.recorderData, "queue", "capture-marks.jsonl"), "utf8")
+    .split("\n")
+    .filter(Boolean)
+    .map((l) => JSON.parse(l) as { op: string; end?: { end_seq?: number } })
+    .filter((l) => l.op === "end")
+    .at(-1)?.end?.end_seq;
 
 describe("capture uploader", () => {
   it("sends nothing while the queue may still hold rows of an earlier login, and sends again when that is over", async () => {
@@ -307,21 +184,6 @@ describe("capture uploader", () => {
     expect(h.core.marks.map((m) => m.injected ?? null)).toEqual(["<tdai_recalled_l1_memories>x</tdai_recalled_l1_memories>", null]);
   });
 
-  it("a gap answer moves the cursor back to where Core stands", async () => {
-    const h = setup();
-    const up = h.make();
-    h.exchange("ag1");
-    await up.tick();
-    h.core.through.set(h.core.through.keys().next().value as string, 1);
-    h.core.batches.clear();
-    h.core.rows.clear();
-    h.exchange("ag1");
-    await up.tick(); // Core now says it holds only 1
-    await up.tick();
-    expect(up.status().cursor).toBe(6);
-    expect(h.core.allRowSeqs()).toEqual([2, 3, 4, 5, 6]);
-  });
-
   it("a queue that starts again from 1 (new recorder data) is a new stream", async () => {
     const h = setup();
     const up = h.make();
@@ -356,7 +218,7 @@ describe("the queue on disk", () => {
     const h = setup({ segmentBytes: 600 });
     const up = h.make();
     for (let i = 0; i < 6; i++) h.exchange(`ag${i}`);
-    const files = () => readdirSync(join(h.recorderData, "queue")).filter((f) => f.endsWith(".jsonl"));
+    const files = () => readdirSync(join(h.recorderData, "queue")).filter((f) => f.startsWith("seg-"));
     expect(files().length).toBeGreaterThan(2);
     await up.tick();
     expect(up.status().cursor).toBe(18);
@@ -373,10 +235,11 @@ describe("the queue on disk", () => {
     const h = setup({ segmentBytes: 600 });
     const up = h.make();
     for (let i = 0; i < 6; i++) h.exchange(`ag${i}`);
-    const before = readdirSync(join(h.recorderData, "queue")).length;
+    const segments = () => readdirSync(join(h.recorderData, "queue")).filter((f) => f.startsWith("seg-")).length;
+    const before = segments();
     h.core.down = 1;
     await up.tick();
-    expect(readdirSync(join(h.recorderData, "queue")).length).toBe(before);
+    expect(segments()).toBe(before);
   });
 });
 
@@ -386,7 +249,7 @@ describe("a queue that cannot be read", () => {
     const up = h.make();
     for (let i = 0; i < 6; i++) h.exchange(`ag${i}`);
     const dir = join(h.recorderData, "queue");
-    const files = readdirSync(dir).filter((f) => f.endsWith(".jsonl")).sort();
+    const files = readdirSync(dir).filter((f) => f.startsWith("seg-")).sort();
     expect(files.length).toBeGreaterThan(2);
     // A directory in place of the segment fails to read for every user, root included.
     const seg = join(dir, files[1]!);
@@ -451,7 +314,7 @@ describe("a queue that cannot be read", () => {
 describe("a batch that Core refuses", () => {
   const poisonRow = (h: ReturnType<typeof setup>) => h.queue.append({ kind: "req", ex: "p", tool: "claude", agent: "agp", pid: null, raw: Buffer.from("POISON").toString("base64") });
 
-  it("is cut down to the row that is refused, and that row alone is skipped with a placeholder so Core's numbers go on", async () => {
+  it("is cut down to the row that is refused, and that row alone is given up with a gap marker so Core's numbers go on", async () => {
     const h = setup({ batchRows: 8 });
     h.exchange("ag1");
     const poison = poisonRow(h);
@@ -463,12 +326,13 @@ describe("a batch that Core refuses", () => {
       h.clock.now += 70_000;
     }
     expect(up.status().cursor).toBe(7);
-    const sent = h.core.allRowSeqs().sort((a, b) => a - b);
-    expect(sent).toEqual(Array.from({ length: 7 }, (_, i) => i + 1));
-    const placeholder = [...h.core.batches.values()].flatMap((b) => b.rows).find((r) => r.seq === poison)!;
-    expect(placeholder.kind).toBe("skipped");
-    expect(placeholder.raw).toBeUndefined();
-    expect(h.core.through.values().next().value).toBe(7);
+    expect(h.core.allRowSeqs().sort((a, b) => a - b)).toEqual([1, 2, 3, 5, 6, 7]);
+    const marker = [...h.core.batches.values()].flatMap((b) => b.rows).find((r) => r.seq === poison)!;
+    expect(marker).toMatchObject({ kind: "gap", gap_to: poison, reason: "invalid_row" });
+    expect(marker.raw).toBeUndefined();
+    expect(h.core.throughOf()).toBe(7);
+    // The original stays on this machine, byte for byte.
+    expect(existsSync(join(h.dir, "capture-refused", `${up.status().streamId}-${poison}.jsonl`))).toBe(true);
   });
 
   it("a batch that is too large (413) is halved until it goes, and nothing is skipped", async () => {
@@ -481,7 +345,7 @@ describe("a batch that Core refuses", () => {
       h.clock.now += 70_000;
     }
     expect(up.status().cursor).toBe(12);
-    expect([...h.core.batches.values()].flatMap((b) => b.rows).every((r) => r.kind !== "skipped")).toBe(true);
+    expect([...h.core.batches.values()].flatMap((b) => b.rows).every((r) => r.kind !== "gap")).toBe(true);
     expect(h.core.allRowSeqs().sort((a, b) => a - b)).toEqual(Array.from({ length: 12 }, (_, i) => i + 1));
   });
 });
@@ -621,7 +485,7 @@ describe("turn boundary and task", () => {
     await new Promise((r) => setTimeout(r, 5));
     await first.noteTurnStart("ag1");
     h.exchange("ag1"); // the next turn's rows
-    expect((JSON.parse(readFileSync(join(h.dir, "capture-state.json"), "utf8")) as { pending: { end_seq?: number }[] }).pending[0]?.end_seq).toBe(3);
+    expect(journalBoundary(h)).toBe(3);
     h.core.post = post;
     const second = h.make();
     await second.start();
@@ -647,7 +511,7 @@ describe("turn boundary and task", () => {
     h.timers[0]!.fn(); // the settle timer takes the boundary
     await first.noteTurnStart("ag1");
     h.exchange("ag1"); // the next turn's rows
-    expect((JSON.parse(readFileSync(join(h.dir, "capture-state.json"), "utf8")) as { pending: { end_seq?: number }[] }).pending[0]?.end_seq).toBe(3);
+    expect(journalBoundary(h)).toBe(3);
     h.core.post = post;
     const second = h.make();
     await second.start();
@@ -668,12 +532,13 @@ describe("wipe", () => {
     await up.noteTurnEnd(TURN);
     const before = up.status();
     expect(before.pendingMarks).toBe(1);
-    expect(statSync(join(h.dir, "capture-state.json")).isFile()).toBe(true);
+    expect(statSync(join(h.recorderData, "queue", "capture-marks.jsonl")).isFile()).toBe(true);
     await up.wipe();
     const after = up.status();
     expect(after).toMatchObject({ cursor: 0, pendingMarks: 0, failures: 0 });
     expect(after.streamId).not.toBe(before.streamId);
     expect(readdirSync(h.dir)).not.toContain("capture-state.json");
+    expect(existsSync(join(h.recorderData, "queue", "capture-marks.jsonl"))).toBe(false);
     // A later turn of the next login is the only mark that goes out.
     h.clock.now += 5_000;
     await up.tick();
@@ -741,17 +606,17 @@ describe("bounded batches and refusals", () => {
     expect(h.core.allRowSeqs().sort((a, b) => a - b)).toEqual(Array.from({ length: 12 }, (_, i) => i + 1));
   });
 
-  it("a batch Core already stored is accepted again in halves, and the cursor moves on", async () => {
+  it("a batch Core already stored is sent again in halves, and the cursor follows Core's answer", async () => {
     const h = setup({ batchRows: 8 });
     h.exchange("ag1", 2);
     let first = true;
     const tries: number[][] = [];
     const up = createCaptureUploader({ dir: h.dir, queueDir: h.recorderData, post: async (b) => { tries.push(b.rows.map((r) => r.seq)); const r = await h.core.post(b); if (first) { first = false; throw new Error("aborted"); } return r; }, postPart: h.core.postPart, injections: { list: async () => [] }, now: () => h.clock.now, batchRows: 8, settleMs: 0, log: () => undefined });
     await drain(up, h, () => up.status().cursor >= 6);
-    // The stored six rows are sent again as two batches of three, not as the same six.
-    expect(tries.slice(0, 3)).toEqual([[1, 2, 3, 4, 5, 6], [1, 2, 3], [4, 5, 6]]);
+    // The stored six rows are sent again in half; Core answers that it holds all six, and the plugin follows that.
+    expect(tries).toEqual([[1, 2, 3, 4, 5, 6], [1, 2, 3]]);
     expect(up.status().cursor).toBe(6);
-    expect(h.core.through.values().next().value).toBe(6);
+    expect(h.core.throughOf()).toBe(6);
   });
 
   it("501 marks without rows go in several batches and all reach Core", async () => {
@@ -805,17 +670,18 @@ describe("bounded batches and refusals", () => {
     expect(h.core.marks.map((m) => m.turn_id).sort()).toEqual(["s0:1", "s1:1", "s2:1"]);
   });
 
-  it("one bad mark among many is dropped alone and the others are sent", async () => {
+  it("one bad mark among many is reported as lost alone and the others are sent", async () => {
     const h = setup();
     seed(h, [mark(0, 0), mark(1, 0), mark(2, 0), mark(3, 0)]);
     h.core.refuse = (b) => (b.turns.some((t) => t.turn_id === "s2:1") ? 400 : null);
     const up = h.make();
     await drain(up, h, () => up.status().pendingMarks === 0);
     expect(h.core.marks.map((m) => m.turn_id).sort()).toEqual(["s0:1", "s1:1", "s3:1"]);
-    expect(h.logs.some((l) => l.includes("s2:1") && l.includes("dropped"))).toBe(true);
+    expect(h.core.lost).toMatchObject([{ turn_id: "s2:1", reason: "mark_refused" }]);
+    expect(readdirSync(join(h.dir, "capture-refused")).some((f) => f.includes("s2_1"))).toBe(true);
   });
 
-  it("one valid row and one invalid mark: the row reaches Core unchanged and only the mark is dropped", async () => {
+  it("one valid row and one invalid mark: the row reaches Core unchanged and only the mark is reported as lost", async () => {
     const h = setup();
     h.exchange("ag1");
     seed(h, [mark(0, 3), mark(1, 3)]);
@@ -824,29 +690,38 @@ describe("bounded batches and refusals", () => {
     await drain(up, h, () => up.status().pendingMarks === 0);
     const rows = [...h.core.batches.values()].flatMap((b) => b.rows);
     expect(rows.map((r) => r.seq)).toEqual([1, 2, 3]);
-    expect(rows.every((r) => r.kind !== "skipped")).toBe(true);
+    expect(rows.every((r) => r.kind !== "gap")).toBe(true);
     expect(h.core.marks.map((m) => m.turn_id)).toEqual(["s0:1"]);
+    expect(h.core.lost).toMatchObject([{ turn_id: "s1:1" }]);
   });
 
-  it("a refused single row gets a placeholder without marks, and its marks go next", async () => {
+  it("a refused single row gets a gap marker without marks, and its marks go next", async () => {
     const h = setup();
     const poison = h.queue.append({ kind: "req", ex: "p", tool: "claude", agent: "agp", pid: null, raw: Buffer.from("POISON").toString("base64") });
     seed(h, [mark(0, poison)]);
     h.core.refuse = (b) => (b.rows.some((r) => r.kind === "req") ? 400 : null);
     const up = h.make();
     await drain(up, h, () => up.status().pendingMarks === 0);
-    const holes = [...h.core.batches.values()].filter((b) => b.rows.some((r) => r.kind === "skipped"));
+    const holes = [...h.core.batches.values()].filter((b) => b.rows.some((r) => r.kind === "gap" && r.reason === "invalid_row"));
     expect(holes).toHaveLength(1);
     expect(holes[0]!.turns).toEqual([]);
     expect(h.core.marks.map((m) => m.turn_id)).toEqual(["s0:1"]);
   });
 
-  it("the cursor never moves past Core's through", async () => {
-    const h = setup();
-    h.exchange("ag1", 2);
-    const up = createCaptureUploader({ dir: h.dir, queueDir: h.recorderData, post: async (b) => ({ status: 200, through: Math.min(b.to_seq, 4) }), postPart: async () => ({ status: 200 }), injections: { list: async () => [] }, now: () => h.clock.now, settleMs: 0, log: () => undefined });
+  it("the queue is pruned only up to what Core holds exactly, even when it has processed more", async () => {
+    const h = setup({ segmentBytes: 600 });
+    for (let i = 0; i < 6; i++) h.exchange(`ag${i}`);
+    const up = createCaptureUploader({
+      dir: h.dir, queueDir: h.recorderData,
+      post: async (b) => ({ status: 200, through: b.to_seq, storedThrough: Math.min(b.to_seq, 4), gaps: b.to_seq > 4 ? [{ from: 5, to: b.to_seq }] : [], buffered: 0, resend: [], missing: [] }),
+      postPart: async () => ({ status: 200 }), injections: { list: async () => [] }, now: () => h.clock.now, settleMs: 0, log: () => undefined,
+    });
     await up.tick();
-    expect(up.status().cursor).toBe(4);
+    expect(up.status()).toMatchObject({ cursor: 4, storedThrough: 4, through: 18 });
+    const first = (f: string) => Number(/seg-(\d+)/.exec(f)![1]);
+    const kept = readdirSync(join(h.recorderData, "queue")).filter((f) => f.startsWith("seg-")).map(first);
+    // Every number above 4 is still on disk.
+    expect(Math.min(...kept)).toBeLessThanOrEqual(5);
   });
 
   it("a missing state file over a partially pruned queue uploads without a loop", async () => {
@@ -877,7 +752,17 @@ describe("big rows and marks go up in parts", () => {
   };
   /** What Core must hold for each queue row: the redacted JSON, computed apart from the uploader. */
   const expected = (h: ReturnType<typeof setup>) => readQueue(h.recorderData, 0, 1000).rows.map((r) => JSON.stringify(redactRow(r)));
-  const stored = (h: ReturnType<typeof setup>) => [...h.core.batches.values()].flatMap((b) => b.rows).sort((a, b) => a.seq - b.seq).map((r) => JSON.stringify(r));
+  const stored = (h: ReturnType<typeof setup>) =>
+    [...h.core.batches.values()]
+      .flatMap((b) => b.rows)
+      .filter((r) => r.kind !== "gap")
+      .sort((a, b) => a.seq - b.seq)
+      // The digest is Core's own column, not part of the row.
+      .map((r) => {
+        const { d: _d, ...row } = r as Record<string, unknown>;
+        return JSON.stringify(row);
+      });
+  const digests = (rows: string[]) => rows.map((t) => createHash("sha256").update(t).digest("hex").slice(0, 12));
   const run = async (up: ReturnType<ReturnType<typeof setup>["make"]>, h: ReturnType<typeof setup>, done: () => boolean, rounds = 60) => {
     await up.start();
     for (let i = 0; i < rounds && !done(); i++) {
@@ -890,18 +775,19 @@ describe("big rows and marks go up in parts", () => {
   const mark = (n: number, end_seq: number, injected: string | null = null) => ({ turn_id: `s${n}:1`, session_id: `s${n}`, tool: "claude" as const, key: { agent: `s${n}`, pid: null }, end_seq, ended_at: 1, injected });
   const seedMarks = (h: ReturnType<typeof setup>, marks: ReturnType<typeof mark>[]) => writeFileSync(join(h.dir, "capture-state.json"), JSON.stringify({ streamId: "st", cursor: 0, pending: [], marks, lastEndAt: {}, turnCount: {} }));
 
-  it("a 5 MB row goes as 27 parts of 256 KiB and Core holds exactly the redacted row, with every request under 300,000 bytes", async () => {
+  it("a 5 MB row goes as parts of 48 KiB and Core holds exactly the redacted row, with every message within the message limit", async () => {
     const h = setup();
     small(h, 2);
     h.queue.append({ kind: "req", ex: "inc", tool: "claude", agent: "e2e-agent", pid: null, raw: random(5_265_984) });
     small(h, 2);
     const up = h.make();
     await run(up, h, () => up.status().cursor === 5);
-    expect(h.core.partCalls).toHaveLength(27);
-    expect(h.core.partCalls.every((p) => bytesOf(p) <= 256 * KiB)).toBe(true);
+    const size = Buffer.byteLength(JSON.stringify(redactRow(readQueue(h.recorderData, 2, 1).rows[0]!)));
+    expect(h.core.partCalls).toHaveLength(Math.ceil(size / (48 * KiB)));
+    expect(h.core.partCalls.every((p) => bytesOf(p) <= 48 * KiB)).toBe(true);
     expect(new Set(h.core.partCalls.map((p) => p.upload_id)).size).toBe(1);
-    expect(stored(h)).toEqual(expected(h));
-    expect(Math.max(...h.core.wireSizes)).toBeLessThanOrEqual(300_000);
+    expect(digests(stored(h))).toEqual(digests(expected(h)));
+    expect(Math.max(...h.core.wireSizes)).toBeLessThanOrEqual(CAPTURE_MESSAGE_BYTES);
     expect(h.core.wire.flatMap((b) => b.rows).filter((r) => (r as { parts?: unknown }).parts)).toHaveLength(1);
   });
 
@@ -915,36 +801,36 @@ describe("big rows and marks go up in parts", () => {
     const perIndex = h.core.partCalls.reduce((m, p) => m.set(p.index, (m.get(p.index) ?? 0) + 1), new Map<number, number>());
     expect([...perIndex.entries()].filter(([, n]) => n > 1)).toEqual([[2, 2]]);
     expect(new Set(h.core.partCalls.map((p) => p.upload_id)).size).toBe(1);
-    expect(stored(h)).toEqual(expected(h));
-    expect([...h.core.batches.values()].some((b) => b.rows.some((r) => r.kind === "skipped"))).toBe(false);
+    expect(digests(stored(h))).toEqual(digests(expected(h)));
+    expect([...h.core.batches.values()].some((b) => b.rows.some((r) => r.kind === "gap"))).toBe(false);
   });
 
   for (const [name, answer] of [["a lost connection", "throw"], ["408", 408], ["502", 502], ["504", 504], ["a 400 without a code", { status: 400 }]] as const) {
-    it(`two failures in a row on parts above 128 KiB (${name}) cut the row again in smaller parts, and the rows after it arrive`, async () => {
+    it(`two failures in a row on parts above 24 KiB (${name}) cut the row again in smaller parts, and the rows after it arrive`, async () => {
       const h = setup();
       rowOfSize(h, 1024 * KiB);
       small(h, 3);
-      h.core.refusePart = (p) => (bytesOf(p) > 128 * KiB ? answer : null);
+      h.core.refusePart = (p) => (bytesOf(p) > 24 * KiB ? answer : null);
       const up = h.make();
       await run(up, h, () => up.status().cursor === 4);
       expect(up.status().cursor).toBe(4);
       const last = h.core.partCalls.at(-1)!;
-      expect(bytesOf(last)).toBeLessThanOrEqual(128 * KiB);
+      expect(bytesOf(last)).toBeLessThanOrEqual(24 * KiB);
       expect(new Set(h.core.partCalls.map((p) => p.upload_id)).size).toBe(2);
-      expect(stored(h)).toEqual(expected(h));
+      expect(digests(stored(h))).toEqual(digests(expected(h)));
     });
   }
 
   it("a 413 on a part halves the parts at once, and a 401 or a refusal of Core backs off without halving", async () => {
     const h = setup();
     rowOfSize(h, 1024 * KiB);
-    h.core.refusePart = (p) => (bytesOf(p) > 128 * KiB ? 413 : null);
+    h.core.refusePart = (p) => (bytesOf(p) > 24 * KiB ? 413 : null);
     const up = h.make();
     await up.start();
     await up.tick();
-    expect(h.core.partCalls.map(bytesOf).slice(0, 2)).toEqual([256 * KiB, 128 * KiB]);
+    expect(h.core.partCalls.map(bytesOf).slice(0, 2)).toEqual([48 * KiB, 24 * KiB]);
     await run(up, h, () => up.status().cursor === 1);
-    expect(stored(h)).toEqual(expected(h));
+    expect(digests(stored(h))).toEqual(digests(expected(h)));
 
     for (const answer of [{ status: 401 }, { status: 400, code: "invalid_param" }]) {
       const g = setup();
@@ -953,7 +839,7 @@ describe("big rows and marks go up in parts", () => {
       const again = g.make();
       await run(again, g, () => false, 6);
       expect(g.core.partCalls.length).toBeGreaterThan(3);
-      expect(g.core.partCalls.every((p) => bytesOf(p) <= 256 * KiB && p.upload_id === g.core.partCalls[0]!.upload_id)).toBe(true);
+      expect(g.core.partCalls.every((p) => bytesOf(p) <= 48 * KiB && p.upload_id === g.core.partCalls[0]!.upload_id)).toBe(true);
     }
   });
 
@@ -968,16 +854,16 @@ describe("big rows and marks go up in parts", () => {
     expect(h.core.partCalls.every((p) => bytesOf(p) <= 16 * KiB)).toBe(true);
   });
 
-  it("a 150 KiB row whose batch gets 502 twice goes as parts next", async () => {
+  it("a 40 KiB row whose batch gets 502 twice goes as parts next", async () => {
     const h = setup();
-    rowOfSize(h, 150 * KiB);
+    rowOfSize(h, 40 * KiB);
     let n = 0;
     h.core.refuse = () => (n++ < 2 ? 502 : null);
     const up = h.make();
     await run(up, h, () => up.status().cursor === 1);
     expect(h.core.partCalls.length).toBeGreaterThan(0);
-    expect(h.core.partCalls.every((p) => bytesOf(p) <= 128 * KiB)).toBe(true);
-    expect(stored(h)).toEqual(expected(h));
+    expect(h.core.partCalls.every((p) => bytesOf(p) <= 24 * KiB)).toBe(true);
+    expect(digests(stored(h))).toEqual(digests(expected(h)));
   });
 
   it("a batch of several rows that gets 502 is cut down like a lost connection, and a row-and-mark batch is split", async () => {
@@ -1004,28 +890,19 @@ describe("big rows and marks go up in parts", () => {
     await run(up, h, () => up.status().cursor === 1 && up.status().pendingMarks === 0, 10);
     expect(up.status()).toMatchObject({ cursor: 1, pendingMarks: 0 });
     expect(h.core.marks.map((m) => m.injected)).toEqual(["recalled"]);
-    expect(stored(h)).toEqual(expected(h));
+    expect(digests(stored(h))).toEqual(digests(expected(h)));
   });
 
-  for (const [name, answer] of [["a timeout", "throw"], ["502", 502], ["413", 413]] as const) {
-    it(`a 50 KiB mark that a route refuses whole (${name}) goes as parts once the parts are smaller than it`, async () => {
-      const h = setup();
-      const text = random(37 * KiB);
-      seedMarks(h, [mark(0, 0, text)]);
-      // The route lets only small bodies through, as the batch went on the wire (a reference is small).
-      h.core.refuse = () => {
-        if (JSON.stringify(h.core.wire.at(-1)).length <= 30_000) return null;
-        if (answer === "throw") throw new Error("timeout");
-        return answer;
-      };
-      const up = h.make();
-      await run(up, h, () => up.status().pendingMarks === 0, 30);
-      expect(up.status().pendingMarks).toBe(0);
-      expect(h.core.marks.map((m) => m.injected)).toEqual([text]);
-      expect(h.core.partCalls.length).toBeGreaterThan(0);
-      expect(h.core.partCalls.every((p) => bytesOf(p) <= 32 * KiB)).toBe(true);
-    });
-  }
+  it("a mark above 12 KiB sends its text as parts, and one below it rides the batch whole", async () => {
+    const h = setup();
+    const text = random(15 * KiB);
+    seedMarks(h, [mark(0, 0, text), mark(1, 0, "short")]);
+    const up = h.make();
+    await run(up, h, () => up.status().pendingMarks === 0, 30);
+    expect(h.core.marks.map((m) => m.injected)).toEqual([text, "short"]);
+    expect(h.core.partCalls.length).toBe(Math.ceil(Buffer.byteLength(text) / (48 * KiB)));
+    expect(h.core.partCalls.every((p) => bytesOf(p) <= 48 * KiB)).toBe(true);
+  });
 
   for (const answer of [413, 502]) {
     it(`a ${answer} on marks ahead of a multipart mark sends fewer marks, and the parts already acked are not sent again`, async () => {
@@ -1038,7 +915,7 @@ describe("big rows and marks go up in parts", () => {
       expect(up.status().pendingMarks).toBe(0);
       expect(h.core.marks.map((m) => m.injected)).toEqual(["a", "b", "c", text]);
       expect(new Set(h.core.partCalls.map((p) => p.upload_id)).size).toBe(1);
-      expect(h.core.partCalls).toHaveLength(1);
+      expect(h.core.partCalls).toHaveLength(Math.ceil(Buffer.byteLength(text) / (48 * KiB)));
     });
   }
 
@@ -1055,10 +932,10 @@ describe("big rows and marks go up in parts", () => {
     await run(up, h, () => up.status().cursor === 2);
     for (const b of h.core.wire) expect(b.rows.filter((r) => (r as { parts?: unknown }).parts).length).toBeLessThanOrEqual(1);
     expect(h.core.wire.filter((b) => b.rows.length === 2)).toHaveLength(0);
-    expect(stored(h)).toEqual(expected(h));
+    expect(digests(stored(h))).toEqual(digests(expected(h)));
   });
 
-  it("the text of a mark with 200,000 CJK characters goes as parts, and the row after it arrives, every request under 300,000 bytes", async () => {
+  it("the text of a mark with 200,000 CJK characters goes as parts, and the row after it arrives, every message within the limit", async () => {
     const h = setup();
     const text = cjk(200_000);
     h.exchange("e2e-agent");
@@ -1069,73 +946,69 @@ describe("big rows and marks go up in parts", () => {
     expect(h.core.marks[0]!.injected).toBe(text);
     expect(h.core.partCalls[0]!.seq).toBe(0);
     expect(h.core.allRowSeqs().sort()).toEqual([1, 2, 3]);
-    expect(Math.max(...h.core.wireSizes)).toBeLessThanOrEqual(300_000);
+    expect(Math.max(...h.core.wireSizes)).toBeLessThanOrEqual(CAPTURE_MESSAGE_BYTES);
   });
 
-  it("a mark with 200,001 characters is dropped without any request for it, and the row after it arrives", async () => {
+  it("a mark with 200,001 characters of recalled text goes as parts like any other, and the row after it arrives", async () => {
     const h = setup();
     h.exchange("e2e-agent");
-    seedMarks(h, [mark(0, 3, cjk(200_001))]);
+    const text = cjk(200_001);
+    seedMarks(h, [mark(0, 3, text)]);
     const up = h.make();
-    await run(up, h, () => up.status().cursor === 3);
-    expect(h.core.marks).toHaveLength(0);
-    expect(up.status().pendingMarks).toBe(0);
-    expect(h.core.partCalls).toHaveLength(0);
+    await run(up, h, () => up.status().cursor === 3 && up.status().pendingMarks === 0);
+    expect(h.core.marks).toHaveLength(1);
+    expect(h.core.marks[0]!.injected).toBe(text);
+    expect(h.core.partCalls.length).toBeGreaterThan(1);
     expect(h.core.allRowSeqs().sort()).toEqual([1, 2, 3]);
-    expect(h.logs.some((l) => l.includes("s0:1") && l.includes("dropped"))).toBe(true);
+    expect(Math.max(...h.core.wireSizes)).toBeLessThanOrEqual(CAPTURE_MESSAGE_BYTES);
   });
 
-  for (const status of [403, 404]) {
-    it(`an old Core (${status} on the part route) gets a 400 KiB text row whole, once, and acks it`, async () => {
-      const h = setup();
-      rowOfSize(h, 400 * KiB, (n) => "hello world ".repeat(Math.ceil(n / 12)).slice(0, n));
-      small(h, 1);
-      h.core.refusePart = () => ({ status, ...(status === 403 ? { code: "forbidden" } : {}) });
-      const up = h.make();
-      await run(up, h, () => up.status().cursor === 2);
-      expect(h.core.partCalls).toHaveLength(1);
-      expect(stored(h)).toEqual(expected(h));
-      expect(h.core.wire.filter((b) => b.rows.some((r) => (r as { parts?: unknown }).parts))).toHaveLength(0);
+  it("five parts_missing answers in a row cut the row anew and halve the parts, and a restart answer cuts anew at once", async () => {
+    const h = setup();
+    rowOfSize(h, 1024 * KiB);
+    let lacking = 0;
+    const up = createCaptureUploader({ dir: h.dir, queueDir: h.recorderData, post: async (b) => ((b.rows[0] as RowRef).parts && lacking++ < 5 ? { status: 409, code: "parts_missing", partsMissing: [0] } : h.core.post(b)), postPart: h.core.postPart, injections: { list: async () => [] }, now: () => h.clock.now, settleMs: 0, log: () => undefined });
+    await run(up, h, () => up.status().cursor === 1);
+    expect(up.status().cursor).toBe(1);
+    // The same cut is used for the first four answers: only part 0 goes again. The fifth cuts anew in smaller parts.
+    expect(new Set(h.core.partCalls.map((p) => p.upload_id)).size).toBe(2);
+    expect(h.core.partCalls.at(-1)!.data.length).toBeLessThanOrEqual(24 * KiB);
+    expect(digests(stored(h))).toEqual(digests(expected(h)));
+    const g = setup();
+    rowOfSize(g, 200 * KiB);
+    let once = true;
+    const again = createCaptureUploader({ dir: g.dir, queueDir: g.recorderData, post: async (b) => ((b.rows[0] as RowRef).parts && once ? ((once = false), { status: 409, code: "parts_missing", restart: true }) : g.core.post(b)), postPart: g.core.postPart, injections: { list: async () => [] }, now: () => g.clock.now, settleMs: 0, log: () => undefined });
+    await run(again, g, () => again.status().cursor === 1);
+    expect(new Set(g.core.partCalls.map((p) => p.upload_id)).size).toBe(2);
+  });
+
+  it("parts_missing with indexes sends only those parts again, under the same upload id", async () => {
+    const h = setup();
+    rowOfSize(h, 300 * KiB);
+    let lacking = true;
+    const up = createCaptureUploader({
+      dir: h.dir, queueDir: h.recorderData,
+      post: async (b) => {
+        if ((b.rows[0] as RowRef).parts && lacking) {
+          lacking = false;
+          // Core lost parts 1 and 3 of the cut.
+          const have = h.core.staged.get(`${b.stream_id}:${b.rows[0]!.seq}:${(b.rows[0] as RowRef).parts.upload_id}`)!;
+          have.delete(1);
+          have.delete(3);
+          return { status: 409, code: "parts_missing", partsMissing: [1, 3] };
+        }
+        return h.core.post(b);
+      },
+      postPart: h.core.postPart, injections: { list: async () => [] }, now: () => h.clock.now, settleMs: 0, log: () => undefined,
     });
-  }
-
-  it("a big row that does not fit whole stays in the queue while Core has no part route, and goes as parts when Core is back", async () => {
-    const h = setup();
-    rowOfSize(h, 1024 * KiB);
-    small(h, 2);
-    let old = true;
-    h.core.refusePart = () => (old ? { status: 403, code: "forbidden" } : null);
-    const up = h.make();
-    await run(up, h, () => false, 6);
-    expect(up.status().cursor).toBe(0);
-    expect(h.core.batches.size).toBe(0);
-    const probes = h.core.partCalls.length;
-    expect(probes).toBeGreaterThanOrEqual(3);
-    old = false;
-    await run(up, h, () => up.status().cursor === 3);
-    expect(h.core.partCalls.length).toBeGreaterThan(probes);
-    expect(stored(h)).toEqual(expected(h));
+    await run(up, h, () => up.status().cursor === 1);
+    const perIndex = h.core.partCalls.reduce((m, p) => m.set(p.index, (m.get(p.index) ?? 0) + 1), new Map<number, number>());
+    expect([...perIndex.entries()].filter(([, n]) => n > 1)).toEqual([[1, 2], [3, 2]]);
+    expect(new Set(h.core.partCalls.map((p) => p.upload_id)).size).toBe(1);
+    expect(digests(stored(h))).toEqual(digests(expected(h)));
   });
 
-  it("a fallback to the whole row that was set but not yet used is dropped after 10 minutes, and the next try asks for parts", async () => {
-    const h = setup();
-    rowOfSize(h, 1024 * KiB);
-    // Core loses the parts again and again: after five cuts the row is to go whole, once.
-    const up = createCaptureUploader({ dir: h.dir, queueDir: h.recorderData, post: async (b) => ((b.rows[0] as RowRef).parts ? { status: 409, code: "parts_missing" } : h.core.post(b)), postPart: h.core.postPart, injections: { list: async () => [] }, now: () => h.clock.now, settleMs: 0, log: () => undefined });
-    await up.start();
-    for (let i = 0; i < 5; i++) {
-      await up.tick();
-      h.clock.now += 70_000;
-    }
-    expect(new Set(h.core.partCalls.map((p) => p.upload_id)).size).toBe(5);
-    const cuts = h.core.partCalls.length;
-    h.clock.now += 11 * 60_000;
-    await up.tick();
-    expect(h.core.partCalls.length).toBeGreaterThan(cuts);
-    expect(h.core.wire.every((b) => (b.rows[0] as RowRef).parts)).toBe(true);
-  });
-
-  it("a valid row is never replaced by a placeholder: 400 without a code, 413, parts_missing and too_large_local, six times each, then it arrives unchanged", async () => {
+  it("a valid row is never given up: 400 without a code, 413, parts_missing and too_large_local, six times each, then it arrives unchanged", async () => {
     for (const reply of [{ status: 400 }, { status: 413 }, { status: 413, code: "too_large_local" }, { status: 409, code: "parts_missing" }]) {
       for (const big of [false, true]) {
         const h = setup();
@@ -1145,22 +1018,23 @@ describe("big rows and marks go up in parts", () => {
         const up = createCaptureUploader({ dir: h.dir, queueDir: h.recorderData, post: async (b) => (refused++ < 6 ? reply : h.core.post(b)), postPart: h.core.postPart, injections: { list: async () => [] }, now: () => h.clock.now, settleMs: 0, log: () => undefined });
         await run(up, h, () => up.status().cursor === 1);
         expect(up.status().cursor).toBe(1);
-        expect([...h.core.batches.values()].some((b) => b.rows.some((r) => r.kind === "skipped"))).toBe(false);
-        expect(stored(h)).toEqual(expected(h));
+        expect([...h.core.batches.values()].some((b) => b.rows.some((r) => r.kind === "gap"))).toBe(false);
+        expect(digests(stored(h))).toEqual(digests(expected(h)));
       }
     }
   });
 
-  it("a row that Core finds invalid five times is still replaced by a placeholder", async () => {
+  it("a row that Core finds invalid five times is given up with a gap marker, and the original stays on this machine", async () => {
     const h = setup();
     rowOfSize(h, 2 * KiB);
     h.core.refuse = (b) => (b.rows.some((r) => r.kind === "req") ? 400 : null);
     const up = h.make();
     await run(up, h, () => up.status().cursor === 1);
-    expect([...h.core.batches.values()].flatMap((b) => b.rows).map((r) => r.kind)).toEqual(["skipped"]);
+    expect([...h.core.batches.values()].flatMap((b) => b.rows).map((r) => [r.kind, (r as { reason?: string }).reason])).toEqual([["gap", "invalid_row"]]);
+    expect(existsSync(join(h.dir, "capture-refused", `${up.status().streamId}-1.jsonl`))).toBe(true);
   });
 
-  it("no request is above 300,000 gzip bytes: many 10 KiB rows, marks of multibyte text, and a 190 KiB incompressible row with a 60 KiB mark", async () => {
+  it("no message is above the message limit: many 7 KiB rows, marks of multibyte text, and a 190 KiB incompressible row with a 60 KiB mark", async () => {
     const h = setup();
     for (let i = 0; i < 60; i++) h.queue.append({ kind: "req", ex: `r${i}`, tool: "claude", agent: "e2e-agent", pid: null, raw: random(7 * KiB) });
     h.queue.append({ kind: "req", ex: "x", tool: "claude", agent: "e2e-agent", pid: null, raw: random(142 * KiB) });
@@ -1168,22 +1042,22 @@ describe("big rows and marks go up in parts", () => {
     const up = h.make();
     await run(up, h, () => up.status().cursor === 61 && up.status().pendingMarks === 0);
     expect(up.status()).toMatchObject({ cursor: 61, pendingMarks: 0 });
-    expect(Math.max(...h.core.wireSizes)).toBeLessThanOrEqual(300_000);
-    for (const b of h.core.wire) expect(b.rows.reduce((n, r) => n + Buffer.byteLength(JSON.stringify(r)), 0)).toBeLessThanOrEqual(192 * KiB);
-    expect(stored(h)).toEqual(expected(h));
+    expect(Math.max(...h.core.wireSizes)).toBeLessThanOrEqual(CAPTURE_MESSAGE_BYTES);
+    for (const b of h.core.wire) expect(b.rows.reduce((n, r) => n + Buffer.byteLength(JSON.stringify(r)), 0)).toBeLessThanOrEqual(48 * KiB + 8 * KiB);
+    expect(digests(stored(h))).toEqual(digests(expected(h)));
   });
 
-  it("a 191 KiB row goes whole and a 193 KiB row goes as parts", async () => {
+  it("a 47 KiB row goes whole and a 49 KiB row goes as parts", async () => {
     const whole = setup();
-    rowOfSize(whole, 191 * KiB);
+    rowOfSize(whole, 47 * KiB);
     await run(whole.make(), whole, () => whole.core.batches.size > 0);
     expect(whole.core.partCalls).toHaveLength(0);
-    expect(stored(whole)).toEqual(expected(whole));
+    expect(digests(stored(whole))).toEqual(digests(expected(whole)));
     const cut = setup();
-    rowOfSize(cut, 193 * KiB);
+    rowOfSize(cut, 49 * KiB);
     await run(cut.make(), cut, () => cut.core.batches.size > 0);
-    expect(cut.core.partCalls).toHaveLength(1);
-    expect(stored(cut)).toEqual(expected(cut));
+    expect(cut.core.partCalls).toHaveLength(2);
+    expect(digests(stored(cut))).toEqual(digests(expected(cut)));
   });
 
   it("a row of exactly 96 MiB goes in parts unchanged", async () => {
@@ -1192,8 +1066,8 @@ describe("big rows and marks go up in parts", () => {
     const up = h.make();
     await run(up, h, () => up.status().cursor === 1, 4);
     expect(up.status().cursor).toBe(1);
-    expect(h.core.partCalls).toHaveLength(384);
-    expect(stored(h)).toEqual(expected(h));
+    expect(h.core.partCalls).toHaveLength(2048);
+    expect(digests(stored(h))).toEqual(digests(expected(h)));
     expect(existsSync(join(h.dir, "capture-overflow"))).toBe(false);
   }, 120_000);
 
@@ -1244,7 +1118,7 @@ describe("big rows and marks go up in parts", () => {
     const second = h.make();
     await run(second, h, () => second.status().cursor === 1);
     expect(h.core.partCalls.at(-1)!.upload_id).not.toBe(firstId);
-    expect(stored(h)).toEqual(expected(h));
+    expect(digests(stored(h))).toEqual(digests(expected(h)));
     mkdirSync(join(h.dir, "capture-overflow"));
     writeFileSync(join(h.dir, "capture-overflow", "x-1.jsonl"), "{}\n");
     await second.wipe();

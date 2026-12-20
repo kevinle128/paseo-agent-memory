@@ -2,7 +2,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WebSocketServer } from "ws";
-import { ERROR_CLOSE_GRACE_MS, OPEN_TIMEOUT_MS, channelUrl, openWebSocket } from "../server/ws-adapter";
+import { CLOSE_TIMEOUT_MS, ERROR_CLOSE_GRACE_MS, OPEN_TIMEOUT_MS, channelUrl, openWebSocket } from "../server/ws-adapter";
 
 const closers: (() => void)[] = [];
 afterEach(() => {
@@ -64,6 +64,30 @@ describe("openWebSocket", () => {
   });
 });
 
+describe("openWebSocket binary frames", () => {
+  it("sends a binary frame whole, and reports what the runtime has not written yet as a number", async () => {
+    const server = http.createServer();
+    const wss = new WebSocketServer({ server });
+    wss.on("connection", (socket) => socket.on("message", (data, isBinary) => socket.send(isBinary ? `binary:${(data as Buffer).length}:${(data as Buffer)[0]}` : "text")));
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    closers.push(() => {
+      wss.close();
+      server.close();
+    });
+    const sock = openWebSocket(`ws://127.0.0.1:${(server.address() as AddressInfo).port}/v1/devices/connect`, {});
+    const frames: string[] = [];
+    sock.on("message", (data) => frames.push(data));
+    await new Promise<void>((resolve) => sock.on("open", resolve));
+    const frame = new Uint8Array(40_000);
+    frame[0] = 7;
+    sock.send(frame);
+    // The runtime of the tests reports a count; one that does not reports null (below), never zero.
+    expect(typeof sock.bufferedAmount!()).toBe("number");
+    await vi.waitFor(() => expect(frames).toEqual(["binary:40000:7"]));
+    expect(sock.bufferedAmount!()).toBe(0);
+  });
+});
+
 describe("openWebSocket without a platform close", () => {
   type Listener = (event: { code?: number }) => void;
   class FakeSocket {
@@ -81,10 +105,11 @@ describe("openWebSocket without a platform close", () => {
     emit(event: string, payload: { code?: number } = {}) {
       for (const cb of this.listeners.get(event) ?? []) cb(payload);
     }
-    send(data: string) {
+    bufferedAmount: number | undefined;
+    send(data: string | Uint8Array) {
       // Like the platform: nothing is transmitted unless open, and only a connecting socket throws.
       if (this.readyState === 0) throw new Error("InvalidStateError");
-      if (this.readyState === 1) this.sent.push(data);
+      if (this.readyState === 1) this.sent.push(data as string);
     }
     close() {
       this.closed++;
@@ -138,6 +163,35 @@ describe("openWebSocket without a platform close", () => {
     FakeSocket.last.emit("open");
     vi.advanceTimersByTime(OPEN_TIMEOUT_MS * 2);
     expect(codes).toEqual([]);
+  });
+
+  it("a peer that never answers the close frame is reported as closed after the wait, and one that answers is reported with its code once", () => {
+    const stuck = openWebSocket("ws://x/", {});
+    const codes: number[] = [];
+    stuck.on("close", (code) => codes.push(code));
+    FakeSocket.last.emit("open");
+    stuck.close(1000);
+    vi.advanceTimersByTime(CLOSE_TIMEOUT_MS - 1);
+    expect(codes).toEqual([]);
+    vi.advanceTimersByTime(1);
+    expect(codes).toEqual([1006]);
+    const quick = openWebSocket("ws://x/", {});
+    const answered: number[] = [];
+    quick.on("close", (code) => answered.push(code));
+    FakeSocket.last.emit("open");
+    quick.close(1000);
+    FakeSocket.last.emit("close", { code: 1000 });
+    vi.advanceTimersByTime(CLOSE_TIMEOUT_MS * 2);
+    expect(answered).toEqual([1000]);
+  });
+
+  it("a runtime that does not report buffered bytes gives null, not zero", () => {
+    const sock = openWebSocket("ws://x/", {});
+    expect(sock.bufferedAmount!()).toBeNull();
+    FakeSocket.last.bufferedAmount = 12;
+    expect(sock.bufferedAmount!()).toBe(12);
+    FakeSocket.last.bufferedAmount = 0;
+    expect(sock.bufferedAmount!()).toBe(0);
   });
 
   it("refuses a frame while the socket is closing, which the platform would drop silently", () => {

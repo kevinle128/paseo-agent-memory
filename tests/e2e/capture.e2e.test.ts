@@ -5,12 +5,12 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createCaptureTransport } from "../../server/capture-transport";
 import { createCaptureUploader, type CaptureBatchBody, type CaptureUploader } from "../../server/capture-uploader";
 import { findCliBinary, resolvePaths } from "../../server/harness-paths";
 import { createInjectionLog } from "../../server/injection";
 import { recorderEnv } from "../../server/recorder-service";
 import { createSubEndpoint } from "../../server/sub-endpoint";
+import { openCaptureChannel } from "./support/capture-channel";
 import { connectVia, makePki, rawExchange, sleep, startRecorder, startStub, type Pki, type RecorderProc, type Stub } from "../support/recorder-harness";
 
 /**
@@ -54,6 +54,7 @@ describe.skipIf(!E2E)("capture: recorder queue to Core, L0 and retention", () =>
   let stub: Stub;
   let recorder: RecorderProc;
   let uploader: CaptureUploader;
+  let channel: Awaited<ReturnType<typeof openCaptureChannel>>;
   let endpoint: Awaited<ReturnType<typeof createSubEndpoint>>;
   const posted: CaptureBatchBody[] = [];
   const base = () => `http://127.0.0.1:${info.port}`;
@@ -94,12 +95,14 @@ describe.skipIf(!E2E)("capture: recorder queue to Core, L0 and retention", () =>
     stub = await startStub(pki);
     await mkdir(join(root, "recorder-data"), { recursive: true });
     recorder = await startRecorder({ dir: join(root, "recorder-data"), stubPort: stub.port, stubCa: pki.caPem });
-    const transport = createCaptureTransport({ readCredential: async () => ({ origin: base(), key: info.deviceKey, instanceId: "default", installId: "install-1234" }), env: {} });
+    // The history goes up over the device channel, as in the plugin.
+    channel = await openCaptureChannel({ port: info.port, key: info.deviceKey });
+    await channel.waitSynced();
     uploader = createCaptureUploader({
       dir: root,
       queueDir: join(root, "recorder-data"),
-      post: async (batch) => (posted.push(batch), transport.post(batch)),
-      postPart: transport.postPart,
+      post: async (batch) => (posted.push(batch), channel.transport.post(batch)),
+      postPart: channel.transport.postPart,
       injections: createInjectionLog({ dir: root }),
       now: Date.now,
       settleMs: 0,
@@ -114,6 +117,7 @@ describe.skipIf(!E2E)("capture: recorder queue to Core, L0 and retention", () =>
   }, 120_000);
 
   afterAll(async () => {
+    channel?.close();
     await endpoint?.close();
     await recorder?.kill("SIGTERM");
     await stub?.close();
@@ -227,8 +231,8 @@ describe.skipIf(!E2E)("capture: recorder queue to Core, L0 and retention", () =>
 
   it("a batch sent again is acked as a duplicate and makes no new rows", async () => {
     const before = (await coreCall("/_e2e/counts", {})).json;
-    const again = await coreCall("/v1/devices/capture", posted.at(-1), { "x-tdai-user-key": info.deviceKey, "x-tdai-install-id": "install-1234" });
-    expect(again.json.data).toMatchObject({ ack: true, duplicate: true, stored: 0 });
+    const again = await channel.transport.post(posted.at(-1)!);
+    expect(again).toMatchObject({ status: 200, duplicate: true });
     expect((await coreCall("/_e2e/counts", {})).json).toEqual(before);
   });
 

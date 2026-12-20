@@ -1,81 +1,107 @@
-import http from "node:http";
+import net from "node:net";
 import type { AddressInfo } from "node:net";
 
 /**
- * An HTTP proxy that behaves like a slow route to Core: it takes a request body at a fixed speed (the client's upload is
- * held back the same way), cuts a request that has no answer within a limit, and can answer a chosen status to any request
- * whose body is above a size without passing it on. It records every request it saw.
+ * A TCP proxy that behaves like a slow or cutting route to Core: it holds the bytes that go up to Core at a fixed speed (what Core
+ * says on the way back passes freely), cuts the connection after a number of bytes or on demand, and records every burst it
+ * passed. It knows nothing of HTTP or WebSocket, so it carries the device channel as it carries any other connection.
  */
 export interface ThrottleOptions {
   /** The port of the real Core. */
   target: number;
-  /** Body speed in bytes per second; unlimited when absent. */
+  /** Speed of the bytes that go up to Core; unlimited when absent. Changeable while running. */
   bytesPerSecond?: number;
-  /** A request that has had no answer this long after it began is cut (the socket is destroyed). */
-  cutAfterMs?: number;
-  /** A request whose body is above `bytes` is answered with `status` and never reaches Core. */
-  refuseAbove?: { bytes: number; status: number };
 }
 
-export interface SeenRequest {
-  url: string;
-  /** Bytes of the body that arrived (the gzip body on the wire). */
-  bytes: number;
-  cut: boolean;
-  /** The status given back, 0 when the request was cut. */
-  status: number;
-}
+const SLICE_MS = 50;
 
 export async function startThrottleProxy(options: ThrottleOptions) {
-  const seen: SeenRequest[] = [];
-  const server = http.createServer((req, res) => {
-    const entry: SeenRequest = { url: req.url ?? "", bytes: 0, cut: false, status: 0 };
-    seen.push(entry);
-    const chunks: Buffer[] = [];
-    const timer = options.cutAfterMs
-      ? setTimeout(() => {
-          entry.cut = true;
-          req.destroy();
-          res.destroy();
-        }, options.cutAfterMs)
-      : null;
-    const finish = (status: number, body: Buffer, headers: http.OutgoingHttpHeaders = { "content-type": "application/json" }) => {
-      if (entry.cut) return;
-      if (timer) clearTimeout(timer);
-      entry.status = status;
-      res.writeHead(status, headers);
-      res.end(body);
+  let rate = options.bytesPerSecond;
+  /** Bytes that went up to Core, and every burst with its time. */
+  const up = { bytes: 0, bursts: [] as { at: number; bytes: number }[] };
+  const sockets = new Set<net.Socket>();
+  let cutAt: number | null = null;
+  let connections = 0;
+
+  const cutAll = () => {
+    for (const s of sockets) s.destroy();
+    sockets.clear();
+  };
+
+  const server = net.createServer((client) => {
+    connections += 1;
+    const upstream = net.connect(options.target, "127.0.0.1");
+    sockets.add(client);
+    sockets.add(upstream);
+    const queue: Buffer[] = [];
+    let queued = 0;
+    let timer: ReturnType<typeof setInterval> | null = null;
+    const pass = (chunk: Buffer) => {
+      up.bytes += chunk.length;
+      up.bursts.push({ at: Date.now(), bytes: chunk.length });
+      if (cutAt !== null && up.bytes >= cutAt) {
+        // The slice that crosses the line is lost with the connection: Core sees a message that stops in the middle.
+        cutAt = null;
+        cutAll();
+        return;
+      }
+      upstream.write(chunk);
     };
-    req.on("data", (chunk: Buffer) => {
-      chunks.push(chunk);
-      entry.bytes += chunk.length;
-      if (options.bytesPerSecond) {
-        req.pause();
-        setTimeout(() => req.resume(), (chunk.length / options.bytesPerSecond) * 1000);
+    const drain = () => {
+      if (!rate) {
+        while (queue.length) pass(queue.shift()!);
+        queued = 0;
+        return;
       }
-    });
-    req.on("end", () => {
-      if (entry.cut) return;
-      if (options.refuseAbove && entry.bytes > options.refuseAbove.bytes) {
-        return finish(options.refuseAbove.status, Buffer.from(JSON.stringify({ code: options.refuseAbove.status, message: "proxy: body too large", data: null })));
+      let budget = Math.max(1, Math.round((rate * SLICE_MS) / 1000));
+      while (budget > 0 && queue.length) {
+        const head = queue[0]!;
+        const take = head.subarray(0, budget);
+        queue[0] = head.subarray(take.length);
+        if (queue[0]!.length === 0) queue.shift();
+        queued -= take.length;
+        budget -= take.length;
+        pass(Buffer.from(take));
       }
-      const forward = http.request({ host: "127.0.0.1", port: options.target, path: req.url, method: req.method, headers: req.headers }, (answer) => {
-        const parts: Buffer[] = [];
-        answer.on("data", (c: Buffer) => parts.push(c));
-        answer.on("end", () => finish(answer.statusCode ?? 502, Buffer.concat(parts), answer.headers));
-      });
-      forward.on("error", () => finish(502, Buffer.from("{}")));
-      forward.end(Buffer.concat(chunks));
+      if (queued < 128 * 1024) client.resume();
+    };
+    client.on("data", (chunk) => {
+      queue.push(chunk);
+      queued += chunk.length;
+      if (!rate) return drain();
+      // The sender is held back as a slow link would hold it: the buffer here stays small.
+      if (queued > 256 * 1024) client.pause();
+      timer ??= setInterval(drain, SLICE_MS);
     });
-    req.on("error", () => undefined);
+    upstream.on("data", (chunk) => client.write(chunk));
+    const end = () => {
+      if (timer) clearInterval(timer);
+      timer = null;
+      client.destroy();
+      upstream.destroy();
+      sockets.delete(client);
+      sockets.delete(upstream);
+    };
+    client.on("close", end);
+    upstream.on("close", end);
+    client.on("error", () => undefined);
+    upstream.on("error", () => undefined);
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   return {
     port: (server.address() as AddressInfo).port,
-    seen,
+    up,
+    get connections() {
+      return connections;
+    },
+    setRate: (bytesPerSecond: number | undefined) => void (rate = bytesPerSecond),
+    /** Cuts every connection now. */
+    cut: cutAll,
+    /** Cuts the connection once `bytes` more bytes went up to Core. */
+    cutAfter: (bytes: number) => void (cutAt = up.bytes + bytes),
     close: () =>
       new Promise<void>((resolve) => {
-        server.closeAllConnections();
+        cutAll();
         server.close(() => resolve());
       }),
   };

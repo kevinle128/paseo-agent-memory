@@ -223,6 +223,13 @@ describe("git snapshot of a pane", () => {
     expect(await p.turn()).toBeUndefined();
   });
 
+  it("an SCP-style remote is sent without the user", async () => {
+    const { ws } = repoWithOrigin();
+    git(ws, "remote", "set-url", "origin", "git@example.com:team/repo.git");
+    const first = (await pane(ws).turn())!;
+    expect(first.checkpoint!.top_remote).toBe("example.com:team/repo.git");
+  });
+
   it("the chain starts when the task is linked: a commit and a push before the first turn end do not move the anchor", async () => {
     const { bare, ws } = repoWithOrigin();
     const { c } = capture();

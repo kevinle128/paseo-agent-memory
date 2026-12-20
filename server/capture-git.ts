@@ -284,7 +284,9 @@ async function remoteOf(dir: string): Promise<string> {
     const first = (await gitText(dir, ["remote"])).split("\n")[0]?.trim();
     if (first) url = (await gitText(dir, ["remote", "get-url", first])).trim();
   }
-  return url.replace(/^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/]*@/, "$1");
+  if (url.includes("://")) return url.replace(/^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/]*@/, "$1");
+  // SCP-style `user@host:path`: the user ends before the first `:` and no `/` comes before it.
+  return url.replace(/^[^/:@]+@(?=[^/:]*:)/, "");
 }
 
 const hasModules = (dir: string) => stat(join(dir, ".gitmodules")).then(() => true, () => false);

@@ -13,7 +13,8 @@ export function channelUrl(origin: string): string {
 
 interface WebSocketLike {
   readonly readyState: number;
-  send(data: string): void;
+  readonly bufferedAmount?: number;
+  send(data: string | Uint8Array): void;
   close(code?: number): void;
   addEventListener(event: string, cb: (event: { data?: unknown; code?: number }) => void): void;
 }
@@ -25,6 +26,8 @@ const OPEN = 1;
 export const OPEN_TIMEOUT_MS = 8_000;
 /** After an `error`, how long a real `close` may take before the adapter reports it. */
 export const ERROR_CLOSE_GRACE_MS = 250;
+/** After the plugin closes the socket, how long the peer may take to answer the close frame before the adapter reports the close itself. */
+export const CLOSE_TIMEOUT_MS = 5_000;
 
 /**
  * The platform WebSocket (Node 22+ and Bun both take `headers` in the second argument). The channel
@@ -37,11 +40,13 @@ export function openWebSocket(url: string, headers: Record<string, string>): Soc
   const closeListeners: ((code: number) => void)[] = [];
   let done = false;
   let errorTimer: ReturnType<typeof setTimeout> | undefined;
+  let closeTimer: ReturnType<typeof setTimeout> | undefined;
   const finish = (code: number) => {
     if (done) return;
     done = true;
     clearTimeout(openTimer);
     clearTimeout(errorTimer);
+    clearTimeout(closeTimer);
     for (const cb of closeListeners) cb(code);
   };
   const giveUp = () => {
@@ -64,7 +69,13 @@ export function openWebSocket(url: string, headers: Record<string, string>): Soc
       if (ws.readyState !== OPEN) throw new Error(`device channel socket not open (state ${ws.readyState})`);
       ws.send(data);
     },
-    close: (code) => ws.close(code),
+    // Not every runtime reports it: null is "unknown" and is never read as nothing waiting.
+    bufferedAmount: () => (typeof ws.bufferedAmount === "number" ? ws.bufferedAmount : null),
+    // A peer that never answers the close frame would leave the socket closing for good: the close is then reported after a wait.
+    close: (code) => {
+      ws.close(code);
+      closeTimer ??= setTimeout(giveUp, CLOSE_TIMEOUT_MS);
+    },
     on(event: string, cb: (arg?: never) => void) {
       const call = cb as (arg: unknown) => void;
       if (event === "message") ws.addEventListener("message", (e) => call(typeof e.data === "string" ? e.data : String(e.data)));

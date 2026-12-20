@@ -35,14 +35,24 @@ const codexBlob = (token: string): LoginBlob => ({
 
 class FakeSock implements Sock {
   sent: Record<string, unknown>[] = [];
+  /** Binary frames: capture messages. */
+  binary: Uint8Array[] = [];
+  /** What the platform reports as not yet written; null when it reports nothing. */
+  buffered: number | null = 0;
+  closeCode: number | undefined;
   closed = false;
   private handlers: Record<string, ((arg?: any) => void)[]> = {}; // eslint-disable-line @typescript-eslint/no-explicit-any
   constructor(readonly url: string, readonly headers: Record<string, string>) {}
-  send(data: string) {
+  send(data: string | Uint8Array) {
+    if (typeof data !== "string") return void this.binary.push(data);
     this.sent.push(JSON.parse(data));
   }
-  close() {
+  bufferedAmount() {
+    return this.buffered;
+  }
+  close(code?: number) {
     this.closed = true;
+    this.closeCode = code;
   }
   on(event: string, cb: (arg?: any) => void) { // eslint-disable-line @typescript-eslint/no-explicit-any
     (this.handlers[event] ??= []).push(cb);
@@ -1888,5 +1898,115 @@ describe("a refused account leaves the device", () => {
     expect(text).not.toContain("pool-tok");
     expect(text).not.toContain("personal-tok");
     expect(text).not.toContain("Bearer");
+  });
+});
+
+describe("capture on the channel", () => {
+  const frame = new Uint8Array([1, 1, 2, 3]);
+  const answer = (id: string) => ({ type: "capture-result", request_id: id, status: 200, data: { ack: true } });
+
+  it("writes a capture message as a binary frame and hands its answer to the owner without the account lock", async () => {
+    const { connect, sync } = setup();
+    const got: unknown[] = [];
+    sync.onCaptureResult((f) => got.push(f));
+    const sock = await connect();
+    expect(sync.sendCapture(frame)).toBe("sent");
+    expect(sock.binary).toEqual([frame]);
+    sock.push(answer("r1"));
+    // No flush: the answer is delivered at once, before any account handler could run.
+    expect(got).toEqual([answer("r1")]);
+  });
+
+  it("an answer arrives while a slow account handler holds the lock", async () => {
+    const { connect, sync, state, stores } = setup();
+    state.value.accounts[ACC] = { tool: "claude", email: "a@x.com", version: 2, blob: claudeBlob("a") };
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    stores.claude.write = async () => void (await gate);
+    const got: unknown[] = [];
+    sync.onCaptureResult((f) => got.push(f));
+    const sock = await connect();
+    sock.push({ type: "use", tool: "claude", account: ACC, email: "a@x.com", version: 2, delivery_id: "d-1" });
+    await flush();
+    expect(sock.of("ack")).toEqual([]);
+    sock.push(answer("r1"));
+    await flush();
+    expect(got).toHaveLength(1);
+    expect(sock.of("ack")).toEqual([]);
+    release();
+    await flush();
+    expect(sock.of("ack")).toHaveLength(1);
+  });
+
+  it("is offline without a socket, and when the socket refuses the frame", async () => {
+    const { connect, sync } = setup();
+    expect(sync.sendCapture(frame)).toBe("offline");
+    const sock = await connect();
+    sock.send = () => {
+      throw new Error("not open");
+    };
+    expect(sync.sendCapture(frame)).toBe("offline");
+  });
+
+  it("is busy while bytes written before it are not out, and an account frame is written at once, ahead of the next capture message", async () => {
+    const { connect, sync } = setup();
+    const sock = await connect();
+    expect(sync.sendCapture(frame)).toBe("sent");
+    // 60,000 bytes of the message are still in the platform's buffer.
+    sock.buffered = 60_000;
+    expect(sync.sendCapture(frame)).toBe("busy");
+    const before = sock.of("assign").length;
+    void sync.assign("claude");
+    await flush();
+    expect(sock.of("assign")).toHaveLength(before + 1);
+    expect(sock.binary).toHaveLength(1);
+    sock.buffered = 0;
+    expect(sync.sendCapture(frame)).toBe("sent");
+    expect(sock.binary).toHaveLength(2);
+  });
+
+  it("a runtime that reports no byte count is never taken as nothing waiting: a message without an answer holds the slot", async () => {
+    const { connect, sync } = setup();
+    const sock = await connect();
+    sock.buffered = null;
+    expect(sync.sendCapture(frame)).toBe("sent");
+    expect(sync.sendCapture(frame)).toBe("busy");
+    // Any capture answer frees the slot, also the answer of an older message.
+    sock.push(answer("late"));
+    expect(sync.sendCapture(frame)).toBe("sent");
+    expect(sync.sendCapture(frame)).toBe("busy");
+    // A known byte count of nothing frees it as well (the message is written, only its answer is missing).
+    sock.buffered = 0;
+    expect(sync.sendCapture(frame)).toBe("sent");
+  });
+
+  it("a close and a stop fail what is in flight, and a new socket starts with a free slot", async () => {
+    const { connect, sync, sockets } = setup();
+    const closed = vi.fn();
+    sync.onCaptureClosed(closed);
+    const sock = await connect();
+    sock.buffered = null;
+    expect(sync.sendCapture(frame)).toBe("sent");
+    sock.emit("close", 1006);
+    expect(closed).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(2_000);
+    const next = sockets.at(-1)!;
+    expect(next).not.toBe(sock);
+    next.buffered = null;
+    next.open();
+    await flush();
+    expect(sync.sendCapture(frame)).toBe("sent");
+    sync.stop();
+    expect(closed).toHaveBeenCalledTimes(2);
+  });
+
+  it("drops the channel with a normal close code, and the usual reconnect follows", async () => {
+    const { connect, sync, sockets } = setup();
+    const sock = await connect();
+    sync.dropChannel();
+    expect(sock.closeCode).toBe(1000);
+    sock.emit("close", 1000);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(sockets).toHaveLength(2);
   });
 });

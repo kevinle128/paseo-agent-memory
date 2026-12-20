@@ -3,12 +3,13 @@ import { gunzipSync } from "node:zlib";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import http from "node:http";
-import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { CaptureResultFrame } from "../server/account-sync";
 import { createCaptureTurnHook, createCaptureTurnStartHook } from "../server/capture-hook";
-import { captureTimeoutMs, createCaptureTransport } from "../server/capture-transport";
+import { CAPTURE_MESSAGE_BYTES, captureTimeoutMs, createCaptureTransport, type CaptureChannel } from "../server/capture-transport";
+import { CaptureBusy } from "../server/capture-uploader";
 import { createSubEndpoint } from "../server/sub-endpoint";
 
 const closers: (() => Promise<void>)[] = [];
@@ -17,105 +18,202 @@ afterEach(async () => {
 });
 
 const batch = { batch_id: "s:1-3", stream_id: "s", from_seq: 1, to_seq: 3, rows: [], turns: [] };
+const part = { stream_id: "s", seq: 4, upload_id: "u1", sha256: "a".repeat(64), total: 2, index: 1, data: "abc" };
 
-async function fakeCore(handler: (req: http.IncomingMessage, body: string, res: http.ServerResponse) => void) {
-  const seen: { url: string; headers: http.IncomingHttpHeaders; body: string }[] = [];
-  const server = http.createServer((req, res) => {
-    let body = "";
-    const chunks: Buffer[] = [];
-    req.on("data", (c: Buffer) => chunks.push(c));
-    req.on("end", () => (body = (req.headers["content-encoding"] === "gzip" ? gunzipSync(Buffer.concat(chunks)) : Buffer.concat(chunks)).toString("utf8"), seen.push({ url: req.url ?? "", headers: req.headers, body }), handler(req, body, res)));
-  });
-  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
-  closers.push(() => new Promise<void>((r) => (server.close(() => r()), server.closeAllConnections())));
-  return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, seen };
+/** The device channel as capture sees it: it keeps every frame, and a test answers a frame by its request id. */
+class FakeChannel implements CaptureChannel {
+  frames: Buffer[] = [];
+  result?: (frame: CaptureResultFrame) => void;
+  closed?: () => void;
+  /** What `sendCapture` answers instead of taking the frame. */
+  refuse: "offline" | "busy" | null = null;
+  dropped = 0;
+  sendCapture(frame: Uint8Array) {
+    if (this.refuse) return this.refuse;
+    this.frames.push(Buffer.from(frame));
+    return "sent" as const;
+  }
+  onCaptureResult(cb: (frame: CaptureResultFrame) => void) {
+    this.result = cb;
+  }
+  onCaptureClosed(cb: () => void) {
+    this.closed = cb;
+  }
+  dropChannel() {
+    this.dropped += 1;
+  }
+  idOf = (n = this.frames.length - 1) => this.frames[n]!.toString("latin1", 2, 34);
+  bodyOf = (n = this.frames.length - 1) => JSON.parse(gunzipSync(this.frames[n]!.subarray(34)).toString("utf8")) as Record<string, unknown>;
+  answer(status: number, data?: unknown, code?: string, n = this.frames.length - 1) {
+    this.result!({ type: "capture-result", request_id: this.idOf(n), status, ...(code ? { code } : {}), ...(data !== undefined ? { data } : {}) });
+  }
+  /** Waits until the transport has written its next frame. */
+  async written(count: number) {
+    for (let i = 0; i < 200 && this.frames.length < count; i++) await new Promise((r) => setTimeout(r, 5));
+    expect(this.frames.length).toBeGreaterThanOrEqual(count);
+  }
 }
 
-const envelope = (res: http.ServerResponse, status: number, body: unknown) => (res.writeHead(status, { "content-type": "application/json" }), res.end(JSON.stringify(body)));
+const ack = { ack: true, batch_id: "s:1-3", duplicate: false, through: 3, stored_through: 3, gaps: [], buffered: 0, resend: [] };
 
 describe("capture transport", () => {
-  const credential = (origin: string) => async () => ({ origin, key: "device-key-value", instanceId: "default", installId: "install-1234" });
+  const make = (channel: FakeChannel | undefined, over: Partial<Parameters<typeof createCaptureTransport>[0]> = {}) => createCaptureTransport({ channel: () => channel, ...over });
 
-  it("posts the batch with the device key and reads Core's ack", async () => {
-    const core = await fakeCore((_r, _b, res) => envelope(res, 200, { code: 0, message: "ok", data: { ack: true, duplicate: true, through: 3 } }));
-    const { post } = createCaptureTransport({ readCredential: credential(core.url), env: {} });
-    expect(await post(batch)).toEqual({ status: 200, duplicate: true, through: 3 });
-    expect(core.seen[0]!.url).toBe("/v1/devices/capture");
-    expect(core.seen[0]!.headers["x-tdai-user-key"]).toBe("device-key-value");
-    expect(core.seen[0]!.headers["x-tdai-service-id"]).toBe("default");
-    expect(core.seen[0]!.headers["x-tdai-install-id"]).toBe("install-1234");
-    expect(JSON.parse(core.seen[0]!.body)).toEqual(batch);
+  it("writes one binary message: a 34 byte header with the version, the kind and a 32 character request id, then the gzip of the body", async () => {
+    const channel = new FakeChannel();
+    const { post, postPart } = make(channel);
+    const sent = post(batch);
+    await channel.written(1);
+    expect(channel.frames[0]![0]).toBe(1);
+    expect(channel.frames[0]![1]).toBe(1);
+    expect(channel.idOf(0)).toMatch(/^[\x21-\x7e]{32}$/);
+    expect(channel.bodyOf(0)).toEqual(batch);
+    channel.answer(200, ack);
+    await sent;
+    const second = postPart(part);
+    await channel.written(2);
+    expect(channel.frames[1]![1]).toBe(2);
+    expect(channel.bodyOf(1)).toEqual(part);
+    expect(channel.idOf(1)).not.toBe(channel.idOf(0));
+    channel.answer(200, { ack: true });
+    expect(await second).toEqual({ status: 200 });
   });
 
-  it("a capture post is gzip with content-encoding gzip", async () => {
-    const core = await fakeCore((_r, _b, res) => envelope(res, 200, { code: 0, message: "ok", data: { ack: true } }));
-    await createCaptureTransport({ readCredential: credential(core.url), env: {} }).post(batch);
-    expect(core.seen[0]!.headers["content-encoding"]).toBe("gzip");
+  it("reads Core's ack: both cursors, the ranges it waits for, the buffer and the notice", async () => {
+    const channel = new FakeChannel();
+    const sent = make(channel).post(batch);
+    await channel.written(1);
+    channel.answer(202, { ...ack, duplicate: true, through: 2, stored_through: 1, gaps: [{ from: 2, to: 2 }, { from: "x" }], buffered: 6, resend: [{ from: 9, to: 9 }], missing: [{ from: 3, to: 4 }] });
+    expect(await sent).toEqual({ status: 202, duplicate: true, through: 2, storedThrough: 1, gaps: [{ from: 2, to: 2 }], buffered: 6, resend: [{ from: 9, to: 9 }], missing: [{ from: 3, to: 4 }] });
   });
 
-  it("the timeout allows 60 s per MiB: about 47 s for the largest request and 270 s for 4 MiB", () => {
-    expect(captureTimeoutMs(300_000)).toBe(30_000 + 17_167);
+  it("reads a refusal as its status and code, with the part numbers or the restart that Core names", async () => {
+    const channel = new FakeChannel();
+    const t = make(channel);
+    const cases: [number, unknown, string | undefined, object][] = [
+      [409, { missing: [1, 3, "x"] }, "parts_missing", { status: 409, code: "parts_missing", partsMissing: [1, 3] }],
+      [409, { restart: true }, "parts_missing", { status: 409, code: "parts_missing", restart: true }],
+      [409, { seq: 2 }, "conflict", { status: 409, code: "conflict" }],
+      [400, undefined, "invalid_batch", { status: 400, code: "invalid_batch" }],
+      [413, undefined, "too_large", { status: 413, code: "too_large" }],
+      [500, undefined, "internal_error", { status: 500, code: "internal_error" }],
+    ];
+    for (const [i, [status, data, code, want]] of cases.entries()) {
+      const sent = t.post(batch);
+      await channel.written(i + 1);
+      channel.answer(status, data, code);
+      expect(await sent).toEqual(want);
+    }
+  });
+
+  it("throws on an answer that is no ack, so the message is sent again", async () => {
+    const channel = new FakeChannel();
+    const t = make(channel);
+    const bad: unknown[] = [undefined, {}, { ack: false }, { ack: true }, { ack: true, through: 3 }, { ack: true, through: "3", stored_through: 3 }];
+    for (const [i, data] of bad.entries()) {
+      const sent = t.post(batch);
+      await channel.written(i + 1);
+      channel.answer(200, data);
+      await expect(sent).rejects.toThrow(/invalid capture ack/);
+    }
+  });
+
+  it("a message above the size limit is not sent, for a batch and for a part alike", async () => {
+    const channel = new FakeChannel();
+    const { post, postPart } = make(channel);
+    const noise = randomBytes(CAPTURE_MESSAGE_BYTES).toString("base64");
+    expect(await post({ ...batch, rows: [{ seq: 1, t: 1, kind: "req", raw: noise }] })).toEqual({ status: 413, code: "too_large_local" });
+    expect(await postPart({ ...part, data: noise })).toEqual({ status: 413, code: "too_large_local" });
+    expect(channel.frames).toHaveLength(0);
+    expect(CAPTURE_MESSAGE_BYTES).toBe(64 * 1024);
+  });
+
+  it("throws when there is no channel or it is offline, and a busy channel gives CaptureBusy after the wait with nothing sent", async () => {
+    await expect(make(undefined).post(batch)).rejects.toThrow(/channel/);
+    const channel = new FakeChannel();
+    channel.refuse = "offline";
+    await expect(make(channel).post(batch)).rejects.toThrow(/offline/);
+    channel.refuse = "busy";
+    await expect(make(channel, { busyWaitMs: 40, busyPollMs: 5 }).post(batch)).rejects.toBeInstanceOf(CaptureBusy);
+    expect(channel.frames).toHaveLength(0);
+  });
+
+  it("a channel that is busy for a short time takes the message when it is free", async () => {
+    const channel = new FakeChannel();
+    channel.refuse = "busy";
+    const sent = make(channel, { busyWaitMs: 2_000, busyPollMs: 5 }).post(batch);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(channel.frames).toHaveLength(0);
+    channel.refuse = null;
+    await channel.written(1);
+    channel.answer(200, ack);
+    expect((await sent).status).toBe(200);
+  });
+
+  it("a closed channel fails the message in flight, and the next one is sent under a new id", async () => {
+    const channel = new FakeChannel();
+    const t = make(channel);
+    const lost = t.post(batch);
+    await channel.written(1);
+    channel.closed!();
+    await expect(lost).rejects.toThrow(/closed/);
+    const again = t.post(batch);
+    await channel.written(2);
+    expect(channel.idOf(1)).not.toBe(channel.idOf(0));
+    channel.answer(200, ack);
+    expect((await again).status).toBe(200);
+  });
+
+  it("a message that times out throws; its answer that comes late is ignored and logged once, and the same range goes again", async () => {
+    const channel = new FakeChannel();
+    const logs: string[] = [];
+    const t = make(channel, { timeoutMs: 20, log: (l) => logs.push(l) });
+    await expect(t.post(batch)).rejects.toThrow(/timeout/);
+    expect(logs.some((l) => /timed out/.test(l))).toBe(true);
+    // Core stored it and answers now: nobody waits for that id.
+    channel.answer(200, ack, undefined, 0);
+    expect(logs.filter((l) => /came after its time/.test(l))).toHaveLength(1);
+    const again = t.post(batch);
+    await channel.written(2);
+    channel.answer(200, { ...ack, duplicate: true });
+    expect(await again).toMatchObject({ status: 200, duplicate: true, through: 3 });
+  });
+
+  it("a timed out message keeps the slot: while the channel stays busy one more timeout, the channel is closed; an answer or a close frees it first", async () => {
+    const channel = new FakeChannel();
+    const t = make(channel, { timeoutMs: 20, busyWaitMs: 60, busyPollMs: 5 });
+    await expect(t.post(batch)).rejects.toThrow(/timeout/);
+    channel.refuse = "busy";
+    await expect(t.post(batch)).rejects.toBeInstanceOf(CaptureBusy);
+    expect(channel.dropped).toBe(1);
+    // After an answer that came late, a busy channel is no sign of a stuck slot.
+    const other = new FakeChannel();
+    const u = make(other, { timeoutMs: 20, busyWaitMs: 60, busyPollMs: 5 });
+    await expect(u.post(batch)).rejects.toThrow(/timeout/);
+    other.answer(200, ack, undefined, 0);
+    other.refuse = "busy";
+    await expect(u.post(batch)).rejects.toBeInstanceOf(CaptureBusy);
+    expect(other.dropped).toBe(0);
+  });
+
+  it("uses the channel the owner has by the time of the send, and never writes a key or a login in its log", async () => {
+    const channel = new FakeChannel();
+    const logs: string[] = [];
+    let current: FakeChannel | undefined;
+    const t = createCaptureTransport({ channel: () => current, log: (l) => logs.push(l), timeoutMs: 10 });
+    await expect(t.post(batch)).rejects.toThrow();
+    current = channel;
+    const sent = t.post(batch);
+    await channel.written(1);
+    channel.answer(500, undefined, "internal_error");
+    await sent;
+    expect(logs.join("\n")).toMatch(/capture: post 1-3 rows=0 marks=0 bytes=\d+ ms=\d+ status=500 internal_error/);
+  });
+
+  it("the timeout allows 60 s per MiB: about 34 s for the largest message and 270 s for 4 MiB", () => {
+    expect(captureTimeoutMs(CAPTURE_MESSAGE_BYTES)).toBe(30_000 + 3_750);
     expect(captureTimeoutMs(4 * 1024 * 1024)).toBe(270_000);
     expect(captureTimeoutMs(1024)).toBeLessThan(captureTimeoutMs(4 * 1024 * 1024));
-  });
-
-  it("a failed post logs its range, rows, marks, bytes and time, and no secret", async () => {
-    const lines: string[] = [];
-    const core = await fakeCore((_r, _b, res) => envelope(res, 503, { code: 503, message: "core_unavailable: x", data: null }));
-    await createCaptureTransport({ readCredential: credential(core.url), env: {}, log: (l) => lines.push(l) }).post(batch);
-    expect(lines[0]).toMatch(/post 1-3 rows=0 marks=0 bytes=\d+ ms=\d+ status=503/);
-    expect(lines.join()).not.toContain("device-key-value");
-  });
-
-  it("reads a gap answer with the number Core holds, and any other error as its status", async () => {
-    const core = await fakeCore((_r, _b, res) => envelope(res, 409, { code: 409, message: "gap: rows are missing before this batch", data: { through: 7 } }));
-    const { post } = createCaptureTransport({ readCredential: credential(core.url), env: {} });
-    expect(await post(batch)).toEqual({ status: 409, code: "gap", through: 7 });
-    const other = await fakeCore((_r, _b, res) => envelope(res, 503, { code: 503, message: "core_unavailable: x", data: null }));
-    expect(await createCaptureTransport({ readCredential: credential(other.url), env: {} }).post(batch)).toEqual({ status: 503, code: "core_unavailable" });
-  });
-
-  it("throws on a 200 that is not Core's ack, and reads a JSON null error as its status", async () => {
-    for (const body of [{}, [], null, { code: 500, data: null }, { data: {} }, { code: 0, data: {} }, { data: { ack: true } }]) {
-      const core = await fakeCore((_r, _b, res) => envelope(res, 200, body));
-      await expect(createCaptureTransport({ readCredential: credential(core.url), env: {} }).post(batch)).rejects.toThrow(/invalid capture ack/);
-    }
-    const bad = await fakeCore((_r, _b, res) => envelope(res, 400, null));
-    expect(await createCaptureTransport({ readCredential: credential(bad.url), env: {} }).post(batch)).toEqual({ status: 400 });
-  });
-
-  it("posts a part to the part route with gzip and the device headers, and takes only Core's ack", async () => {
-    const part = { stream_id: "s", seq: 4, upload_id: "u1", sha256: "a".repeat(64), total: 2, index: 1, data: "abc" };
-    const core = await fakeCore((_r, _b, res) => envelope(res, 200, { code: 0, message: "ok", data: { ack: true } }));
-    const { postPart } = createCaptureTransport({ readCredential: credential(core.url), env: {} });
-    expect(await postPart(part)).toMatchObject({ status: 200 });
-    expect(core.seen[0]!.url).toBe("/v1/devices/capture/part");
-    expect(core.seen[0]!.headers["content-encoding"]).toBe("gzip");
-    expect(core.seen[0]!.headers["x-tdai-user-key"]).toBe("device-key-value");
-    expect(JSON.parse(core.seen[0]!.body)).toEqual(part);
-    const noAck = await fakeCore((_r, _b, res) => envelope(res, 200, { code: 0, data: {} }));
-    await expect(createCaptureTransport({ readCredential: credential(noAck.url), env: {} }).postPart(part)).rejects.toThrow(/invalid capture ack/);
-    const gone = await fakeCore((_r, _b, res) => envelope(res, 403, { code: 403, message: "forbidden: route", data: null }));
-    expect(await createCaptureTransport({ readCredential: credential(gone.url), env: {} }).postPart(part)).toEqual({ status: 403, code: "forbidden" });
-  });
-
-  it("a request whose gzip body is above 300,000 bytes is not sent, for a batch and for a part alike", async () => {
-    const doFetch = vi.fn();
-    const { post, postPart } = createCaptureTransport({ readCredential: credential("http://127.0.0.1:1"), env: {}, fetch: doFetch as never });
-    const noise = randomBytes(330_000).toString("base64");
-    expect(await post({ ...batch, rows: [{ seq: 1, t: 1, kind: "req", raw: noise }] })).toEqual({ status: 413, code: "too_large_local" });
-    expect(await postPart({ stream_id: "s", seq: 1, upload_id: "u", sha256: "a".repeat(64), total: 1, index: 0, data: noise })).toEqual({ status: 413, code: "too_large_local" });
-    expect(doFetch).not.toHaveBeenCalled();
-  });
-
-  it("uses AGENT_MEMORY_CORE_URL instead of the address of the login, and throws when there is no login or no answer", async () => {
-    const core = await fakeCore((_r, _b, res) => envelope(res, 200, { code: 0, message: "ok", data: { ack: true } }));
-    const { post } = createCaptureTransport({ readCredential: credential("http://127.0.0.1:1"), env: { AGENT_MEMORY_CORE_URL: core.url } });
-    expect((await post(batch)).status).toBe(200);
-    await expect(createCaptureTransport({ readCredential: async () => null, env: {} }).post(batch)).rejects.toThrow(/login/);
-    await expect(createCaptureTransport({ readCredential: credential("http://127.0.0.1:1"), env: {} }).post(batch)).rejects.toThrow();
-    const hang = await fakeCore(() => undefined);
-    await expect(createCaptureTransport({ readCredential: credential(hang.url), env: {}, timeoutMs: 100 }).post(batch)).rejects.toThrow();
   });
 });
 

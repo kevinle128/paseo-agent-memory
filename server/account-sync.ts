@@ -63,7 +63,9 @@ export interface StateStore {
 // ---------------------------------------------------------------------------------------------------
 
 export interface Sock {
-  send(data: string): void;
+  send(data: string | Uint8Array): void;
+  /** Bytes the runtime holds and has not written to the network yet. Absent, or null, when it does not report them: unknown, never none. */
+  bufferedAmount?(): number | null;
   close(code?: number): void;
   on(event: "open" | "error", cb: () => void): void;
   on(event: "message", cb: (data: string) => void): void;
@@ -151,6 +153,15 @@ const REVOKED_CLOSE = 4403;
 const REPLACED_CLOSE = 4000;
 
 type Frame = Record<string, unknown> & { type: string };
+
+/** Core's one answer to a capture message of the channel. */
+export interface CaptureResultFrame {
+  type: "capture-result";
+  request_id: string;
+  status: number;
+  code?: string;
+  data?: unknown;
+}
 interface UseMessage {
   tool: Tool;
   account: string;
@@ -171,6 +182,11 @@ interface RefreshMessage {
 
 export function createAccountSync(deps: AccountSyncDeps) {
   let sock: Sock | null = null;
+  /** Capture messages ride this socket; the transport owns the answers. A capture answer skips the account lock below. */
+  let onCaptureResult: ((frame: CaptureResultFrame) => void) | undefined;
+  let onCaptureClosed: (() => void) | undefined;
+  /** A capture message was written and no capture answer has come since. */
+  let captureOut = false;
   let stopped = true;
   let synced = false;
   /** The last attempt to open the channel failed or closed before Core answered. */
@@ -242,6 +258,10 @@ export function createAccountSync(deps: AccountSyncDeps) {
       deps.log("device channel send failed");
       return false;
     }
+  };
+  const captureEnded = () => {
+    captureOut = false;
+    onCaptureClosed?.();
   };
   const notifyFresh = () => {
     for (const wake of [...freshWaiters]) wake();
@@ -869,6 +889,7 @@ export function createAccountSync(deps: AccountSyncDeps) {
 
   function onClose(code: number) {
     sock = null;
+    captureEnded();
     askedAtStart.clear();
     failed = !synced;
     synced = false;
@@ -918,6 +939,11 @@ export function createAccountSync(deps: AccountSyncDeps) {
         return;
       }
       if (typeof frame.type !== "string") return;
+      if (frame.type === "capture-result") {
+        captureOut = false;
+        onCaptureResult?.(frame as unknown as CaptureResultFrame);
+        return;
+      }
       void locked(() => handle(frame)).catch(() => deps.log(`device channel message failed (${frame.type})`));
     });
     next.on("close", (code) => {
@@ -946,6 +972,7 @@ export function createAccountSync(deps: AccountSyncDeps) {
     notifyFresh();
     const old = sock;
     sock = null;
+    captureEnded();
     old?.close();
   }
 
@@ -1040,6 +1067,35 @@ export function createAccountSync(deps: AccountSyncDeps) {
       return true;
     },
     freshLogin,
+    /**
+     * Writes one capture message on the channel. `busy`: bytes written earlier (an account frame, for one) are not out yet, or the
+     * runtime reports no byte count and the last capture message has no answer. An account frame is never held for this: it is
+     * written the moment it is made, so it is ahead of the next capture message.
+     */
+    sendCapture(frame: Uint8Array): "sent" | "offline" | "busy" {
+      if (!sock) return "offline";
+      const buffered = sock.bufferedAmount?.() ?? null;
+      if (buffered !== 0 && (buffered !== null || captureOut)) return "busy";
+      try {
+        sock.send(frame);
+      } catch {
+        deps.log("device channel capture send failed");
+        return "offline";
+      }
+      captureOut = true;
+      return "sent";
+    },
+    onCaptureResult(cb: (frame: CaptureResultFrame) => void) {
+      onCaptureResult = cb;
+    },
+    /** The socket closed or the channel stopped: every capture message in flight is lost and is sent again. */
+    onCaptureClosed(cb: () => void) {
+      onCaptureClosed = cb;
+    },
+    /** Closes the socket with a normal code; the usual reconnect follows. */
+    dropChannel() {
+      sock?.close(1000);
+    },
     /** The account a tool uses and its recorded login, from one state read. */
     appliedLogin: heldFor,
     /**

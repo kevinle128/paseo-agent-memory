@@ -1,21 +1,27 @@
-import { randomUUID, createHash } from "node:crypto";
+import { randomBytes, randomUUID, createHash } from "node:crypto";
+import { readdirSync } from "node:fs";
 import { mkdir, readFile, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { lastSeq, pruneBelow, readQueue, type QueueRow } from "./recorder-queue.mjs";
+import { createJournal, type JournalOp } from "./capture-journal";
 import { redactRow } from "./capture-redact";
 import { writeAtomic } from "./harness-files";
 import type { InjectionEntry } from "./injection";
 import type { Tool } from "./login-store";
 
 /**
- * Sends what the recorder kept to Core, exactly once.
+ * Sends what the recorder kept to Core, in order, and keeps every row until Core confirms that it holds it.
  *
- * A cursor runs over the queue numbers. A batch is the rows after the cursor (at most `batchRows`, at most 192 KiB of JSON)
- * and the turn marks whose last row is inside it (at most 64 KiB); its id is made from the stream, the range and the marks, so the same batch has the same id
- * whatever number of times it is sent. The cursor moves only after Core answers that it holds the batch, so a lost answer
- * costs one more send, never a hole and never a second copy. A turn end is noted in memory at once and written to the state
- * file through the serial line. Its end number is taken by its own timer (after the short wait that lets the last rows of
- * the turn reach the queue) or when the agent's next turn starts, whichever is first, so a send in progress never moves it.
+ * A batch is a run of consecutive queue numbers: each number is a row or stands inside a gap marker (a number that no
+ * segment holds). Core answers with two cursors. `through` is how far it has processed; `stored_through` is how far it holds
+ * every row exactly (or was told by this plugin that the row is gone). The queue is pruned at `stored_through` only, and the
+ * plugin follows both numbers wherever Core puts them. Core also names ranges it waits for (`missing`, `gaps`, `resend`); those
+ * go first. No answer means "not sent": the same range goes again, and Core takes a repeat as a duplicate by its batch id,
+ * its row digests and its turn ids.
+ *
+ * A turn end is noted in memory at once and written to the journal (flushed) before the note returns. Its end number is taken
+ * by its own timer (after the short wait that lets the last rows of the turn reach the queue) or when the agent's next turn
+ * starts, whichever is first, so a send in progress never moves it.
  */
 
 export interface CaptureMark {
@@ -53,6 +59,8 @@ export interface CapturePart extends Omit<PartRef, "size"> {
 export interface RowRef {
   seq: number;
   parts: PartRef;
+  /** The digest of the row it stands for. */
+  d?: string;
   t?: undefined;
   kind?: undefined;
   raw?: undefined;
@@ -60,7 +68,15 @@ export interface RowRef {
   res?: undefined;
 }
 
-export type WireMark = Omit<CaptureMark, "injected"> & { injected?: string | null | { parts: PartRef } };
+export type WireMark = Omit<CaptureMark, "injected"> & { injected?: string | null | { parts: PartRef }; d?: string };
+
+/** A mark Core is told to give up: its rows are stored, only the turn end is lost. */
+export interface LostMark {
+  turn_id: string;
+  end_seq: number;
+  ended_at: number;
+  reason: "mark_refused";
+}
 
 export interface CaptureBatchBody {
   batch_id: string;
@@ -69,6 +85,12 @@ export interface CaptureBatchBody {
   to_seq: number;
   rows: (QueueRow | RowRef)[];
   turns: WireMark[];
+  lost_marks?: LostMark[];
+}
+
+export interface Range {
+  from: number;
+  to: number;
 }
 
 /** Core's answer. A thrown error is a network failure. */
@@ -76,8 +98,29 @@ export interface CaptureReply {
   status: number;
   code?: string;
   duplicate?: boolean;
-  /** For a 409: the number Core holds the stream up to. */
+  /** How far Core has processed the stream. */
   through?: number;
+  /** How far Core holds every row exactly: the queue goes up to here only. */
+  storedThrough?: number;
+  /** The ranges Core waits for a row of. */
+  gaps?: Range[];
+  /** How many pieces wait in Core's buffer. */
+  buffered?: number;
+  /** The ranges whose buffered piece was lost and must be sent again. */
+  resend?: Range[];
+  /** The hole Core has waited on for 5 pieces: the range to send first. */
+  missing?: Range[];
+  /** For a 409 `parts_missing`: the part numbers Core lacks. */
+  partsMissing?: number[];
+  /** For a 409 `parts_missing`: the cut cannot be right, cut again. */
+  restart?: boolean;
+}
+
+/** The channel cannot take a capture message now. It is not a failure of the route and counts for nothing. */
+export class CaptureBusy extends Error {
+  constructor() {
+    super("capture channel busy");
+  }
 }
 
 export interface TurnEnd {
@@ -93,17 +136,27 @@ export interface TurnEnd {
 }
 
 interface PendingEnd extends TurnEnd {
+  /** Fixed when the end is noted: the same turn has the same id whatever happens to the state file. */
+  turn_id: string;
   at: number;
   /** The newest queue number when the turn's wait ended or the agent's next turn started. */
   end_seq?: number;
 }
 
+/** What the state file holds: cursors and counters only. The turn ends and marks are in the journal. */
 interface State {
   streamId: string;
+  /** Where Core holds every row. Written as `cursor` too: the field an older plugin prunes by. */
+  storedThrough: number;
   cursor: number;
-  pending: PendingEnd[];
-  marks: CaptureMark[];
+  /** Where Core has processed the stream. */
+  through: number;
+  /** The ranges Core waits a row for, as its last answer listed them. */
+  gaps: Range[];
+  /** The message that was out when the plugin stopped, if any. */
+  inflight?: { id: string; at: number };
   lastEndAt: Record<string, number>;
+  /** No longer used. Kept as it is: a plugin of an older version that runs on this file counts its turn ids from it. */
   turnCount: Record<string, number>;
 }
 
@@ -129,22 +182,28 @@ export interface CaptureUploaderDeps {
   git?(cwd: string): Promise<{ toplevel: string | null; remote: string | null }>;
 }
 
-/** Rows in one request: the gzip of a request must stay under the transport's 300,000 bytes, whatever the content. */
-const ROW_BYTES = 192 * 1024;
-const MARK_BYTES = 64 * 1024;
+/** What one capture message may carry (see `CAPTURE_MESSAGE_BYTES`): rows and marks apart, in UTF-8 bytes of JSON before the gzip. */
+const ROW_BYTES = 48 * 1024;
+const MARK_BYTES = 12 * 1024;
 /** The largest row Core rebuilds (its decoded body limit). A row above it is kept whole in a file before a cut copy goes up. */
 const MAX_ROW_BYTES = 96 * 1024 * 1024;
 /** What the recorder keeps of one body; the copy of an oversized row is cut to the same. */
 const KEEP_LIMIT = 64 * 1024 * 1024;
-const PART_START = 256 * 1024;
+const PART_START = 48 * 1024;
 const PART_FLOOR = 16 * 1024;
-/** Core refuses injected text above this many characters. */
-const MAX_INJECTED_CHARS = 200_000;
-const INLINE_MS = 10 * 60_000;
+/** The most parts Core takes for one value: its limit at the smallest part size. */
+const PARTS_MAX = Math.ceil(MAX_ROW_BYTES / (PART_FLOOR - 3));
 const BACKOFF_START_MS = 2_000;
 const BACKOFF_MAX_MS = 60_000;
 const BAD_BATCH_TRIES = 5;
 const MARKS_PER_BATCH = 200;
+/** Ticks in a row that a segment cannot be read before the plugin sends what lies after it. */
+const STALL_TICKS = 3;
+const HEALTH_MS = 60_000;
+
+const sha256 = (text: string | Buffer) => createHash("sha256").update(text).digest("hex");
+const rangeKey = (r: { from: number; until?: number | null; to?: number }) => `${r.from}-${r.until ?? r.to ?? ""}`;
+const byEnd = (a: CaptureMark, b: CaptureMark) => a.end_seq - b.end_seq || a.ended_at - b.ended_at || (a.turn_id < b.turn_id ? -1 : a.turn_id > b.turn_id ? 1 : 0);
 
 /** The one row or mark text of a batch that goes up as parts. Part state lives in memory: a restart cuts the item again. */
 interface Big {
@@ -159,9 +218,6 @@ interface Big {
   ends: number[];
   acked: Set<number>;
   missingTries: number;
-  /** Send the item whole once, in the batch itself (an old Core has no part route). */
-  inline: boolean;
-  inlineSince: number;
 }
 
 /** The longest cut of `buf` into pieces of at most `partBytes`, never inside a UTF-8 character. */
@@ -178,15 +234,45 @@ function cutEnds(buf: Buffer, partBytes: number): number[] {
 /** A failure of the route rather than a verdict of Core: the same bytes may pass the next time, smaller ones more likely. */
 const isTransfer = (r: CaptureReply) => r.status === 408 || r.status === 502 || r.status === 504 || (r.status === 400 && !r.code);
 
+/** The first number of each segment file, oldest first; null when the queue folder cannot be listed. */
+function segmentFirsts(queueDir: string): number[] | null {
+  try {
+    return readdirSync(join(queueDir, "queue"))
+      .flatMap((f) => /^seg-(\d+)\.jsonl$/.exec(f)?.[1] ?? [])
+      .map(Number)
+      .sort((a, b) => a - b);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? [] : null;
+  }
+}
+
+/** A row ready to send: redacted once, with its size in UTF-8 bytes of JSON. */
+interface Prepared {
+  /** What goes in the batch: the row with its digest, or a gap marker. */
+  wire: QueueRow;
+  /** The redacted row without its digest: what the digest covers, and what a cut into parts carries. */
+  json: string;
+  size: number;
+  /** What the batch id takes from this row. */
+  key: string;
+  /** The row as the queue holds it. A marker has none. */
+  queued?: QueueRow;
+}
+
 export function createCaptureUploader(deps: CaptureUploaderDeps) {
   const file = join(deps.dir, "capture-state.json");
+  const streamFile = join(deps.queueDir, "queue", "capture-stream");
+  const journal = createJournal<PendingEnd, CaptureMark>(join(deps.queueDir, "queue", "capture-marks.jsonl"));
   const batchRows = deps.batchRows ?? 200;
   const settleMs = deps.settleMs ?? 1500;
-  let state: State = { streamId: randomUUID(), cursor: 0, pending: [], marks: [], lastEndAt: {}, turnCount: {} };
+  let state: State = { streamId: randomUUID(), storedThrough: 0, cursor: 0, through: 0, gaps: [], lastEndAt: {}, turnCount: {} };
+  /** Turn ends that wait for their end number, and marks Core has not confirmed (oldest end first). Both are in the journal. */
+  let pending: PendingEnd[] = [];
+  let marks: CaptureMark[] = [];
   let failures = 0;
   let nextTryAt = 0;
   let badTries = 0;
-  /** Failures of the route in a row on the same part or the same inline row; two of them make the parts smaller. */
+  /** Failures of the route in a row on the same part or the same single row; two of them make the parts smaller. */
   let transferFails = 0;
   let partBytes = deps.partBytes ?? PART_START;
   /** The row or mark text that goes as parts now. */
@@ -199,6 +285,20 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
   let mode: "both" | "rows" | "marks" = "both";
   let running: Promise<unknown> = Promise.resolve();
   const settleTimers = new Set<() => void>();
+
+  /** What Core asked for in its last answer, in the order to send it. Memory only: the next answer says it again. */
+  let want: Range[] = [];
+  /** The highest number Core holds as a piece behind a hole: the next batch goes after it. Memory only. */
+  let sentHigh = 0;
+  let buffered = 0;
+  /** A range behind a segment that could not be read: it is sent once the segment can be read again. */
+  let skipped: (Range & { readable: boolean }) | null = null;
+  let stallTicks = 0;
+  let streamFileWritten = false;
+  /** The state file is gone but the stream is known: nothing is sent before Core says where the stream stands. */
+  let probe = false;
+  let newest = 0;
+  let healthAt = 0;
 
   /** A line about a fault that stays (a damaged line, an unreadable segment) is logged once, not at every tick. */
   const logged = new Set<string>();
@@ -219,21 +319,57 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
     return run;
   };
   const save = () => onDisk(() => writeAtomic(file, JSON.stringify(state), true));
+  const writeStream = () => onDisk(() => writeAtomic(streamFile, state.streamId, true)).then(() => void (streamFileWritten = true));
   const serial = <T>(fn: () => Promise<T>): Promise<T> => {
     const run = running.then(fn, fn);
     running = run.catch(() => undefined);
     return run;
   };
 
+  const endOp = (p: PendingEnd): JournalOp<PendingEnd, CaptureMark> => ({ op: "end", id: p.turn_id, end: { ...p } });
+  const ackOps = (gone: CaptureMark[]): JournalOp<PendingEnd, CaptureMark>[] => gone.map((m) => ({ op: "ack", id: m.turn_id }));
+  const turnIdOf = (session: string, at: number) => `${session.slice(0, 70)}:${at}:${randomBytes(4).toString("hex")}`;
+
   // One load for every caller: a turn end noted outside the serial line must not be overwritten by a second load.
   let loading: Promise<void> | undefined;
   const load = () => (loading ??= readState());
   async function readState() {
-    try {
-      const parsed = JSON.parse(await readFile(file, "utf8")) as Partial<State>;
-      state = { ...state, ...parsed, pending: parsed.pending ?? [], marks: parsed.marks ?? [], lastEndAt: parsed.lastEndAt ?? {}, turnCount: parsed.turnCount ?? {} };
-    } catch {
-      // no state yet, or an unreadable one: a new stream starts, which Core takes as it is
+    // An unreadable or absent state file starts the cursors at 0: Core's first answer says where the stream stands.
+    const parsed = await readFile(file, "utf8").then(
+      (text) => JSON.parse(text) as Partial<State> & { pending?: Omit<PendingEnd, "turn_id">[]; marks?: CaptureMark[] },
+      () => null,
+    );
+    if (parsed) {
+      const stored = Math.max(parsed.storedThrough ?? 0, parsed.cursor ?? 0);
+      state = { ...state, streamId: parsed.streamId ?? state.streamId, storedThrough: stored, cursor: stored, through: Math.max(parsed.through ?? 0, stored), gaps: parsed.gaps ?? [], inflight: parsed.inflight, lastEndAt: parsed.lastEndAt ?? {}, turnCount: parsed.turnCount ?? {} };
+    }
+    // The stream file is written before the state file when a stream starts, so a name that differs is the newer stream.
+    const named = (await readFile(streamFile, "utf8").catch(() => "")).trim();
+    if (named && named !== state.streamId) state = { ...state, streamId: named, storedThrough: 0, cursor: 0, through: 0, gaps: [], inflight: undefined };
+    streamFileWritten = named === state.streamId;
+    probe = parsed === null && named === state.streamId;
+    want = state.gaps.map((g) => ({ ...g }));
+    const held = await journal.load();
+    pending = held.ends;
+    marks = held.marks;
+    // A state file of version 0.7.3 holds its turn ends and marks itself: they move to the journal once, and the next write of the file leaves them out.
+    const known = new Set([...pending.map((p) => p.turn_id), ...marks.map((m) => m.turn_id)]);
+    const imported: JournalOp<PendingEnd, CaptureMark>[] = [];
+    for (const p of parsed?.pending ?? []) {
+      const turn_id = `${p.session.slice(0, 70)}:${p.at}:${sha256(JSON.stringify(p)).slice(0, 8)}`;
+      if (known.has(turn_id)) continue;
+      pending.push({ ...p, turn_id });
+      imported.push(endOp({ ...p, turn_id }));
+    }
+    for (const m of parsed?.marks ?? []) {
+      if (known.has(m.turn_id)) continue;
+      marks.push(m);
+      imported.push({ op: "mark", id: m.turn_id, mark: m });
+    }
+    marks.sort(byEnd);
+    if (imported.length > 0) {
+      await journal.append(imported);
+      await save();
     }
   }
 
@@ -268,7 +404,7 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
   /** Pending ends whose boundary is fixed (or whose wait is over) become marks. */
   async function finalize(all: boolean) {
     const due: PendingEnd[] = [];
-    for (const p of state.pending) {
+    for (const p of pending) {
       if (!all && p.end_seq === undefined && deps.now() - p.at < settleMs) continue;
       closeEnd(p);
       due.push(p);
@@ -285,106 +421,184 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
       extra.push({ injected: await injectedFor(p.session, since[p.session] ?? 0, p.at), ...(await gitMarkOf(p.cwd)) });
       since[p.session] = p.at;
     }
-    ready.forEach((p, i) => {
-      const n = (state.turnCount[p.session] ?? 0) + 1;
-      state.turnCount[p.session] = n;
-      state.marks.push({
-        turn_id: `${p.session}:${n}`, session_id: p.session, tool: p.tool, key: p.agent ? { agent: p.agent, pid: null } : { agent: null, pid: p.pid ?? null },
-        end_seq: p.end_seq!, ended_at: p.at, ...extra[i]!,
-        ...(p.task !== undefined ? { task_id: p.task } : {}),
-      });
-      state.lastEndAt[p.session] = p.at;
-    });
-    state.pending = state.pending.filter((p) => !ready.includes(p));
+    const made: CaptureMark[] = ready.map((p, i) => ({
+      turn_id: p.turn_id, session_id: p.session, tool: p.tool, key: p.agent ? { agent: p.agent, pid: null } : { agent: null, pid: p.pid ?? null },
+      end_seq: p.end_seq!, ended_at: p.at, ...extra[i]!,
+      ...(p.task !== undefined ? { task_id: p.task } : {}),
+    }));
+    for (const p of ready) state.lastEndAt[p.session] = p.at;
+    pending = pending.filter((p) => !ready.includes(p));
+    marks = [...marks, ...made].sort(byEnd);
+    await journal.append(made.map((m) => ({ op: "mark", id: m.turn_id, mark: m })));
+    await save();
+  }
+
+  /** A new stream: the cursors start again, every local row stays, and Core takes the stream as unknown. */
+  async function newStream(why: string, dropMarks: boolean) {
+    deps.log(`capture: ${why}; a new stream begins`);
+    state = { ...state, streamId: randomUUID(), storedThrough: 0, cursor: 0, through: 0, gaps: [], inflight: undefined };
+    want = [];
+    sentHigh = 0;
+    buffered = 0;
+    skipped = null;
+    stallTicks = 0;
+    probe = false;
+    big = null;
+    if (dropMarks) {
+      const gone = marks;
+      marks = [];
+      await journal.append(ackOps(gone));
+    }
+    await writeStream();
     await save();
   }
 
   async function resetIfQueueStartedOver() {
-    const newest = lastSeq(deps.queueDir);
-    // Only a queue that was read and is empty or behind the cursor started over; a failed read keeps the stream and the marks.
-    if (newest !== null && newest < state.cursor) {
-      deps.log("capture: the queue starts again from 1; a new stream begins");
-      state = { ...state, streamId: randomUUID(), cursor: 0, marks: [], pending: state.pending };
-      big = null;
-      await save();
-    }
+    const n = lastSeq(deps.queueDir);
+    // Only a queue that was read and is behind what Core has processed started over; a failed read keeps the stream and the marks.
+    if (n === null) return;
+    newest = n;
+    if (n < state.through) await newStream("the queue starts again from 1", true);
   }
 
-  /** Core holds the batch: the cursor moves (never past what Core says it holds), the marks in it are done, and the segments below the cursor can go. */
-  async function acked(to: number, turns: CaptureMark[], through?: number) {
-    state.cursor = through === undefined ? to : Math.min(to, through);
-    state.marks = state.marks.filter((m) => !turns.includes(m));
+  /** The cursors follow Core, up or down. Only a number Core sent moves them, and only `stored_through` lets the queue go. */
+  async function follow(reply: CaptureReply, to: number) {
+    state.through = reply.through!;
+    state.storedThrough = state.cursor = reply.storedThrough!;
+    state.gaps = reply.gaps ?? [];
+    buffered = reply.buffered ?? 0;
+    want = [...(reply.missing ?? []), ...(reply.resend ?? []), ...state.gaps].sort((a, b) => a.from - b.from);
+    sentHigh = reply.status === 202 ? Math.max(sentHigh, to) : buffered > 0 ? Math.max(sentHigh, state.through) : state.through;
+    if (skipped && state.through >= skipped.to) skipped = null;
     failures = 0;
     badTries = 0;
     transferFails = 0;
     limit = Math.min(batchRows, limit * 2);
     markCap = Math.min(MARKS_PER_BATCH, markCap * 2);
     await save();
-    pruneBelow(deps.queueDir, state.cursor);
+    pruneBelow(deps.queueDir, state.storedThrough);
   }
 
-  /** A row ready to send: redacted once, with its size in UTF-8 bytes of JSON. */
-  interface Prepared {
-    row: QueueRow;
-    json: string;
-    size: number;
+  /** Core's 200 for a batch: the marks in it whose rows Core has processed are done. */
+  async function markDone(turns: CaptureMark[]) {
+    const done = turns.filter((m) => state.through >= m.end_seq);
+    if (done.length === 0) return;
+    marks = marks.filter((m) => !done.includes(m));
+    await journal.append(ackOps(done));
+  }
+
+  /** Copies an original to a folder before anything of it is given up. The copy is made once. */
+  async function keepOriginal(folder: string, name: string, text: string) {
+    const dir = join(deps.dir, folder);
+    const copy = join(dir, name);
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    if (!(await stat(copy).catch(() => null))) await writeAtomic(copy, text, true);
+    return copy;
   }
 
   /**
    * A row above `MAX_ROW_BYTES` is copied to a file first, exactly as the queue holds it, because the queue segment is pruned
-   * once the cut copy is acked. The copy that goes up has each body cut to what the recorder keeps.
+   * once the cut copy is confirmed. The copy that goes up has each body cut to what the recorder keeps.
    */
   async function prepare(queued: QueueRow): Promise<Prepared> {
     let row = redactRow(queued);
     let json = JSON.stringify(row);
     let size = Buffer.byteLength(json, "utf8");
     if (size > MAX_ROW_BYTES) {
-      const folder = join(deps.dir, "capture-overflow");
-      const copy = join(folder, `${state.streamId}-${queued.seq}.jsonl`);
-      await mkdir(folder, { recursive: true, mode: 0o700 });
-      if (!(await stat(copy).catch(() => null))) await writeAtomic(copy, `${JSON.stringify(queued)}\n`, true);
+      const copy = await keepOriginal("capture-overflow", `${state.streamId}-${queued.seq}.jsonl`, `${JSON.stringify(queued)}\n`);
       logOnce(`capture: row ${queued.seq} above ${MAX_ROW_BYTES} bytes; original kept in ${copy}`);
       row = { ...row, truncated: true };
       for (const field of ["raw", "req", "res"] as const) if (typeof row[field] === "string" && row[field].length > KEEP_LIMIT) row[field] = row[field].slice(0, KEEP_LIMIT);
       json = JSON.stringify(row);
       size = Buffer.byteLength(json, "utf8");
     }
-    return { row, json, size };
+    const d = sha256(json);
+    return { wire: { ...row, d }, json, size, key: d, queued };
   }
 
-  /** Injected text that Core would refuse whatever the route: the turn end is dropped, as one Core refused repeatedly is. */
-  async function dropInvalidMarks() {
-    const bad = state.marks.filter((m) => typeof m.injected === "string" && m.injected.length > MAX_INJECTED_CHARS);
-    if (bad.length === 0) return;
-    for (const m of bad) deps.log(`capture: the turn end ${m.turn_id} has more than ${MAX_INJECTED_CHARS} characters of recalled text; it is dropped`);
-    state.marks = state.marks.filter((m) => !bad.includes(m));
-    await save();
+  /** A marker for the numbers p..q that no row holds. A number inside a segment that is there lost a damaged line; one outside every segment lost its file. */
+  function marker(p: number, q: number, firsts: number[], rowAfter: number): Prepared {
+    const inFile = firsts.some((f) => f <= p) && !firsts.some((f) => f > p && f <= q + 1) && q < rowAfter;
+    const wire: QueueRow = { seq: p, t: deps.now(), kind: "gap", gap_to: q, reason: inFile ? "damaged_line" : "not_in_queue" };
+    return { wire, json: "", size: 120, key: `gap:${p}-${q}:${wire.reason}` };
   }
 
   /**
-   * The marks of the next batch, oldest first, at most `markCap` and 64 KiB. A mark above 64 KiB, or above the part size once a
-   * slow route made the parts smaller, sends its text as parts; only one item of a batch goes as parts, so it is taken only when
-   * the rows hold none, and it is the last mark of the batch.
+   * The rows and markers that cover the numbers from `from` on: to `until` when Core named a range, else as far as one message
+   * carries. A number below a row that was read, or inside a range Core named, that no row holds gets a marker, unless the read
+   * stopped short (a segment that cannot be read, the row limit, a cut last line): a number that may still be there never does.
    */
-  function pickMarks(to: number, partsTaken: boolean): { marks: CaptureMark[]; big: CaptureMark | null } {
-    const marks: CaptureMark[] = [];
+  async function build(from: number, until: number | null) {
+    const read = readQueue(deps.queueDir, from - 1, limit, logOnce);
+    if (read.stalled) logOnce(`capture: cannot read the queue (${read.stalled.file}: ${read.stalled.error}); rows after it wait`);
+    const firsts = segmentFirsts(deps.queueDir);
+    const rows: Prepared[] = [];
+    let bigRow: Prepared | null = null;
     let bytes = 0;
-    for (const m of state.marks) {
-      if (m.end_seq > to) continue;
-      // Bytes on the wire, not UTF-16 code units: injected text may hold any letters.
-      const size = Buffer.byteLength(JSON.stringify(m), "utf8");
-      if (size > Math.min(MARK_BYTES, partBytes) && typeof m.injected === "string") return partsTaken || marks.length >= markCap ? { marks, big: null } : { marks: [...marks, m], big: m };
-      if (marks.length >= markCap || bytes + size > MARK_BYTES) break;
-      marks.push(m);
-      bytes += size;
+    let next = from;
+    let stopped = read.stalled !== null || firsts === null;
+    // A row above the range that was read proves that nothing of the range is left to read.
+    let beyond = false;
+    for (const r of firsts === null ? [] : read.rows) {
+      if (until !== null && r.seq > until) {
+        beyond = true;
+        break;
+      }
+      if (r.seq < next) continue;
+      if (r.seq > next) {
+        rows.push(marker(next, r.seq - 1, firsts!, r.seq));
+        next = r.seq;
+      }
+      const p = await prepare(r);
+      // A row above the part size goes alone: its parts are posted before the batch, and a batch holds one such item.
+      if (p.size > Math.min(ROW_BYTES, partBytes)) {
+        if (rows.length === 0) (rows.push(p), (bigRow = p), (next = r.seq + 1));
+        stopped = true;
+        break;
+      }
+      if (rows.length > 0 && bytes + p.size > ROW_BYTES) {
+        stopped = true;
+        break;
+      }
+      rows.push(p);
+      bytes += p.size;
+      next = r.seq + 1;
     }
-    return { marks, big: null };
+    if (!stopped && until !== null && (beyond || read.rows.length < limit) && next <= until) {
+      rows.push(marker(next, until, firsts!, (lastSeq(deps.queueDir) ?? 0) + 1));
+      next = until + 1;
+    }
+    return { rows, to: next - 1, big: bigRow, stalled: read.stalled };
   }
 
+  /**
+   * The marks of the next batch, oldest first, at most `markCap` and 12 KiB, none skipped. A mark above that, or above the part
+   * size once a slow route made the parts smaller, sends its text as parts; only one item of a batch goes as parts, so it is
+   * taken only when the rows hold none, and it is the last mark of the batch.
+   */
+  function pickMarks(to: number, partsTaken: boolean): { marks: CaptureMark[]; big: CaptureMark | null } {
+    const picked: CaptureMark[] = [];
+    let bytes = 0;
+    for (const m of marks) {
+      if (m.end_seq > to) break;
+      // Bytes on the wire, not UTF-16 code units: injected text may hold any letters.
+      const size = Buffer.byteLength(JSON.stringify(m), "utf8");
+      if (size > Math.min(MARK_BYTES, partBytes) && typeof m.injected === "string") return partsTaken || picked.length >= markCap ? { marks: picked, big: null } : { marks: [...picked, m], big: m };
+      if (picked.length >= markCap || bytes + size > MARK_BYTES) break;
+      picked.push(m);
+      bytes += size;
+    }
+    return { marks: picked, big: null };
+  }
+
+  /** The mark as it goes on the wire: with its digest, which covers the mark with its text. */
+  const wireMarks = (picked: CaptureMark[], ref?: { mark: CaptureMark; parts: PartRef }): WireMark[] =>
+    picked.map((m) => ({ ...m, d: sha256(JSON.stringify(m)), ...(ref && ref.mark === m ? { injected: { parts: ref.parts } } : {}) }));
+
   /** Halves what the next batch carries; false when it is already one row or one mark. */
-  function shrink(rows: number, marks: number): boolean {
+  function shrink(rows: number, count: number): boolean {
     if (rows > 1) limit = Math.floor(rows / 2);
-    else if (marks > 1) markCap = Math.floor(marks / 2);
+    else if (count > 1) markCap = Math.floor(count / 2);
     else return false;
     return true;
   }
@@ -392,13 +606,11 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
   function startCut(item: { key: string; seq: number; buf: Buffer }, keep?: Big): Big {
     return {
       ...item,
-      sha256: createHash("sha256").update(item.buf).digest("hex"),
+      sha256: sha256(item.buf),
       uploadId: randomUUID(),
       ends: cutEnds(item.buf, partBytes),
       acked: new Set(),
       missingTries: keep?.missingTries ?? 0,
-      inline: false,
-      inlineSince: 0,
     };
   }
 
@@ -412,18 +624,30 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
     return true;
   }
 
+  /** A message goes out only after the state file says so, so a stop in between is seen at the next start. */
+  async function transmit<T>(id: string, send: () => Promise<T>): Promise<T> {
+    state.inflight = { id, at: deps.now() };
+    await save();
+    try {
+      return await send();
+    } finally {
+      state.inflight = undefined;
+    }
+  }
+
   /**
-   * Posts the parts that Core has not acked. "again": the cut changed, build the batch anew. "inline": this Core has no part
-   * route, send the item whole once. "failed": back off; parts that were acked are not sent again.
+   * Posts the parts that Core has not acked. "again": the cut changed, build the batch anew. "failed": back off; parts that were
+   * acked are not sent again. "waiting": the channel could not take a message now.
    */
-  async function sendParts(b: Big): Promise<"ok" | "again" | "inline" | "failed"> {
+  async function sendParts(b: Big): Promise<"ok" | "again" | "failed" | "waiting"> {
     for (let index = 0; index < b.ends.length; index++) {
       if (b.acked.has(index)) continue;
       const data = b.buf.toString("utf8", index === 0 ? 0 : b.ends[index - 1], b.ends[index]);
       let reply: CaptureReply;
       try {
-        reply = await deps.postPart({ stream_id: state.streamId, seq: b.seq, upload_id: b.uploadId, sha256: b.sha256, total: b.ends.length, index, data });
+        reply = await transmit(`part:${b.uploadId}:${index}`, () => deps.postPart({ stream_id: state.streamId, seq: b.seq, upload_id: b.uploadId, sha256: b.sha256, total: b.ends.length, index, data }));
       } catch (error) {
+        if (error instanceof CaptureBusy) return "waiting";
         return partFailed(`could not reach Core (${(error as Error).message.slice(0, 40)})`, true);
       }
       if (reply.status === 200) {
@@ -431,12 +655,6 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
         failures = 0;
         transferFails = 0;
         continue;
-      }
-      if (reply.status === 404 || (reply.status === 403 && reply.code === "forbidden")) {
-        b.inline = true;
-        b.inlineSince = deps.now();
-        deps.log(`capture: ${b.key.replace(":", " ")} inline (Core has no part route)`);
-        return "inline";
       }
       return partFailed(`Core answered ${reply.status} to a part`, isTransfer(reply), reply.status === 413);
     }
@@ -450,166 +668,188 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
     return "failed";
   }
 
-  /** Sends batches until nothing is left or one fails. */
+  /** The ranges to send now: a range behind a segment that can be read again first, then what Core asked for. Tried ranges wait for the next tick. */
+  function nextTarget(tried: Set<string>): { from: number; until: number | null } | null {
+    for (const w of [...(skipped?.readable ? [skipped] : []), ...want]) if (!tried.has(rangeKey(w))) return { from: w.from, until: w.to };
+    const from = Math.max(state.through, sentHigh) + 1;
+    return tried.has(rangeKey({ from })) ? null : { from, until: null };
+  }
+
+  /**
+   * The segment that holds the next number cannot be read, and has not been for STALL_TICKS ticks in a row: the plugin sends what
+   * lies after it. Core keeps those pieces behind the hole, names the hole at the 5th and processes past it at the 10th. The
+   * segment is tried again at every tick, and the range goes up when it can be read.
+   */
+  function readPast(file: string, from: number): boolean {
+    const first = Number(/^seg-(\d+)\.jsonl$/.exec(file)?.[1]);
+    const after = segmentFirsts(deps.queueDir)?.find((f) => f > first);
+    if (!Number.isFinite(first) || after === undefined || after <= from) return false;
+    deps.log(`capture: ${file} cannot be read; the rows after it go up first`);
+    skipped = { from, to: after - 1, readable: false };
+    sentHigh = Math.max(sentHigh, after - 1);
+    stallTicks = 0;
+    return true;
+  }
+
+  function health() {
+    if (deps.now() - healthAt < HEALTH_MS || (newest <= state.storedThrough && marks.length + pending.length === 0)) return;
+    healthAt = deps.now();
+    deps.log(
+      `capture: health stored_through=${state.storedThrough} through=${state.through} depth=${Math.max(0, newest - state.storedThrough)} inflight_age_ms=${state.inflight ? deps.now() - state.inflight.at : 0} pending_gaps=${state.gaps.length} buffered=${buffered} failures=${failures}`,
+    );
+  }
+
+  /** Sends ranges until nothing is left or one fails. */
   async function pump(): Promise<"idle" | "sent" | "failed" | "waiting"> {
     await load();
     if (deps.paused?.() || deps.now() < nextTryAt) return "waiting";
+    if (!streamFileWritten) await writeStream();
     await finalize(false);
     await resetIfQueueStartedOver();
-    await dropInvalidMarks();
+    if (skipped && !skipped.readable) skipped.readable = readQueue(deps.queueDir, skipped.from - 1, 1).stalled === null;
+    health();
+    if (probe) {
+      // An empty batch stores nothing and gets both cursors back. Without them the plugin would send the whole queue again, and
+      // a marker over every number that was pruned already, which Core takes as a change of those turns.
+      const ask: CaptureBatchBody = { batch_id: `${state.streamId}:probe:${randomBytes(4).toString("hex")}`, stream_id: state.streamId, from_seq: 1, to_seq: 0, rows: [], turns: [] };
+      let answer: CaptureReply;
+      try {
+        answer = await transmit(ask.batch_id, () => deps.post(ask));
+      } catch (error) {
+        if (error instanceof CaptureBusy) return "waiting";
+        return backoff(`could not reach Core (${(error as Error).message.slice(0, 40)})`);
+      }
+      if (answer.status !== 200 && answer.status !== 202) return backoff(`Core answered ${answer.status}`);
+      await follow(answer, 0);
+      probe = false;
+    }
+    const tried = new Set<string>();
     let sent = false;
+    let stallCounted = false;
     for (;;) {
+      const target = nextTarget(tried);
+      if (!target) return sent ? "sent" : "idle";
+      const attempt = rangeKey(target.until === null ? { from: target.from } : { from: target.from, to: target.until });
       let rows: Prepared[] = [];
       let bigRow: Prepared | null = null;
+      let to = target.from - 1;
       if (mode !== "marks") {
-        const { rows: all, stalled } = readQueue(deps.queueDir, state.cursor, limit, logOnce);
-        if (stalled) logOnce(`capture: cannot read the queue (${stalled.file}: ${stalled.error}); rows after it wait`);
-        let bytes = 0;
         try {
-          for (const r of all) {
-            const p = await prepare(r);
-            // A row above the part size goes alone: its parts are posted before the batch, and a batch holds one such item.
-            if (p.size > Math.min(ROW_BYTES, partBytes)) {
-              if (rows.length === 0) (rows.push(p), (bigRow = p));
-              break;
-            }
-            if (rows.length > 0 && bytes + p.size > ROW_BYTES) break;
-            rows.push(p);
-            bytes += p.size;
-          }
+          const built = await build(target.from, target.until);
+          ({ rows, big: bigRow, to } = built);
+          if (target.until === null && rows.length === 0 && built.stalled && !stallCounted) {
+            stallCounted = true;
+            if (++stallTicks >= STALL_TICKS && built.stalled.file !== "queue" && readPast(built.stalled.file, target.from)) continue;
+          } else if (target.until === null && !built.stalled) stallTicks = 0;
         } catch (error) {
           return backoff(`cannot keep the original of an oversized row (${(error as Error).message.slice(0, 40)})`);
         }
       }
-      let to = rows.at(-1)?.row.seq ?? state.cursor;
-      // A mark rides the batch that holds its last row; one whose rows are already sent goes with the next batch.
-      const picked = mode === "rows" ? { marks: [], big: null } : pickMarks(to, bigRow !== null);
+      // A mark rides the batch that holds its last row; one whose rows are already processed goes with the next batch.
+      const picked = mode === "rows" ? { marks: [], big: null } : pickMarks(rows.length > 0 ? to : state.through, bigRow !== null);
       const turns = picked.marks;
       if (rows.length === 0 && turns.length === 0) {
+        if (target.until !== null) {
+          tried.add(attempt);
+          continue;
+        }
         if (mode === "both") return sent ? "sent" : "idle";
         mode = "both";
         continue;
       }
       // The item that goes as parts, if any. It carries on from its parts when the same item comes again.
       const item = bigRow
-        ? { key: `row:${bigRow.row.seq}`, seq: bigRow.row.seq, buf: Buffer.from(bigRow.json, "utf8") }
+        ? { key: `row:${bigRow.wire.seq}`, seq: bigRow.wire.seq, buf: Buffer.from(bigRow.json, "utf8") }
         : picked.big
           ? { key: `mark:${picked.big.turn_id}`, seq: picked.big.end_seq, buf: Buffer.from(picked.big.injected as string, "utf8") }
           : null;
       if (item && big?.key !== item.key) big = startCut(item);
-      if (big && big.inline && deps.now() - big.inlineSince > INLINE_MS) big.inline = false;
-      const viaParts = item !== null && !big!.inline;
-      let refs: Pick<CaptureBatchBody, "rows" | "turns"> = { rows: rows.map((p) => p.row), turns };
-      if (viaParts) {
+      let refs: Pick<CaptureBatchBody, "rows" | "turns"> = { rows: rows.map((p) => p.wire), turns: wireMarks(turns) };
+      if (item) {
         const result = await sendParts(big!);
         if (result === "failed") return "failed";
+        if (result === "waiting") return "waiting";
         if (result !== "ok") continue;
         const ref: PartRef = { upload_id: big!.uploadId, sha256: big!.sha256, size: big!.buf.length, total: big!.ends.length };
         deps.log(`capture: ${big!.key.replace(":", " ")} sent in ${ref.total} parts of ${partBytes}`);
-        refs = bigRow
-          ? { rows: [{ seq: bigRow.row.seq, parts: ref }], turns }
-          : { rows: refs.rows, turns: turns.map((m) => (m === picked.big ? { ...m, injected: { parts: ref } } : m)) };
-      } else if (item) {
-        deps.log(`capture: ${big!.key.replace(":", " ")} inline (fallback)`);
+        refs = bigRow ? { rows: [{ seq: bigRow.wire.seq, parts: ref, d: bigRow.key }], turns: refs.turns } : { rows: refs.rows, turns: wireMarks(turns, { mark: picked.big!, parts: ref }) };
       }
-      const from = state.cursor + 1;
-      const marksHash = turns.length ? `:${createHash("sha256").update(turns.map((t) => t.turn_id).join("|")).digest("hex").slice(0, 12)}` : "";
-      const batch: CaptureBatchBody = { batch_id: `${state.streamId}:${from}-${to}${marksHash}`, stream_id: state.streamId, from_seq: from, to_seq: to, ...refs };
+      // A batch of marks only starts where the processed part of the stream ends; it holds no number of its own.
+      const batchTo = rows.length > 0 ? to : state.through;
+      const from = rows.length > 0 ? target.from : batchTo + 1;
+      const hash = sha256([...rows.map((p) => p.key), ...refs.turns.map((m) => m.d)].join("|")).slice(0, 12);
+      const batch: CaptureBatchBody = { batch_id: `${state.streamId}:${from}-${batchTo}:${hash}`, stream_id: state.streamId, from_seq: from, to_seq: batchTo, ...refs };
       const single = rows.length === 1 && turns.length === 0;
-      // One inline item alone, row or mark: two transfer failures in a row make the parts smaller, so it goes as parts next.
-      const oneInline = !item && (single || (rows.length === 0 && turns.length === 1));
+      // One row or mark alone: two transfer failures in a row make the parts smaller, so it goes as parts next.
+      const oneAlone = !item && (single || (rows.length === 0 && turns.length === 1));
       let reply: CaptureReply;
       try {
-        reply = await deps.post(batch);
+        reply = await transmit(batch.batch_id, () => deps.post(batch));
       } catch (error) {
+        if (error instanceof CaptureBusy) return "waiting";
         // A timeout is no sign that the same batch will pass the next time: send less, or the rows and the marks apart.
         if (!shrink(rows.length, turns.length) && rows.length > 0 && turns.length > 0) mode = "rows";
-        if (item && big!.inline) big!.inline = false;
-        return transferBackoff(oneInline, `could not reach Core (${(error as Error).message.slice(0, 40)})`);
+        return transferBackoff(oneAlone, `could not reach Core (${(error as Error).message.slice(0, 40)})`);
       }
-      if (reply.status === 200) {
-        const before = state.cursor;
-        await acked(to, turns, reply.through);
-        if (viaParts) partBytes = Math.min(PART_START, partBytes * 2);
-        if (item) big = null;
-        // Core holds less than it was sent, and nothing new: sending again at once would loop.
-        if (rows.length > 0 && state.cursor <= before) return backoff(`Core holds the stream only up to ${reply.through}`);
+      if (reply.status === 200 || reply.status === 202) {
+        await follow(reply, batchTo);
+        if (reply.status === 200) await markDone(turns);
+        if (item) {
+          partBytes = Math.min(PART_START, partBytes * 2);
+          big = null;
+        }
         mode = mode === "rows" ? "marks" : "both";
         sent = true;
+        tried.add(attempt);
         continue;
       }
-      if (reply.status === 409 && reply.code === "gap" && typeof reply.through === "number") {
-        deps.log(`capture: Core holds the stream up to ${reply.through}; sending again from there`);
-        // Only a step back makes progress; the same gap again would loop at once.
-        if (reply.through >= state.cursor) return backoff(`Core reports a gap at ${reply.through}`);
-        state.cursor = reply.through;
-        await save();
+      if (reply.status === 409 && reply.code === "conflict") {
+        // Core holds other content under a number this plugin sends again. Neither side is changed: every local row stays, and the
+        // history goes on in a new stream that Core takes from the start.
+        await newStream("Core holds other content under the same number", false);
+        tried.clear();
         continue;
       }
-      if (reply.status === 409 && reply.code === "parts_missing" && viaParts) {
-        // Core lost or doubts a part: a new cut under a new id. After a few of these the item goes whole, once, if it fits.
-        const tries = big!.missingTries + 1;
-        big = startCut(item!, big!);
-        big.missingTries = tries;
-        if (tries >= BAD_BATCH_TRIES) {
-          big.inline = true;
-          big.inlineSince = deps.now();
-          big.missingTries = 0;
+      if (reply.status === 409 && reply.code === "parts_missing" && item) {
+        // Core lacks parts, or doubts the cut. The numbers it names go again under the same id; 5 of these in a row cut anew.
+        big!.missingTries += 1;
+        if (reply.restart || big!.missingTries >= BAD_BATCH_TRIES || !reply.partsMissing?.length) {
+          const tries = big!.missingTries;
+          if (tries >= BAD_BATCH_TRIES) {
+            big!.missingTries = 0;
+            if (!halve()) big = startCut(item, big!);
+          } else big = startCut(item, big!);
+          return backoff("Core misses parts of an item");
         }
-        return backoff("Core misses parts of an item");
+        for (const i of reply.partsMissing) if (i < big!.ends.length) big!.acked.delete(i);
+        continue;
+      }
+      if (reply.status === 400 && reply.code === "invalid_batch") {
+        // The layout of the batch was wrong: it is built again from the queue at the next try. It is never a verdict on a row.
+        return backoff("Core refused the layout of a batch");
       }
       const tooBig = reply.status === 413;
       const transfer = isTransfer(reply);
       const refused = reply.status === 400 && reply.code === "invalid_param";
       if (tooBig || transfer || refused || reply.status === 400) {
-        const wasInline = item !== null && big!.inline;
-        if (wasInline) big!.inline = false;
         // Core checks rows and marks apart. With both in the batch, find out which side it is before anything is cut or dropped.
         if (rows.length > 0 && turns.length > 0) {
           mode = "rows";
           continue;
         }
-        if (viaParts) {
-          // The reference was refused: an older Core. The item goes whole once; if it does not fit, it waits and parts are tried again.
-          if (reply.status === 400) {
-            big!.inline = true;
-            big!.inlineSince = deps.now();
-            continue;
-          }
-          // The inline marks ahead of the reference may be what does not pass: fewer marks first, the parts stay acked.
-          if (shrink(rows.length, turns.length) && !transfer) continue;
-          return backoff(`Core answered ${reply.status}`);
-        }
         if (shrink(rows.length, turns.length)) {
           if (transfer) return backoff(`Core answered ${reply.status}`);
           continue;
         }
-        if (tooBig && (single || oneInline)) halve();
-        else if (transfer && oneInline) return transferBackoff(true, `Core answered ${reply.status}`);
-        // Only a row that Core itself finds invalid is ever replaced: not a failure of the route, not a size.
-        else if (refused && !wasInline && ++badTries >= BAD_BATCH_TRIES && single) {
-          // One row that Core refuses whatever is done. A placeholder takes its number so Core's count goes on;
-          // the row stays in the local queue. Without it every later batch would be a gap.
-          deps.log(`capture: Core refuses row ${from}; a placeholder is sent for it`);
-          const holes: QueueRow[] = rows.map((p) => ({ seq: p.row.seq, t: p.row.t, kind: "skipped" }));
-          const skipped: CaptureBatchBody = { batch_id: `${state.streamId}:${from}-${to}:skipped`, stream_id: state.streamId, from_seq: from, to_seq: to, rows: holes, turns: [] };
-          let answer: CaptureReply;
-          try {
-            answer = await deps.post(skipped);
-          } catch (error) {
-            return backoff(`could not reach Core (${(error as Error).message.slice(0, 40)})`);
-          }
-          if (answer.status === 200) {
-            await acked(to, [], answer.through);
-            continue;
-          }
-        } else if (refused && !wasInline && badTries >= BAD_BATCH_TRIES && rows.length === 0 && turns.length === 1) {
-          // One mark that Core refuses on its own: its rows are stored, only the turn end is lost.
-          deps.log(`capture: Core refuses the turn end ${turns[0]!.turn_id}; it is dropped`);
-          state.marks = state.marks.filter((m) => m !== turns[0]);
+        if (tooBig && (single || oneAlone)) halve();
+        else if (transfer && oneAlone) return transferBackoff(true, `Core answered ${reply.status}`);
+        // Only a row or mark that Core itself finds invalid is ever given up: not a failure of the route, not a size, not a layout.
+        else if (refused && ++badTries >= BAD_BATCH_TRIES && ((single && rows[0]!.queued) || (rows.length === 0 && turns.length === 1))) {
+          const lost = await giveUp(single ? rows[0]! : null, single ? null : turns[0]!);
+          if (lost === "failed") return "failed";
+          if (lost === "waiting") return "waiting";
           badTries = 0;
           mode = "both";
-          await save();
           continue;
         }
       }
@@ -617,9 +857,48 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
     }
   }
 
-  /** A failure of the route on one inline row or mark twice in a row: it goes as parts next. */
-  function transferBackoff(oneInline: boolean, why: string): "failed" {
-    if (oneInline && ++transferFails >= 2) halve() || (transferFails = 0);
+  /**
+   * One row, or one mark, that Core refuses whatever is done. The original is copied to a folder first. A row is then replaced
+   * by a gap marker that says so; a mark is reported as lost. Its rows are stored; only the turn end is lost.
+   */
+  async function giveUp(row: Prepared | null, mark: CaptureMark | null): Promise<"ok" | "failed" | "waiting"> {
+    let batch: CaptureBatchBody;
+    if (row) {
+      const seq = row.wire.seq;
+      const copy = await keepOriginal("capture-refused", `${state.streamId}-${seq}.jsonl`, `${JSON.stringify(row.queued)}\n`);
+      deps.log(`capture: Core refuses row ${seq}; the original is kept in ${copy} and a gap marker goes up for it`);
+      const gap: QueueRow = { seq, t: deps.now(), kind: "gap", gap_to: seq, reason: "invalid_row" };
+      batch = { batch_id: `${state.streamId}:${seq}-${seq}:invalid_row`, stream_id: state.streamId, from_seq: seq, to_seq: seq, rows: [gap], turns: [] };
+    } else {
+      const copy = await keepOriginal("capture-refused", `${state.streamId}-mark-${mark!.turn_id.replace(/[^A-Za-z0-9_.-]/g, "_")}.json`, `${JSON.stringify(mark)}\n`);
+      deps.log(`capture: Core refuses the turn end ${mark!.turn_id}; the original is kept in ${copy} and it is reported as lost`);
+      const lost: LostMark = { turn_id: mark!.turn_id, end_seq: mark!.end_seq, ended_at: mark!.ended_at, reason: "mark_refused" };
+      batch = { batch_id: `${state.streamId}:${state.through + 1}-${state.through}:lost:${mark!.turn_id}`, stream_id: state.streamId, from_seq: state.through + 1, to_seq: state.through, rows: [], turns: [], lost_marks: [lost] };
+    }
+    let answer: CaptureReply;
+    try {
+      answer = await transmit(batch.batch_id, () => deps.post(batch));
+    } catch (error) {
+      if (error instanceof CaptureBusy) return "waiting";
+      backoff(`could not reach Core (${(error as Error).message.slice(0, 40)})`);
+      return "failed";
+    }
+    // Behind a hole Core keeps the marker as a piece (202): it is held, and the plugin goes on above it.
+    if (answer.status !== 200 && answer.status !== 202) {
+      backoff(`Core answered ${answer.status}`);
+      return "failed";
+    }
+    await follow(answer, batch.to_seq);
+    if (mark) {
+      marks = marks.filter((m) => m !== mark);
+      await journal.append(ackOps([mark]));
+    }
+    return "ok";
+  }
+
+  /** A failure of the route on one row or mark alone, twice in a row: it goes as parts next. */
+  function transferBackoff(oneAlone: boolean, why: string): "failed" {
+    if (oneAlone && ++transferFails >= 2) halve() || (transferFails = 0);
     return backoff(why);
   }
 
@@ -635,20 +914,26 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
     /** Loads the state; ends that were noted before a stop are finished at once. */
     async start() {
       await load();
+      if (state.inflight) {
+        deps.log(`capture: message ${state.inflight.id} was in flight at the stop; it is sent again`);
+        state.inflight = undefined;
+        await save();
+      }
       await serial(() => finalize(true));
     },
-    /** A turn ended. It is noted in memory now and written down in turn; its end number is taken by its own timer, outside the send. */
+    /** A turn ended. It is noted in memory now and in the journal before this returns; its end number is taken by its own timer, outside the send. */
     async noteTurnEnd(end: TurnEnd) {
       await load();
-      const p: PendingEnd = { ...end, at: deps.now() };
-      state.pending.push(p);
-      const written = serial(save);
+      const at = deps.now();
+      const p: PendingEnd = { ...end, at, turn_id: turnIdOf(end.session, at) };
+      pending.push(p);
+      const written = journal.append([endOp(p)]);
       if (settleMs > 0 && deps.setTimer) {
         const cancel = deps.setTimer(() => {
           settleTimers.delete(cancel);
           closeEnd(p);
-          // The boundary is written down at once in the file's own line: the mark may wait behind a held send.
-          if (p.end_seq !== undefined) void save().catch(() => deps.log("capture: the turn boundary could not be written"));
+          // The boundary is written down at once, in the journal's own line: the mark may wait behind a held send.
+          if (p.end_seq !== undefined && pending.includes(p)) void journal.append([endOp(p)]).catch(() => deps.log("capture: the turn boundary could not be written"));
           void serial(() => finalize(false)).catch(() => undefined);
         }, settleMs + 50);
         settleTimers.add(cancel);
@@ -661,18 +946,29 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
     /**
      * A new turn of the agent begins: the boundary of its pending ends is fixed now, before the new turn's first request,
      * so the new turn's rows never extend an earlier turn. The boundary is taken and written down before this returns; the
-     * write goes in the file's own line, not behind a send, so the turn never waits for Core and a restart keeps the boundary.
+     * write goes in the journal's own line, not behind a send, so the turn never waits for Core and a restart keeps the boundary.
      */
     async noteTurnStart(agent: string) {
       await load();
-      const mine = state.pending.filter((p) => (p.agent ?? p.session) === agent);
+      const mine = pending.filter((p) => (p.agent ?? p.session) === agent);
       for (const p of mine) closeEnd(p);
-      // A boundary the settle timer already took may not be on disk yet: every closed end of the agent is written before the turn goes on.
-      // An end that finalize already moved to the marks may still be in a write on the file's line: that write is awaited too.
-      await (mine.some((p) => p.end_seq !== undefined) ? save() : writing).catch(() => deps.log("capture: the turn boundary could not be written"));
+      // An end that finalize already moved to the marks may still be in a write on the journal's line: that write is awaited too.
+      await journal.append(mine.filter((p) => p.end_seq !== undefined).map(endOp)).catch(() => deps.log("capture: the turn boundary could not be written"));
     },
     tick: () => serial(pump),
-    status: () => ({ cursor: state.cursor, streamId: state.streamId, pendingMarks: state.marks.length + state.pending.length, nextTryInMs: Math.max(0, nextTryAt - deps.now()), failures }),
+    status: () => ({
+      cursor: state.storedThrough,
+      storedThrough: state.storedThrough,
+      through: state.through,
+      streamId: state.streamId,
+      pendingMarks: marks.length + pending.length,
+      nextTryInMs: Math.max(0, nextTryAt - deps.now()),
+      failures,
+      depth: Math.max(0, newest - state.storedThrough),
+      inflightAgeMs: state.inflight ? deps.now() - state.inflight.at : 0,
+      pendingGaps: state.gaps.length,
+      buffered,
+    }),
     stop() {
       for (const cancel of settleTimers) cancel();
       settleTimers.clear();
@@ -685,7 +981,16 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
       for (const cancel of settleTimers) cancel();
       settleTimers.clear();
       return serial(async () => {
-        state = { streamId: randomUUID(), cursor: 0, pending: [], marks: [], lastEndAt: {}, turnCount: {} };
+        state = { streamId: randomUUID(), storedThrough: 0, cursor: 0, through: 0, gaps: [], lastEndAt: {}, turnCount: {} };
+        pending = [];
+        marks = [];
+        want = [];
+        sentHigh = 0;
+        buffered = 0;
+        skipped = null;
+        stallTicks = 0;
+        probe = false;
+        streamFileWritten = false;
         loading = Promise.resolve();
         failures = 0;
         nextTryAt = 0;
@@ -697,7 +1002,9 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
         markCap = MARKS_PER_BATCH;
         mode = "both";
         await onDisk(() => rm(file, { force: true }));
-        await rm(join(deps.dir, "capture-overflow"), { recursive: true, force: true });
+        await journal.clear(() => rm(join(deps.queueDir, "queue", "capture-marks.jsonl"), { force: true }));
+        await rm(streamFile, { force: true });
+        for (const folder of ["capture-overflow", "capture-refused"]) await rm(join(deps.dir, folder), { recursive: true, force: true });
       });
     },
   };

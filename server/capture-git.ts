@@ -35,6 +35,8 @@ export interface GitManifest {
     top_remote: string;
     repos: { path: string; head: string; anchor?: string; patch: GitBlob }[];
     submodules: Record<string, string>;
+    /** Paths of the submodules that are initialised on this machine (their folder holds a `.git`), sorted; empty when none. */
+    initialized: string[];
   };
   changes?: { repos: { path: string; diff: GitBlob; untracked: GitUntracked[] }[] };
 }
@@ -55,6 +57,8 @@ export interface PaneGit {
   repos: Record<string, string>;
   /** The commit of every submodule of the top repo. */
   subs: Record<string, string>;
+  /** The initialised submodules, sorted. Absent in a state stored by an older plugin: the next snapshot then makes a checkpoint. */
+  initialized?: string[];
   /** Digest of the changes stored last; null when none are stored since the last checkpoint. */
   changes: string | null;
   /** Set when the task was linked and no checkpoint is stored yet: the first checkpoint starts from these anchors and has this time. */
@@ -383,7 +387,7 @@ export function createGitCapture(deps: { dir: string; now(): number }) {
     return blob;
   }
 
-  async function checkpointOf(repos: Repo[], heads: Record<string, string>, subs: Record<string, string>, prev: PaneGit | undefined, link: PaneGit["link"], budget: { left: number }) {
+  async function checkpointOf(repos: Repo[], heads: Record<string, string>, subs: Record<string, string>, initialized: string[], prev: PaneGit | undefined, link: PaneGit["link"], budget: { left: number }) {
     const out: NonNullable<GitManifest["checkpoint"]>["repos"] = [];
     for (const repo of repos) {
       const head = heads[repo.path]!;
@@ -393,7 +397,7 @@ export function createGitCapture(deps: { dir: string; now(): number }) {
         out.push({ path: repo.path, head, anchor, patch: await patchBlob(repo, [anchor, head], budget) });
       } else out.push({ path: repo.path, head, patch: base === head ? "" : await patchBlob(repo, [base, head], budget) });
     }
-    return { taken_at: link?.at ?? deps.now(), top_remote: await remoteOf(repos[0]!.dir), repos: out, submodules: subs };
+    return { taken_at: link?.at ?? deps.now(), top_remote: await remoteOf(repos[0]!.dir), repos: out, submodules: subs, initialized };
   }
 
   /**
@@ -465,8 +469,11 @@ export function createGitCapture(deps: { dir: string; now(): number }) {
       // A new task starts a new chain: the first checkpoint carries an anchor again. A state with only a link has no checkpoint yet.
       const same = input.prev?.task === input.task ? input.prev : undefined;
       const prev = same && Object.keys(same.repos).length > 0 ? same : undefined;
-      const moved = !prev || !sameMap(prev.repos, heads) || !sameMap(prev.subs, subs);
-      const checkpoint = moved ? await checkpointOf(repos, heads, subs, prev, same?.link, budget) : undefined;
+      // The same test as the workspace hash: a submodule is initialised when its folder holds a `.git`. Initialising or removing one moves no commit.
+      const initialized: string[] = [];
+      for (const path of Object.keys(subs).sort()) if (await stat(join(repos[0]!.dir, path, ".git")).then(() => true, () => false)) initialized.push(path);
+      const moved = !prev || !sameMap(prev.repos, heads) || !sameMap(prev.subs, subs) || prev.initialized?.join("\0") !== initialized.join("\0");
+      const checkpoint = moved ? await checkpointOf(repos, heads, subs, initialized, prev, same?.link, budget) : undefined;
       // The changes have a budget of their own: whether a value is inline never depends on the checkpoint, so the same changes always give the same digest.
       // Every other initialised submodule of the top repo is part of the workspace: its uncommitted files are captured with the chain's.
       const others: Repo[] = [];
@@ -489,7 +496,7 @@ export function createGitCapture(deps: { dir: string; now(): number }) {
       await spool.nameRefs(ref.sha256, innerRefs(manifest));
       return {
         git: { pane: input.pane, manifest: ref, tree_hash },
-        next: { task: input.task, n: (input.prev?.n ?? 0) + 1, repos: heads, subs, changes: changes.digest },
+        next: { task: input.task, n: (input.prev?.n ?? 0) + 1, repos: heads, subs, initialized, changes: changes.digest },
       };
     },
     /** Every spooled value of a mark: its manifest and the values the manifest names. */

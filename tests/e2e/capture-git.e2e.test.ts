@@ -1,4 +1,4 @@
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, writeFileSync, chmodSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -157,4 +157,81 @@ describe.skipIf(!E2E)("capture: git state of a pane, from the repo to Core", () 
     const replayed = await createGitCapture({ dir: join(root, "replay-spool"), now: Date.now }).take({ cwd: dest, task: "r", pane: "r", prev: undefined });
     expect(replayed.git!.tree_hash).toBe(first.git.tree_hash);
   }, 900_000);
+
+  it("a master repo with a submodule that is not initialised: the checkpoint lists only the initialised one, and Core's replay-turn command rebuilds the workspace to the recorded hash", async () => {
+    const gitEnv = env();
+    const make = async (name: string, files: Record<string, string>) => {
+      const bare = join(root, `${name}.git`);
+      git(root, "init", "-q", "--bare", "-b", "main", bare);
+      const seed = join(root, `${name}-seed`);
+      git(root, "clone", "-q", bare, seed);
+      for (const [f, t] of Object.entries(files)) await writeFile(join(seed, f), t);
+      git(seed, "add", "-A");
+      git(seed, "commit", "-qm", "init");
+      git(seed, "push", "-q", "origin", "HEAD:main");
+      return bare;
+    };
+    const task = await make("sub-task", { readme: "task\n" });
+    const other = await make("sub-other", { readme: "other\n" });
+    const masterBare = await make("master", { readme: "master\n" });
+    const seed = join(root, "master-seed");
+    const allow = ["-c", "protocol.file.allow=always"];
+    execFileSync("git", ["-C", seed, ...allow, "submodule", "-q", "add", "-b", "main", task, "task"], { env: gitEnv });
+    execFileSync("git", ["-C", seed, ...allow, "submodule", "-q", "add", "-b", "main", other, "libs/other"], { env: gitEnv });
+    git(seed, "commit", "-qm", "subs");
+    git(seed, "push", "-q", "origin", "HEAD:main");
+    const ws = join(root, "master-ws");
+    git(root, "clone", "-q", masterBare, ws);
+    // Only the task submodule is initialised on this machine; libs/other stays an empty folder.
+    execFileSync("git", ["-C", ws, ...allow, "submodule", "-q", "update", "--init", "--", "task"], { env: gitEnv });
+    await writeFile(join(ws, "task/work.txt"), "work in progress\n");
+    await writeFile(join(ws, "notes.md"), "master note\n");
+
+    const data = join(root, "recorder-data-two");
+    await mkdir(data, { recursive: true });
+    await mkdir(join(root, "uploader-two"), { recursive: true });
+    const queue = openQueue(data);
+    Object.assign(process.env, { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: join(root, "empty-gitconfig") });
+    const uploader = createCaptureUploader({
+      dir: join(root, "uploader-two"),
+      queueDir: data,
+      post: channel.transport.post,
+      postPart: channel.transport.postPart,
+      injections: { list: async () => [] },
+      gitCapture: createGitCapture({ dir: join(root, "git-spool-two"), now: Date.now }),
+      now: Date.now,
+      settleMs: 0,
+      log: () => {},
+    });
+    await uploader.start();
+    const agent = "pane-2";
+    queue.append({ kind: "open", ex: `${agent}-1`, tool: "claude", agent, pid: null });
+    queue.append({ kind: "req", ex: `${agent}-1`, tool: "claude", host: "api.anthropic.com", agent, pid: null, raw: Buffer.from("POST /v1/messages HTTP/1.1\r\n\r\n{}").toString("base64") });
+    queue.append({ kind: "res", ex: `${agent}-1`, tool: "claude", agent, pid: null, status: 200, raw: Buffer.from("HTTP/1.1 200 OK\r\n\r\n{}").toString("base64") });
+    await uploader.noteTurnEnd({ tool: "claude", session: agent, agent, cwd: join(ws, "task"), task: "task-2" });
+    for (let i = 0; i < 600 && uploader.status().pendingMarks > 0; i++) {
+      await uploader.tick();
+      await sleep(100);
+    }
+
+    const held = ((await coreCall("/v1/devices/history", { limit: 10, session_id: agent })).json.data!.turns as { turn_id: string; git?: any }[]).filter((t) => t.git?.manifest);
+    expect(held).toHaveLength(1);
+    const slice = (await coreCall("/v1/devices/history-git-blob", { turn_id: held[0]!.turn_id, sha256: held[0]!.git.manifest.sha256, offset: 0, length: Math.max(held[0]!.git.manifest.size, 1) })).json.data!;
+    const manifest = JSON.parse(Buffer.from(slice.data as string, "base64").toString("utf8"));
+    expect(manifest.checkpoint.initialized).toEqual(["task"]);
+    expect(Object.keys(manifest.checkpoint.submodules).sort()).toEqual(["libs/other", "task"]);
+
+    // The command of Core's checkout reads the turn back through the history routes and compares its rebuilt hash with the recorded one.
+    const coreDir = existsSync(join(process.env.PAM_E2E_CORE_DIR!, "MemoryCore")) ? join(process.env.PAM_E2E_CORE_DIR!, "MemoryCore") : process.env.PAM_E2E_CORE_DIR!;
+    const into = join(root, "replayed");
+    const out = spawnSync("npm", ["run", "--silent", "replay-turn", "--", "--turn", held[0]!.turn_id, "--into", into], {
+      cwd: coreDir,
+      encoding: "utf8",
+      env: { ...gitEnv, AM_URL: `http://127.0.0.1:${info.port}`, AM_USER_KEY: info.ownerKey, AM_GATEWAY_TOKEN: info.bearer.replace(/^Bearer /i, ""), AM_SERVICE_ID: "default" },
+    });
+    expect(out.status, `${out.stdout}\n${out.stderr}`).toBe(0);
+    expect(out.stdout).toContain(held[0]!.git.tree_hash);
+    expect(await readFile(join(into, "task/work.txt"), "utf8")).toBe("work in progress\n");
+    expect(existsSync(join(into, "libs/other/readme"))).toBe(false);
+  }, 300_000);
 });

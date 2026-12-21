@@ -524,6 +524,36 @@ describe("git snapshot of a pane", () => {
     expect(await bytesOf(p.c, fourth.checkpoint!.repos[1]!.patch)).toSatisfy((b: Buffer) => b.toString().includes("src/a.ts"));
   });
 
+  it("every checkpoint lists the initialised submodules, an empty list included, and a submodule that is initialised or removed makes a new checkpoint", async () => {
+    const plain = repoWithOrigin();
+    const first = (await pane(plain.ws).turn())!;
+    expect(first.checkpoint!.initialized).toEqual([]);
+
+    const task = repoWithOrigin({ readme: "task\n" });
+    const other = repoWithOrigin({ readme: "other\n" });
+    const master = repoWithOrigin({ readme: "master\n" });
+    git(master.ws, "submodule", "-q", "add", "-b", "main", task.bare, "task");
+    git(master.ws, "submodule", "-q", "add", "-b", "main", other.bare, "libs/other");
+    git(master.ws, "commit", "-qm", "subs");
+    git(master.ws, "push", "-q", "origin", "HEAD:main");
+    const p = pane(join(master.ws, "task"));
+    const one = (await p.turn())!;
+    expect(one.checkpoint!.initialized).toEqual(["libs/other", "task"]);
+    expect(Object.keys(one.checkpoint!.submodules).sort()).toEqual(one.checkpoint!.initialized);
+
+    // Removing an initialised submodule moves no commit, and the set differs: a new checkpoint.
+    git(master.ws, "submodule", "-q", "deinit", "-f", "--", "libs/other");
+    const two = (await p.turn())!;
+    expect(two.checkpoint!.initialized).toEqual(["task"]);
+    expect(two.checkpoint!.repos.map((r) => r.patch)).toEqual(["", ""]);
+    expect(await p.turn()).toBeUndefined();
+
+    git(master.ws, "submodule", "-q", "update", "--init", "--", "libs/other");
+    const three = (await p.turn())!;
+    expect(three.checkpoint!.initialized).toEqual(["libs/other", "task"]);
+    expect(await p.turn()).toBeUndefined();
+  });
+
   it("a task repo two submodules deep is tracked down from the top repo", async () => {
     const leaf = repoWithOrigin({ readme: "leaf\n" });
     const mid = repoWithOrigin({ readme: "mid\n" });

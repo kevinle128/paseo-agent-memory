@@ -32,6 +32,17 @@ describe("credential session reload", () => {
     expect(log).not.toHaveBeenCalled();
   });
 
+  it("reloads a Claude session that survived a plugin restart", async () => {
+    const reload = vi.fn(async () => undefined);
+    const hook = createCredentialSessionReload(vi.fn());
+    hook.applied("claude");
+
+    await hook.beforeTurn({ agent: agent() }, context(reload));
+    await hook.beforeTurn({ agent: agent() }, context(reload));
+
+    expect(reload).toHaveBeenCalledTimes(1);
+  });
+
   it("does not reload while a turn is active or for another provider", async () => {
     const reload = vi.fn(async () => undefined);
     const hook = createCredentialSessionReload(vi.fn());

@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.10.1](https://github.com/kevinle128/paseo-agent-memory/compare/v0.10.0...v0.10.1) (2026-12-21)
+
+
+### Bug Fixes
+
+* **claude:** reload sessions after plugin restart ([#75](https://github.com/kevinle128/paseo-agent-memory/issues/75)) ([c8e00e2](https://github.com/kevinle128/paseo-agent-memory/commit/c8e00e25d6dcab5d19e24e1cfbbd7bd72ad23bb7))
+* keep the user of an ssh remote in the git state ([140ebb7](https://github.com/kevinle128/paseo-agent-memory/commit/140ebb710a06f17cb412908908adad40a79e57d7))
+* keep the user of an ssh remote in the git state ([d485869](https://github.com/kevinle128/paseo-agent-memory/commit/d48586912ee97d2622bd815206a2ad238e554fa3))
+
 ## [0.10.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.9.0...v0.10.0) (2026-12-21)
 
 

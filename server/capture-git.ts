@@ -304,16 +304,17 @@ async function submodulesOf(top: string): Promise<Record<string, string>> {
   return out;
 }
 
-/** The remote URL of a repo (origin, else the first remote) with the user info removed; "" when it has none. A git failure throws. */
+/** The remote URL of a repo (origin, else the first remote) with any password removed (the user of an ssh remote stays, the user info of other URLs goes); "" when it has none. A git failure throws. */
 async function remoteOf(dir: string): Promise<string> {
   let url = (await gitText(dir, ["remote", "get-url", "origin"], { ok: true })).trim();
   if (!url) {
     const first = (await gitText(dir, ["remote"])).split("\n")[0]?.trim();
     if (first) url = (await gitText(dir, ["remote", "get-url", first])).trim();
   }
-  if (url.includes("://")) return url.replace(/^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/]*@/, "$1");
-  // SCP-style `user@host:path`: the user ends before the first `:` and no `/` comes before it.
-  return url.replace(/^[^/:@]+@(?=[^/:]*:)/, "");
+  // The login of an SSH remote (`git@host:path`, `ssh://git@host/path`) is no secret and a clone needs it: it stays, without any password.
+  // The user info of any other URL with a scheme (`https://user:token@host/...`) may be a credential: it goes.
+  if (!url.includes("://")) return url;
+  return url.replace(/^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^/]*)@/, (_all, scheme: string, info: string) => (scheme.toLowerCase() === "ssh://" ? `${scheme}${info.split(":")[0]}@` : scheme));
 }
 
 const hasModules = (dir: string) => stat(join(dir, ".gitmodules")).then(() => true, () => false);

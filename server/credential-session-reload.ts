@@ -34,7 +34,8 @@ export function createCredentialSessionReload(log: (message: string) => void) {
     if (tool !== "claude" || agent.background) return;
     const current = generations[tool] ?? 0;
     const seen = opened.get(agent.id)?.[tool];
-    if (seen === undefined || seen >= current) return;
+    // A session that survived a plugin restart has no entry yet. Reload it once after the first applied login.
+    if (seen === undefined ? current === 0 : seen >= current) return;
 
     const handle = context.paseo.agents.ref(agent.id);
     try {

@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.10.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.9.0...v0.10.0) (2026-12-21)
+
+
+### Features
+
+* send the initialised submodules with each checkpoint ([3a24dac](https://github.com/kevinle128/paseo-agent-memory/commit/3a24dacd8fd405733b429178d312a6c141a2d425))
+* send the initialised submodules with each checkpoint ([970e9f9](https://github.com/kevinle128/paseo-agent-memory/commit/970e9f98cb838d63e5431ce3e4a3a84dcd3d287e))
+
 ## [0.9.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.8.1...v0.9.0) (2026-12-20)
 
 

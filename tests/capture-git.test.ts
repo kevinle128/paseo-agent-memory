@@ -274,11 +274,22 @@ describe("git snapshot of a pane", () => {
     expect(await p.turn()).toBeUndefined();
   });
 
-  it("an SCP-style remote is sent without the user", async () => {
+  it("an ssh remote keeps its user and never a password; the user info of other URLs is removed", async () => {
     const { ws } = repoWithOrigin();
-    git(ws, "remote", "set-url", "origin", "git@example.com:team/repo.git");
-    const first = (await pane(ws).turn())!;
-    expect(first.checkpoint!.top_remote).toBe("example.com:team/repo.git");
+    for (const [url, sent] of [
+      ["git@example.com:team/repo.git", "git@example.com:team/repo.git"],
+      ["ssh://git@example.com/team/repo.git", "ssh://git@example.com/team/repo.git"],
+      ["ssh://git@example.com:2222/team/repo.git", "ssh://git@example.com:2222/team/repo.git"],
+      ["ssh://git:secret@example.com/team/repo.git", "ssh://git@example.com/team/repo.git"],
+      ["ssh://example.com/team/repo.git", "ssh://example.com/team/repo.git"],
+      ["https://user:secret@example.com/team/repo.git", "https://example.com/team/repo.git"],
+      ["https://token@example.com/team/repo.git", "https://example.com/team/repo.git"],
+      ["http://user:secret@example.com/team/repo.git", "http://example.com/team/repo.git"],
+      ["https://example.com/team/repo.git", "https://example.com/team/repo.git"],
+    ] as const) {
+      git(ws, "remote", "set-url", "origin", url);
+      expect((await pane(ws).turn())!.checkpoint!.top_remote).toBe(sent);
+    }
   });
 
   it("the chain starts when the task is linked: a commit and a push before the first turn end do not move the anchor", async () => {

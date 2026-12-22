@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import { chmod, copyFile, mkdir, open, readFile, readlink, rename, rm, stat } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
-import { MCP_PATH, MCP_SERVER_NAME } from "../shared/constants";
+import { MCP_PATH, MCP_SERVER_NAME, RETIRED_PROXY_HOSTS } from "../shared/constants";
 import { MCP_KEY_HEADER, mcpHeaders } from "../shared/mcp-entry";
 import type { HarnessErrorCode } from "../shared/harness";
 
@@ -168,7 +168,7 @@ function parseSettings(text: string): Record<string, unknown> {
 
 /**
  * Whether `url` points at the Agent-Memory proxy: the plugin's own origin, or another address of the
- * same proxy host (for example its plain-HTTP port) that uses the same client route segment.
+ * same proxy host (for example its plain-HTTP port) or of a retired proxy host, that uses the same client route segment.
  */
 function onProxyOrigin(url: unknown, route: string): boolean {
   if (typeof url !== "string") return false;
@@ -177,7 +177,8 @@ function onProxyOrigin(url: unknown, route: string): boolean {
     const ours = new URL(route);
     if (found.origin === ours.origin) return true;
     const segment = ours.pathname.split("/")[1];
-    return found.hostname === ours.hostname && segment !== "" && found.pathname.split("/")[1] === segment;
+    const proxyHost = found.hostname === ours.hostname || RETIRED_PROXY_HOSTS.includes(found.hostname);
+    return proxyHost && segment !== "" && found.pathname.split("/")[1] === segment;
   } catch {
     return false;
   }

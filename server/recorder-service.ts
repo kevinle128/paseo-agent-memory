@@ -127,6 +127,8 @@ export function recorderPaths(dir: string, home = homedir(), id: RecorderIdentit
     unit: join(home, ".config", "systemd", "user", `${id.unit}.service`),
     /** Windows: the script that registers the Scheduled Task, and the file in which the recorder writes its pid. */
     task: join(dir, "recorder-task.ps1"),
+    /** Windows: the batch file that the task runs; it starts the recorder. */
+    run: join(dir, "recorder-run.cmd"),
     pidFile: join(data, "recorder.json"),
   };
 }
@@ -183,14 +185,27 @@ function opensslBin(vars: NodeJS.ProcessEnv, exists: (file: string) => boolean):
 }
 
 /**
- * conhost --headless hides the console window. The task runs cmd, which sets the variables the recorder needs and appends its
- * output to the log.
+ * The batch file that starts the recorder: it sets the variables the recorder needs and appends its output to the log.
+ * The paths live here and not in the task's command line, because conhost --headless parses that line again and drops
+ * nested quotes, which splits a path with a space (C:\Program Files\...) into two arguments. cmd reads a batch file in
+ * the console code page, so the file switches to UTF-8 first and is written as UTF-8 without a byte order mark.
  */
-function winTaskScript(o: { task: string; exe: string; script: string; config: string; log: string; openssl: string | null }): string {
-  const set = (name: string, value: string) => `set "${name}=${value}"&& `;
-  const cmd = `/d /s /c "${set("ELECTRON_RUN_AS_NODE", "1")}${o.openssl ? set("OPENSSL_BIN", o.openssl) : ""}"${o.exe}" "${o.script}" "${o.config}" >> "${o.log}" 2>&1"`;
+function winRunCmd(o: { exe: string; script: string; config: string; log: string; openssl: string | null }): string {
+  const v = (value: string) => value.replace(/%/g, "%%");
   return [
-    `$a=New-ScheduledTaskAction -Execute 'conhost.exe' -Argument '--headless cmd.exe ${q(cmd)}'`,
+    "@echo off",
+    "chcp 65001 >nul",
+    'set "ELECTRON_RUN_AS_NODE=1"',
+    ...(o.openssl ? [`set "OPENSSL_BIN=${v(o.openssl)}"`] : []),
+    `"${v(o.exe)}" "${v(o.script)}" "${v(o.config)}" >> "${v(o.log)}" 2>&1`,
+    "",
+  ].join("\r\n");
+}
+
+/** conhost --headless hides the console window. The task's command line holds one quoted path only: the batch file. */
+function winTaskScript(o: { task: string; run: string }): string {
+  return [
+    `$a=New-ScheduledTaskAction -Execute 'conhost.exe' -Argument '--headless cmd.exe /d /c "${q(o.run)}"'`,
     `$t=@((New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME),(New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 1) -RepetitionDuration (New-TimeSpan -Days 3650)))`,
     `$s=New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries`,
     `$p=New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited`,
@@ -341,8 +356,10 @@ export async function installRecorder(d: RecorderInstallDeps): Promise<"installe
     const openssl = opensslBin(d.env ?? process.env, d.exists ?? existsSync);
     // Without it the recorder cannot make its CA and stops; the tools then show recorder_down and go direct.
     if (!openssl) d.log("openssl of Git for Windows was not found; the recorder cannot start");
+    // A changed batch file (Paseo moved, Git's openssl found) counts as a change, so the running recorder is replaced.
+    await put(p.run, winRunCmd({ exe: node, script, config: p.config, log: p.log, openssl }));
     const before = await readFile(p.task, "utf8").catch(() => null);
-    const text = BOM + winTaskScript({ task: id.task, exe: node, script, config: p.config, log: p.log, openssl });
+    const text = BOM + winTaskScript({ task: id.task, run: p.run });
     await writeAtomic(p.task, text);
     const registered = (await run("powershell.exe", psArgs(`Get-ScheduledTask -TaskName ${id.task} -ErrorAction Stop|Out-Null`))).ok;
     if (!registered || before !== text || changed || d.force) {
@@ -398,6 +415,7 @@ export async function removeRecorder(d: Omit<RecorderInstallDeps, "pluginDir" | 
       throw new Error("recorder_still_running");
     }
     await rm(p.task, { force: true });
+    await rm(p.run, { force: true });
   } else {
     await run("systemctl", ["--user", "disable", "--now", `${id.unit}.service`]);
     await rm(p.unit, { force: true });

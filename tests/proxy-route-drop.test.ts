@@ -65,6 +65,14 @@ describe("claude settings", () => {
     expect(claudeDropRoute(plain, CLAUDE_ROUTE)).toEqual({ text: original, result: "removed" });
   });
 
+  it("removes a route on a retired proxy host after the proxy moved to another host, but not one for another client", () => {
+    const now = "https://am.vtczone.vn/claude-code/default";
+    const retired = claudeApply(original, "https://vtc.taildae6a9.ts.net:8097/claude-code/default", OLD_KEY);
+    expect(claudeDropRoute(retired, now)).toEqual({ text: original, result: "removed" });
+    const otherClient = `${JSON.stringify({ env: { ANTHROPIC_BASE_URL: "https://vtc.taildae6a9.ts.net:3000/v1" } }, null, 2)}\n`;
+    expect(claudeDropRoute(otherClient, now)).toEqual({ text: otherClient, result: "absent" });
+  });
+
   it("drops the env object when nothing else is in it", () => {
     expect(claudeDropRoute(claudeApply("{}\n", CLAUDE_ROUTE, KEY), CLAUDE_ROUTE)).toEqual({ text: "{}\n", result: "removed" });
   });
@@ -277,6 +285,13 @@ describe("omp models", () => {
 });
 
 describe("antigravity gateway", () => {
+  it("deletes a URL file on a retired proxy host after the proxy moved to another host", async () => {
+    const file = join(dir, "antigravity.url");
+    await writeFile(file, `https://vtc.taildae6a9.ts.net:8097/antigravity/default/${OLD_KEY}\n`);
+    expect(await dropAgyUrlFile(file, "https://am.vtczone.vn/antigravity/default", NOW)).toBe("removed");
+    await expect(stat(file)).rejects.toThrow();
+  });
+
   it("deletes the URL file for the proxy, whatever key it holds, with a backup", async () => {
     const file = join(dir, "antigravity.url");
     await writeFile(file, `${AGY_ROUTE}/${OLD_KEY}\n`);

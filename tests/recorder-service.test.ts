@@ -518,12 +518,48 @@ describe("recorder service on Windows", () => {
     expect(script).toContain("-LogonType Interactive -RunLevel Limited");
     expect(script).toContain("conhost.exe");
     expect(script).toContain("--headless");
-    expect(script).toContain('set "ELECTRON_RUN_AS_NODE=1"');
-    expect(script).toContain(join(p.code, "recorder.mjs"));
+    expect(script).toContain(`cmd.exe /d /c "${p.run}"`);
+    const run = await readFile(p.run, "utf8");
+    expect(run.charCodeAt(0)).not.toBe(0xfeff);
+    expect(run.split("\r\n").slice(0, 3)).toEqual(["@echo off", "chcp 65001 >nul", 'set "ELECTRON_RUN_AS_NODE=1"']);
+    expect(run).toContain(`"C:\\Paseo\\Paseo.exe" "${join(p.code, "recorder.mjs")}" "${p.config}" >> "${p.log}" 2>&1`);
     expect(x.state.steps).toEqual(["register"]);
     x.state.steps.length = 0;
     await winInstall(dir, home, x);
     expect(x.state.steps).toEqual([]);
+  });
+
+  it("keeps a node path with spaces out of the task's command line, so conhost cannot split it", async () => {
+    const home = await scratch();
+    const dir = join(home, "data");
+    const x = winSystem();
+    const node = "C:\\Program Files\\Paseo MF\\Paseo.exe";
+    await winInstall(dir, home, x, { node });
+    const p = recorderPaths(dir, home);
+    const argument = /-Argument '([^']*)'/.exec(await readFile(p.task, "utf8"))?.[1];
+    expect(argument).toBe(`--headless cmd.exe /d /c "${p.run}"`);
+    expect(await readFile(p.run, "utf8")).toContain(`"${node}" "`);
+  });
+
+  it("a moved Paseo ends the owned recorder and registers the task again", async () => {
+    const home = await scratch();
+    const dir = join(home, "data");
+    const x = winSystem();
+    await winInstall(dir, home, x);
+    x.state.proc = await runningRecorder(dir, home);
+    x.state.listen = [4321];
+    x.state.steps.length = 0;
+    await winInstall(dir, home, x, { node: "C:\\Program Files\\Paseo MF\\Paseo.exe" });
+    expect(x.state.steps).toEqual(["owner", "kill 4321", "owner", "register"]);
+  });
+
+  it("doubles a percent sign in a path, so cmd does not read it as a variable", async () => {
+    const home = await scratch();
+    const dir = join(home, "100%", "data");
+    const x = winSystem();
+    await winInstall(dir, home, x);
+    const p = recorderPaths(dir, home);
+    expect(await readFile(p.run, "utf8")).toContain(`>> "${p.log.replace(/%/g, "%%")}"`);
   });
 
   it("a changed recorder file ends the owned recorder and registers the task again", async () => {
@@ -546,7 +582,7 @@ describe("recorder service on Windows", () => {
     const x = winSystem();
     const wanted = "C:\\Users\\me\\AppData\\Local\\Programs\\Git\\mingw64\\bin\\openssl.exe";
     await winInstall(dir, home, x, { env: { LOCALAPPDATA: "C:\\Users\\me\\AppData\\Local" }, exists: (f) => f === wanted });
-    expect(await readFile(recorderPaths(dir, home).task, "utf8")).toContain(`set "OPENSSL_BIN=${wanted}"`);
+    expect(await readFile(recorderPaths(dir, home).run, "utf8")).toContain(`set "OPENSSL_BIN=${wanted}"`);
   });
 
   it("logs one line and installs anyway when Git has no openssl", async () => {
@@ -555,7 +591,7 @@ describe("recorder service on Windows", () => {
     const x = winSystem();
     expect(await winInstall(join(home, "data"), home, x, { exists: () => false, log: (m) => logs.push(m) })).toBe("installed");
     expect(logs.filter((l) => /openssl/.test(l))).toHaveLength(1);
-    expect(await readFile(recorderPaths(join(home, "data"), home).task, "utf8")).not.toContain("OPENSSL_BIN");
+    expect(await readFile(recorderPaths(join(home, "data"), home).run, "utf8")).not.toContain("OPENSSL_BIN");
   });
 
   it("removal unregisters the task before it ends the recorder, deletes the script and the files, and keeps the CA", async () => {
@@ -574,7 +610,7 @@ describe("recorder service on Windows", () => {
     x.state.steps.length = 0;
     await removeRecorder({ dir, platform: "win32", home, exec: x.exec, settleMs: 1, log: () => {} });
     expect(x.state.steps.slice(0, 3)).toEqual(["unregister", "owner", "kill 4321"]);
-    for (const f of [p.task, p.code, p.shared, join(p.data, "queue")]) await expect(stat(f)).rejects.toThrow();
+    for (const f of [p.task, p.run, p.code, p.shared, join(p.data, "queue")]) await expect(stat(f)).rejects.toThrow();
     expect(await readFile(p.ca, "utf8")).toBe("pem");
   });
 

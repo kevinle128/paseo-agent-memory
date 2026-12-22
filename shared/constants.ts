@@ -5,6 +5,9 @@ export const DEFAULT_ORIGIN = "https://am.vtczone.vn";
 // The earlier default, reachable on the tailnet only. The Panel now puts DEFAULT_ORIGIN in its login links,
 // so a host that saved this address is moved to DEFAULT_ORIGIN (see `canonicalOrigin`).
 export const LEGACY_DEFAULT_ORIGIN = "https://vtc.taildae6a9.ts.net:8126";
+// Hosts of proxies that are retired. A client route that an earlier version wrote there still points at them, and they
+// refuse model requests with 403, so the route is removed even though the proxy address of the login is now another host.
+export const RETIRED_PROXY_HOSTS: readonly string[] = ["vtc.taildae6a9.ts.net"];
 export const DATA_DIR_NAME = "paseo-agent-memory";
 /** The key of this plugin in the daemon config, and the `id` of its manifest. */
 export const PLUGIN_ID = "paseo-agent-memory";

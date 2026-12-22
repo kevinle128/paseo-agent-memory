@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.10.2](https://github.com/kevinle128/paseo-agent-memory/compare/v0.10.1...v0.10.2) (2026-12-22)
+
+
+### Bug Fixes
+
+* start the Windows recorder from a batch file and drop routes on retired proxy hosts ([#78](https://github.com/kevinle128/paseo-agent-memory/issues/78)) ([8f48342](https://github.com/kevinle128/paseo-agent-memory/commit/8f48342ae22927268c4800682918e6d91d36863e))
+
 ## [0.10.1](https://github.com/kevinle128/paseo-agent-memory/compare/v0.10.0...v0.10.1) (2026-12-21)
 
 

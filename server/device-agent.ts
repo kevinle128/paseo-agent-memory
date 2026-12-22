@@ -54,6 +54,8 @@ export interface DeviceAgentDeps {
   /** The recall for a native tool's hook, served on the local endpoint. */
   recall?: Parameters<typeof createSubEndpoint>[0]["recall"];
   credentialApplied?(tool: Tool): void;
+  /** Core nudged a skill copy, or the channel opened. */
+  onSkillCopies?(cause: "nudge" | "open"): void;
 }
 
 /**
@@ -141,6 +143,7 @@ export function createDeviceAgent(deps: DeviceAgentDeps) {
     os: platform,
     now: deps.now,
     log,
+    onSkillCopies: deps.onSkillCopies,
     onRevoked: () => void agent.wipeLocal().catch(() => log("device agent wipe failed")),
     removeLogins: async () => {
       for (const tool of ["claude", "codex", "agy"] as const) {

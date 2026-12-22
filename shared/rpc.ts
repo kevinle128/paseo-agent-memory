@@ -4,6 +4,7 @@ import { HarnessId } from "./harness";
 import { LocalInventoryView } from "./inventory";
 import { InstalledPlugins } from "./plugins";
 import { PublishInput, PublishPreview, PublishPreviewInput, PublishResult } from "./publish";
+import { CopyActionResult, CopyChoice, SkillCopiesState, TeamSkillsResult } from "./skill-copies";
 import { SkillHubSnapshot, TeamRequestAct, TeamRequestResult } from "./skill-hub";
 import { AccountStatus } from "./status";
 import { TeamChangesInput, TeamChangesResult, TeamDiscardInput, TeamDiscardResult, TeamHistoryInput, TeamHistoryResult, TeamMergeAcceptInput, TeamMergeAcceptResult, TeamMergePrepareInput, TeamMergePrepareResult, TeamSendInput, TeamSendResult } from "./team-changes";
@@ -142,3 +143,23 @@ export const switchAccountRpc = defineRpc({
   input: z.object({ tool: SwitchTool, email: z.string().max(320) }),
   output: z.object({ ok: z.boolean(), reason: z.string().optional(), email: z.string().optional() }),
 });
+
+export const teamSkillsRpc = defineRpc({ name: "skills.team", input: empty, output: TeamSkillsResult });
+export const skillCopyRpc = defineRpc({
+  name: "skills.copy",
+  input: z.object({ inventoryId: z.number().int().positive() }),
+  output: CopyActionResult,
+});
+/** `refresh` asks the server first; without it the answer is what the plugin already knows. */
+export const skillCopiesRpc = defineRpc({
+  name: "skills.copies",
+  input: z.object({ refresh: z.boolean().optional() }),
+  output: SkillCopiesState,
+});
+export const skillCopyResolveRpc = defineRpc({
+  name: "skills.copy.resolve",
+  input: z.object({ copyId: z.string().min(1).max(64), choice: CopyChoice }),
+  output: CopyActionResult,
+});
+/** The Inbox was opened: the notices shown there are seen on this machine. */
+export const skillCopiesSeenRpc = defineRpc({ name: "skills.copies.seen", input: empty, output: SkillCopiesState });

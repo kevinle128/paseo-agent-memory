@@ -71,6 +71,11 @@ interface RootSpec {
   pathPrefix?: string;
 }
 
+/** The folders where the tools read the user's own skills. */
+export function userSkillDirs(paths: Paths): { rootKind: string; dir: string }[] {
+  return userRoots(paths);
+}
+
 function userRoots(paths: Paths): RootSpec[] {
   return [
     { harness: "claude", source: "user", rootKind: "claude_user", dir: join(paths.home, ".claude", "skills") },

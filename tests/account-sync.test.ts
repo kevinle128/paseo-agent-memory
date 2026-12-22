@@ -156,6 +156,7 @@ function setup(
     tools?: () => Promise<Tool[]>;
     sessions?: () => Partial<Record<Tool, number>>;
     onApplied?: (tool: Tool, account: string) => void;
+    onSkillCopies?: (cause: "nudge" | "open") => void;
   } = {},
 ) {
   const onSynced = vi.fn();
@@ -178,6 +179,7 @@ function setup(
     tools: over.tools,
     sessions: over.sessions,
     onApplied: over.onApplied,
+    onSkillCopies: over.onSkillCopies,
     removeLogins: async () => {
       for (const tool of ["claude", "codex", "agy"] as const) await stores[tool].remove();
     },
@@ -2008,5 +2010,33 @@ describe("capture on the channel", () => {
     sock.emit("close", 1000);
     await vi.advanceTimersByTimeAsync(2_000);
     expect(sockets).toHaveLength(2);
+  });
+});
+
+describe("skill copies over the device channel", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ now: T0 });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("starts a run on each open and on each nudge, and a slow run does not hold up a login frame", async () => {
+    const causes: string[] = [];
+    // A run that never ends, as a large upload on a slow link would.
+    const onSkillCopies = (cause: "nudge" | "open") => {
+      causes.push(cause);
+      return new Promise<void>(() => {});
+    };
+    const { connect, onSynced } = setup({ onSkillCopies });
+    const sock = await connect();
+    expect(causes).toEqual(["open"]);
+
+    sock.push({ type: "skill-copies" });
+    sock.push({ type: "current-result", accounts: {}, request_id: sock.last("current")!.request_id });
+    await flush();
+
+    expect(causes).toEqual(["open", "nudge"]);
+    expect(onSynced).toHaveBeenCalledTimes(1);
   });
 });

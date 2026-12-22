@@ -4,6 +4,7 @@
  *
  * Environment: PORT, WORK_DIR (data, removed by the caller), KEYS_FILE (mode 600, receives the issued keys).
  * Prints READY when the port answers. It issues one admin key and two device keys of that admin user.
+ * On a work folder that already has an admin (a restart), it issues nothing and writes no keys.
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -58,11 +59,13 @@ await gateway.start();
 
 const admin = await post("/v3/internal/meta/user/init-admin", { username: `e2e-admin-${Date.now().toString(36)}` });
 const adminKey = admin.body?.data?.user_key ?? admin.body?.data?.default_user_key;
-const issue = async (name: string) => {
-  const r = await post("/v3/meta/user-key/create", { name, kind: "device" }, { "x-tdai-user-key": adminKey });
-  return { key: r.body?.data?.key_value as string, keyId: r.body?.data?.key_id as string, status: r.status };
-};
-const plugin = await issue("paseo:e2e-plugin");
-const seeder = await issue("paseo:e2e-seeder");
-fs.writeFileSync(KEYS_FILE, JSON.stringify({ adminKey, plugin, seeder }), { mode: 0o600 });
+if (adminKey) {
+  const issue = async (name: string) => {
+    const r = await post("/v3/meta/user-key/create", { name, kind: "device" }, { "x-tdai-user-key": adminKey });
+    return { key: r.body?.data?.key_value as string, keyId: r.body?.data?.key_id as string, status: r.status };
+  };
+  const plugin = await issue("paseo:e2e-plugin");
+  const seeder = await issue("paseo:e2e-seeder");
+  fs.writeFileSync(KEYS_FILE, JSON.stringify({ adminKey, plugin, seeder }), { mode: 0o600 });
+}
 console.log("READY");

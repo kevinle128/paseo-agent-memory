@@ -209,6 +209,7 @@ const HARNESS_NAME = "harness.json";
 const MANAGED_NAME = "managed.json";
 const AGENT_STATE_NAME = "device-agent.json";
 const TASK_SESSIONS_NAME = "task-sessions.json";
+const SKILL_COPIES_NAME = "skill-copies.json";
 
 /**
  * One Plane-linked pane as the task-session reporter tracks it. It holds no secret: the Paseo agent id is the key of the
@@ -244,6 +245,29 @@ const TaskSessionsFile = z.object({
   sessions: z.record(z.string(), TaskSessionRecord),
 });
 export type TaskSessionsFile = z.infer<typeof TaskSessionsFile>;
+
+/**
+ * What this machine keeps about skill copies: what it installed (so a crash or a second plugin process never
+ * installs twice), who copied from it, and which notices the user saw. No file content.
+ */
+export const SkillCopiesFile = z.object({
+  version: z.literal(1),
+  installs: z.array(
+    z.object({
+      copyId: z.string(),
+      userId: z.string(),
+      name: z.string(),
+      ownerName: z.string(),
+      hash: z.string(),
+      at: z.number(),
+      /** `conflict`: a skill of this name was here, so nothing was changed. */
+      state: z.enum(["installing", "installed", "conflict"]),
+    }),
+  ),
+  given: z.array(z.object({ copyId: z.string(), userId: z.string(), name: z.string(), requesterName: z.string(), at: z.number() })),
+  seen: z.array(z.string()),
+});
+export type SkillCopiesFile = z.infer<typeof SkillCopiesFile>;
 
 export function createStore(dir: string) {
   // Temp file with mode 0600, fsync, then rename over the target: a reader never sees a partial file.
@@ -315,6 +339,8 @@ export function createStore(dir: string) {
     readPending: () => readValidated(PENDING_NAME, PendingFile),
     writePending: (pending: PendingFile) => writePrivate(PENDING_NAME, pending),
     deletePending: () => rm(join(dir, PENDING_NAME), { force: true }),
+    readSkillCopies: () => readValidated(SKILL_COPIES_NAME, SkillCopiesFile),
+    writeSkillCopies: (file: SkillCopiesFile) => writePrivate(SKILL_COPIES_NAME, file),
     readTaskSessions: () => readValidated(TASK_SESSIONS_NAME, TaskSessionsFile),
     writeTaskSessions: (file: TaskSessionsFile) => writePrivate(TASK_SESSIONS_NAME, file),
     readHarness: () => readValidated(HARNESS_NAME, HarnessFile),

@@ -427,9 +427,9 @@ describe("Skill Hub view", () => {
     expect(buildHubScreen({ ...homeInput({ state: "signed_out" }), tab: "team" }).requests.pending).toBe(0);
   });
 
-  it("keeps the inbox empty for both filters", () => {
-    expect(inboxMessages("action")).toEqual([]);
-    expect(inboxMessages("all")).toEqual([]);
+  it("keeps the inbox empty while there is no copy state", () => {
+    expect(inboxMessages("action", undefined)).toEqual([]);
+    expect(inboxMessages("all", undefined)).toEqual([]);
   });
 
   it("hides inventory when signed out and shows dashes while inventory is loading or errored", () => {

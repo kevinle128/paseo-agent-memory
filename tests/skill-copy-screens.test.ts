@@ -9,7 +9,7 @@ import { CopySkillDialog } from "../client/copy-skill-dialog";
 import { SkillInbox } from "../client/skill-inbox";
 import { NoticeCount, skillNoticePill } from "../client/skill-notices";
 import { SkillHubScreen } from "../client/skill-hub-screen";
-import { inboxMessages, skillInboxLocation, startingInboxFilter, teamSkillRows } from "../client/skill-hub-view";
+import { inboxMessages, skillInboxLocation, startingInboxFilter, teamSkillRows, versionTitles } from "../client/skill-hub-view";
 import { TeamSkillsSection } from "../client/team-skills-section";
 import contribute from "../index.client";
 import type { CopyView, SkillCopiesState, TeamSkill, TeamSkillsResult } from "../shared/skill-copies";
@@ -104,6 +104,7 @@ const copy = (over: Partial<CopyView> = {}): CopyView => ({
   status: "waiting",
   reason: null,
   needsChoice: false,
+  changed: false,
   unseen: false,
   at: 10,
   ...over,
@@ -145,12 +146,21 @@ describe("teammates' skills", () => {
     expect(teamSkillRows(skills, "DEP").map((row) => row.name)).toEqual(["deploy"]);
   });
 
+  it("numbers the second version of one owner, so the two can be told apart", () => {
+    const two = [skill({ inventory_id: 1 }), skill({ inventory_id: 2, content_hash: "b".repeat(64) })];
+    expect(versionTitles(teamSkillRows(two, "")[0]!.versions)).toEqual([
+      { name: "An", again: "" },
+      { name: "An", again: " (2)" },
+    ]);
+  });
+
   it("lists one row per name, searches, and opens a row", () => {
     const opened: string[] = [];
     const surface = renderSurface(
       createElement(TeamSkillsSection, { skills, failed: false, styles, onOpen: (row) => opened.push(row.name) }),
     );
     expect(text(surface)).toContain('copies.row {"versions":2,"people":2}');
+    expect(text(surface)).toContain("copies.teamSkills");
     press(surface, "team-skill:notes")!.onPress!();
     expect(opened).toEqual(["notes"]);
 
@@ -174,8 +184,13 @@ describe("copy dialog", () => {
 
   it("warns before the press and asks the online owner of the chosen version", async () => {
     const { surface, onCopy } = dialog();
+    expect(text(surface)).toContain('copies.choose {"count":2}');
+    expect(text(surface)).toContain('copies.versionOf {"name":"An"}');
+    expect(text(surface)).toContain('copies.versionOnline {"count":1}');
     expect(text(surface)).toContain("copies.warning");
-    expect(text(surface)).toContain('copies.online {"name":"An"}');
+    expect(text(surface)).toContain("copies.copyNow");
+    expect(text(surface)).not.toContain("copies.offlineNote");
+    expect(press(surface, "copy-close")).toBeDefined();
     press(surface, "copy-confirm")!.onPress!();
     await tick();
     expect(onCopy).toHaveBeenLastCalledWith(9);
@@ -183,14 +198,17 @@ describe("copy dialog", () => {
     const other = dialog();
     press(other.surface, "copy-version:1")!.onPress!();
     other.surface.rerender();
+    // Chi's machine is off: the dialog says so before the press, and names what the press will do.
+    expect(text(other.surface)).toContain('copies.offlineNote {"name":"Chi"}');
+    expect(text(other.surface)).toContain('copies.copyWhenOn {"name":"Chi"}');
     press(other.surface, "copy-confirm")!.onPress!();
     await tick();
     expect(other.onCopy).toHaveBeenLastCalledWith(8);
   });
 
   it.each([
-    [copy({ ownerOnline: true }), "copies.copying"],
-    [copy({ ownerOnline: false }), "copies.waiting"],
+    [copy({ ownerOnline: true }), "copies.copyingTitle"],
+    [copy({ ownerOnline: false }), "copies.waitingTitle"],
   ])("shows the state of an open copy with Cancel", async (open, expected) => {
     const { surface, onCancel } = dialog([open]);
     expect(text(surface)).toContain(expected);
@@ -202,7 +220,7 @@ describe("copy dialog", () => {
 
   it("offers Cancel while the files are on their way", () => {
     const { surface } = dialog([copy({ status: "ready" })]);
-    expect(text(surface)).toContain("copies.copying");
+    expect(text(surface)).toContain("copies.copyingTitle");
     expect(press(surface, "copy-cancel")).toBeDefined();
   });
 
@@ -229,6 +247,7 @@ describe("copy dialog", () => {
 
   it("sends a name that is taken to the Inbox", () => {
     const { surface } = dialog([copy({ status: "ready", needsChoice: true })]);
+    expect(text(surface)).toContain("copies.conflictTitle");
     expect(text(surface)).toContain("copies.chooseInInbox");
     expect(press(surface, "copy-cancel")).toBeUndefined();
   });
@@ -278,7 +297,7 @@ describe("inbox", () => {
         },
       }),
     );
-    for (const key of ["copies.choiceNeeded", "copies.arrivedNote", "copies.waiting", "copies.reason.secret_found", "copies.given"]) {
+    for (const key of ["copies.conflictTitle", "copies.arrivedNote", "copies.waitingNote", "copies.reason.secret_found", "copies.given "]) {
       expect(text(surface)).toContain(key);
     }
     expect(surface.press.map((hit) => hit.testID)).toEqual(["inbox-replace:c-choice", "inbox-keep:c-choice", "inbox-cancel:c-waiting"]);
@@ -288,6 +307,41 @@ describe("inbox", () => {
     surface.rerender();
     expect(chosen).toEqual(["c-choice replace"]);
     expect(text(surface)).toContain("copies.actionFailed");
+  });
+});
+
+describe("a skill the owner changed after the choice", () => {
+  const inbox = (changed: boolean) =>
+    renderSurface(
+      createElement(SkillInbox, {
+        entries: inboxMessages("all", state({ copies: [copy({ status: "installed", changed })] })),
+        styles,
+        onChoose: async () => true,
+      }),
+    );
+
+  it.each([true, false])("says so on the arrival notice only when it was edited: %s", (changed) => {
+    const shown = expect(text(inbox(changed)));
+    (changed ? shown : shown.not).toContain('copies.changed {"name":"An"}');
+  });
+
+  it.each([true, false])("says so in the dialog that asked for it only when it was edited: %s", async (changed) => {
+    const row = teamSkillRows([skill()], "")[0]!;
+    const props = {
+      skill: row,
+      styles,
+      onCopy: async () => state({ copies: [copy()] }),
+      onCancel: async () => true,
+      onClose: () => {},
+    };
+    const surface = renderSurface(createElement(CopySkillDialog, { ...props, copies: [] }));
+    press(surface, "copy-confirm")!.onPress!();
+    await tick();
+    surface.rerender(createElement(CopySkillDialog, { ...props, copies: [copy({ status: "installed", changed })] }));
+
+    const shown = expect(text(surface));
+    expect(text(surface)).toContain("copies.arrivedTitle");
+    (changed ? shown : shown.not).toContain('copies.changed {"name":"An"}');
   });
 });
 
@@ -327,7 +381,7 @@ describe("skill hub with copies", () => {
     surface.rerender();
     await tick();
 
-    expect(text(surface)).toContain("copies.arrived");
+    expect(text(surface)).toContain("copies.arrivedTitle");
     expect(rpcCalls.map((call) => call.name)).toContain("skills.copies.seen");
     expect(cacheWrites).toContainEqual({ key: ["skill-copies"], value: seen });
   });
@@ -340,7 +394,19 @@ describe("skill hub with copies", () => {
     surface.rerender();
     copiesData = state({ copies: [choice, copy({ copyId: "c-2", status: "installed" })], count: 1 });
     surface.rerender();
-    expect(text(surface)).toContain("copies.arrived");
+    expect(text(surface)).toContain("copies.arrivedTitle");
+  });
+
+  it("marks which list of the Inbox is on", () => {
+    copiesData = state({ copies: [copy({ status: "ready", needsChoice: true })], count: 1 });
+    const surface = renderSurface(createElement(SkillHubScreen, screenProps({ tab: "home", inbox: "1" })));
+    surface.rerender();
+    const colorOf = () =>
+      ["action", "all"].map((filter) => press(surface, `inbox-filter-${filter}`)!.selected);
+    expect(colorOf()).toEqual([true, false]);
+    press(surface, "inbox-filter-all")!.onPress!();
+    surface.rerender();
+    expect(colorOf()).toEqual([false, true]);
   });
 
   it("does not mark anything while the Inbox is closed", () => {
@@ -374,7 +440,7 @@ describe("skill hub with copies", () => {
 });
 
 describe("sidebar count and composer pill", () => {
-  const Pill = skillNoticePill("ComposerPill" as never) as ComponentType<{ openScreen: (input: unknown) => void }>;
+  const Pill = skillNoticePill("ComposerPill" as never) as ComponentType<{ openScreen: (input: unknown) => void; theme: unknown }>;
 
   it("shows the count in the sidebar, and nothing at zero", () => {
     copiesData = state({ count: 2 });
@@ -386,8 +452,10 @@ describe("sidebar count and composer pill", () => {
   it("shows the pill while a notice is new, opens the Inbox, and comes back on a new state", () => {
     copiesData = state({ count: 2, fresh: true });
     const openScreen = vi.fn();
-    const surface = renderSurface(createElement(Pill, { openScreen }));
+    const surface = renderSurface(createElement(Pill, { openScreen, theme }));
     expect(text(surface)).toContain('copies.pill {"count":2}');
+    // The host cuts a long label: the pill holds the short form, the tooltip and accessible label the sentence.
+    expect(surface.texts).toEqual(['copies.pill {"count":2}', 'copies.pillFull {"count":2}']);
     surface.press[0]!.onPress!();
     expect(openScreen).toHaveBeenCalledWith({ screenId: "skill-hub", params: { tab: "home", inbox: expect.any(String) } });
 
@@ -398,7 +466,7 @@ describe("sidebar count and composer pill", () => {
 
     copiesData = state({ count: 1, fresh: true });
     surface.rerender();
-    expect(text(surface)).toContain("copies.pillOne");
+    expect(surface.texts).toEqual(["copies.pillOne", "copies.pillFullOne"]);
   });
 
   function host(extra: Record<string, unknown>) {

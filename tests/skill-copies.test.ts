@@ -298,11 +298,19 @@ describe("a copy from one machine to the other", () => {
     expect(core.copies[1]).toMatchObject({ status: "failed", reason: "too_large", files: [] });
   });
 
+  it("does not call an untouched skill changed", async () => {
+    core.skill.hash = sha(SKILL);
+    const { an, binh } = await requested();
+    await an.copies.run();
+    expect((await binh.copies.copies(true)).copies).toMatchObject([{ status: "installed", changed: false }]);
+  });
+
   it("sends the skill as it is now when the owner changed it after the request", async () => {
-    const { an } = await requested();
+    const { an, binh } = await requested();
     await write(join(skillFolder(an.home), "SKILL.md"), "changed\n");
     await an.copies.run();
     expect(core.copies[0]).toMatchObject({ status: "ready", sent_hash: sha("changed\n") });
+    expect((await binh.copies.copies(true)).copies).toMatchObject([{ status: "installed", changed: true }]);
   });
 
   it("sends nothing after a change of account", async () => {

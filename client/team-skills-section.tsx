@@ -21,7 +21,7 @@ export function TeamSkillsSection({ skills, failed, styles, onOpen }: TeamSkills
   const rows = teamSkillRows(skills, query);
   return (
     <View testID="team-skills" style={{ gap: 8 }}>
-      <Text style={styles.title}>{t("copies.teamSkills")}</Text>
+      <Text style={styles.sectionTitle}>{t("copies.teamSkills")}</Text>
       <TextInput value={query} onChangeText={setQuery} placeholder={t("copies.search")} style={styles.input} />
       {failed ? <Text style={styles.error}>{t("copies.loadFailed")}</Text> : null}
       {!failed && rows.length === 0 ? <Text style={styles.muted}>{t("copies.none")}</Text> : null}

@@ -146,6 +146,30 @@ export function useStyles(theme: Theme, compact: boolean) {
       },
       press: { gap: 4, paddingVertical: 8 },
       selected: { borderColor: theme.colors.accent },
+      // Cards of skill copy.
+      kicker: { fontSize: 13, fontWeight: "600" },
+      kickerGood: { color: theme.colors.statusSuccess },
+      kickerWarn: { color: theme.colors.statusWarning },
+      kickerBad: { color: theme.colors.statusDanger },
+      kickerInfo: { color: theme.colors.foregroundMuted },
+      cardName: { color: theme.colors.foreground, fontSize: 16, fontWeight: "600" },
+      sectionTitle: { color: theme.colors.foreground, fontSize: 16, fontWeight: "700", marginTop: 8 },
+      strong: { color: theme.colors.foreground, fontWeight: "600" },
+      choice: { flexDirection: "row", gap: 10, padding: 11, borderRadius: 8, borderWidth: 1, borderColor: theme.colors.border },
+      radio: {
+        width: 18,
+        height: 18,
+        marginTop: 2,
+        borderRadius: 9,
+        borderWidth: 1,
+        borderColor: theme.colors.foregroundMuted,
+        alignItems: "center",
+        justifyContent: "center",
+      },
+      radioDot: { width: 10, height: 10, borderRadius: 5, backgroundColor: theme.colors.statusSuccess },
+      // The warning color at low opacity behind the text of the same color.
+      warning: { paddingHorizontal: 12, paddingVertical: 9, borderRadius: 8, backgroundColor: `${theme.colors.statusWarning}26` },
+      warnNote: { color: theme.colors.statusWarning },
       list: {
         borderWidth: 1,
         borderColor: theme.colors.border,
@@ -1375,12 +1399,23 @@ export function SkillHubScreen({
       <Modal open={inboxOpen} title={t("hub.inbox")} onOpenChange={setInboxOpen}>
         <Modal.Content>
           <View style={styles.row}>
-            <Pressable accessibilityRole="button" accessibilityLabel={t("hub.inboxNeeds")} onPress={() => setInboxFilter("action")}>
-              <Text style={styles.text}>{t("hub.inboxNeeds")}</Text>
-            </Pressable>
-            <Pressable accessibilityRole="button" accessibilityLabel={t("hub.inboxAll")} onPress={() => setInboxFilter("all")}>
-              <Text style={styles.text}>{t("hub.inboxAll")}</Text>
-            </Pressable>
+            {(["action", "all"] as const).map((filter) => {
+              const on = shownFilter === filter;
+              const label = t(filter === "action" ? "hub.inboxNeeds" : "hub.inboxAll");
+              return (
+                <Pressable
+                  key={filter}
+                  testID={`inbox-filter-${filter}`}
+                  accessibilityRole="button"
+                  accessibilityLabel={label}
+                  accessibilityState={{ selected: on }}
+                  onPress={() => setInboxFilter(filter)}
+                  style={on ? styles.tabOn : styles.tab}
+                >
+                  <Text style={on ? styles.tabTextOn : styles.tabText}>{label}</Text>
+                </Pressable>
+              );
+            })}
           </View>
           {inbox.length === 0 ? <Text style={styles.muted}>{t("hub.inboxEmpty")}</Text> : null}
           <SkillInbox entries={inbox} styles={styles} onChoose={onChooseCopy} />

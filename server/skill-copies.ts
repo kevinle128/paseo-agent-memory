@@ -557,6 +557,7 @@ export function createSkillCopies(deps: SkillCopiesDeps) {
         status: row.status,
         reason: row.reason,
         needsChoice: row.status === "ready" && conflicts.has(row.copy_id),
+        changed: row.sent_hash !== null && row.sent_hash !== row.requested_hash,
         unseen: row.status === "installed" && !seen.has(`${row.copy_id}:arrived`),
         at: row.updated_at_ms,
       }))

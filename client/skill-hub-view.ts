@@ -895,6 +895,17 @@ export interface TeamSkillRow {
   people: number;
 }
 
+/** A version is named after the owner that is asked; a number tells two of one owner apart. */
+export function versionTitles(versions: readonly TeamSkillVersion[]): { name: string; again: string }[] {
+  const seen = new Map<string, number>();
+  return versions.map((version) => {
+    const name = version.owners[0]?.name ?? "";
+    const count = (seen.get(name) ?? 0) + 1;
+    seen.set(name, count);
+    return { name, again: count > 1 ? ` (${count})` : "" };
+  });
+}
+
 /** One row per name. An online owner comes first, then the newest report. */
 export function teamSkillRows(skills: readonly TeamSkill[], query: string): TeamSkillRow[] {
   const needle = query.trim().toLowerCase();

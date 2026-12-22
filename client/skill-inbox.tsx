@@ -5,6 +5,7 @@ import type { CopyChoice } from "../shared/skill-copies";
 import { messages } from "./messages";
 import type { useStyles } from "./skill-hub-screen";
 import { copyReasonKey, type InboxEntry } from "./skill-hub-view";
+import { NoticeCard, type NoticeTone } from "./skill-notice-card";
 
 export interface SkillInboxProps {
   entries: readonly InboxEntry[];
@@ -37,26 +38,32 @@ export function SkillInbox({ entries, styles, onChoose }: SkillInboxProps) {
       <Text style={primary ? styles.primaryText : styles.text}>{label}</Text>
     </Pressable>
   );
-  const lines = (entry: InboxEntry): { title: string; note: string } => {
+  const lines = (entry: InboxEntry): { tone: NoticeTone; heading: string; name: string; note: string } => {
     if (entry.kind === "given") {
-      return { title: t("copies.given", { name: entry.given.requesterName, skill: entry.given.name }), note: t("copies.givenNote") };
+      return { tone: "info", heading: t("copies.given", { name: entry.given.requesterName }), name: entry.given.name, note: t("copies.givenNote") };
     }
-    const vars = { skill: entry.copy.name, name: entry.copy.ownerName };
-    if (entry.kind === "choice") return { title: t("copies.choiceNeeded", vars), note: t("copies.replaceNote") };
-    if (entry.kind === "arrived") return { title: t("copies.arrived", vars), note: t("copies.arrivedNote", vars) };
-    if (entry.kind === "failed") return { title: t("copies.failed", vars), note: t(copyReasonKey(entry.copy.reason)) };
-    const waiting = entry.copy.status === "waiting" && !entry.copy.ownerOnline;
-    return { title: entry.copy.name, note: t(waiting ? "copies.waiting" : "copies.copying", vars) };
+    const { copy } = entry;
+    const vars = { name: copy.ownerName };
+    if (entry.kind === "choice") return { tone: "warn", heading: t("copies.conflictTitle"), name: copy.name, note: t("copies.conflictNote") };
+    if (entry.kind === "arrived") return { tone: "good", heading: t("copies.arrivedTitle"), name: copy.name, note: t("copies.arrivedNote", vars) };
+    if (entry.kind === "failed") {
+      const note = t("copies.failedNote", { ...vars, reason: t(copyReasonKey(copy.reason)) });
+      return { tone: "bad", heading: t("copies.failedTitle"), name: copy.name, note };
+    }
+    if (copy.status === "waiting" && !copy.ownerOnline) {
+      return { tone: "warn", heading: t("copies.waitingTitle", vars), name: copy.name, note: t("copies.waitingNote", vars) };
+    }
+    return { tone: "warn", heading: t("copies.copyingTitle", vars), name: copy.name, note: t("copies.copyingNote") };
   };
 
   return (
-    <View style={{ gap: 8 }}>
+    <View style={{ gap: 12 }}>
       {entries.map((entry) => {
-        const { title, note } = lines(entry);
+        const { tone, heading, name, note } = lines(entry);
         return (
-          <View key={entry.key} testID={`inbox-${entry.kind}`} style={styles.panel}>
-            <Text style={styles.text}>{title}</Text>
+          <NoticeCard key={entry.key} testID={`inbox-${entry.kind}`} tone={tone} heading={heading} name={name} styles={styles}>
             <Text style={styles.muted}>{note}</Text>
+            {entry.kind === "arrived" && entry.copy.changed ? <Text style={styles.warnNote}>{t("copies.changed", { name: entry.copy.ownerName })}</Text> : null}
             {entry.kind !== "given" && failed === entry.copy.copyId ? <Text style={styles.error}>{t("copies.actionFailed")}</Text> : null}
             {entry.kind === "choice" ? (
               <View style={styles.row}>
@@ -67,7 +74,7 @@ export function SkillInbox({ entries, styles, onChoose }: SkillInboxProps) {
             {entry.kind === "waiting" ? (
               <View style={styles.row}>{button(entry.copy.copyId, "cancel", t("copies.cancel"))}</View>
             ) : null}
-          </View>
+          </NoticeCard>
         );
       })}
     </View>

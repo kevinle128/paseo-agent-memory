@@ -64,6 +64,8 @@ export const CopyView = z.object({
   reason: z.string().nullable(),
   /** The skill arrived and a skill of that name is here: nothing changes until the user chooses. */
   needsChoice: z.boolean(),
+  /** The owner edited the skill's SKILL.md between the choice and the send, so the newer one came. */
+  changed: z.boolean(),
   /** Arrived and not yet seen in the Inbox on this machine. */
   unseen: z.boolean(),
   at: z.number(),

@@ -42,7 +42,7 @@ Log in once per machine in the browser with your VTC mail. The login lasts 7 day
 
 ### Copy a skill from a teammate
 
-Team's plugin also lists the personal skills of your teammates. **Copy to my machine** gets one: at once when the owner's machine is connected, else when it next connects, and you are told in the Inbox (and by a count in the sidebar). The owner does nothing and can see in their Inbox that you copied it. A skill of the same name on your machine is never changed until you choose Replace (which keeps a backup) or Keep mine. Secret files stay on the owner's machine, and a skill that holds a key is not sent. The team shares its skills this way: any member of your team can copy a personal skill from your machine. No admin checks a copied skill, so read it before you trust its scripts.
+Team's plugin also lists the personal skills of your teammates. Pick one and press **Copy now** to get it: at once when the owner's machine is connected, else when it next connects, and you are told in the Inbox (and by a count in the sidebar). The owner does nothing and can see in their Inbox that you copied it. A skill of the same name on your machine is never changed until you choose Replace (which keeps a backup) or Keep mine. Secret files stay on the owner's machine, and a skill that holds a key is not sent. The team shares its skills this way: any member of your team can copy a personal skill from your machine. No admin checks a copied skill, so read it before you trust its scripts.
 
 ## What it reads and sends
 

@@ -247,6 +247,8 @@ describe.skipIf(!CORE_DIR)("skill copy between two users on a real Core and Pane
 
     await arrived("release-notes");
     await sameSkill("release-notes");
+    // The hash of the report and the hash of what was sent are of the same bytes.
+    expect(await copyOf("release-notes")).toMatchObject({ changed: false });
     await waitFor("An told", async () => (await an.copies.copies()).given.some((g) => g.requesterName === "binh"));
     expect((await binh.copies.copies()).count).toBe(1);
   }, 90_000);
@@ -262,6 +264,18 @@ describe.skipIf(!CORE_DIR)("skill copy between two users on a real Core and Pane
     await an.online();
     await arrived("deploy-check");
     await sameSkill("deploy-check");
+  }, 90_000);
+
+  it("says the skill changed when the owner edited it after the choice", async () => {
+    await share("edited-later");
+    await an.offline();
+    await ask("edited-later");
+    await write(join(skillDir(an, "edited-later"), "SKILL.md"), "---\nname: edited-later\n---\nNewer steps.\n");
+
+    await an.online();
+    await arrived("edited-later");
+    await sameSkill("edited-later");
+    expect(await copyOf("edited-later")).toMatchObject({ changed: true });
   }, 90_000);
 
   it("changes nothing when the name is taken until Replace, and keeps a backup", async () => {

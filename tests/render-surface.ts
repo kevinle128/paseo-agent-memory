@@ -17,6 +17,7 @@ export interface PressHit {
   label?: string;
   testID?: string;
   disabled?: boolean;
+  selected?: boolean;
   onPress?: () => void;
 }
 
@@ -204,6 +205,7 @@ export function renderSurface(node: unknown): Surface {
         label: typeof props.accessibilityLabel === "string" ? props.accessibilityLabel : typeof props.label === "string" ? props.label : undefined,
         testID: typeof props.testID === "string" ? props.testID : undefined,
         disabled: typeof props.disabled === "boolean" ? props.disabled : undefined,
+        selected: (props.accessibilityState as { selected?: boolean } | undefined)?.selected,
         onPress: props.onPress as () => void,
       });
     }

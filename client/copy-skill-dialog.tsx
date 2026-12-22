@@ -5,7 +5,8 @@ import { Modal } from "@getpaseo/plugin/client/ui";
 import type { CopyView, SkillCopiesState } from "../shared/skill-copies";
 import { messages } from "./messages";
 import type { useStyles } from "./skill-hub-screen";
-import { copyReasonKey, isOpenCopy, type TeamSkillRow } from "./skill-hub-view";
+import { copyReasonKey, isOpenCopy, versionTitles, type TeamSkillRow } from "./skill-hub-view";
+import { NoticeCard, type NoticeTone } from "./skill-notice-card";
 
 export interface CopySkillDialogProps {
   skill: TeamSkillRow | null;
@@ -37,11 +38,12 @@ export function CopySkillDialog({ skill, copies, styles, onCopy, onCancel, onClo
   }, [name]);
 
   const version = skill?.versions.find((item) => item.hash === hash) ?? skill?.versions[0];
+  // The owner that is asked: the first one, who is online when anybody is.
+  const owner = version?.owners[0];
   const openCopy = copies.find((copy) => copy.name === name && isOpenCopy(copy));
   const shown = copies.find((copy) => copy.copyId === asked) ?? openCopy;
 
   const request = async () => {
-    const owner = version?.owners[0];
     if (!owner) return;
     setBusy(true);
     setFailed(null);
@@ -61,13 +63,39 @@ export function CopySkillDialog({ skill, copies, styles, onCopy, onCancel, onClo
     setBusy(false);
   };
 
-  const progress = (copy: CopyView) => {
-    if (copy.needsChoice) return t("copies.chooseInInbox", { name: copy.name });
-    if (copy.status === "installed") return t("copies.arrivedNote", { name: copy.ownerName });
-    if (copy.status === "failed") return t(copyReasonKey(copy.reason));
-    if (copy.status === "waiting" && !copy.ownerOnline) return t("copies.waiting", { name: copy.ownerName });
-    return t("copies.copying", { name: copy.ownerName });
+  const progress = (copy: CopyView): { tone: NoticeTone; heading: string; note: string } => {
+    const vars = { name: copy.ownerName };
+    if (copy.needsChoice) return { tone: "warn", heading: t("copies.conflictTitle"), note: t("copies.chooseInInbox") };
+    if (copy.status === "installed") return { tone: "good", heading: t("copies.arrivedTitle"), note: t("copies.arrivedNote", vars) };
+    if (copy.status === "failed") {
+      return { tone: "bad", heading: t("copies.failedTitle"), note: t("copies.failedNote", { ...vars, reason: t(copyReasonKey(copy.reason)) }) };
+    }
+    if (copy.status === "waiting" && !copy.ownerOnline) {
+      return { tone: "warn", heading: t("copies.waitingTitle", vars), note: t("copies.waitingNote", vars) };
+    }
+    return { tone: "warn", heading: t("copies.copyingTitle", vars), note: t("copies.copyingNote") };
   };
+
+  const card = () => {
+    if (!shown) return null;
+    const { tone, heading, note } = progress(shown);
+    return (
+      <NoticeCard testID="copy-progress" tone={tone} heading={heading} name={shown.name} styles={styles}>
+        <Text style={styles.muted}>{note}</Text>
+        {shown.status === "installed" && shown.changed ? <Text style={styles.warnNote}>{t("copies.changed", { name: shown.ownerName })}</Text> : null}
+        {failed === "action" ? <Text style={styles.error}>{t("copies.actionFailed")}</Text> : null}
+        {isOpenCopy(shown) && !shown.needsChoice ? (
+          <View style={styles.row}>
+            <Pressable testID="copy-cancel" accessibilityRole="button" accessibilityLabel={t("copies.cancel")} disabled={busy} onPress={() => void cancel(shown.copyId)} style={styles.ghost}>
+              <Text style={styles.text}>{t("copies.cancel")}</Text>
+            </Pressable>
+          </View>
+        ) : null}
+      </NoticeCard>
+    );
+  };
+
+  const titles = skill ? versionTitles(skill.versions).map((item) => `${t("copies.versionOf", { name: item.name })}${item.again}`) : [];
 
   return (
     <Modal
@@ -79,41 +107,51 @@ export function CopySkillDialog({ skill, copies, styles, onCopy, onCancel, onClo
     >
       <Modal.Content>
         {skill && shown && (isOpenCopy(shown) || shown.copyId === asked) ? (
-          <View testID="copy-progress" style={{ gap: 12 }}>
-            <Text style={styles.text}>{progress(shown)}</Text>
-            {failed === "action" ? <Text style={styles.error}>{t("copies.actionFailed")}</Text> : null}
-            {isOpenCopy(shown) && !shown.needsChoice ? (
-              <Pressable testID="copy-cancel" accessibilityRole="button" accessibilityLabel={t("copies.cancel")} disabled={busy} onPress={() => void cancel(shown.copyId)} style={styles.ghost}>
-                <Text style={styles.text}>{t("copies.cancel")}</Text>
-              </Pressable>
-            ) : null}
-          </View>
-        ) : skill ? (
+          card()
+        ) : skill && owner ? (
           <View testID="copy-choose" style={{ gap: 12 }}>
-            <Text style={styles.muted}>{t("copies.choose")}</Text>
+            {skill.versions.length > 1 ? <Text style={styles.muted}>{t("copies.choose", { count: skill.versions.length })}</Text> : null}
             {skill.versions.map((item, index) => (
               <Pressable
                 key={item.hash}
                 testID={`copy-version:${index}`}
                 accessibilityRole="radio"
                 accessibilityState={{ checked: item === version }}
-                accessibilityLabel={t("copies.version", { number: index + 1 })}
+                accessibilityLabel={titles[index]}
                 onPress={() => setHash(item.hash)}
-                style={[styles.panel, item === version ? styles.selected : null]}
+                style={[styles.choice, item === version ? styles.selected : null]}
               >
-                <Text style={styles.text}>{t("copies.version", { number: index + 1 })}</Text>
-                {item.owners.map((owner) => (
-                  <Text key={owner.inventoryId} style={styles.muted}>
-                    {t(owner.online ? "copies.online" : "copies.offline", { name: owner.name })}
+                <View style={[styles.radio, item === version ? styles.selected : null]}>
+                  {item === version ? <View style={styles.radioDot} /> : null}
+                </View>
+                <View style={{ flexShrink: 1 }}>
+                  <Text style={styles.strong}>{titles[index]}</Text>
+                  <Text style={styles.muted}>
+                    {t(item.owners[0]?.online ? "copies.versionOnline" : "copies.versionOffline", { count: item.owners.length })}
                   </Text>
-                ))}
+                </View>
               </Pressable>
             ))}
-            <Text style={styles.error}>{t("copies.warning")}</Text>
+            <View style={styles.warning}>
+              <Text style={styles.warnNote}>{t("copies.warning")}</Text>
+            </View>
+            {owner.online ? null : <Text style={styles.muted}>{t("copies.offlineNote", { name: owner.name })}</Text>}
             {failed === "request" ? <Text style={styles.error}>{t("copies.requestFailed")}</Text> : null}
-            <Pressable testID="copy-confirm" accessibilityRole="button" accessibilityLabel={t("copies.copy")} disabled={busy} onPress={() => void request()} style={styles.primary}>
-              <Text style={styles.primaryText}>{t("copies.copy")}</Text>
-            </Pressable>
+            <View style={[styles.row, { justifyContent: "flex-end" }]}>
+              <Pressable testID="copy-close" accessibilityRole="button" accessibilityLabel={t("copies.close")} onPress={onClose} style={styles.ghost}>
+                <Text style={styles.text}>{t("copies.close")}</Text>
+              </Pressable>
+              <Pressable
+                testID="copy-confirm"
+                accessibilityRole="button"
+                accessibilityLabel={owner.online ? t("copies.copyNow") : t("copies.copyWhenOn", { name: owner.name })}
+                disabled={busy}
+                onPress={() => void request()}
+                style={styles.primary}
+              >
+                <Text style={styles.primaryText}>{owner.online ? t("copies.copyNow") : t("copies.copyWhenOn", { name: owner.name })}</Text>
+              </Pressable>
+            </View>
           </View>
         ) : null}
       </Modal.Content>

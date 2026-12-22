@@ -394,7 +394,7 @@ describe("agent.turn.after plugin skill calls", () => {
   }
 
   const skillCall = (skill: string, callId: string) =>
-    tool({ seqStart: 9, callId, name: "Skill", detail: { type: "unknown", input: { skill } } });
+    tool({ seqStart: 9, callId, name: "Skill", detail: { type: "plain_text", label: skill, icon: "sparkles", text: "Launching skill" } });
   const run = (hook: Awaited<ReturnType<typeof fixture>>["hook"], skill: string, callId: string) =>
     hook({ agent: agent(), turnId: "turn-1", outcome: { kind: "completed" } }, context([skillCall(skill, callId)]).ctx);
   const lastEvents = () => panel.requests.filter((request) => request.route === "usage-record").at(-1)?.body.events;

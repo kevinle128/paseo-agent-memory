@@ -10,6 +10,7 @@ import {
   type LocalInventoryView,
 } from "../shared/inventory";
 import type { InstalledPlugin } from "../shared/plugins";
+import type { CopyView, SkillCopiesState, TeamSkill } from "../shared/skill-copies";
 import {
   HUB_HARNESS_ORDER,
   SKILL_HUB_SCREEN_ID,
@@ -820,9 +821,98 @@ export function buildHubScreen(input: HubScreenInput): HubScreenModel {
   };
 }
 
-/** Inbox has no backend yet. Both filters are empty on purpose. */
-export function inboxMessages(_filter: InboxFilter): readonly [] {
-  return [];
+export type InboxEntry =
+  | { kind: "choice" | "arrived" | "waiting" | "failed"; key: string; at: number; copy: CopyView }
+  | { kind: "given"; key: string; at: number; given: SkillCopiesState["given"][number] };
+
+/** "Needs action" holds the arrivals that wait for a choice; "All" adds what only informs. Newest first. */
+export function inboxMessages(filter: InboxFilter, state: SkillCopiesState | undefined): InboxEntry[] {
+  if (!state) return [];
+  const entries: InboxEntry[] = [];
+  for (const copy of state.copies) {
+    if (copy.status === "kept_existing" || copy.status === "cancelled") continue;
+    const kind = copy.needsChoice ? "choice" : copy.status === "installed" ? "arrived" : copy.status === "failed" ? "failed" : "waiting";
+    if (filter === "action" && kind !== "choice") continue;
+    entries.push({ kind, key: copy.copyId, at: copy.at, copy });
+  }
+  if (filter === "all") {
+    for (const given of state.given) entries.push({ kind: "given", key: `given:${given.copyId}`, at: given.at, given });
+  }
+  return entries.sort((left, right) => right.at - left.at);
+}
+
+/**
+ * Opening the Inbox marks arrivals as seen, so it opens on everything while one is unseen. Else it opens on what
+ * needs a choice, and with nothing to choose on everything.
+ */
+export function startingInboxFilter(state: SkillCopiesState | undefined): InboxFilter {
+  if (!state) return "action";
+  if (state.copies.some((copy) => copy.unseen)) return "all";
+  if (state.copies.some((copy) => copy.needsChoice)) return "action";
+  return inboxMessages("all", state).length > 0 ? "all" : "action";
+}
+
+/** The Skill Hub with the Inbox open. The stamp makes a second press open it again. */
+export function skillInboxLocation(stamp: number = Date.now()): PluginOpenScreenInput {
+  return { screenId: SKILL_HUB_SCREEN_ID, params: { tab: "home", inbox: String(stamp) } };
+}
+
+export const isOpenCopy = (copy: CopyView): boolean => copy.status === "waiting" || copy.status === "ready";
+
+const COPY_REASONS = [
+  "not_found",
+  "too_large",
+  "too_many_files",
+  "secret_found",
+  "unreadable",
+  "not_a_skill",
+  "case_collision",
+  "bad_package",
+  "install_failed",
+  "expired",
+] as const;
+
+export function copyReasonKey(reason: string | null): `copies.reason.${(typeof COPY_REASONS)[number] | "other"}` {
+  const known = COPY_REASONS.find((item) => item === reason);
+  return `copies.reason.${known ?? "other"}`;
+}
+
+export interface TeamSkillOwner {
+  inventoryId: number;
+  name: string;
+  online: boolean;
+}
+
+/** One SKILL.md hash of a name, with the people who have it. The first owner is the one a copy asks. */
+export interface TeamSkillVersion {
+  hash: string;
+  owners: TeamSkillOwner[];
+}
+
+export interface TeamSkillRow {
+  name: string;
+  versions: TeamSkillVersion[];
+  people: number;
+}
+
+/** One row per name. An online owner comes first, then the newest report. */
+export function teamSkillRows(skills: readonly TeamSkill[], query: string): TeamSkillRow[] {
+  const needle = query.trim().toLowerCase();
+  const ordered = [...skills]
+    .filter((skill) => skill.name.toLowerCase().includes(needle))
+    .sort((left, right) => Number(right.online) - Number(left.online) || right.reported_at_ms - left.reported_at_ms);
+  const rows = new Map<string, TeamSkillRow & { ids: Set<string> }>();
+  for (const skill of ordered) {
+    let row = rows.get(skill.name);
+    if (!row) rows.set(skill.name, (row = { name: skill.name, versions: [], people: 0, ids: new Set() }));
+    let version = row.versions.find((item) => item.hash === skill.content_hash);
+    if (!version) row.versions.push((version = { hash: skill.content_hash, owners: [] }));
+    version.owners.push({ inventoryId: skill.inventory_id, name: skill.owner_name, online: skill.online });
+    row.ids.add(skill.owner_user_id);
+  }
+  return [...rows.values()]
+    .map(({ ids, ...row }) => ({ ...row, people: ids.size }))
+    .sort((left, right) => left.name.localeCompare(right.name));
 }
 
 export function skillHistory(

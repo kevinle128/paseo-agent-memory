@@ -16,7 +16,18 @@ import {
   SettingsSwitch,
   TextInput,
 } from "@getpaseo/plugin/client/ui";
-import { INSTALLED_PLUGINS_QUERY_KEY, INVENTORY_HUB_QUERY_KEY, SKILL_HUB_QUERY_KEY, STATUS_QUERY_KEY } from "./query-keys";
+import {
+  INSTALLED_PLUGINS_QUERY_KEY,
+  INVENTORY_HUB_QUERY_KEY,
+  SKILL_COPIES_QUERY_KEY,
+  SKILL_HUB_QUERY_KEY,
+  STATUS_QUERY_KEY,
+  TEAM_SKILLS_QUERY_KEY,
+} from "./query-keys";
+import { CopySkillDialog } from "./copy-skill-dialog";
+import { SkillInbox } from "./skill-inbox";
+import { useSkillCopies } from "./skill-notices";
+import { TeamSkillsSection } from "./team-skills-section";
 import { messages } from "./messages";
 import { PublishDialog, formatBytes } from "./publish-dialog";
 import { CompareDialog, type CompareTarget } from "./compare-dialog";
@@ -30,6 +41,9 @@ import {
   changeCardState,
   explanationFor,
   inboxMessages,
+  isOpenCopy,
+  startingInboxFilter,
+  teamSkillRows,
   skillHistory,
   skillHubLocation,
   type InboxFilter,
@@ -44,7 +58,8 @@ import { TEAM_REQUEST_REASON_MAX, type HubBranchCode, type HubRequest, type HubT
 import type { InventoryHarnessId } from "../shared/inventory";
 import type { TeamChangeErrorCode, TeamChangesInput } from "../shared/team-changes";
 import type { AccountStatus } from "../shared/status";
-import { inventoryListRpc, inventoryRescanRpc, pluginsInstalledRpc, skillHubRpc, statusRpc, teamInstallRpc, teamChangesRpc, teamDiscardRpc, teamPullRpc, teamRequestRpc, teamUninstallRpc, type TeamChangeResult } from "../shared/rpc";
+import { inventoryListRpc, inventoryRescanRpc, pluginsInstalledRpc, skillHubRpc, statusRpc, teamInstallRpc, teamChangesRpc, teamDiscardRpc, teamPullRpc, teamRequestRpc, teamUninstallRpc, type TeamChangeResult, skillCopiesRpc, skillCopiesSeenRpc, skillCopyResolveRpc, skillCopyRpc, teamSkillsRpc } from "../shared/rpc";
+import type { CopyChoice, SkillCopiesState } from "../shared/skill-copies";
 import { mcp } from "../shared/settings";
 import { mcpEnabled } from "../shared/view";
 
@@ -55,6 +70,8 @@ const SKILL_PAGE = 60;
 /** Installed plugins shown before "Show more plugins", and skills shown inside an open plugin. */
 const PLUGIN_PAGE = 10;
 const PLUGIN_SKILL_PAGE = 10;
+/** How often the server is asked while one of the user's copies is open. */
+const OPEN_COPY_POLL_MS = 5_000;
 const INSTALLED_STALE_MS = 5 * 60_000;
 
 export function useStyles(theme: Theme, compact: boolean) {
@@ -128,6 +145,7 @@ export function useStyles(theme: Theme, compact: boolean) {
         color: theme.colors.foreground,
       },
       press: { gap: 4, paddingVertical: 8 },
+      selected: { borderColor: theme.colors.accent },
       list: {
         borderWidth: 1,
         borderColor: theme.colors.border,
@@ -229,6 +247,11 @@ export function SkillHubScreen({
   const decideRequest = useRpc(teamRequestRpc);
   const readChanges = useRpc(teamChangesRpc);
   const discardChanges = useRpc(teamDiscardRpc);
+  const readTeamSkills = useRpc(teamSkillsRpc);
+  const readCopies = useRpc(skillCopiesRpc);
+  const requestCopy = useRpc(skillCopyRpc);
+  const resolveCopy = useRpc(skillCopyResolveRpc);
+  const markCopiesSeen = useRpc(skillCopiesSeenRpc);
   const mcpState = useSettings(mcp);
   const [scope, setScope] = useState<ScopeFilter>("mine");
   const [periodDays, setPeriodDays] = useState<PeriodDays>(30);
@@ -237,7 +260,9 @@ export function SkillHubScreen({
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>("all");
   const [teamQuery, setTeamQuery] = useState("");
   const [inboxOpen, setInboxOpen] = useState(false);
-  const [inboxFilter, setInboxFilter] = useState<InboxFilter>("action");
+  // Null until the user picks a filter: the Inbox then opens on what needs a choice.
+  const [inboxFilter, setInboxFilter] = useState<InboxFilter | null>(null);
+  const [copyTarget, setCopyTarget] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [score, setScore] = useState<ScoreView | "average" | null>(null);
   // The key of the card whose detail is open. A plugin skill's key is `<plugin>:<skill>`.
@@ -391,11 +416,65 @@ export function SkillHubScreen({
     enabled: isConnected && countTargets.length > 0,
   });
   const changeCounts = countsQuery.data;
+  // Teammates' skills and the copies of them. Both are hidden on a server without skill copy.
+  const teamSkillsQuery = useQuery({
+    queryKey: [...TEAM_SKILLS_QUERY_KEY, sessionKey],
+    queryFn: () => readTeamSkills({}),
+    enabled: isConnected && model.tab === "team",
+  });
+  const teamSkills = isConnected ? teamSkillsQuery.data : undefined;
+  const copiesData = useSkillCopies();
+  const copyState = isConnected && copiesData?.supported ? copiesData : undefined;
+  const applyCopies = useCallback(
+    (next: SkillCopiesState) => queryClient.setQueryData(SKILL_COPIES_QUERY_KEY, next),
+    [queryClient],
+  );
+  const hasOpenCopy = copyState?.copies.some(isOpenCopy) ?? false;
+  // While a copy is open, the server is asked every few seconds; else what the daemon knows is enough.
+  useEffect(() => {
+    if (!hasOpenCopy) return;
+    const timer = setInterval(() => void readCopies({ refresh: true }).then(applyCopies, () => undefined), OPEN_COPY_POLL_MS);
+    return () => clearInterval(timer);
+  }, [hasOpenCopy, readCopies, applyCopies]);
+  useEffect(() => {
+    if (!params.inbox) return;
+    setInboxFilter(null);
+    setInboxOpen(true);
+  }, [params.inbox]);
+  // Fixed when the Inbox opens: marking the arrivals seen must not move the user to the other list.
+  useEffect(() => {
+    if (inboxOpen && inboxFilter === null && copyState) setInboxFilter(startingInboxFilter(copyState));
+  }, [inboxOpen, inboxFilter, copyState]);
+  const unseenNotice = copyState !== undefined && (copyState.fresh || copyState.copies.some((copy) => copy.unseen));
+  useEffect(() => {
+    if (inboxOpen && unseenNotice) void markCopiesSeen({}).then(applyCopies, () => undefined);
+  }, [inboxOpen, unseenNotice, markCopiesSeen, applyCopies]);
+  const onCopySkill = useCallback(
+    async (inventoryId: number) => {
+      const result = await requestCopy({ inventoryId }).catch(() => null);
+      if (!result) return null;
+      applyCopies(result.state);
+      return result.ok ? result.state : null;
+    },
+    [requestCopy, applyCopies],
+  );
+  const onChooseCopy = useCallback(
+    async (copyId: string, choice: CopyChoice) => {
+      const result = await resolveCopy({ copyId, choice }).catch(() => null);
+      if (!result) return false;
+      applyCopies(result.state);
+      return result.ok;
+    },
+    [resolveCopy, applyCopies],
+  );
+  const copyRow = copyTarget === null ? null : (teamSkillRows(teamSkills?.skills ?? [], "").find((row) => row.name === copyTarget) ?? null);
+
   const selected = model.cards.find((card) => card.key === skillKey) ?? null;
   const history = skillHistory(hubData, selected, now, periodDays);
   const selectedGroup = selected?.plugin ? (model.installed.all.find((group) => group.name === selected.plugin) ?? null) : null;
   const selectedTeam = model.team.find((item) => item.itemId === teamId) ?? null;
-  const inbox = inboxMessages(inboxFilter);
+  const shownFilter = inboxFilter ?? startingInboxFilter(copyState);
+  const inbox = inboxMessages(shownFilter, copyState);
   const reviewRequest = isConnected ? (model.requests.review.find((row) => row.requestId === reviewId) ?? null) : null;
   const reviewCatalogVersion =
     reviewRequest && hubData?.state === "connected"
@@ -1212,6 +1291,9 @@ export function SkillHubScreen({
           </View>
         ))}
         </View>
+        {teamSkills?.supported ? (
+          <TeamSkillsSection skills={teamSkills.skills} failed={!teamSkills.ok} styles={styles} onOpen={(row) => setCopyTarget(row.name)} />
+        ) : null}
       </View>
     );
   } else {
@@ -1247,7 +1329,7 @@ export function SkillHubScreen({
         <Pressable accessibilityRole="button" accessibilityLabel={t("hub.rescan")} disabled={busy || !isConnected} onPress={() => void onRescan()} style={styles.ghost}>
           <Text style={styles.text}>{t("hub.rescan")}</Text>
         </Pressable>
-        <Pressable accessibilityRole="button" accessibilityLabel={t("hub.inbox")} onPress={() => { setInboxFilter("action"); setInboxOpen(true); }} style={styles.ghost}>
+        <Pressable accessibilityRole="button" accessibilityLabel={t("hub.inbox")} onPress={() => { setInboxFilter(null); setInboxOpen(true); }} style={styles.ghost}>
           <Text style={styles.text}>{t("hub.inbox")}</Text>
         </Pressable>
         <Pressable accessibilityRole="button" accessibilityLabel={t("hub.settings")} onPress={() => setSettingsOpen(true)} style={styles.ghost}>
@@ -1301,8 +1383,17 @@ export function SkillHubScreen({
             </Pressable>
           </View>
           {inbox.length === 0 ? <Text style={styles.muted}>{t("hub.inboxEmpty")}</Text> : null}
+          <SkillInbox entries={inbox} styles={styles} onChoose={onChooseCopy} />
         </Modal.Content>
       </Modal>
+      <CopySkillDialog
+        skill={copyRow}
+        copies={copyState?.copies ?? []}
+        styles={styles}
+        onCopy={onCopySkill}
+        onCancel={(copyId) => onChooseCopy(copyId, "cancel")}
+        onClose={() => setCopyTarget(null)}
+      />
       <Modal open={settingsOpen} title={t("hub.settings")} onOpenChange={setSettingsOpen}>
         <Modal.Content>
           <Text style={styles.lead}>{t("hub.settingsLead")}</Text>

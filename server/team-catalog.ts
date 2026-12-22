@@ -271,7 +271,8 @@ async function strictlyInside(parent: string, target: string): Promise<boolean> 
   }
 }
 
-async function writeTree(temp: string, files: readonly PreparedCatalogFile[]): Promise<void> {
+/** Write `files` under `temp`; refuses a file that would land outside it. */
+export async function writeTree(temp: string, files: readonly PreparedCatalogFile[]): Promise<void> {
   await mkdir(temp, { recursive: true });
   const tempReal = await realpath(temp);
   for (const file of files) {

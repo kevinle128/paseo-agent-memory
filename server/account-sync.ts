@@ -105,6 +105,8 @@ export interface AccountSyncDeps {
   onApplied?(tool: Tool, account: string): void;
   /** Core answered after the sync of a new connection. The files that only make sense once Core works are written here. */
   onSynced?(): void;
+  /** A skill copy of this device may have changed: Core said so, or the channel has just opened. Not awaited. */
+  onSkillCopies?(cause: "nudge" | "open"): void;
   /** Takes the logins Core put in the tools' stores out again; a logout and a revoke call it. */
   removeLogins?(): Promise<void>;
 }
@@ -878,6 +880,7 @@ export function createAccountSync(deps: AccountSyncDeps) {
     });
     heartbeatTimer = setInterval(() => void locked(heartbeat).catch(() => undefined), HEARTBEAT_MS);
     watchTimer = setInterval(() => void locked(watchStores).catch(() => deps.log("store watch failed")), deps.watchMs ?? STORE_WATCH_MS);
+    deps.onSkillCopies?.("open");
   }
 
   /** A moved socket answers nothing: the commands that wait for Core end now as offline, not after their budget. */
@@ -942,6 +945,11 @@ export function createAccountSync(deps: AccountSyncDeps) {
       if (frame.type === "capture-result") {
         captureOut = false;
         onCaptureResult?.(frame as unknown as CaptureResultFrame);
+        return;
+      }
+      if (frame.type === "skill-copies") {
+        // Outside the account lock: a slow skill upload never holds up a login frame.
+        deps.onSkillCopies?.("nudge");
         return;
       }
       void locked(() => handle(frame)).catch(() => deps.log(`device channel message failed (${frame.type})`));

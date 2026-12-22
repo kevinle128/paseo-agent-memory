@@ -7,6 +7,7 @@ import {
   InventorySource,
   type LocalInventoryRow,
 } from "../shared/inventory";
+import { SkillCopyRow, TeamSkill } from "../shared/skill-copies";
 import { buildReplacePayload, type ScannedSkill } from "./skill-scanner";
 
 /** Fixed text only: a key, header, path, or file body never reaches an error or a log. */
@@ -19,6 +20,38 @@ export class InventoryApiError extends Error {
     super(`inventory api ${kind}`);
     this.name = "InventoryApiError";
   }
+}
+
+export type SkillCopyFailure =
+  | "unsupported"
+  | "not_found"
+  | "state_invalid"
+  | "too_large"
+  | "rejected"
+  | "auth_failed"
+  | "unavailable";
+
+/** A skill copy call that did not succeed. The reason is a fixed word: no request data is in it. */
+export class SkillCopyApiError extends Error {
+  constructor(readonly reason: SkillCopyFailure) {
+    super(`skill copy api ${reason}`);
+    this.name = "SkillCopyApiError";
+  }
+}
+
+/** The body decides first: the Panel hands a Core business code on as HTTP 502 unless it is 400-599. */
+function skillCopyFailure(status: number, json: unknown): SkillCopyFailure | null {
+  const envelope = Envelope.safeParse(json);
+  const code = envelope.success ? envelope.data.code : undefined;
+  if (status === 200 && code === 0) return null;
+  if (status === 401 || code === 401) return "auth_failed";
+  if (code === 40_401) return "not_found";
+  if (code === 40_902) return "state_invalid";
+  if (status === 413 || code === 41_301) return "too_large";
+  // An unknown route (an older Panel or Core), or a store that keeps no copies.
+  if (status === 404 || code === 404 || code === 50_301) return "unsupported";
+  if (code === 40_001) return "rejected";
+  return "unavailable";
 }
 
 /** The Panel has no usage-list route yet. The message is fixed and carries no request data. */
@@ -277,6 +310,22 @@ function requestRefusal(status: number, json: unknown): CatalogRequestFailure | 
   return null;
 }
 
+function rowOf(data: unknown): SkillCopyRow {
+  const parsed = SkillCopyRow.safeParse(data);
+  if (!parsed.success) throw new SkillCopyApiError("unavailable");
+  return parsed.data;
+}
+
+/** A row this build cannot read is left out, so one newer field value does not stop the others. */
+function rowsOf<T>(data: unknown, schema: z.ZodType<T>): T[] {
+  const page = z.object({ items: z.array(z.unknown()) }).safeParse(data);
+  if (!page.success) throw new SkillCopyApiError("unavailable");
+  return page.data.items.flatMap((item) => {
+    const row = schema.safeParse(item);
+    return row.success ? [row.data] : [];
+  });
+}
+
 export function createInventoryApi(opts: InventoryApiOptions) {
   const doFetch = opts.fetch ?? fetch;
 
@@ -374,7 +423,78 @@ export function createInventoryApi(opts: InventoryApiOptions) {
     }
   }
 
+  /** One skill copy call; returns the `data` of a success. */
+  async function copyCall(
+    route: string,
+    origin: string,
+    instanceId: string,
+    key: string,
+    body: Record<string, unknown>,
+    routeTimeoutMs?: number,
+  ): Promise<unknown> {
+    let answer;
+    try {
+      answer = await send(route, `${origin}/api/v1/skill/${route}`, instanceId, key, { user_key: key, ...body }, routeTimeoutMs);
+    } catch {
+      throw new SkillCopyApiError("unavailable");
+    }
+    const failure = skillCopyFailure(answer.status, answer.json);
+    if (failure) {
+      console.error(`${route} failed (${failure})`);
+      throw new SkillCopyApiError(failure);
+    }
+    return Envelope.parse(answer.json).data;
+  }
+
   return {
+    async listTeamSkills(origin: string, instanceId: string, key: string): Promise<TeamSkill[]> {
+      const data = await copyCall("team-skills/list", origin, instanceId, key, {});
+      return rowsOf(data, TeamSkill);
+    },
+
+    async requestSkillCopy(origin: string, instanceId: string, key: string, inventoryId: number, machineId: string): Promise<SkillCopyRow> {
+      return rowOf(await copyCall("skill-copy/request", origin, instanceId, key, { inventory_id: inventoryId, machine_id: machineId }));
+    },
+
+    async listSkillCopies(origin: string, instanceId: string, key: string, machineId: string): Promise<SkillCopyRow[]> {
+      const data = await copyCall("skill-copy/list", origin, instanceId, key, { machine_id: machineId });
+      return rowsOf(data, SkillCopyRow);
+    },
+
+    async sendSkillCopy(
+      origin: string,
+      instanceId: string,
+      key: string,
+      copyId: string,
+      machineId: string,
+      payload: { files: readonly unknown[] } | { reason: string },
+    ): Promise<SkillCopyRow> {
+      return rowOf(
+        await copyCall("skill-copy/send", origin, instanceId, key, { copy_id: copyId, machine_id: machineId, ...payload }, PUBLISH_UPSERT_TIMEOUT_MS),
+      );
+    },
+
+    async getSkillCopy(origin: string, instanceId: string, key: string, copyId: string, machineId: string): Promise<TeamCatalogFile[]> {
+      const data = await copyCall("skill-copy/get", origin, instanceId, key, { copy_id: copyId, machine_id: machineId }, PUBLISH_UPSERT_TIMEOUT_MS);
+      const parsed = z.object({ files: z.array(TeamCatalogFile) }).safeParse(data);
+      if (!parsed.success) throw new SkillCopyApiError("unavailable");
+      return parsed.data.files;
+    },
+
+    async closeSkillCopy(
+      origin: string,
+      instanceId: string,
+      key: string,
+      copyId: string,
+      machineId: string,
+      result: "installed" | "kept_existing" | "cancelled" | "failed",
+      reason?: string,
+    ): Promise<SkillCopyRow> {
+      return rowOf(
+        await copyCall("skill-copy/close", origin, instanceId, key, { copy_id: copyId, machine_id: machineId, result, ...(reason ? { reason } : {}) }),
+      );
+    },
+
     async replace(
       origin: string,
       instanceId: string,

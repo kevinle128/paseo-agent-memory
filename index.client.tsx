@@ -1,21 +1,43 @@
 import type { PluginCleanup } from "@getpaseo/plugin";
 import type { PluginClientContext, PluginOpenScreenInput, PluginSidebarItemProps } from "@getpaseo/plugin/client";
+import * as pluginUi from "@getpaseo/plugin/client/ui";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { AccountScreen } from "./client/account-screen";
 import { messages } from "./client/messages";
 import { SkillHubScreen } from "./client/skill-hub-screen";
 import { SKILL_HUB_SCREEN_ID, skillHubLocation } from "./client/skill-hub-view";
+import { NoticeCount, skillNoticePill, type ComposerPillComponent } from "./client/skill-notices";
 
 const skillHubTitle = messages.message("hub.title");
 
-export function AgentMemorySidebarItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
+export function AgentMemorySidebarItem({ currentScreen, openScreen, theme }: PluginSidebarItemProps) {
   return (
     <SidebarRow
       icon="Brain"
       active={currentScreen?.screenId === SKILL_HUB_SCREEN_ID}
       onPress={() => openScreen(skillHubLocation())}
+      trailing={<NoticeCount theme={theme} />}
     />
   );
+}
+
+/**
+ * The notice pill above the composer. Only a newer Paseo has composer pill items and `ComposerPill`; an
+ * older one runs without the pill and keeps the sidebar count. The minimum version stays.
+ */
+function addSkillNoticePill(client: PluginClientContext): PluginCleanup | null {
+  const host = client as unknown as {
+    addComposerPillItem?: (item: { id: string; title: unknown; Component: ReturnType<typeof skillNoticePill> }) => PluginCleanup;
+  };
+  const ComposerPill =
+    "ComposerPill" in pluginUi ? (pluginUi as unknown as { ComposerPill?: ComposerPillComponent }).ComposerPill : undefined;
+  if (typeof host.addComposerPillItem !== "function" || !ComposerPill) return null;
+  try {
+    return host.addComposerPillItem({ id: "skill-notices", title: messages.message("copies.pillTitle"), Component: skillNoticePill(ComposerPill) });
+  } catch {
+    console.error("this Paseo refused the composer pill; skill notices show in the sidebar only");
+    return null;
+  }
 }
 
 function settleRemover(remove: PluginCleanup): void {
@@ -71,6 +93,8 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
         Component: AgentMemorySidebarItem,
       }),
     );
+    const removePill = addSkillNoticePill(client);
+    if (removePill) removers.push(removePill);
   } catch (error) {
     rollback();
     throw error;

@@ -20,6 +20,11 @@ import {
   skillPublishPreviewRpc,
   skillPublishRpc,
   statusRpc,
+  skillCopiesRpc,
+  skillCopiesSeenRpc,
+  skillCopyResolveRpc,
+  skillCopyRpc,
+  teamSkillsRpc,
   teamInstallRpc,
   teamPullRpc,
   teamChangesRpc,
@@ -76,6 +81,7 @@ import { createSkillPublish } from "./server/skill-publish";
 import { scanLocatedSkills } from "./server/skill-scanner";
 import { createPluginChange } from "./server/plugin-change";
 import { createStore } from "./server/store";
+import { createSkillCopies } from "./server/skill-copies";
 import { createWorkQueue } from "./server/work-queue";
 import { createCredentialSessionReload } from "./server/credential-session-reload";
 
@@ -291,6 +297,19 @@ export default function contribute(server: PluginServerContext) {
     budgetMs: RECALL_BUDGET_MS,
     warn: (message) => console.error(message),
   };
+  // Copies of teammates' skills, both sides. Core nudges over the device channel; the files go over the Panel.
+  const skillCopies = createSkillCopies({
+    store,
+    readSettingsOrigin: async () => toMachineSettings(await settings.read()).origin,
+    api,
+    paths,
+    env: process.env,
+    dir,
+    enqueue,
+    reconcile: () => managedHome.reconcileOnce(),
+    now: Date.now,
+    log: (message) => console.error(message),
+  });
   const deviceAgent = createDeviceAgent({
     store,
     dir,
@@ -309,6 +328,7 @@ export default function contribute(server: PluginServerContext) {
     now: Date.now,
     log: (message) => console.error(message),
     credentialApplied: (tool) => credentialSessionReload.applied(tool),
+    onSkillCopies: (cause) => (cause === "open" ? skillCopies.opened() : skillCopies.nudged()),
   });
   const machine = createLoginMachine({
     store,
@@ -628,6 +648,27 @@ export default function contribute(server: PluginServerContext) {
     return publisher(context).publish(input);
   });
 
+  server.handle(teamSkillsRpc, async () => {
+    await ready();
+    return skillCopies.teamSkills();
+  });
+  server.handle(skillCopyRpc, async ({ inventoryId }) => {
+    await ready();
+    return skillCopies.copy(inventoryId);
+  });
+  server.handle(skillCopiesRpc, async ({ refresh }) => {
+    await ready();
+    return skillCopies.copies(refresh);
+  });
+  server.handle(skillCopyResolveRpc, async ({ copyId, choice }) => {
+    await ready();
+    return skillCopies.resolve(copyId, choice);
+  });
+  server.handle(skillCopiesSeenRpc, async () => {
+    await ready();
+    return skillCopies.markSeen();
+  });
+
   // Catch-up on start and on a schedule: a failed batch is sent again, and a cursor behind the queue moves on.
   void capture.start().then(() => capture.tick()).catch(() => console.error("capture start failed"));
   const captureTimer = setInterval(() => void capture.tick().catch(() => undefined), 5_000);
@@ -636,6 +677,7 @@ export default function contribute(server: PluginServerContext) {
   return async () => {
     clearInterval(captureTimer);
     capture.stop();
+    skillCopies.stop();
     void taskSessions.stop();
     machine.stop();
     // Awaited, so the recorder's recovery is cancelled and drained before the plugin is gone.

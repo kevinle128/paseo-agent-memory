@@ -26,7 +26,7 @@ interface ToolEntry {
   seqStart: number;
   callId: string;
   name: string;
-  detail: { type?: string; filePath?: string; input?: unknown };
+  detail: { type?: string; filePath?: string; input?: unknown; label?: unknown };
 }
 
 const SOURCE_RANK: Record<InventorySource, number> = {
@@ -48,9 +48,14 @@ function isSkillRead(detail: ToolEntry["detail"]): detail is { type: "read"; fil
   return detail.type === "read" && typeof detail.filePath === "string" && (detail.filePath.endsWith("/SKILL.md") || detail.filePath.endsWith("\\SKILL.md"));
 }
 
-function skillNameFromInput(input: unknown): string | null {
-  if (!input || typeof input !== "object") return null;
-  const skill = (input as { skill?: unknown }).skill;
+/** Paseo shows a finished `Skill` call as plain text labelled with the skill name, and as `unknown` when it cannot read the output. */
+function skillNameFromDetail(detail: ToolEntry["detail"]): string | null {
+  const skill =
+    detail.type === "plain_text"
+      ? detail.label
+      : detail.type === "unknown"
+        ? (detail.input as { skill?: unknown } | null | undefined)?.skill
+        : null;
   return typeof skill === "string" && skill.length > 0 ? skill : null;
 }
 
@@ -202,7 +207,7 @@ export function createSkillUsageHook(deps: SkillUsageDeps) {
       });
       const tools = completedTools(page.entries, payload.turnId);
       const reads = tools.filter((entry) => isSkillRead(entry.detail));
-      const calls = tools.filter((entry) => entry.name === "Skill" && entry.detail.type === "unknown" && skillNameFromInput(entry.detail.input));
+      const calls = tools.filter((entry) => entry.name === "Skill" && skillNameFromDetail(entry.detail));
       if (reads.length === 0 && calls.length === 0) return;
       const located = await scan({
         paths: deps.paths,
@@ -232,7 +237,7 @@ export function createSkillUsageHook(deps: SkillUsageDeps) {
       if (harness) {
         const skills = located.map((item) => item.skill);
         for (const entry of calls) {
-          const name = skillNameFromInput(entry.detail.input);
+          const name = skillNameFromDetail(entry.detail);
           if (!name) continue;
           const skill = chooseNamed(harness, name, skills);
           if (!skill) continue;

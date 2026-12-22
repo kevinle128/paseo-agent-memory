@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.11.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.10.2...v0.11.0) (2026-12-22)
+
+
+### Features
+
+* copy a teammate's personal skill ([#81](https://github.com/kevinle128/paseo-agent-memory/issues/81)) ([6207df1](https://github.com/kevinle128/paseo-agent-memory/commit/6207df1f54e689e562c31fb91588eb0a36940807))
+
+
+### Bug Fixes
+
+* count a finished Skill call as a skill use ([#80](https://github.com/kevinle128/paseo-agent-memory/issues/80)) ([56fc3f2](https://github.com/kevinle128/paseo-agent-memory/commit/56fc3f2bb11c15e344b0cd3d3bb8eed84f3ddfb8))
+* match the copy screens to the design and shorten the notice pill ([#83](https://github.com/kevinle128/paseo-agent-memory/issues/83)) ([4866f32](https://github.com/kevinle128/paseo-agent-memory/commit/4866f32138ef4111c2fc6ae212a4b92bea12c635))
+
 ## [0.10.2](https://github.com/kevinle128/paseo-agent-memory/compare/v0.10.1...v0.10.2) (2026-12-22)
 
 

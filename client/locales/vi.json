@@ -320,8 +320,10 @@
       "codex_manifest_missing": "Plugin này không có manifest cho Codex (.codex-plugin/plugin.json) nên chỉ link được các skill vào Codex. Hãy nhờ chủ plugin thêm manifest.",
       "cursor_plugin_copy_failed": "Copy vào Cursor thất bại, hoặc không xóa được bản cũ ở đó.",
       "other_team": "Máy này đã có một plugin cùng tên của team khác.",
-      "replaced_local_copy": "Bản riêng của bạn đã được thay bằng bản của team."
+      "replaced_local_copy": "Bản riêng của bạn đã được thay bằng bản của team.",
+      "removal_held": "Admin đã xoá skill {{skills}} khỏi plugin {{plugin}}; máy này còn giữ vì bạn đang sửa plugin."
     },
+    "removalHeldNext": "Muốn gửi bản sửa, bạn cần gộp với bản mới trước. Khi gộp, skill này bị bỏ, trừ khi bạn đã sửa nó và chọn giữ. Bỏ bản sửa cũng bỏ skill này.",
     "version": "Phiên bản {{version}}",
     "updatedBy": "Người cập nhật {{name}}",
     "healthTitle": "Sức khỏe team · 30 ngày",

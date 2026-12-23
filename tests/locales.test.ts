@@ -79,6 +79,7 @@ describe("locale files", () => {
     for (const code of PublishErrorCode.options) expect(english.has(`publishErrors.${code}`), code).toBe(true);
     for (const key of [
       "hub.issue.replaced_local_copy",
+      "hub.removalHeldNext",
       "hub.kpiTeamPlugins",
       "hub.pullFailed",
       "publishErrors.plugins_only",

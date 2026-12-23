@@ -96,6 +96,8 @@ export const HubSyncIssueCode = z.enum([
   "cursor_plugin_copy_failed",
   /** Informational: a copy Agent-Memory did not install was removed and the team copy took its place. */
   "replaced_local_copy",
+  /** The member's edits hold back a newer version that removes skills, so this machine still has them. */
+  "removal_held",
 ]);
 export type HubSyncIssueCode = z.infer<typeof HubSyncIssueCode>;
 
@@ -106,6 +108,8 @@ export const HubSyncIssue = z
     teamId: z.string(),
     code: HubSyncIssueCode,
     targetId: HubSyncTarget.optional(),
+    /** With `removal_held`: the skills the newer version removes, sorted. */
+    removedSkills: z.array(z.string()).optional(),
   })
   .strict();
 export type HubSyncIssue = z.infer<typeof HubSyncIssue>;

@@ -2,6 +2,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promi
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { inboxMessages } from "../client/skill-hub-view";
 import { resolvePaths } from "../server/harness-paths";
 import {
   CatalogRequestRefused,
@@ -12,7 +13,7 @@ import {
   type TeamCatalogVersion,
 } from "../server/inventory-api";
 import { createStore, type CredentialFile, type ManagedFile } from "../server/store";
-import { hashDiskTree, hashTeamCatalogFiles, type PreparedCatalogFile } from "../server/team-catalog";
+import { createTeamCatalogSync, hashDiskTree, hashTeamCatalogFiles, type PreparedCatalogFile } from "../server/team-catalog";
 import { createTeamChanges } from "../server/team-changes";
 import { createWorkQueue } from "../server/work-queue";
 import { GIT } from "./support/git-binary";
@@ -579,6 +580,64 @@ describe("team changes: merge", () => {
     expect(await readFile(join(ctx.dest, "skills/b/SKILL.md"), "utf8")).toBe("agent edit\n");
     expect(await readFile(join(ctx.dest, "skills/a/SKILL.md"), "utf8")).toBe(mine);
     expect((await ctx.store.readManaged())!.catalogItems[0]!.version).toBe(1);
+  });
+});
+
+describe("team changes: a skill the admin removed while the copy is held", () => {
+  const WITH_B = [file("plugin.json", "{}"), file("skills/a/SKILL.md", "a\n"), file("skills/b/SKILL.md", "b\n")];
+  const WITHOUT_B = WITH_B.slice(0, 2);
+  const removal = { kind: "plugin" as const, name: "pack", teamId: "team-a", code: "removal_held" as const, removedSkills: ["b"] };
+
+  /** Version 1 with `a` and `b`, edited by the member, while the server has version 2 without `b`. */
+  async function held() {
+    const ctx = await fixture({ installed: WITH_B, versions: { 1: WITH_B, 2: WITHOUT_B }, catalog: { files: WITHOUT_B, version: 2 } });
+    await edit(ctx.dest, "skills/a/SKILL.md", "a, mine\n");
+    const catalog = createTeamCatalogSync({
+      store: ctx.store,
+      paths: resolvePaths({ SHELL: "/bin/zsh" }, root),
+      api: ctx.api,
+      readSettings: async () => ({ origin: "https://panel.example", instanceId: "inst-1" }) as never,
+      now: () => NOW,
+    });
+    return { ...ctx, sync: async () => (await catalog.syncOnce()).issues };
+  }
+  const merge = async (ctx: Awaited<ReturnType<typeof held>>, takes: { path: string; side: "mine" | "server" }[] = []) => {
+    const plan = await prepared(ctx.svc);
+    const accepted = await ctx.svc.mergeAccept({ teamId: "team-a", name: "pack", treeHash: plan.treeHash, serverVersion: plan.serverVersion, results: [], takes });
+    expect(accepted).toEqual({ state: "ok" });
+    expect((await ctx.store.readManaged())!.catalogItems[0]!.version).toBe(2);
+    return plan.files.find((entry) => entry.path === "skills/b/SKILL.md")!.state;
+  };
+
+  it("refuses a send from the held copy, and the notice stays", async () => {
+    const ctx = await held();
+    expect(await ctx.sync()).toEqual([removal]);
+    expect(await ctx.svc.send({ teamId: "team-a", name: "pack", note: "" })).toEqual({ state: "error", code: "server_moved", serverVersion: 2 });
+    const issues = await ctx.sync();
+    expect(issues).toEqual([removal]);
+    expect(inboxMessages("action", undefined, { listFailed: false, delivered: [], issues })).toHaveLength(1);
+  });
+
+  it("merges the removal of an unchanged skill on its own, and then has nothing to report", async () => {
+    const ctx = await held();
+    expect(await ctx.sync()).toEqual([removal]);
+
+    expect(await merge(ctx)).toBe("auto");
+
+    await expect(readFile(join(ctx.dest, "skills/b/SKILL.md"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await ctx.sync()).toEqual([]);
+  });
+
+  it("asks about a removed skill the member changed, and a kept one is an added file of the next request", async () => {
+    const ctx = await held();
+    await edit(ctx.dest, "skills/b/SKILL.md", "b, mine\n");
+    expect(await ctx.sync()).toEqual([removal]);
+
+    expect(await merge(ctx, [{ path: "skills/b/SKILL.md", side: "mine" }])).toBe("conflict");
+
+    expect(await ctx.sync()).toEqual([]);
+    const next = await ctx.svc.changes({ source: "local", teamId: "team-a", name: "pack" });
+    expect(next.state === "ok" && next.changes.files.find((entry) => entry.path === "skills/b/SKILL.md")?.status).toBe("A");
   });
 });
 

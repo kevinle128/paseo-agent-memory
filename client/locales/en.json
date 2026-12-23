@@ -320,8 +320,10 @@
       "codex_manifest_missing": "This plugin has no Codex manifest (.codex-plugin/plugin.json), so only its skills were linked into Codex. Ask the owner to add the manifest.",
       "cursor_plugin_copy_failed": "The copy into Cursor failed, or an older copy there could not be removed.",
       "other_team": "This machine already has a plugin with this name from another team.",
-      "replaced_local_copy": "Your own copy was replaced by the team copy."
+      "replaced_local_copy": "Your own copy was replaced by the team copy.",
+      "removal_held": "An admin removed skill {{skills}} from plugin {{plugin}}; this machine still keeps it because you are editing the plugin."
     },
+    "removalHeldNext": "To send your edits, you must first merge with the new version. The merge drops this skill, unless you edited it and choose to keep it. Dropping your edits also drops this skill.",
     "version": "Version {{version}}",
     "updatedBy": "Updated by {{name}}",
     "healthTitle": "Team health · 30 days",

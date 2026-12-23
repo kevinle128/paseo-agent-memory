@@ -14,7 +14,7 @@ export interface SkillInboxProps {
   onChoose: (copyId: string, choice: CopyChoice) => Promise<boolean>;
 }
 
-/** The notices of skill copies: a choice to make, an arrival, a wait, a failure, or who copied from you. */
+/** The notices of the Inbox: a held removal of team skills, or a skill copy to choose, arrived, waiting, failed or taken from you. */
 export function SkillInbox({ entries, styles, onChoose }: SkillInboxProps) {
   const { t } = useTranslation(messages);
   const [busy, setBusy] = useState<string | null>(null);
@@ -42,6 +42,10 @@ export function SkillInbox({ entries, styles, onChoose }: SkillInboxProps) {
     if (entry.kind === "given") {
       return { tone: "info", heading: t("copies.given", { name: entry.given.requesterName }), name: entry.given.name, note: t("copies.givenNote") };
     }
+    if (entry.kind === "removal_held") {
+      const heading = t("hub.issue.removal_held", { skills: entry.skills.join(", "), plugin: entry.plugin });
+      return { tone: "warn", heading, name: entry.plugin, note: t("hub.removalHeldNext") };
+    }
     const { copy } = entry;
     const vars = { name: copy.ownerName };
     if (entry.kind === "choice") return { tone: "warn", heading: t("copies.conflictTitle"), name: copy.name, note: t("copies.conflictNote") };
@@ -64,7 +68,7 @@ export function SkillInbox({ entries, styles, onChoose }: SkillInboxProps) {
           <NoticeCard key={entry.key} testID={`inbox-${entry.kind}`} tone={tone} heading={heading} name={name} styles={styles}>
             <Text style={styles.muted}>{note}</Text>
             {entry.kind === "arrived" && entry.copy.changed ? <Text style={styles.warnNote}>{t("copies.changed", { name: entry.copy.ownerName })}</Text> : null}
-            {entry.kind !== "given" && failed === entry.copy.copyId ? <Text style={styles.error}>{t("copies.actionFailed")}</Text> : null}
+            {"copy" in entry && failed === entry.copy.copyId ? <Text style={styles.error}>{t("copies.actionFailed")}</Text> : null}
             {entry.kind === "choice" ? (
               <View style={styles.row}>
                 {button(entry.copy.copyId, "replace", t("copies.replace"), true)}

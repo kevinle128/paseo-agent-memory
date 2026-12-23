@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { chmod, lstat, mkdir, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join, relative, sep } from "node:path";
+import { skillOfPath } from "../shared/team-changes";
 import { credentialMatchesOrigin } from "../shared/view";
 import { localSkillNameError } from "../shared/inventory";
 import { PUBLISH_MAX_FILES } from "../shared/publish";
@@ -44,7 +45,9 @@ export interface CatalogSyncIssue {
   kind: "skill" | "plugin";
   name: string;
   teamId: string;
-  code: "package_rejected" | "download_failed" | "write_failed" | "folder_taken" | "replaced_local_copy" | "name_conflict";
+  code: "package_rejected" | "download_failed" | "write_failed" | "folder_taken" | "replaced_local_copy" | "name_conflict" | "removal_held";
+  /** With `removal_held`: the skills of the recorded version that the server version no longer has, sorted. */
+  removedSkills?: string[];
 }
 
 export interface CatalogSyncResult {
@@ -64,7 +67,7 @@ export type OptInChange =
 export interface TeamCatalogDeps {
   store: Pick<Store, "readManaged" | "writeManaged" | "readCredential">;
   readSettings(): Promise<MachineSettings>;
-  api: Pick<InventoryApi, "listTeamCatalog" | "getTeamCatalogItem">;
+  api: Pick<InventoryApi, "listTeamCatalog" | "getTeamCatalogItem" | "getTeamCatalogVersion">;
   paths: Paths;
   now?: () => number;
   /** Shared with managed-home reconcile so the two cannot interleave. */
@@ -493,6 +496,23 @@ export function createTeamCatalogSync(deps: TeamCatalogDeps) {
     return { origin: settings.origin, instanceId: settings.instanceId, key: credential.key, userId: credential.account.userId };
   }
 
+  /**
+   * The skills that the recorded version of a plugin has and the server version does not. Only file lists are read:
+   * nothing is written. Empty when a read fails.
+   */
+  async function removedSkills(current: { origin: string; instanceId: string; key: string }, item: TeamCatalogItemSummary, recorded: number): Promise<string[]> {
+    const { origin, instanceId, key } = current;
+    const skillsOf = (files: readonly { path: string }[]) => new Set(files.flatMap((file) => skillOfPath(file.path) ?? []));
+    try {
+      const next = skillsOf((await deps.api.getTeamCatalogItem(origin, instanceId, key, { teamId: item.team_id, kind: item.kind, name: item.name })).files);
+      const before = skillsOf((await deps.api.getTeamCatalogVersion(origin, instanceId, key, { teamId: item.team_id, name: item.name, version: recorded })).files);
+      return [...before].filter((skill) => !next.has(skill)).sort();
+    } catch (error) {
+      console.error(`team catalog removed skills read failed (${error instanceof InventoryApiError ? error.kind : error instanceof Error ? error.name : "unknown"})`);
+      return [];
+    }
+  }
+
   /** Returns why an item was not installed or updated. */
   async function syncOnce(): Promise<CatalogSyncResult> {
     const issues: CatalogSyncIssue[] = [];
@@ -600,11 +620,13 @@ export function createTeamCatalogSync(deps: TeamCatalogDeps) {
         }
         if (local.changed) {
           // A copy that equals the server version is taken over without a write; any other edit stays, whatever the server has.
-          next.push(
-            local.unsendable.length === 0 && local.hash === hash
-              ? ownedRecord(item, hashDiskTree(local.files), local.files.filter((file) => file.executable).map((file) => file.path).sort())
-              : prior,
-          );
+          const equal = local.unsendable.length === 0 && local.hash === hash;
+          next.push(equal ? ownedRecord(item, hashDiskTree(local.files), local.files.filter((file) => file.executable).map((file) => file.path).sort()) : prior);
+          // A held copy keeps the skills that a newer version removed, so the member is told which ones.
+          if (!equal && prior.itemId === item.item_id && item.version > prior.version) {
+            const removed = await removedSkills(current, item, prior.version);
+            if (removed.length > 0) issues.push({ kind: item.kind, name: item.name, teamId: item.team_id, code: "removal_held", removedSkills: removed });
+          }
           continue;
         }
         if (

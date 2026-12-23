@@ -310,7 +310,12 @@ function acceptSync(
     sync: {
       listFailed: report.listFailed,
       delivered: report.delivered.filter(valid),
-      issues: report.issues.filter(valid),
+      // A skill name comes from a server file path, so it passes the same checks as any name shown here.
+      issues: report.issues.filter(valid).flatMap((issue) => {
+        if (!issue.removedSkills) return [issue];
+        const removedSkills = issue.removedSkills.filter((skill) => !localSkillNameError(skill) && !hasSecret(skill, secret));
+        return removedSkills.length > 0 ? [{ ...issue, removedSkills }] : [];
+      }),
     },
   };
 }

@@ -498,7 +498,7 @@ export function SkillHubScreen({
   const selectedGroup = selected?.plugin ? (model.installed.all.find((group) => group.name === selected.plugin) ?? null) : null;
   const selectedTeam = model.team.find((item) => item.itemId === teamId) ?? null;
   const shownFilter = inboxFilter ?? startingInboxFilter(copyState);
-  const inbox = inboxMessages(shownFilter, copyState);
+  const inbox = inboxMessages(shownFilter, copyState, hubData?.state === "connected" ? hubData.sync : undefined);
   const reviewRequest = isConnected ? (model.requests.review.find((row) => row.requestId === reviewId) ?? null) : null;
   const reviewCatalogVersion =
     reviewRequest && hubData?.state === "connected"
@@ -1528,7 +1528,9 @@ export function SkillHubScreen({
               {selectedTeam.issues.map((issue) => (
                 <Text key={`${issue.code}:${issue.targetId ?? ""}`} style={issue.code === "replaced_local_copy" ? styles.muted : styles.error}>
                   {issue.targetId ? `${harnessLabel(issue.targetId)}: ` : ""}
-                  {t(`hub.issue.${issue.code}`)}
+                  {issue.removedSkills
+                    ? t(`hub.issue.${issue.code}`, { skills: issue.removedSkills.join(", "), plugin: selectedTeam.name })
+                    : t(`hub.issue.${issue.code}`)}
                 </Text>
               ))}
               {teamFailure(selectedTeam)}

@@ -1,4 +1,4 @@
-import { lstat, readFile, writeFile } from "node:fs/promises";
+import { cp, lstat, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { ProviderCliRunner } from "../server/managed-home";
 
@@ -62,8 +62,12 @@ export function fakeClaude(seed: Other[] = []) {
   return { run, marketplaces, plugins, calls, fail, verbs };
 }
 
-/** A stand-in for `codex plugin`. Whether another plugin is enabled is read from the config file, like Codex does. */
-export function fakeCodex(configFile?: string, seed: { id: string; name: string; marketplace: string; remote?: boolean }[] = []) {
+/**
+ * A stand-in for `codex plugin`. Whether another plugin is enabled is read from the config file, like Codex does.
+ * With `cache`, `add` puts a whole new copy of the plugin there, in a folder named by its manifest version, as the
+ * real CLI does.
+ */
+export function fakeCodex(configFile?: string, seed: { id: string; name: string; marketplace: string; remote?: boolean }[] = [], cache?: string) {
   const others = [...seed];
   const marketplaces = new Map<string, string>();
   const installed = new Set<string>();
@@ -107,7 +111,12 @@ export function fakeCodex(configFile?: string, seed: { id: string; name: string;
       if (!root) throw new Error("marketplace is not configured");
       await lstat(join(root, ".agents", "plugins", "marketplace.json"));
       // Codex refuses a plugin without its own manifest.
-      await readFile(join(root, "plugins", name, ".codex-plugin", "plugin.json"));
+      const source = join(root, "plugins", name);
+      const manifest = JSON.parse(await readFile(join(source, ".codex-plugin", "plugin.json"), "utf8")) as { version?: string };
+      if (cache) {
+        await rm(join(cache, marketplace, name), { recursive: true, force: true });
+        await cp(source, join(cache, marketplace, name, manifest.version ?? "unknown"), { recursive: true });
+      }
       installed.add(id);
       versions.delete(id);
       // Adding a plugin again turns it on, as the real command does.

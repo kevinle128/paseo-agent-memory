@@ -98,7 +98,7 @@ async function fixture(options: {
     store,
     paths,
     readSettings,
-    api: { listTeamCatalog: async () => [], getTeamCatalogItem: async () => { throw new Error("not used"); } },
+    api: { listTeamCatalog: async () => [], getTeamCatalogItem: async () => { throw new Error("not used"); }, getTeamCatalogVersion: async () => { throw new Error("not used"); } },
     now: () => NOW,
   });
   const list = vi.fn(async () => {

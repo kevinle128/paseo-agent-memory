@@ -576,6 +576,32 @@ describe("SkillHubScreen", () => {
     expect(home.texts).not.toContain("hub.kpiSkills");
   });
 
+  it("tells a held skill removal in the Inbox under both filters and in the plugin's detail", () => {
+    (hub as { sync?: unknown }).sync = {
+      listFailed: false,
+      delivered: [],
+      issues: [{ kind: "plugin", name: "alpha-plugin", teamId: "team-1", code: "removal_held", removedSkills: ["review", "ship"] }],
+    };
+    const sentence = 'hub.issue.removal_held {"skills":"review, ship","plugin":"alpha-plugin"}';
+    try {
+      const home = renderSurface(createElement(SkillHubScreen, screenProps as unknown as PluginScreenProps));
+      home.press.find((item) => item.label === "hub.inbox")?.onPress?.();
+      for (const filter of ["inbox-filter-action", "inbox-filter-all"]) {
+        home.rerender();
+        home.press.find((item) => item.testID === filter)?.onPress?.();
+        home.rerender();
+        expect(home.texts).toContain(sentence);
+        expect(home.texts).toContain("hub.removalHeldNext");
+      }
+      const team = renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab: "team" } } as unknown as PluginScreenProps));
+      team.press.find((item) => item.label === "alpha-plugin")?.onPress?.();
+      team.rerender();
+      expect(team.texts.join("")).toContain(sentence);
+    } finally {
+      delete (hub as { sync?: unknown }).sync;
+    }
+  });
+
   it("shows a failed rescan on the Team's plugin tab, since the pull did not run", () => {
     const saved = inventoryData;
     inventoryData = { state: "connected", scanning: false, items: [], error: "bad_response" };

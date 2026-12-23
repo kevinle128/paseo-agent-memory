@@ -6,6 +6,7 @@ import { resolvePaths } from "../server/harness-paths";
 import { createInventoryApi } from "../server/inventory-api";
 import { buildSyncReport, createSkillHub } from "../server/skill-hub";
 import { createStore, type CredentialFile } from "../server/store";
+import { HubSyncIssue } from "../shared/skill-hub";
 import { hashTeamCatalogFiles } from "../server/team-catalog";
 
 const SECRET = "pam-test-key-9f3a/SECRET";
@@ -194,6 +195,12 @@ describe("skill.hub read", () => {
     }
   });
 
+  it("accepts the removed skills of an issue and still refuses a field it does not know", () => {
+    const issue = { kind: "plugin", name: "pengi", teamId: "t1", code: "removal_held", removedSkills: ["review"] };
+    expect(HubSyncIssue.safeParse(issue).success).toBe(true);
+    expect(HubSyncIssue.safeParse({ ...issue, extra: true }).success).toBe(false);
+  });
+
   it("passes the last pull report and drops an issue whose name holds the key", async () => {
     const plainKey = "pam-test-key-sync-SECRET";
     const dir = join(tmp, "sync-report");
@@ -212,6 +219,8 @@ describe("skill.hub read", () => {
         { kind: "skill" as const, name: plainKey, teamId: "t1", code: "download_failed" as const },
         { kind: "skill" as const, name: "ok-name", teamId: plainKey, code: "download_failed" as const },
         { kind: "skill" as const, name: "bad:name~1", teamId: "t1", code: "package_rejected" as const },
+        { kind: "plugin" as const, name: "pengi", teamId: "t1", code: "removal_held" as const, removedSkills: ["review", plainKey, "../escape"] },
+        { kind: "plugin" as const, name: "other", teamId: "t1", code: "removal_held" as const, removedSkills: [plainKey] },
       ],
     };
     let owner = "u1";
@@ -227,7 +236,9 @@ describe("skill.hub read", () => {
     try {
       const snapshot = await hub.read();
       if (snapshot.state !== "connected") throw new Error("expected connected");
-      expect(snapshot.sync).toEqual({ listFailed: false, delivered: [report.delivered[0]], issues: [report.issues[0]] });
+      // A removed skill comes from a file path of the server, so a name that would not be shown is left out.
+      const kept = { ...report.issues[4]!, removedSkills: ["review"] };
+      expect(snapshot.sync).toEqual({ listFailed: false, delivered: [report.delivered[0]], issues: [report.issues[0], kept] });
       expect(JSON.stringify(snapshot)).not.toContain(plainKey);
       // A report made for another account is not shown to this one.
       owner = "someone-else";

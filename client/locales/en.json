@@ -610,6 +610,17 @@
     "autoOne": "1 file merged on its own",
     "autoMany": "{{count}} files merged on their own",
     "needOne": "1 file needs you",
-    "needMany": "{{count}} files need you"
+    "needMany": "{{count}} files need you",
+    "base": "Base",
+    "baseEmpty": "The base has no line here.",
+    "kept": "“{{side}}” is kept. No line changes.",
+    "toChoose": "{{count}} to choose",
+    "autoTag": "Merged on its own",
+    "viewResult": "View result",
+    "previewing": "Building the result...",
+    "pickFirst": "First choose the places marked ⚠.",
+    "notWritten": "Nothing is written yet. These are the changes from “{{side}}”.",
+    "back": "Back to editing",
+    "resultHelp": "Each ⚠ place needs one press or one edit. To change more, ask an agent after the merge. No machine writes the merge for you."
   }
 }

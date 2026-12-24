@@ -223,7 +223,7 @@ describe.skipIf(!enabled)("team plugin change against the local Core", () => {
       ["skills/third/SKILL.md", "auto"],
       ["skills/watch-pr/SKILL.md", "conflict"],
     ]);
-    expect(prepared.files[2]!.conflicts).toEqual([{ index: 0, line: 2, mine: "Stop after 20 minutes and post a comment.\n", server: "Stop after 45 minutes.\n" }]);
+    expect(prepared.files[2]!.conflicts).toEqual([{ index: 0, line: 2, mine: "Stop after 20 minutes and post a comment.\n", server: "Stop after 45 minutes.\n", base: "Stop after 30 minutes.\n" }]);
 
     const accepted = await b.changes.mergeAccept({
       teamId,

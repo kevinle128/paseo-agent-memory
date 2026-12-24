@@ -52,6 +52,9 @@ export const ChangeSet = z
   .strict();
 export type ChangeSet = z.infer<typeof ChangeSet>;
 
+/** Both texts, mine first: where every conflict starts, so nothing of either side is lost until the member edits it. */
+export const takeBoth = (mine: string, server: string) => (mine.length > 0 && !mine.endsWith("\n") ? `${mine}\n` : mine) + server;
+
 /** `skills/<name>/...` is a file of skill `<name>`; any other path belongs to the plugin itself. */
 export function skillOfPath(path: string): string | null {
   const match = /^skills\/([^/]+)\/.+/.exec(path);
@@ -178,6 +181,8 @@ export const MergeConflict = z
     /** The lines of each side, each with its line ending. */
     mine: z.string(),
     server: z.string(),
+    /** The lines that both sides started from, each with its line ending; empty when there are none. */
+    base: z.string(),
   })
   .strict();
 export type MergeConflict = z.infer<typeof MergeConflict>;
@@ -203,6 +208,8 @@ export const TeamMergePrepareResult = z.discriminatedUnion("state", [
       baseVersion: z.number().nullable(),
       serverVersion: z.number(),
       files: z.array(MergeFile),
+      /** From my copy to the merged tree that the start texts give. A conflict of a whole file has no start side, so no row. */
+      changes: ChangeSet,
     })
     .strict(),
   z.object({ state: z.literal("error"), code: TeamChangeErrorCode, paths: z.array(z.string()).optional() }).strict(),
@@ -224,3 +231,14 @@ export type TeamMergeAcceptInput = z.infer<typeof TeamMergeAcceptInput>;
 
 export const TeamMergeAcceptResult = TeamDiscardResult;
 export type TeamMergeAcceptResult = z.infer<typeof TeamMergeAcceptResult>;
+
+/** The preview takes what the accept takes, and answers what the accept would change. It writes and sends nothing. */
+export const TeamMergePreviewInput = TeamMergeAcceptInput;
+export type TeamMergePreviewInput = TeamMergeAcceptInput;
+
+export const TeamMergePreviewResult = z.discriminatedUnion("state", [
+  /** From my copy to the merged tree. */
+  z.object({ state: z.literal("ok"), changes: ChangeSet }).strict(),
+  z.object({ state: z.literal("error"), code: TeamChangeErrorCode, paths: z.array(z.string()).optional() }).strict(),
+]);
+export type TeamMergePreviewResult = z.infer<typeof TeamMergePreviewResult>;

@@ -56,11 +56,54 @@ export const DetectedPlugin = z
   .strict();
 export type DetectedPlugin = z.infer<typeof DetectedPlugin>;
 
+/** What the person can do to a broken Codex source. */
+export const CodexRepair = z.enum(["remove", "upgrade", "register"]);
+export type CodexRepair = z.infer<typeof CodexRepair>;
+
+/** A Codex marketplace whose plugins cannot be listed. A folder in the home folder starts with `~`. */
+export const CodexSourceProblem = z
+  .object({
+    /** The name Codex knows it by. For the marketplace file of the home folder, the path of that file. */
+    name: z.string(),
+    kind: z.enum(["local", "git", "home", "team"]),
+    cause: z.enum(["folder", "invalid_json", "wrong_shape", "permission", "no_address", "unknown"]),
+    /** The folder or file that Codex names. */
+    place: z.string().optional(),
+    /** The field that the marketplace file does not have. */
+    detail: z.string().optional(),
+    /** The folder of the source, which a removal keeps. For git it is the copy, which a removal deletes. */
+    folder: z.string().optional(),
+    /** The plugins installed from this source. */
+    plugins: z.array(z.string()).optional(),
+    actions: z.array(CodexRepair),
+  })
+  .strict();
+export type CodexSourceProblem = z.infer<typeof CodexSourceProblem>;
+
+/** Why no Codex plugin can be listed: the settings file, the command itself, or every source is broken. */
+export const CodexUnavailable = z.discriminatedUnion("reason", [
+  z.object({ reason: z.literal("settings"), place: z.string(), line: z.number().optional() }).strict(),
+  z.object({ reason: z.literal("command") }).strict(),
+  z.object({ reason: z.literal("sources") }).strict(),
+]);
+export type CodexUnavailable = z.infer<typeof CodexUnavailable>;
+
+export const CodexRepairInput = z.object({ action: CodexRepair, name: z.string() }).strict();
+
+/** `refused`: the source is not in the state this action is for. `unregistered`: the team source was removed and not added. */
+export const CodexRepairResult = z.discriminatedUnion("ok", [
+  z.object({ ok: z.literal(true) }).strict(),
+  z.object({ ok: z.literal(false), code: z.enum(["refused", "failed", "unreachable", "unregistered"]) }).strict(),
+]);
+export type CodexRepairResult = z.infer<typeof CodexRepairResult>;
+
 export const DetectedPlugins = z
   .object({
     plugins: z.array(DetectedPlugin),
     /** Cursor and Antigravity, when their plugin folder gave no row. */
     emptyTools: z.array(z.enum(["cursor", "agy"])),
+    codexSources: z.array(CodexSourceProblem).optional(),
+    codexUnavailable: CodexUnavailable.optional(),
   })
   .strict();
 export type DetectedPlugins = z.infer<typeof DetectedPlugins>;

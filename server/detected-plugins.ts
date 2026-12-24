@@ -4,14 +4,15 @@ import type { DetectedPlugin, DetectedPlugins } from "../shared/plugins";
 import { PublishSource } from "../shared/publish";
 import { readMarketplaceSources, type ClaudePlugin } from "./claude-plugins";
 import { agyPluginsDir, cursorLocalPluginsDir, MARKETPLACE_NAME, type Paths } from "./harness-paths";
-import type { CodexDetected } from "./provider-marketplace";
+import type { CodexDetected, CodexProblems } from "./provider-marketplace";
 import type { ManagedFile } from "./store";
 import { listToolPlugins, type FolderTool } from "./tool-adapters";
 
 export interface DetectPluginsDeps {
   paths: Paths;
   claudePlugins(): Promise<readonly ClaudePlugin[]>;
-  codexPlugins(): Promise<readonly CodexDetected[]>;
+  /** `report` gets the Codex sources that could not be listed. */
+  codexPlugins(report: (problems: CodexProblems) => void): Promise<readonly CodexDetected[]>;
   readManaged(): Promise<ManagedFile | null>;
 }
 
@@ -30,9 +31,9 @@ async function claudeRows(deps: DetectPluginsDeps): Promise<DetectedPlugin[]> {
   });
 }
 
-async function codexRows(deps: DetectPluginsDeps): Promise<DetectedPlugin[]> {
+async function codexRows(deps: DetectPluginsDeps, report: (problems: CodexProblems) => void): Promise<DetectedPlugin[]> {
   try {
-    return (await deps.codexPlugins()).map(({ name, marketplace, version, source, dir, blocked }) => ({
+    return (await deps.codexPlugins(report)).map(({ name, marketplace, version, source, dir, blocked }) => ({
       tool: "codex" as const,
       name,
       version,
@@ -64,12 +65,22 @@ async function folderRows(deps: DetectPluginsDeps, tool: FolderTool, managed: Ma
     .map((row) => ({ tool, name: row.slot, version: row.version, source: { kind: "local" as const }, ...choice({ tool, slot: row.slot }) }));
 }
 
-/** Every plugin that the upload form lists: one row per plugin and tool. No folder leaves this function. */
+/**
+ * Every plugin that the upload form lists: one row per plugin and tool. A row names no folder. Only a broken Codex
+ * source names its place, so that the person can repair it.
+ */
 export async function detectPlugins(deps: DetectPluginsDeps): Promise<DetectedPlugins> {
   const managed = await deps.readManaged();
-  const [claude, codex, cursor, agy] = await Promise.all([claudeRows(deps), codexRows(deps), folderRows(deps, "cursor", managed), folderRows(deps, "agy", managed)]);
+  let problems: CodexProblems | undefined;
+  const report = (found: CodexProblems) => void (problems = found);
+  const [claude, codex, cursor, agy] = await Promise.all([claudeRows(deps), codexRows(deps, report), folderRows(deps, "cursor", managed), folderRows(deps, "agy", managed)]);
   const emptyTools: FolderTool[] = [];
   if (cursor.length === 0) emptyTools.push("cursor");
   if (agy.length === 0) emptyTools.push("agy");
-  return { plugins: [...claude, ...codex, ...cursor, ...agy], emptyTools };
+  return {
+    plugins: [...claude, ...codex, ...cursor, ...agy],
+    emptyTools,
+    ...(problems?.sources.length ? { codexSources: problems.sources } : {}),
+    ...(problems?.unavailable ? { codexUnavailable: problems.unavailable } : {}),
+  };
 }

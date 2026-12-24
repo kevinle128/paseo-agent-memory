@@ -1,7 +1,7 @@
 import { chmod, lstat, mkdir, mkdtemp, readFile, readlink, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createManagedHome, type ManagedHomeDeps, type ProviderCliRunner } from "../server/managed-home";
 import { detectCodexPlugins } from "../server/provider-marketplace";
 import { MARKETPLACE_NAME, resolvePaths } from "../server/harness-paths";
@@ -1125,14 +1125,53 @@ describe("a Codex marketplace that cannot be listed, next to the team marketplac
     expect(codexLimitations(report)).toEqual([{ code: "codex_plugin_command_failed", targetId: "codex", name: "pengi" }]);
   });
 
-  it.each([["the whole list", undefined], ["one marketplace again", "other"]])("still fails detection when the other list fails, reading %s", async (_, only) => {
-    const log = vi.spyOn(console, "error").mockImplementation(() => {});
-    const codex = fakeCodex();
-    codex.marketplaces.set("other", "/other");
-    const run = (argv: string[]) => (listsOf(argv, "other") ? Promise.reject(new Error("refused")) : codex.run({ argv } as Parameters<ProviderCliRunner>[0]));
+  /** Three marketplaces with one plugin each. The list of `broken` fails in the given way. */
+  const threeSources = (names: readonly string[], broken: string, kind: Kind) => async (argv: string[]) => {
+    if (argv[1] === "marketplace") return JSON.stringify({ marketplaces: names.map((name) => ({ name })) });
+    const name = argv[argv.indexOf("-m") + 1]!;
+    if (name !== broken) return JSON.stringify({ installed: [{ pluginId: `from-${name}@${name}`, name: `from-${name}`, marketplaceName: name, version: "1.0.0", enabled: true }] });
+    const text = BROKEN[kind];
+    if (text === null) throw new Error("codex failed at /private/place");
+    return text;
+  };
 
-    await expect(detectCodexPlugins(run, "/no-such-home", only)).rejects.toThrow("refused");
-    expect(log.mock.calls.filter(([line]) => line === LOG)).toEqual([]);
+  it.each(Object.keys(BROKEN) as Kind[])("keeps the plugins of the other marketplaces in the upload list when the list of one %s", async (kind) => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const found = await detectCodexPlugins(threeSources(["first", "second", "third"], "second", kind), "/no-such-home");
+
+    expect(found.map((row) => row.name)).toEqual(["from-first", "from-third"]);
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(log.mock.calls.join("\n")).not.toMatch(/second|private|codex failed/);
+  });
+
+  it.each(Object.keys(BROKEN) as Kind[])("treats the team marketplace like the others in the upload list when its list %s", async (kind) => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const found = await detectCodexPlugins(threeSources(["first", MARKETPLACE_NAME, "third"], MARKETPLACE_NAME, kind), "/no-such-home");
+
+    expect(found.map((row) => row.name)).toEqual(["from-first", "from-third"]);
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(log.mock.calls.join("\n")).not.toContain(MARKETPLACE_NAME);
+  });
+
+  it("fails when the one marketplace asked for again cannot be listed", async () => {
+    await expect(detectCodexPlugins(threeSources(["first", "second"], "second", "is refused"), "/no-such-home", "second")).rejects.toThrow("codex failed");
+  });
+
+  it("fails the list of the team sync, not only holds it, when the team marketplace cannot be listed", async () => {
+    const codex = fakeCodex();
+    codex.marketplaces.set(MARKETPLACE_NAME, "/team");
+    const adapter = createCodexAdapter({
+      run: (argv) => (listsOf(argv, MARKETPLACE_NAME) ? Promise.reject(new Error("refused")) : codex.run({ argv } as Parameters<ProviderCliRunner>[0])),
+      root: "/unused",
+      guard: async () => true,
+      platform: process.platform,
+      stateFiles: [],
+      stateGuard: async () => true,
+    });
+
+    await expect(adapter.list()).rejects.toThrow("refused");
   });
 
   it("forgets the incomplete list once a later list is complete", async () => {
@@ -1154,5 +1193,329 @@ describe("a Codex marketplace that cannot be listed, next to the team marketplac
     broken = false;
     await adapter.list();
     expect(adapter.listIncomplete?.()).toBe(false);
+  });
+});
+
+describe("a Codex marketplace that makes `marketplace list` fail", () => {
+  // The stderr of codex-cli 0.179.0. `plugin list` words the first line differently from `marketplace list`.
+  const HEADS = ["Error: failed to load marketplace(s):", "Error: failed to load configured marketplace snapshot(s):"];
+  const gone = (name: string, root: string) => `- \`${name}\` at ${root}: marketplace root does not contain a supported manifest`;
+  const refused = (lines: string[], head = HEADS[0]!) => Object.assign(new Error("codex failed"), { stderr: `${head}\n${lines.join("\n")}\n` });
+  const BOOTSTRAP = Object.assign(new Error("codex failed"), {
+    stderr: "Error: failed to load bootstrap configuration\n\nCaused by:\n    unknown variant `bogus`, expected `git` or `local`\n    in `marketplaces.first.source_type`\n",
+  });
+  const table = (key: string, type: string, source: string) => `[marketplaces.${key}]\nsource_type = "${type}"\nsource = "${source}"\n`;
+
+  /** `marketplace list` fails with `failure`; each marketplace named to `plugin list` answers with its own rows. */
+  function cli(failure: Error, plugins: Record<string, unknown[]> = {}) {
+    const asked: string[] = [];
+    const run = async (argv: string[]) => {
+      if (argv[1] === "marketplace") throw failure;
+      const name = argv[argv.indexOf("-m") + 1]!;
+      asked.push(name);
+      return JSON.stringify({ installed: plugins[name] ?? [] });
+    };
+    return { run, asked };
+  }
+
+  const row = (marketplace: string, path?: string) => ({
+    pluginId: `from-${marketplace}@${marketplace}`,
+    name: `from-${marketplace}`,
+    marketplaceName: marketplace,
+    version: "1.0.0",
+    enabled: true,
+    ...(path ? { source: { source: "local", path } } : {}),
+  });
+
+  /** A temporary CODEX_HOME with this config.toml. */
+  async function codexHomeWith(config: (root: string) => string) {
+    tmp = await realpath(await mkdtemp(join(tmpdir(), "codex-config-")));
+    const codexHome = join(tmp, "codex-home");
+    await mkdir(codexHome, { recursive: true });
+    await writeFile(join(codexHome, "config.toml"), config(tmp));
+    return codexHome;
+  }
+
+  const logged = () => vi.mocked(console.error).mock.calls.join("\n");
+
+  beforeEach(() => void vi.spyOn(console, "error").mockImplementation(() => {}));
+  afterEach(() => vi.restoreAllMocks());
+
+  it.each(HEADS)("lists the local and git marketplaces of config.toml with their roots after '%s'", async (head) => {
+    const codexHome = await codexHomeWith((root) =>
+      [table("near", "local", join(root, "near")), table("far", "git", "https://example.com/far.git"), table("dead", "local", join(root, "dead"))].join("\n"),
+    );
+    const near = join(tmp, "near", "plugins", "a");
+    const far = join(codexHome, ".tmp", "marketplaces", "far", "plugins", "b");
+    const outside = join(tmp, "elsewhere");
+    for (const dir of [near, far, outside]) await writeJson(dir, ".codex-plugin/plugin.json", { name: "x", version: "1.0.0" });
+    const codex = cli(refused([gone("dead", join(tmp, "dead"))], head), { near: [row("near", near)], far: [row("far", far), { ...row("far", outside), name: "stray" }] });
+
+    const found = await detectCodexPlugins(codex.run, "/no-such-home", undefined, codexHome);
+
+    expect(codex.asked).toEqual(["near", "far"]);
+    expect(found.map(({ name, dir, blocked }) => ({ name, dir, reason: blocked?.reason }))).toEqual([
+      { name: "from-near", dir: near, reason: undefined },
+      { name: "from-far", dir: far, reason: undefined },
+      { name: "stray", dir: undefined, reason: "outside_marketplace" },
+    ]);
+    expect(logged()).not.toMatch(/near|far|dead|example|config-/);
+  });
+
+  it("reads a name with quotes or dots from its table key, and no other table", async () => {
+    const codexHome = await codexHomeWith(() =>
+      [
+        table('"dot.ted"', "local", "/srv/a"),
+        table("'lit.eral'", "local", "/srv/b"),
+        table('"quo\\"ted"', "local", "/srv/c") + 'last_updated = "2026-01-01T00:00:00Z"\n',
+        "[marketplaces.plain] # a comment\nsource_type = 'local'\nsource = '/srv/d' # here too\n",
+        table("plain.sub", "local", "/srv/e"),
+        table("dead", "local", "/srv/f"),
+        '[mcp_servers.other]\nsource_type = "local"\nsource = "/srv/g"\n',
+      ].join("\n"),
+    );
+    const codex = cli(refused([gone("dead", "/srv/f")]));
+
+    await detectCodexPlugins(codex.run, "/no-such-home", undefined, codexHome);
+
+    expect(codex.asked).toEqual(["dot.ted", "lit.eral", 'quo"ted', "plain"]);
+  });
+
+  it("leaves out every broken source, also one whose table has no source, before it judges the file", async () => {
+    const codexHome = await codexHomeWith(() => ['[marketplaces.one]\nsource_type = "local"\n', table("two", "local", "/srv/two"), table("good", "local", "/srv/good")].join("\n"));
+    const codex = cli(
+      refused([
+        "- `one` at <invalid source>: configured local marketplace source is missing or empty",
+        "- `two` at /srv/two/.agents/plugins/marketplace.json: invalid marketplace file `/srv/two/.agents/plugins/marketplace.json`: expected value at line 1 column 1",
+      ]),
+    );
+
+    await detectCodexPlugins(codex.run, "/no-such-home", undefined, codexHome);
+
+    expect(codex.asked).toEqual(["good"]);
+  });
+
+  // A table that can be read stands first: one value that cannot be read makes the whole file unusable.
+  const readable = table("fine", "local", "/srv/fine");
+
+  it.each([
+    ["has no marketplace table", '[mcp_servers.x]\nsource = "s3cret-value"\n'],
+    ["has a value of several lines", `${readable}[marketplaces.good]\nsource_type = "local"\nsource = """\ns3cret-value"""\n`],
+    ["has a value that is not a string", `${readable}[marketplaces.good]\nsource_type = "local"\nsource = ["s3cret-value"]\n`],
+  ])("asks no marketplace, stops the team sync and logs no file text when config.toml %s", async (_, config) => {
+    const codexHome = await codexHomeWith(() => config);
+    const failure = refused([gone("dead", "/srv/dead")]);
+    const codex = cli(failure);
+    const adapter = createCodexAdapter({ run: codex.run, codexHome, root: "/unused", guard: async () => true, platform: process.platform, stateFiles: [], stateGuard: async () => true });
+
+    expect(await detectCodexPlugins(codex.run, "/no-such-home", undefined, codexHome)).toEqual([]);
+    await expect(adapter.list()).rejects.toBe(failure);
+    expect(codex.asked).toEqual([]);
+    expect(logged()).not.toContain("s3cret");
+  });
+
+  it.each([
+    ["Codex cannot load its own configuration", BOOTSTRAP],
+    ["the failure names no broken marketplace", refused([])],
+    ["the command failed without a message", new Error("codex failed")],
+  ])("does not use config.toml when %s", async (_, failure) => {
+    const codexHome = await codexHomeWith(() => table("good", "local", "/srv/good"));
+    const codex = cli(failure);
+
+    await expect(detectCodexPlugins(codex.run, "/no-such-home", undefined, codexHome)).rejects.toBe(failure);
+    expect(codex.asked).toEqual([]);
+  });
+
+  describe("next to a marketplace file in the home folder", () => {
+    const DEAD = gone("dead", "/srv/dead");
+    const CONFIG = [table("dead", "local", "/srv/dead"), table("good", "local", "/srv/good")].join("\n");
+
+    /** A temporary HOME whose marketplace file `put` creates, beside a config.toml. */
+    async function homeWith(put: (file: string) => Promise<unknown>, config = CONFIG) {
+      const codexHome = await codexHomeWith(() => config);
+      const home = join(tmp, "home");
+      const file = join(home, ".agents", "plugins", "marketplace.json");
+      await mkdir(join(file, ".."), { recursive: true });
+      await put(file);
+      return { home, codexHome, file };
+    }
+    const text = (content: string) => (file: string) => writeFile(file, content);
+    const NAMED = text('{"name":"MH","plugins":[],"note":"s3cret-value"}');
+    const adapterFor = (run: ReturnType<typeof cli>["run"], home: string, codexHome: string) =>
+      createCodexAdapter({ run, home, codexHome, root: "/unused", guard: async () => true, platform: process.platform, stateFiles: [], stateGuard: async () => true });
+
+    it("lists its plugins next to the configured ones, with the home folder as their root", async () => {
+      const { home, codexHome } = await homeWith(NAMED);
+      const sub = join(home, "ph-folder");
+      for (const dir of [sub, home]) await writeJson(dir, ".codex-plugin/plugin.json", { name: "x", version: "1.0.0" });
+      const codex = cli(refused([DEAD]), { MH: [row("MH", sub), { ...row("MH", home), name: "whole" }] });
+
+      const found = await detectCodexPlugins(codex.run, home, undefined, codexHome);
+
+      expect(codex.asked).toEqual(["MH", "good"]);
+      expect(found.map(({ name, source, dir, blocked }) => ({ name, source, dir, reason: blocked?.reason }))).toEqual([
+        { name: "from-MH", source: null, dir: sub, reason: undefined },
+        { name: "whole", source: null, dir: undefined, reason: "outside_marketplace" },
+      ]);
+      // A preview or a publish asks this one marketplace again.
+      expect((await detectCodexPlugins(codex.run, home, "MH", codexHome))[0]).toMatchObject({ dir: sub });
+      expect(logged()).not.toContain("s3cret");
+    });
+
+    it.each([
+      ["config.toml holds only the broken one", table("dead", "local", "/srv/dead")],
+      ["config.toml cannot be used", '[marketplaces.good]\nsource_type = "local"\nsource = ["/srv/good"]\n'],
+    ])("lists it also when %s", async (_, config) => {
+      const { home, codexHome } = await homeWith(NAMED, config);
+      const codex = cli(refused([DEAD]));
+
+      await detectCodexPlugins(codex.run, home, undefined, codexHome);
+
+      expect(codex.asked).toEqual(["MH"]);
+    });
+
+    it.each([
+      ["is missing", async () => {}],
+      ["cannot be read", (file: string) => mkdir(file)],
+      ["is not JSON", text("s3cret-value {")],
+      ["has no string name", text('{"name":["s3cret-value"]}')],
+      ["has the name of a broken source", text('{"name":"dead","note":"s3cret-value"}')],
+    ])("leaves it out when the file %s", async (_, put) => {
+      const { home, codexHome } = await homeWith(put);
+      const codex = cli(refused([DEAD]));
+
+      await detectCodexPlugins(codex.run, home, undefined, codexHome);
+
+      expect(codex.asked).toEqual(["good"]);
+      // The one line of the broken source: nothing is said about the home file.
+      expect(logged()).toBe("codex plugin list of a marketplace failed");
+    });
+
+    it.each([
+      ["as the home folder is given", false],
+      ["resolved, when the home folder is given through a link", true],
+    ])("leaves it out when Codex reports the file as broken by its path, %s", async (_, linked) => {
+      const { home, codexHome, file } = await homeWith(NAMED);
+      if (linked) await symlink(home, join(tmp, "home-link"));
+      // Codex words a broken home file with its path in the place of the name.
+      const codex = cli(refused([DEAD, `- \`${file}\` at ${file}: invalid marketplace file \`${file}\`: missing field \`plugins\` at line 1 column 13`]));
+
+      await detectCodexPlugins(codex.run, linked ? join(tmp, "home-link") : home, undefined, codexHome);
+
+      expect(codex.asked).toEqual(["good"]);
+    });
+
+    it("asks a name once when config.toml holds it too", async () => {
+      const { home, codexHome } = await homeWith(text('{"name":"good"}'));
+      const codex = cli(refused([DEAD]));
+
+      await detectCodexPlugins(codex.run, home, undefined, codexHome);
+
+      expect(codex.asked).toEqual(["good"]);
+    });
+
+    it("does not read it when Codex lists the marketplaces itself", async () => {
+      const { home, codexHome } = await homeWith(NAMED);
+      const run = vi.fn(async () => JSON.stringify({ marketplaces: [], installed: [] }));
+
+      await detectCodexPlugins(run, home, undefined, codexHome);
+
+      expect(run.mock.calls).toHaveLength(1);
+    });
+
+    it("counts the team sync's list as incomplete when the file cannot be used", async () => {
+      const { home, codexHome } = await homeWith(text("s3cret-value {"), [table(MARKETPLACE_NAME, "local", "/srv/team"), table("dead", "local", "/srv/dead")].join("\n"));
+      const adapter = adapterFor(cli(refused([DEAD])).run, home, codexHome);
+
+      await adapter.list();
+
+      expect(adapter.listIncomplete?.()).toBe(true);
+      expect(logged()).not.toContain("s3cret");
+    });
+  });
+
+  describe("in the team sync", () => {
+    const LOG = "codex plugin list of another marketplace failed";
+
+    it("lists the marketplace of the home folder, so that a second copy from it is removed", async () => {
+      const w = await world();
+      await mkdir(join(w.f.home, ".agents", "plugins"), { recursive: true });
+      await writeFile(join(w.f.home, ".agents", "plugins", "marketplace.json"), '{"name":"MH"}');
+      w.codex.others.push({ id: "pengi@MH", name: "pengi", marketplace: "MH" });
+      w.breaks("dead");
+
+      await w.reconcile();
+
+      expect(w.codex.calls).toContainEqual(["plugin", "list", "--json", "-m", "MH"]);
+      expect(w.writes()).toContainEqual(["plugin", "remove", "--json", "pengi@MH"]);
+    });
+
+    it("counts the list as incomplete while a marketplace cannot be loaded", async () => {
+      const codexHome = await codexHomeWith(() => table(MARKETPLACE_NAME, "local", "/srv/team"));
+      const adapter = createCodexAdapter({
+        run: cli(refused([gone("dead", "/srv/dead")])).run,
+        codexHome,
+        root: "/unused",
+        guard: async () => true,
+        platform: process.platform,
+        stateFiles: [],
+        stateGuard: async () => true,
+      });
+
+      await adapter.list();
+
+      expect(adapter.listIncomplete?.()).toBe(true);
+    });
+
+    /** A team plugin that is installed, then a config.toml with the team marketplace and another one. */
+    async function world() {
+      let codex!: ReturnType<typeof fakeCodex>;
+      let broken: string[] | null = null;
+      const f = await fixture({ codexFor: (configFile) => (codex = fakeCodex(configFile, [], join(configFile, "..", "plugins", "cache"))) });
+      const run: ProviderCliRunner = async (input) => {
+        if (broken && input.argv[1] === "marketplace" && input.argv[2] === "list") throw refused(broken.map((name) => gone(name, `/srv/${name}`)));
+        return codex.run(input);
+      };
+      await teamPlugin(f, "pengi");
+      await ownByTeam(f, "pengi");
+      const reconcile = () => f.homeApi({ runCodex: run, detect: async () => ["codex"] }).reconcile();
+      await reconcile();
+      const teamTable = table(MARKETPLACE_NAME, "local", codex.marketplaces.get(MARKETPLACE_NAME)!);
+      const config = async (...tables: string[]) => writeFile(f.configFile, tables.join("\n"));
+      await config(teamTable, table("dead", "local", "/srv/dead"));
+      codex.calls.length = 0;
+      await teamPlugin(f, "pengi", "body-2");
+      await ownByTeam(f, "pengi");
+      const writes = () => codex.calls.filter((argv) => argv.includes("add") || argv.includes("remove"));
+      return { f, codex, reconcile, writes, config, teamTable, breaks: (...names: string[]) => (broken = names) };
+    }
+
+    const limitations = (report: { limitations: { code: string }[] }) => report.limitations.map((entry) => entry.code);
+
+    it("still updates the team copy while another marketplace cannot be loaded", async () => {
+      const w = await world();
+      w.breaks("dead");
+
+      const report = await w.reconcile();
+
+      expect(w.writes()).toEqual([["plugin", "add", "--json", ID]]);
+      expect(limitations(report)).toEqual([]);
+      expect(logged().split("\n")).toContain(LOG);
+      expect(logged()).not.toMatch(/dead|srv/);
+    });
+
+    it.each([
+      ["is one of the broken ones", [MARKETPLACE_NAME], true],
+      ["is not in config.toml", ["dead"], false],
+    ])("writes nothing when the team marketplace %s", async (_, names, listed) => {
+      const w = await world();
+      await w.config(...(listed ? [w.teamTable] : []), table("good", "local", "/srv/good"));
+      w.breaks(...names);
+
+      const report = await w.reconcile();
+
+      expect(w.writes()).toEqual([]);
+      expect(limitations(report)).toEqual(["codex_plugin_command_failed"]);
+    });
   });
 });

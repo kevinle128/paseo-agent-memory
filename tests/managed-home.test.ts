@@ -1,6 +1,7 @@
 import { chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { inspect } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 // Makes the next Cursor copy or symlink fail, or every removal under a path, so a test can see what a failed step leaves.
@@ -1035,5 +1036,21 @@ exit 0
     // The disk keeps the link under its first spelling; what counts is that it still resolves to the plugin.
     expect(await realpath(link)).toBe(await realpath(join(plugins, "pack")));
     expect(await readdir(join(home, ".claude", "skills"))).toHaveLength(1);
+  });
+});
+
+describe.skipIf(process.platform === "win32")("a failed Codex command", () => {
+  it("carries its stderr to the caller, and printing the failure does not show it", async () => {
+    tmp = await realpath(await mkdtemp(join(tmpdir(), "managed-home-stderr-")));
+    const binary = join(tmp, "codex");
+    await writeFile(binary, "#!/bin/sh\necho 'at /private/place' >&2\nexit 1\n", { mode: 0o755 });
+    await chmod(binary, 0o755);
+    const paths = resolvePaths({ SHELL: "/bin/zsh" }, tmp);
+    const run = await createManagedHome({ store: createStore(join(tmp, "store")), paths, env: { PATH: "" }, systemDirs: [], findCodex: async () => binary }).codexRunner();
+
+    const failure = (await run!(["plugin", "marketplace", "list", "--json"]).catch((error: unknown) => error)) as Error & { stderr?: string };
+
+    expect(failure.stderr).toBe("at /private/place\n");
+    expect(`${inspect(failure)} ${JSON.stringify(failure)} ${String(failure)}`).not.toContain("private");
   });
 });

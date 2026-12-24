@@ -2,7 +2,7 @@ import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { HarnessId } from "./harness";
 import { LocalInventoryView } from "./inventory";
-import { DetectedPlugins, InstalledPlugins } from "./plugins";
+import { CodexRepairInput, CodexRepairResult, DetectedPlugins, InstalledPlugins } from "./plugins";
 import { PublishInput, PublishPreview, PublishPreviewInput, PublishResult } from "./publish";
 import { CopyActionResult, CopyChoice, SkillCopiesState, TeamSkillsResult } from "./skill-copies";
 import { SkillHubSnapshot, TeamRequestAct, TeamRequestResult } from "./skill-hub";
@@ -120,6 +120,8 @@ export const pluginsInstalledRpc = defineRpc({
 });
 /** The plugins of every tool on this machine that the upload form offers. */
 export const pluginsDetectedRpc = defineRpc({ name: "plugins.detected", input: empty, output: DetectedPlugins });
+/** Runs the repair that the member confirmed on a broken Codex plugin source. */
+export const codexSourceRepairRpc = defineRpc({ name: "codex.sources.repair", input: CodexRepairInput, output: CodexRepairResult });
 
 /** Whether the OS watchdog gave up restarting this plugin (3 reloads in 5 minutes); the Account screen shows it. */
 export const watchdogRpc = defineRpc({ name: "account.watchdog", input: empty, output: z.object({ gaveUpAt: z.number().optional() }) });

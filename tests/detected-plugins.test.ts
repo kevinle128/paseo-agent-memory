@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { detectPlugins, type DetectPluginsDeps } from "../server/detected-plugins";
 import { agyPluginsDir, cursorLocalPluginsDir, MARKETPLACE_NAME, resolvePaths } from "../server/harness-paths";
+import { detectCodexPlugins } from "../server/provider-marketplace";
 import type { ManagedFile } from "../server/store";
 import { findToolPlugin, listToolPlugins } from "../server/tool-adapters";
 
@@ -159,5 +160,18 @@ describe("detectPlugins", () => {
     );
     expect(result.plugins.map((row) => row.name)).toEqual(["notes"]);
     expect(vi.mocked(console.error).mock.calls.join("\n")).not.toContain(tmp);
+  });
+
+  it("keeps the Codex rows of the other marketplaces when one cannot be listed", async () => {
+    const run = async (argv: string[]) => {
+      if (argv[1] === "marketplace") return JSON.stringify({ marketplaces: [{ name: "first" }, { name: "second" }, { name: "third" }] });
+      const name = argv[argv.indexOf("-m") + 1]!;
+      if (name === "second") throw new Error(`failed at ${tmp}`);
+      return JSON.stringify({ installed: [{ pluginId: `from-${name}@${name}`, name: `from-${name}`, marketplaceName: name, version: "1.0.0", enabled: true }] });
+    };
+
+    const result = await detectPlugins(deps({ codexPlugins: () => detectCodexPlugins(run, home) }));
+
+    expect(result.plugins.map((row) => `${row.tool}:${row.name}`)).toEqual(["codex:from-first", "codex:from-third"]);
   });
 });

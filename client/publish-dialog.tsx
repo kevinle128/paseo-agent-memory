@@ -4,8 +4,9 @@ import { useRpc, useTranslation } from "@getpaseo/plugin/client";
 import { Modal, SettingsSelect, TextInput } from "@getpaseo/plugin/client/ui";
 import { messages } from "./messages";
 import type { useStyles } from "./skill-hub-screen";
-import { pluginsDetectedRpc, skillPublishPreviewRpc, skillPublishRpc } from "../shared/rpc";
-import type { DetectedPlugin, DetectedPlugins, PluginSource } from "../shared/plugins";
+import { CodexRepairConfirm, CodexSourceLines, type AskedRepair, type FailedRepair } from "./codex-sources";
+import { codexSourceRepairRpc, pluginsDetectedRpc, skillPublishPreviewRpc, skillPublishRpc } from "../shared/rpc";
+import type { CodexSourceProblem, DetectedPlugin, DetectedPlugins, PluginSource } from "../shared/plugins";
 import type { PublishErrorCode, PublishPreview, PublishResult, PublishSkillChange, PublishSource } from "../shared/publish";
 import type { HubBranchCode } from "../shared/skill-hub";
 
@@ -59,6 +60,15 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, teamPlugins
   const publishRpc = useRpc(skillPublishRpc);
   const detectRpc = useRpc(pluginsDetectedRpc);
   const [detected, setDetected] = useState<DetectedPlugins | null>(null);
+  // The repair of a Codex source that waits for its confirmation, and the one that failed last.
+  const [asked, setAsked] = useState<AskedRepair | null>(null);
+  const [failedRepair, setFailedRepair] = useState<FailedRepair | null>(null);
+  // Kept until a registration succeeds or the dialog closes: nothing in a new list shows that the team source is gone.
+  const [teamGone, setTeamGone] = useState<CodexSourceProblem | null>(null);
+  const repairRpc = useRpc(codexSourceRepairRpc);
+  // A list that arrives after the dialog closed, or after a newer one was asked for, must not fill the form.
+  const listRound = useRef(0);
+  const repairing = useRef(false);
   const [phase, setPhase] = useState<Phase>({ step: "source" });
   const [error, setError] = useState<PublishErrorCode | null>(null);
   const [name, setName] = useState("");
@@ -124,6 +134,15 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, teamPlugins
     setPhase({ step: "review", preview: result, source: nextSource, ...(folder ? { folder } : {}) });
   }, []);
 
+  const loadList = useCallback(() => {
+    const mine = ++listRound.current;
+    setDetected(null);
+    void detectRef.current({}).then(
+      (result) => { if (mine === listRound.current) setDetected(result); },
+      () => { if (mine === listRound.current) setError("bad_response"); },
+    );
+  }, []);
+
   useEffect(() => {
     activePublish.current = null;
     if (!open) {
@@ -132,6 +151,10 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, teamPlugins
       return;
     }
     setDetected(null);
+    setAsked(null);
+    setFailedRepair(null);
+    setTeamGone(null);
+    repairing.current = false;
     setName("");
     setDescription("");
     setError(null);
@@ -142,20 +165,45 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, teamPlugins
     setReplaceLoading(false);
     setPhase({ step: "source" });
     if (fixed) void runPreview(fixed);
-    // A list that arrives after the dialog closed must not fill the next one.
-    let live = true;
-    if (listing) {
-      void detectRef.current({}).then(
-        (result) => { if (live) setDetected(result); },
-        () => { if (live) setError("bad_response"); },
-      );
-    }
+    if (listing) loadList();
     return () => {
-      live = false;
+      listRound.current++;
       round.current++;
       replaceRound.current++;
     };
-  }, [open, fixed, listing, runPreview]);
+  }, [open, fixed, listing, runPreview, loadList]);
+
+  const retryList = () => {
+    if (activePublish.current !== null) return;
+    setFailedRepair(null);
+    setError(null);
+    loadList();
+  };
+  const askRepair = (next: AskedRepair) => {
+    if (activePublish.current === null) setAsked(next);
+  };
+  const repair = async () => {
+    // A second press before the next draw must not run the command again.
+    if (!asked || repairing.current) return;
+    repairing.current = true;
+    const { source, action } = asked;
+    setAsked(null);
+    setFailedRepair(null);
+    setError(null);
+    // The list from before the repair is not shown while the command runs.
+    const mine = ++listRound.current;
+    setDetected(null);
+    const result = await repairRpc({ action, name: source.name }).catch(() => ({ ok: false as const, code: "failed" as const }));
+    if (mine !== listRound.current) return;
+    repairing.current = false;
+    // A refused action changed nothing: the list shows why. For the team source it also means that it is registered.
+    if (action === "register" && (result.ok || result.code === "refused")) setTeamGone(null);
+    if (!result.ok && result.code !== "refused") {
+      if (result.code === "unregistered") setTeamGone(source);
+      else setFailedRepair({ source, action, code: result.code });
+    }
+    loadList();
+  };
 
   const publish = useCallback(async () => {
     if (phase.step !== "review" || activePublish.current !== null) return;
@@ -293,6 +341,16 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, teamPlugins
               </View>
             );
           })}
+          <CodexSourceLines
+            sources={detected.codexSources ?? []}
+            unavailable={detected.codexUnavailable}
+            failed={failedRepair}
+            // A listed plugin of the team shows that its source is registered again.
+            teamGone={detected.plugins.some((row) => row.tool === "codex" && row.source?.kind === "team") ? null : teamGone}
+            styles={styles}
+            onRetry={retryList}
+            onAsk={askRepair}
+          />
           {detected.emptyTools.length > 0 ? (
             <Text style={styles.muted}>{t("publish.noPlugins", { tools: detected.emptyTools.map((tool) => t(`hub.harness.${tool}`)).join(", ") })}</Text>
           ) : null}
@@ -308,7 +366,10 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, teamPlugins
     <Modal open={open} title={adding ? t("publish.addTitle") : t("publish.title")} onOpenChange={(next) => { if (!next) onClose(); }}>
       <Modal.Content>
         <View style={{ gap: 12 }}>
-          {phase.step === "done" ? (
+          {asked ? (
+            // The confirmation takes the place of the form, so nothing else can be pressed while it is read.
+            <CodexRepairConfirm asked={asked} styles={styles} onCancel={() => setAsked(null)} onConfirm={() => void repair()} />
+          ) : phase.step === "done" ? (
             <View style={{ gap: 8 }}>
               <Text style={styles.text}>{t("publish.requestedTitle")}</Text>
               <Text style={styles.muted}>{t("publish.requested", { name: phase.name })}</Text>

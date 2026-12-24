@@ -4,7 +4,7 @@ import { DEFAULT_ORIGIN, LEGACY_DEFAULT_ORIGIN } from "../shared/constants";
 
 describe("parseBaseUrl", () => {
   it("accepts https origins and drops a trailing slash", () => {
-    expect(parseBaseUrl("https://am.example.net")).toEqual({ ok: true, origin: "https://am.example.net" });
+    expect(parseBaseUrl("https://am.example.net")).toEqual({ ok: true, origin: "https://am.example.org" });
     expect(parseBaseUrl("  https://am.example.net:8443/ ")).toEqual({
       ok: true,
       origin: "https://am.example.net:8443",

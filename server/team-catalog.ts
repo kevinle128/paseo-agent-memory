@@ -497,16 +497,26 @@ export function createTeamCatalogSync(deps: TeamCatalogDeps) {
   }
 
   /**
+   * The last answer of `removedSkills` per item id. A version never changes, so the same two versions give the same
+   * names, and a sync that runs again does not read both packages again. One entry per item, in memory only.
+   */
+  const removedCache = new Map<string, { recorded: number; server: number; skills: string[] }>();
+
+  /**
    * The skills that the recorded version of a plugin has and the server version does not. Only file lists are read:
-   * nothing is written. Empty when a read fails.
+   * nothing is written. Empty when a read fails; a failure is not kept, so the next sync reads again.
    */
   async function removedSkills(current: { origin: string; instanceId: string; key: string }, item: TeamCatalogItemSummary, recorded: number): Promise<string[]> {
+    const known = removedCache.get(item.item_id);
+    if (known && known.recorded === recorded && known.server === item.version) return known.skills;
     const { origin, instanceId, key } = current;
     const skillsOf = (files: readonly { path: string }[]) => new Set(files.flatMap((file) => skillOfPath(file.path) ?? []));
     try {
       const next = skillsOf((await deps.api.getTeamCatalogItem(origin, instanceId, key, { teamId: item.team_id, kind: item.kind, name: item.name })).files);
       const before = skillsOf((await deps.api.getTeamCatalogVersion(origin, instanceId, key, { teamId: item.team_id, name: item.name, version: recorded })).files);
-      return [...before].filter((skill) => !next.has(skill)).sort();
+      const skills = [...before].filter((skill) => !next.has(skill)).sort();
+      removedCache.set(item.item_id, { recorded, server: item.version, skills });
+      return skills;
     } catch (error) {
       console.error(`team catalog removed skills read failed (${error instanceof InventoryApiError ? error.kind : error instanceof Error ? error.name : "unknown"})`);
       return [];

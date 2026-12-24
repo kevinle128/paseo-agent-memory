@@ -602,6 +602,38 @@ describe("SkillHubScreen", () => {
     }
   });
 
+  it("shows a held skill removal as a note on the card and in the detail, not as a problem", () => {
+    // Every colour of this theme is its own name, so a red line can be told from a muted one.
+    const themed = { ...screenProps, theme: { colors: new Proxy({}, { get: (_, name) => String(name) }) }, params: { tab: "team" } };
+    const open = () => {
+      const surface = renderSurface(createElement(SkillHubScreen, themed as unknown as PluginScreenProps));
+      const red = () => surface.styles.filter((style) => style.color === "statusDanger").length;
+      const card = red();
+      surface.press.find((item) => item.label === "alpha-plugin")?.onPress?.();
+      surface.styles.length = 0;
+      surface.texts.length = 0;
+      surface.rerender();
+      return { surface, card, detail: red() };
+    };
+    const plain = open();
+    (hub as { sync?: unknown }).sync = {
+      listFailed: false,
+      delivered: [],
+      issues: [{ kind: "plugin", name: "alpha-plugin", teamId: "team-1", code: "removal_held", removedSkills: ["review"] }],
+    };
+    try {
+      const held = open();
+      const sentence = 'hub.issue.removal_held {"skills":"review","plugin":"alpha-plugin"}';
+      // Once on the card and once in the detail, which is drawn over it.
+      expect(held.surface.texts.filter((item) => item === sentence)).toHaveLength(2);
+      expect(held.surface.texts.join("\n")).not.toContain("hub.issueCount");
+      expect(held.surface.texts).not.toContain("hub.issue.replaced_local_copy");
+      expect({ card: held.card, detail: held.detail }).toEqual({ card: plain.card, detail: plain.detail });
+    } finally {
+      delete (hub as { sync?: unknown }).sync;
+    }
+  });
+
   it("shows a failed rescan on the Team's plugin tab, since the pull did not run", () => {
     const saved = inventoryData;
     inventoryData = { state: "connected", scanning: false, items: [], error: "bad_response" };

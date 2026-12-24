@@ -36,7 +36,9 @@ import { MergeDialog } from "./merge-dialog";
 import { ReviewRequestDialog } from "./review-request-dialog";
 import { SendChangeDialog, changeErrorKey, type ChangeTarget } from "./send-change-dialog";
 import {
+  HUB_PARTS,
   HUB_TABS,
+  hubBarTab,
   buildHubScreen,
   changeCardState,
   explanationFor,
@@ -1325,6 +1327,7 @@ export function SkillHubScreen({
           </View>
         ))}
         </View>
+        <Text style={styles.muted}>{t("hub.pluginOnlyTeam")}</Text>
         {teamSkills?.supported ? (
           <TeamSkillsSection skills={teamSkills.skills} failed={!teamSkills.ok} styles={styles} onOpen={(row) => setCopyTarget(row.name)} />
         ) : null}
@@ -1372,16 +1375,17 @@ export function SkillHubScreen({
       </View>
       <View style={styles.tabs}>
         {HUB_TABS.map((tab) => {
-          const on = model.tab === tab;
+          const on = hubBarTab(model.tab) === tab;
           // Admins see how many requests wait for them on the tab that holds them.
-          const waiting = tab === "team" ? model.requests.pending : 0;
+          const waiting = tab === "manage" ? model.requests.pending : 0;
           return (
             <Pressable
               key={tab}
               testID={`hub-tab-${tab}`}
               accessibilityRole="button"
               accessibilityLabel={waiting > 0 ? t("hub.nav.teamWaiting", { count: waiting }) : t(`hub.nav.${tab}`)}
-              onPress={() => selectTab(tab)}
+              // A press on the open managing tab keeps its part.
+              onPress={() => selectTab(tab !== "manage" ? tab : on ? model.tab : "skills")}
               style={on ? styles.tabOn : styles.tab}
             >
               <Text style={on ? styles.tabTextOn : styles.tabText}>{t(`hub.nav.${tab}`)}</Text>
@@ -1394,6 +1398,34 @@ export function SkillHubScreen({
           );
         })}
       </View>
+      {hubBarTab(model.tab) === "manage" ? (
+        <View style={{ gap: 12 }}>
+          <Text style={styles.title}>{t("hub.nav.manage")}</Text>
+          <View style={styles.row}>
+            {HUB_PARTS.map((part) => {
+              const on = model.tab === part;
+              const waiting = part === "team" ? model.requests.pending : 0;
+              return (
+                <Pressable
+                  key={part}
+                  testID={`hub-part-${part}`}
+                  accessibilityRole="tab"
+                  accessibilityState={{ selected: on }}
+                  onPress={() => selectTab(part)}
+                  style={on ? styles.tabOn : styles.tab}
+                >
+                  <Text style={on ? styles.tabTextOn : styles.tabText}>{t(part === "skills" ? "hub.parts.skill" : "hub.parts.plugin")}</Text>
+                  {waiting > 0 ? (
+                    <View testID="hub-part-badge" style={styles.chip}>
+                      <Text style={styles.chipText}>{waiting}</Text>
+                    </View>
+                  ) : null}
+                </Pressable>
+              );
+            })}
+          </View>
+        </View>
+      ) : null}
       {model.loading ? <ActivityIndicator /> : null}
       {model.loadFailed ? <Text style={styles.error}>{t("hub.loadFailed")}</Text> : null}
       {model.signedOut && !model.loading ? (
@@ -1464,7 +1496,7 @@ export function SkillHubScreen({
       <Modal open={score !== null} title={t("hub.scoreTitle")} onOpenChange={(open) => { if (!open) setScore(null); }}>
         <Modal.Content>{score ? <ScoreCopy score={score} /> : null}</Modal.Content>
       </Modal>
-      <Modal open={selected !== null} title={selected?.label ?? t("hub.nav.skills")} onOpenChange={(open) => { if (!open) setSkillKey(null); }}>
+      <Modal open={selected !== null} title={selected?.label ?? t("hub.parts.skill")} onOpenChange={(open) => { if (!open) setSkillKey(null); }}>
         <Modal.Content>
           {selected ? (
             <View style={{ gap: 8 }}>
@@ -1524,7 +1556,7 @@ export function SkillHubScreen({
           ) : null}
         </Modal.Content>
       </Modal>
-      <Modal open={selectedTeam !== null} title={selectedTeam?.name ?? t("hub.nav.team")} onOpenChange={(open) => { if (!open) setTeamId(null); }}>
+      <Modal open={selectedTeam !== null} title={selectedTeam?.name ?? t("hub.parts.plugin")} onOpenChange={(open) => { if (!open) setTeamId(null); }}>
         <Modal.Content>
           {selectedTeam ? (
             <View style={{ gap: 8 }}>

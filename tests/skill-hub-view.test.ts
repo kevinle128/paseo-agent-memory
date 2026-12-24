@@ -4,7 +4,9 @@ import type { InstalledPlugin } from "../shared/plugins";
 import type { HubRequest, HubUsageEvent, SkillHubSnapshot } from "../shared/skill-hub";
 import en from "../client/locales/en.json";
 import {
+  HUB_PARTS,
   HUB_TABS,
+  hubBarTab,
   buildHubScreen,
   buildSkillCards,
   explanationFor,
@@ -90,8 +92,16 @@ const inventory = {
 };
 
 describe("Skill Hub view", () => {
-  it("keeps four tabs, opens the hub on Dashboard, and sends an old approvals route to the team tab", () => {
-    expect(HUB_TABS).toEqual(["home", "skills", "team", "health"]);
+  it("shows three tabs, with skills and team as the two parts of the managing tab", () => {
+    expect(HUB_TABS).toEqual(["home", "manage", "health"]);
+    expect(HUB_PARTS).toEqual(["skills", "team"]);
+    expect(HUB_PARTS.map(hubBarTab)).toEqual(["manage", "manage"]);
+    expect([hubBarTab("home"), hubBarTab("health")]).toEqual(["home", "health"]);
+  });
+
+  it("opens the hub on Dashboard, keeps the old addresses, and sends an old approvals route to the team part", () => {
+    for (const tab of ["home", "skills", "team", "health"]) expect(hubTab(tab)).toBe(tab);
+    expect(hubTab("manage")).toBe("home");
     expect(hubTab(undefined)).toBe("home");
     expect(hubTab("nope")).toBe("home");
     expect(hubTab("review")).toBe("team");

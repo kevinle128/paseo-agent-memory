@@ -243,15 +243,13 @@ describe("readPublishFiles parent folder", () => {
 });
 
 describe("resolveSourceDir", () => {
-  it("accepts an absolute folder and a ~/ path", async () => {
+  it("accepts an absolute folder", async () => {
     await mkdir(join(root, "skills", "a"), { recursive: true });
     expect(await resolveSourceDir(join(root, "skills", "a"))).toBe(join(root, "skills", "a"));
-    expect(await resolveSourceDir("~/skills/a", root)).toBe(join(root, "skills", "a"));
   });
 
-  it("refuses a zip, a relative path, a missing path and a file", async () => {
+  it("refuses a relative path, a missing path and a file", async () => {
     await put("f.txt", "x");
-    expect(await codeOf(() => resolveSourceDir("/tmp/plugin.zip"))).toBe("zip_unsupported");
     expect(await codeOf(() => resolveSourceDir("skills/a"))).toBe("not_found");
     expect(await codeOf(() => resolveSourceDir(join(root, "missing")))).toBe("not_found");
     expect(await codeOf(() => resolveSourceDir(join(root, "f.txt")))).toBe("not_a_folder");

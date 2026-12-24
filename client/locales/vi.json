@@ -411,9 +411,30 @@
     "title": "Tải lên plugin cho team",
     "upload": "Tải lên",
     "lead": "Đăng một thư mục plugin từ máy này. Mọi người trong team sẽ được cài vào máy của họ, nên hãy kiểm tra các file trước.",
-    "sourceLabel": "Thư mục plugin trên máy này",
-    "sourcePlaceholder": "/Users/ban/plugins/my-plugin hoặc ~/plugins/my-plugin",
-    "sourceHint": "Gõ đường dẫn thư mục plugin (cần có file manifest của plugin). Plugin chỉ đọc trên máy này. Chưa hỗ trợ file .zip. Muốn chia sẻ một skill thì thêm nó vào plugin của team từ màn hình chi tiết của skill.",
+    "pickLead": "Chọn một plugin mà hệ thống đã tìm thấy trên máy này. Không còn ô gõ đường dẫn thư mục. Plugin chưa cài vào công cụ nào thì không có trong danh sách.",
+    "detecting": "Đang tìm plugin trên máy này...",
+    "version": "Phiên bản {{version}}",
+    "source": {
+      "marketplace": "Marketplace {{name}}",
+      "local": "Thư mục trên máy",
+      "team": "Cài từ team"
+    },
+    "inTeam": {
+      "installed": "Đã có trong team (không tải lên lại)",
+      "same": "Đã có trong team",
+      "no": "Chưa có trong team"
+    },
+    "blocked": {
+      "no_folder": "Codex không cho biết thư mục của plugin này",
+      "folder_missing": "Thư mục của plugin này không còn trên máy",
+      "outside_marketplace": "Thư mục của plugin này nằm ngoài marketplace của nó",
+      "version_differs": "Bản trong marketplace ({{marketplace}}) khác bản đã cài ({{installed}})"
+    },
+    "noPlugins": "Không tìm thấy plugin nào của {{tools}}.",
+    "checkTitle": "Kiểm tra trước khi gửi: {{name}}",
+    "checkSize": "{{count}} file, {{size}} (giới hạn 10 MB hoặc 1000 file)",
+    "checkSecrets": "Bỏ ra, không gửi: {{files}} (tên file bí mật)",
+    "requestForAdmin": "Gửi yêu cầu cho admin duyệt",
     "check": "Kiểm tra file",
     "checking": "Đang đọc thư mục...",
     "fromSkill": "Skill trên máy này: {{name}}",
@@ -461,9 +482,8 @@
   },
   "publishErrors": {
     "signed_out": "Hãy đăng nhập Agent-Memory trước.",
-    "not_found": "Không tìm thấy thư mục ở đường dẫn đó.",
-    "not_a_folder": "Đường dẫn đó là một file, không phải thư mục.",
-    "zip_unsupported": "Chưa hỗ trợ file .zip. Hãy giải nén rồi chọn thư mục.",
+    "not_found": "Không tìm thấy thư mục cần đọc trên máy này. Hãy chọn lại.",
+    "not_a_folder": "Mục đã chọn là một file, không phải thư mục.",
     "not_a_skill": "Thư mục này không phải skill: cần có SKILL.md ở ngay trong thư mục.",
     "not_a_plugin": "Thư mục này không phải plugin: cần có file manifest của plugin.",
     "too_many_files": "Thư mục có quá nhiều file (tối đa 1000).",

@@ -301,10 +301,10 @@ describe("SkillHubScreen", () => {
     rescanHandler = preview;
     try {
       const team = renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab: "team" } } as unknown as PluginScreenProps));
-      expect(team.texts.join("\n")).not.toContain("publish.lead");
+      expect(team.texts.join("\n")).not.toContain("publish.pickLead");
       team.press.find((item) => item.testID === "hub-upload")?.onPress?.();
       team.rerender();
-      expect(team.texts.join("\n")).toContain("publish.lead");
+      expect(team.texts.join("\n")).toContain("publish.pickLead");
       expect(team.texts.join("\n")).not.toContain("publish.kindLabel");
 
       const home = renderSurface(createElement(SkillHubScreen, screenProps as unknown as PluginScreenProps));
@@ -519,6 +519,10 @@ describe("SkillHubScreen", () => {
   it("pulls on this machine after a request is sent, then reloads the hub", async () => {
     const calls: string[] = [];
     rescanHandler = async (_input, name) => {
+      // The upload form reads the list of plugins first. It is not a step of the request.
+      if (name === "plugins.detected") {
+        return { plugins: [{ tool: "claude", name: "p", version: "1.0.0", source: null, choice: { claudePlugin: "p@market" } }], emptyTools: [] };
+      }
       calls.push(name ?? "");
       if (name === "skill.publish-preview") {
         return { state: "ok", folder: "~/p", files: [{ path: "plugin.json", bytes: 2 }], sentBytes: 2, defaultName: "p", teams: [{ teamId: "team-1", name: "t" }] };
@@ -531,9 +535,9 @@ describe("SkillHubScreen", () => {
       const team = renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab: "team" } } as unknown as PluginScreenProps));
       team.press.find((item) => item.testID === "hub-upload")?.onPress?.();
       team.rerender();
-      team.inputs.find((item) => item.placeholder === "publish.sourcePlaceholder")?.onChangeText("~/p");
+      await new Promise((resolve) => setTimeout(resolve, 0));
       team.rerender();
-      team.press.find((item) => item.testID === "publish-check")?.onPress?.();
+      team.press.find((item) => item.testID === "publish-pick-claude-p")?.onPress?.();
       await new Promise((resolve) => setTimeout(resolve, 0));
       team.rerender();
       team.press.find((item) => item.testID === "publish-submit")?.onPress?.();
@@ -669,11 +673,11 @@ describe("SkillHubScreen", () => {
     const team = renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab: "team" } } as unknown as PluginScreenProps));
     team.press.find((item) => item.testID === "hub-upload")?.onPress?.();
     team.rerender();
-    expect(team.texts.join("\n")).toContain("publish.lead");
+    expect(team.texts.join("\n")).toContain("publish.pickLead");
     statusData = { state: "signed_out", origin: "https://panel.example" };
     try {
       team.rerender();
-      expect(team.texts.join("\n")).not.toContain("publish.lead");
+      expect(team.texts.join("\n")).not.toContain("publish.pickLead");
     } finally {
       statusData = connectedStatus;
     }

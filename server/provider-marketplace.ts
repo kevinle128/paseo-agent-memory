@@ -1,9 +1,11 @@
 import { randomBytes } from "node:crypto";
 import { lstat, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
+import type { PluginBlock, PluginSource } from "../shared/plugins";
+import { gitSource } from "./claude-plugins";
 import { MARKETPLACE_NAME } from "./harness-paths";
-import { CODEX_MANIFEST, hashTree } from "./local-tree";
+import { CODEX_MANIFEST, hashTree, installedVersion, isStrictlyInside, readVersions } from "./local-tree";
 import { replaceWithCopy } from "./replace-folder";
 import type { ToolAdapter, ToolCopy, ToolPlugin } from "./tool-flow";
 
@@ -42,7 +44,16 @@ interface Installed {
 const ClaudeMarketplace = z.object({ name: z.string(), path: z.string().optional() });
 const ClaudePlugin = z.object({ id: z.string(), scope: z.string(), enabled: z.boolean(), version: z.string().optional() });
 const CodexMarketplace = z.object({ name: z.string(), root: z.string().optional() });
-const CodexPlugin = z.object({ pluginId: z.string(), name: z.string(), marketplaceName: z.string(), enabled: z.boolean(), version: z.string().optional() });
+const CodexPlugin = z.object({
+  pluginId: z.string(),
+  name: z.string(),
+  marketplaceName: z.string(),
+  enabled: z.boolean(),
+  version: z.string().optional(),
+  // Read only for the upload list, and optional there: another Codex version may give another shape.
+  source: z.unknown().optional(),
+  marketplaceSource: z.unknown().optional(),
+});
 
 /** The rows of a list that fit `schema`. A row of another shape (a marketplace or plugin kind this code does not know) is skipped. */
 function rows<T>(schema: z.ZodType<T>, value: unknown): T[] {
@@ -177,7 +188,7 @@ async function register(input: Pick<MarketplaceInput, "tool" | "root">, run: Pro
     if (!(await isSameDirectory(ours?.path, root))) await run(["plugin", "marketplace", "add", "--json", root]);
     return;
   }
-  const listed = rows(CodexMarketplace, field(JSON.parse(await run(["plugin", "marketplace", "list", "--json"])), "marketplaces"));
+  const listed = await codexMarketplaces(run);
   const ours = listed.find((entry) => entry.name === MARKETPLACE_NAME);
   if (ours && (await isSameDirectory(ours.root, root))) return;
   // Codex refuses to add a name that is registered from another folder.
@@ -185,21 +196,110 @@ async function register(input: Pick<MarketplaceInput, "tool" | "root">, run: Pro
   await run(["plugin", "marketplace", "add", "--json", root]);
 }
 
+async function codexMarketplaces(run: ProviderRun): Promise<z.infer<typeof CodexMarketplace>[]> {
+  return rows(CodexMarketplace, field(JSON.parse(await run(["plugin", "marketplace", "list", "--json"])), "marketplaces"));
+}
+
+/** What `codex plugin list` gives as installed, for the named marketplaces or for every configured one. */
+async function codexInstalled(run: ProviderRun, marketplaces?: readonly string[]): Promise<z.infer<typeof CodexPlugin>[]> {
+  // An unfiltered `codex plugin list` also asks OpenAI for its remote marketplace and can wait without end.
+  // Each configured marketplace is listed from disk, so a plugin of the remote marketplace is not seen.
+  const names = marketplaces ?? (await codexMarketplaces(run)).map((row) => row.name);
+  const installed: unknown[] = [];
+  for (const name of names) {
+    const listed = field(JSON.parse(await run(["plugin", "list", "--json", "-m", name])), "installed");
+    if (!Array.isArray(listed)) throw new Error("not a list");
+    installed.push(...listed);
+  }
+  return rows(CodexPlugin, installed);
+}
+
+/** One installed Codex plugin, as the upload list needs it. */
+export interface CodexDetected {
+  name: string;
+  marketplace: string;
+  version: string;
+  source: PluginSource | null;
+  /** The folder an upload reads. It stays on the daemon host. Absent when the plugin cannot be uploaded. */
+  dir?: string;
+  blocked?: PluginBlock;
+}
+
+function codexSource(value: unknown, marketplace: string): PluginSource | null {
+  const type = field(value, "sourceType");
+  const address = field(value, "source");
+  if (type === "local") return { kind: "local" };
+  return type === "git" && typeof address === "string" ? gitSource(address, marketplace) : null;
+}
+
+/**
+ * Whether `dir` is the folder `inner` or a folder above it, by device and inode. A folder can have a second name
+ * that `realpath` keeps, such as a volume alias, so the two paths alone do not always show this.
+ */
+async function isSameFolderOrAbove(dir: string, inner: string): Promise<boolean> {
+  const taken = await stat(dir, { bigint: true });
+  // Some file systems give no inode number and report 0: the number then does not identify a folder.
+  if (taken.ino === 0n) return false;
+  for (let at = inner; ; at = dirname(at)) {
+    const other = await stat(at, { bigint: true }).catch(() => null);
+    if (other && other.dev === taken.dev && other.ino === taken.ino) return true;
+    if (at === dirname(at)) return false;
+  }
+}
+
+/**
+ * The folder Codex names for this plugin, or why it cannot be uploaded. It must be the folder of its marketplace
+ * or inside it, so that a marketplace entry cannot name another folder of this machine, and it is never the home
+ * folder or a folder above it. It is the marketplace copy, which can be newer than the installed one, so its
+ * version must be the installed version: the files sent are then the version the member runs.
+ */
+async function codexFolder(source: unknown, installedVersionText: string, marketplaceRoot: string | undefined, home: string): Promise<{ dir: string } | { blocked: PluginBlock }> {
+  const path = field(source, "path");
+  if (typeof path !== "string" || !isAbsolute(path)) return { blocked: { reason: "no_folder" } };
+  let dir: string;
+  let versions: Record<string, string>;
+  try {
+    dir = await realpath(path);
+    // Nothing in the folder is read before it is known to belong to the marketplace folder.
+    const root = marketplaceRoot && isAbsolute(marketplaceRoot) ? await realpath(marketplaceRoot).catch(() => null) : null;
+    if (!root || (dir !== root && !isStrictlyInside(root, dir))) return { blocked: { reason: "outside_marketplace" } };
+    // The home folder, or a folder above it, holds far more than a plugin: it is never taken.
+    const person = await realpath(home).catch(() => home);
+    if (dir === person || isStrictlyInside(dir, person) || (await isSameFolderOrAbove(dir, person))) return { blocked: { reason: "outside_marketplace" } };
+    if (!(await stat(dir)).isDirectory()) return { blocked: { reason: "folder_missing" } };
+    versions = await readVersions(dir);
+  } catch {
+    return { blocked: { reason: "folder_missing" } };
+  }
+  const found = versions[CODEX_MANIFEST] ?? installedVersion(versions) ?? "";
+  return found === installedVersionText
+    ? { dir }
+    : { blocked: { reason: "version_differs", marketplaceVersion: found, installedVersion: installedVersionText } };
+}
+
+/**
+ * The installed Codex plugins with their source and folder. With `marketplace`, only that one is asked: a
+ * preview and a publish resolve a row again and take the folder from the new answer.
+ */
+export async function detectCodexPlugins(run: ProviderRun, home: string, marketplace?: string): Promise<CodexDetected[]> {
+  const out: CodexDetected[] = [];
+  const listed = await codexMarketplaces(run);
+  const roots = new Map(listed.map((row) => [row.name, row.root]));
+  for (const row of await codexInstalled(run, marketplace === undefined ? listed.map((entry) => entry.name) : [marketplace])) {
+    const base = { name: row.name, marketplace: row.marketplaceName, version: row.version ?? "" };
+    // A plugin of the Agent-Memory marketplace came from the team.
+    if (row.marketplaceName === MARKETPLACE_NAME) out.push({ ...base, source: { kind: "team" } });
+    else out.push({ ...base, source: codexSource(row.marketplaceSource, row.marketplaceName), ...(await codexFolder(row.source, base.version, roots.get(row.marketplaceName), home)) });
+  }
+  return out;
+}
+
 async function listInstalled(tool: ProviderTool, run: ProviderRun): Promise<Installed[]> {
   if (tool === "claude") {
     const out = JSON.parse(await run(["plugin", "list", "--json"])) as unknown;
     return rows(ClaudePlugin, out).map((row) => ({ id: row.id, ...splitId(row.id), enabled: row.enabled, scope: row.scope, ...(row.version ? { version: row.version } : {}) }));
   }
-  // An unfiltered `codex plugin list` also asks OpenAI for its remote marketplace and can wait without end.
-  // Each configured marketplace is listed from disk, so a plugin of the remote marketplace is not seen.
-  const marketplaces = rows(CodexMarketplace, field(JSON.parse(await run(["plugin", "marketplace", "list", "--json"])), "marketplaces"));
-  const installed: unknown[] = [];
-  for (const { name } of marketplaces) {
-    const listed = field(JSON.parse(await run(["plugin", "list", "--json", "-m", name])), "installed");
-    if (!Array.isArray(listed)) throw new Error("not a list");
-    installed.push(...listed);
-  }
-  return rows(CodexPlugin, installed).map((row) => ({
+  return (await codexInstalled(run)).map((row) => ({
     id: row.pluginId,
     name: row.name,
     marketplace: row.marketplaceName,

@@ -2,7 +2,7 @@ import { open, readFile, realpath, stat } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
 import { localSkillNameError } from "../shared/inventory";
-import type { InstalledPlugin } from "../shared/plugins";
+import type { InstalledPlugin, PluginSource } from "../shared/plugins";
 import { CLAUDE_PLUGIN_KEY } from "../shared/publish";
 import type { Paths } from "./harness-paths";
 import { isStrictlyInside, listContainedSkills } from "./local-tree";
@@ -33,6 +33,7 @@ const Entry = z.object({
   projectPath: z.string().optional(),
 });
 const InstalledFile = z.object({ plugins: z.record(z.string(), z.array(z.unknown())) });
+const MarketplaceFile = z.record(z.string(), z.unknown());
 
 async function canonical(path: string): Promise<string> {
   try {
@@ -50,12 +51,17 @@ export function resetClaudePluginLog(): void {
   loggedFailures.clear();
 }
 
+/** The JSON of one of Claude Code's plugin files. */
+async function readListFile(file: string): Promise<unknown> {
+  // stat follows a link: the list may be a link to a regular file, but never to a folder or a device.
+  const info = await stat(file);
+  if (!info.isFile() || info.size > MAX_LIST_BYTES) throw new Error("not a plugin list");
+  return JSON.parse(await readFile(file, "utf8"));
+}
+
 async function readInstalledFile(file: string): Promise<z.infer<typeof InstalledFile> | null> {
   try {
-    // stat follows a link: the list may be a link to a regular file, but never to a folder or a device.
-    const info = await stat(file);
-    if (!info.isFile() || info.size > MAX_LIST_BYTES) throw new Error("not a plugin list");
-    const parsed = InstalledFile.safeParse(JSON.parse(await readFile(file, "utf8")));
+    const parsed = InstalledFile.safeParse(await readListFile(file));
     if (!parsed.success) throw new Error("not a plugin list");
     return parsed.data;
   } catch (error) {
@@ -67,6 +73,43 @@ async function readInstalledFile(file: string): Promise<z.infer<typeof Installed
     }
     return null;
   }
+}
+
+const GITHUB_ADDRESS = /^(?:(?:https?|ssh|git):\/\/(?:[^/]*@)?github\.com(?::\d+)?\/|(?:[^/@]*@)?github\.com:)([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/i;
+
+/**
+ * The source of a git marketplace address. Only the owner and the repository are taken from a GitHub
+ * address, and nothing from any other one, so a login part never leaves this function.
+ */
+export function gitSource(address: string, marketplace: string): PluginSource {
+  const match = GITHUB_ADDRESS.exec(address);
+  return match ? { kind: "github", repo: `${match[1]}/${match[2]}` } : { kind: "marketplace", name: marketplace };
+}
+
+const Marketplace = z.object({ source: z.object({ source: z.string(), repo: z.string().optional(), url: z.string().optional() }) });
+
+function marketplaceSource(name: string, { source, repo, url }: z.infer<typeof Marketplace>["source"]): PluginSource | null {
+  if (source === "github") return repo && /^[\w.-]+\/[\w.-]+$/.test(repo) ? { kind: "github", repo } : null;
+  if (source === "git") return url ? gitSource(url, name) : null;
+  if (source === "url") return { kind: "marketplace", name };
+  return source === "directory" || source === "file" ? { kind: "local" } : null;
+}
+
+/** The source of each marketplace Claude Code added. A marketplace whose source cannot be read is left out. */
+export async function readMarketplaceSources(paths: Paths): Promise<Map<string, PluginSource>> {
+  const found = new Map<string, PluginSource>();
+  let listed: z.infer<typeof MarketplaceFile>;
+  try {
+    listed = MarketplaceFile.parse(await readListFile(join(paths.home, ".claude", "plugins", "known_marketplaces.json")));
+  } catch {
+    return found;
+  }
+  for (const [name, raw] of Object.entries(listed)) {
+    const parsed = Marketplace.safeParse(raw);
+    const source = parsed.success ? marketplaceSource(name, parsed.data.source) : null;
+    if (source) found.set(name, source);
+  }
+  return found;
 }
 
 /**

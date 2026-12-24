@@ -694,6 +694,8 @@ export function createManagedHome(deps: ManagedHomeDeps) {
     /** Unqueued body. Callers that already hold `enqueue` use this; `reconcile` takes the queue. */
     reconcileOnce,
     reconcile: (options?: { force?: boolean }) => enqueue(() => reconcileOnce(options)),
+    /** The `codex` command as a pass runs it, for reads outside a pass. Null when it was not found. */
+    codexRunner: () => providerRunner("codex"),
   };
 }
 

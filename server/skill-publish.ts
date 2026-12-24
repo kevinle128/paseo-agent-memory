@@ -31,6 +31,8 @@ import {
 } from "./publish-local";
 import { hashDiskTree, hashTeamCatalogFiles, skillFolderRel } from "./team-catalog";
 import type { ClaudePlugin } from "./claude-plugins";
+import type { CodexDetected } from "./provider-marketplace";
+import { findToolPlugin } from "./tool-adapters";
 import { agentMemoryPluginsDir, agentMemorySkillsDir, agyPluginsDir, cursorLocalPluginsDir, type Paths } from "./harness-paths";
 import { MANIFEST_FILES, isStrictlyInside } from "./local-tree";
 import { ownParentInside } from "./own-parent";
@@ -47,6 +49,8 @@ export interface SkillPublishDeps {
   locateSkills(): Promise<readonly LocatedSkill[]>;
   /** The plugins Claude Code installed. A `claudePlugin` source resolves only through this list. */
   claudePlugins?(): Promise<readonly ClaudePlugin[]>;
+  /** The plugins Codex installed from one marketplace. A Codex source resolves only through this list. */
+  codexPlugins?(marketplace: string): Promise<readonly CodexDetected[]>;
   /**
    * A publish that went through installs the plugin on this machine: the uploader counts as having asked for it.
    * A failure here does not undo the publish; the member can press Install.
@@ -284,17 +288,26 @@ export function createSkillPublish(deps: SkillPublishDeps) {
   }
 
   /**
-   * A typed path, the install folder of a Claude plugin found by key, or a team plugin with an installed
-   * skill added. `name` is what the package is called unless the admin types another name.
+   * The folder of a plugin found on this machine, or a team plugin with an installed skill added. The folder
+   * always comes from the tool's own list, asked now, never from the client. `name` is what the package is
+   * called unless the admin types another name.
    */
   async function resolveSource(source: PublishSource, s: Session): Promise<Resolved> {
-    if ("path" in source) {
-      // The same home as the `~` the preview shows, so a folder it named is read back from there.
-      const dir = await resolveSourceDir(source.path, home());
-      return { dir, name: basename(dir) };
+    if ("codexPlugin" in source) {
+      const row = (await (deps.codexPlugins?.(source.codexMarketplace) ?? [])).find(
+        (item) => item.name === source.codexPlugin && item.marketplace === source.codexMarketplace,
+      );
+      // The marketplace copy moved on since the list: it is no longer the version the member runs.
+      if (row?.blocked?.reason === "version_differs") throw new Refused("changed");
+      if (!row?.dir) throw new Refused("not_found");
+      return { dir: await resolveSourceDir(row.dir), name: row.name };
+    }
+    if ("tool" in source) {
+      const row = await findToolPlugin(deps.paths, source.tool, source.slot);
+      if (!row) throw new Refused("not_found");
+      return { dir: row.dir, name: row.slot };
     }
     if ("claudePlugin" in source) {
-      // The key is only a lookup: the folder always comes from the installed list, never from the client.
       const plugin = (await (deps.claudePlugins?.() ?? [])).find((item) => item.key === source.claudePlugin);
       if (!plugin) throw new Refused("not_found");
       // The install folder is named after the version, so the package takes the plugin's name instead.
@@ -450,9 +463,11 @@ export function createSkillPublish(deps: SkillPublishDeps) {
       const skillFiles = add ? sent.filter((file) => file.path.startsWith(prefix) && (!ticked || ticked.has(file.path))) : [];
       const replaced = add ? replacedSkill(resolved, await readPublishFiles(resolved.dir, skillFiles)) : null;
       const copies = "claudePlugin" in parsed.data.source ? await otherCopies(resolved.dir, resolved.name) : [];
+      // A Codex, Cursor or Antigravity source carries no folder, in the request or in the answer.
+      const folderless = "codexPlugin" in parsed.data.source || "tool" in parsed.data.source;
       return PublishPreview.parse({
         state: "ok",
-        folder: formatDisplayFolder(add ? add.skillDir : resolved.dir, home()),
+        folder: folderless ? "" : formatDisplayFolder(add ? add.skillDir : resolved.dir, home()),
         files: files.map((file) => ({ path: file.path, bytes: file.bytes, ...(file.skipped ? { skipped: file.skipped } : {}) })),
         sentBytes: sent.reduce((sum, file) => sum + file.bytes, 0),
         defaultName: localSkillNameError(resolved.name) === null ? resolved.name : "",

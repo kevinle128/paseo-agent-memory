@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.14.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.13.0...v0.14.0) (2026-12-24)
+
+
+### Features
+
+* install a new team plugin version in the background ([afb9c79](https://github.com/kevinle128/paseo-agent-memory/commit/afb9c79144dee22def0c59ff761376dc4eeb6a66))
+* install a new team plugin version in the background ([f5b2813](https://github.com/kevinle128/paseo-agent-memory/commit/f5b28130468b3cd388b464de90b8b0be5c28db3f))
+* upload a team plugin from the list of detected plugins ([#93](https://github.com/kevinle128/paseo-agent-memory/issues/93)) ([188fce4](https://github.com/kevinle128/paseo-agent-memory/commit/188fce4a72c057973cb483b8697a117f4623b6e2))
+
 ## [0.13.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.12.0...v0.13.0) (2026-12-24)
 
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.13.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.12.0...v0.13.0) (2026-12-24)
+
+
+### Features
+
+* merge the two skill tabs into one tab with a Skill part and a Plugin part ([#89](https://github.com/kevinle128/paseo-agent-memory/issues/89)) ([16de6f4](https://github.com/kevinle128/paseo-agent-memory/commit/16de6f4ced02a2cc546534d661959d1744a2b42b))
+
 ## [0.12.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.11.0...v0.12.0) (2026-12-24)
 
 

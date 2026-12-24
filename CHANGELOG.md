@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.15.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.14.0...v0.15.0) (2026-12-24)
+
+
+### Features
+
+* send only the changed files of a team plugin ([#96](https://github.com/kevinle128/paseo-agent-memory/issues/96)) ([4fe139e](https://github.com/kevinle128/paseo-agent-memory/commit/4fe139e24cf099ab801591a748e1aef67bb76e1d))
+
 ## [0.14.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.13.0...v0.14.0) (2026-12-24)
 
 

@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.12.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.11.0...v0.12.0) (2026-12-24)
+
+
+### Features
+
+* show the held-copy merge as a git diff and preview it before accept ([#86](https://github.com/kevinle128/paseo-agent-memory/issues/86)) ([660366c](https://github.com/kevinle128/paseo-agent-memory/commit/660366cefa4472aedb33e660d1f068fd2f8b165e))
+
+
+### Bug Fixes
+
+* show a held skill removal as a note and read its file lists once ([#87](https://github.com/kevinle128/paseo-agent-memory/issues/87)) ([344cb89](https://github.com/kevinle128/paseo-agent-memory/commit/344cb89aedce10b433a5a1a29477402f49043d2e))
+* tell a member when their edits keep a skill the admin removed ([#84](https://github.com/kevinle128/paseo-agent-memory/issues/84)) ([83c63dd](https://github.com/kevinle128/paseo-agent-memory/commit/83c63dd98782082f81b6276fb35bb624f688bee3))
+
 ## [0.11.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.10.2...v0.11.0) (2026-12-22)
 
 

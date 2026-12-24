@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, realpath, rm, symlink, utimes, writeFile } from "node:f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createPluginDescriber, descriptionFromSkillText, listClaudePlugins, resetClaudePluginLog } from "../server/claude-plugins";
+import { createPluginDescriber, descriptionFromSkillText, listClaudePlugins, readMarketplaceSources, resetClaudePluginLog } from "../server/claude-plugins";
 import { resolvePaths } from "../server/harness-paths";
 
 let tmp = "";
@@ -295,3 +295,67 @@ describe("createPluginDescriber", () => {
   });
 });
 
+
+describe("readMarketplaceSources", () => {
+  const writeMarketplaces = (entries: Record<string, unknown>) =>
+    writeFile(join(home, ".claude", "plugins", "known_marketplaces.json"), JSON.stringify(entries));
+  const from = (source: Record<string, unknown>) => ({ source, installLocation: join(home, "somewhere"), lastUpdated: "2026-01-01T00:00:00.000Z" });
+  const sources = async () => Object.fromEntries(await readMarketplaceSources(paths()));
+
+  it("shows a GitHub repository by owner and name, also when the address is a git URL", async () => {
+    await writeMarketplaces({
+      short: from({ source: "github", repo: "acme/tools" }),
+      https: from({ source: "git", url: "https://github.com/acme/https-tools.git" }),
+      scp: from({ source: "git", url: "git@github.com:acme/scp-tools.git" }),
+      ssh: from({ source: "git", url: "ssh://git@github.com/acme/ssh-tools" }),
+    });
+    expect(await sources()).toEqual({
+      short: { kind: "github", repo: "acme/tools" },
+      https: { kind: "github", repo: "acme/https-tools" },
+      scp: { kind: "github", repo: "acme/scp-tools" },
+      ssh: { kind: "github", repo: "acme/ssh-tools" },
+    });
+  });
+
+  it("never keeps a login part of an address", async () => {
+    await writeMarketplaces({
+      hub: from({ source: "git", url: "https://someone:t0ken-value@github.com/acme/private.git" }),
+      other: from({ source: "git", url: "https://someone:t0ken-value@git.example.com/acme/private.git" }),
+      file: from({ source: "url", url: "https://someone:t0ken-value@plugins.example.com/marketplace.json" }),
+      odd: from({ source: "git", url: "https://someone:t0ken/value@github.com/acme/private.git" }),
+    });
+    const found = await sources();
+    expect(found).toEqual({
+      hub: { kind: "github", repo: "acme/private" },
+      other: { kind: "marketplace", name: "other" },
+      file: { kind: "marketplace", name: "file" },
+      odd: { kind: "marketplace", name: "odd" },
+    });
+    expect(JSON.stringify(found)).not.toMatch(/t0ken|someone|@/);
+    expect(logs.join("\n")).not.toMatch(/t0ken|someone/);
+  });
+
+  it("marks a marketplace that is a local folder or file, without its path", async () => {
+    await writeMarketplaces({
+      folder: from({ source: "directory", path: join(tmp, "market") }),
+      single: from({ source: "file", path: join(tmp, "market", "marketplace.json") }),
+    });
+    const found = await sources();
+    expect(found).toEqual({ folder: { kind: "local" }, single: { kind: "local" } });
+    expect(JSON.stringify(found)).not.toContain(tmp);
+  });
+
+  it("leaves out an entry it cannot read, and every entry when the file is missing or broken", async () => {
+    expect(await sources()).toEqual({});
+    await writeFile(join(home, ".claude", "plugins", "known_marketplaces.json"), "{not json");
+    expect(await sources()).toEqual({});
+    await writeMarketplaces({
+      good: from({ source: "github", repo: "acme/tools" }),
+      "no-source": { installLocation: "x" },
+      "bad-repo": from({ source: "github", repo: "https://someone:t0ken-value@github.com/acme/x" }),
+      "no-url": from({ source: "git" }),
+      unknown: from({ source: "something-new" }),
+    });
+    expect(await sources()).toEqual({ good: { kind: "github", repo: "acme/tools" } });
+  });
+});

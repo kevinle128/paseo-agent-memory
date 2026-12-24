@@ -411,9 +411,30 @@
     "title": "Upload a team plugin",
     "upload": "Upload",
     "lead": "Publish a plugin folder from this machine. Everyone on the team gets it installed on their machine, so check the files first.",
-    "sourceLabel": "Plugin folder on this machine",
-    "sourcePlaceholder": "/Users/you/plugins/my-plugin or ~/plugins/my-plugin",
-    "sourceHint": "Type the path of a plugin folder (it needs a plugin manifest). The plugin reads it on this machine only. A .zip file is not supported yet. To share a skill, add it to a team plugin from the skill's detail.",
+    "pickLead": "Choose a plugin the system found on this machine. There is no folder path field any more. A plugin that no tool has installed is not in the list.",
+    "detecting": "Looking for plugins on this machine...",
+    "version": "Version {{version}}",
+    "source": {
+      "marketplace": "Marketplace {{name}}",
+      "local": "A folder on this machine",
+      "team": "Installed from the team"
+    },
+    "inTeam": {
+      "installed": "Already in the team (not uploaded again)",
+      "same": "Already in the team",
+      "no": "Not in the team yet"
+    },
+    "blocked": {
+      "no_folder": "Codex does not say which folder this plugin is in",
+      "folder_missing": "The folder of this plugin is no longer on this machine",
+      "outside_marketplace": "The folder of this plugin is outside its marketplace folder",
+      "version_differs": "The marketplace copy ({{marketplace}}) differs from the installed version ({{installed}})"
+    },
+    "noPlugins": "No plugin of {{tools}} was found.",
+    "checkTitle": "Check before sending: {{name}}",
+    "checkSize": "{{count}} files, {{size}} (limit 10 MB or 1000 files)",
+    "checkSecrets": "Left out, not sent: {{files}} (secret file name)",
+    "requestForAdmin": "Send the request for an admin to approve",
     "check": "Check files",
     "checking": "Reading the folder...",
     "fromSkill": "Skill on this machine: {{name}}",
@@ -461,9 +482,8 @@
   },
   "publishErrors": {
     "signed_out": "Log in to Agent-Memory first.",
-    "not_found": "No folder was found there.",
-    "not_a_folder": "That path is a file, not a folder.",
-    "zip_unsupported": "A .zip file is not supported yet. Unzip it and pick the folder.",
+    "not_found": "The folder to read was not found on this machine. Choose again.",
+    "not_a_folder": "What you chose is a file, not a folder.",
     "not_a_skill": "This folder is not a skill: it needs a SKILL.md at its top.",
     "not_a_plugin": "This folder is not a plugin: it needs a plugin manifest.",
     "too_many_files": "The folder has too many files (limit 1000).",

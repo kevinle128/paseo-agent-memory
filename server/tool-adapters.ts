@@ -1,4 +1,4 @@
-import { lstat, mkdir, readdir, realpath, rm } from "node:fs/promises";
+import { lstat, mkdir, readdir, realpath, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { agyPluginsDir, cursorLocalPluginsDir, type Paths } from "./harness-paths";
 import { ownParentInside } from "./own-parent";
@@ -6,6 +6,16 @@ import { replaceWithCopy } from "./replace-folder";
 import { installedVersion, isStrictlyInside, readInstalledVersion } from "./local-tree";
 import { sameFolder } from "./team-catalog";
 import type { ToolAdapter, ToolCopy } from "./tool-flow";
+
+export type FolderTool = "cursor" | "agy";
+
+/** One plugin in the plugin folder of Cursor or Antigravity. `dir` stays on the daemon host. */
+export interface ToolFolderPlugin {
+  slot: string;
+  /** Empty when no manifest names one. */
+  version: string;
+  dir: string;
+}
 
 async function entriesOf(root: string): Promise<ToolCopy[]> {
   try {
@@ -40,6 +50,30 @@ async function linksToOtherSlot(root: string, entry: string): Promise<boolean> {
     // A link that points nowhere is removed as a link.
     return false;
   }
+}
+
+/**
+ * The plugin folders a tool holds, as its adapter lists them. An entry that is not a folder, or that resolves
+ * outside the tool's plugin folder, is not one: an upload reads only inside that folder.
+ */
+export async function listToolPlugins(paths: Paths, tool: FolderTool): Promise<ToolFolderPlugin[]> {
+  const root = tool === "cursor" ? cursorLocalPluginsDir(paths) : agyPluginsDir(paths);
+  const found: ToolFolderPlugin[] = [];
+  for (const { slot, version } of await entriesOf(root)) {
+    try {
+      const dir = await realpath(join(root, slot));
+      if (!isStrictlyInside(await realpath(root), dir) || !(await stat(dir)).isDirectory()) continue;
+      found.push({ slot, version: version ?? "", dir });
+    } catch {
+      // A link that points nowhere holds no plugin.
+    }
+  }
+  return found.sort((a, b) => a.slot.localeCompare(b.slot));
+}
+
+/** The listed plugin with exactly this slot. A path or a way up names no listed entry. */
+export async function findToolPlugin(paths: Paths, tool: FolderTool, slot: string): Promise<ToolFolderPlugin | undefined> {
+  return (await listToolPlugins(paths, tool)).find((row) => row.slot === slot);
 }
 
 export interface AgyAdapterDeps {

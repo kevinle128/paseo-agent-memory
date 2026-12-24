@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createManagedHome, type ManagedHomeDeps, type ProviderCliRunner } from "../server/managed-home";
+import { detectCodexPlugins } from "../server/provider-marketplace";
 import { MARKETPLACE_NAME, resolvePaths } from "../server/harness-paths";
 import { createStore } from "../server/store";
 import { fakeClaude, fakeCodex } from "./fake-tools";
@@ -838,5 +839,197 @@ describe.skipIf(process.platform === "win32")("the claude and codex processes", 
         { targetId: "cursor", name: "native", state: "unsupported" },
       ]),
     );
+  });
+});
+
+describe("detectCodexPlugins", () => {
+  const HOME = "/no-such-home";
+
+  /** A stand-in for the two list commands, with the fields `codex plugin list` gives for a marketplace plugin. */
+  function codexList(marketplaces: Record<string, Record<string, unknown>[]>, roots: Record<string, string | undefined> = {}) {
+    const calls: string[][] = [];
+    const run = async (argv: string[]) => {
+      calls.push(argv);
+      // Without its own entry in `roots`, a marketplace is the folder that holds every plugin folder of the test.
+      const rootOf = (name: string) => (name in roots ? roots[name] : tmp);
+      if (argv[1] === "marketplace") return JSON.stringify({ marketplaces: Object.keys(marketplaces).map((name) => ({ name, root: rootOf(name) })) });
+      const only = argv[argv.indexOf("-m") + 1]!;
+      return JSON.stringify({ installed: marketplaces[only] ?? [] });
+    };
+    return { run, calls };
+  }
+
+  const entry = (name: string, extra: Record<string, unknown> = {}, marketplace = "warp-market") => ({
+    pluginId: `${name}@${marketplace}`,
+    name,
+    marketplaceName: marketplace,
+    version: "1.0.0",
+    installed: true,
+    enabled: true,
+    ...extra,
+  });
+
+  const git = (source: string) => ({ marketplaceSource: { sourceType: "git", source } });
+
+  async function folder(name: string, version: string | null = "1.0.0"): Promise<string> {
+    tmp ||= await realpath(await mkdtemp(join(tmpdir(), "codex-detect-")));
+    const dir = join(tmp, name);
+    await writeJson(dir, ".codex-plugin/plugin.json", { name, ...(version ? { version } : {}) });
+    return dir;
+  }
+
+  const local = (path: string) => ({ source: { source: "local", path } });
+
+  it("lists a plugin with its version and source, ready to upload when its folder is there", async () => {
+    const dir = await folder("warp");
+    const codex = codexList({ "warp-market": [entry("warp", { ...local(dir), ...git("https://github.com/acme/warp.git") })] });
+    expect(await detectCodexPlugins(codex.run, HOME)).toEqual([
+      { name: "warp", marketplace: "warp-market", version: "1.0.0", source: { kind: "github", repo: "acme/warp" }, dir },
+    ]);
+  });
+
+  it("asks only the named marketplace again when a row is resolved", async () => {
+    const dir = await folder("warp");
+    const codex = codexList({ "warp-market": [entry("warp", local(dir))], other: [] });
+    expect((await detectCodexPlugins(codex.run, HOME, "warp-market")).map((row) => row.dir)).toEqual([dir]);
+    // The marketplace list gives the folder the plugin must be in.
+    expect(codex.calls).toEqual([["plugin", "marketplace", "list", "--json"], ["plugin", "list", "--json", "-m", "warp-market"]]);
+  });
+
+  it("says why a row cannot be chosen: no folder, or a folder that is gone", async () => {
+    const dir = await folder("warp");
+    const codex = codexList({
+      "warp-market": [
+        entry("no-source"),
+        entry("no-path", { source: { source: "git" } }),
+        entry("relative", local("plugins/relative")),
+        entry("gone", local(join(dir, "nothing-here"))),
+        entry("a-file", local(join(dir, ".codex-plugin", "plugin.json"))),
+      ],
+    });
+    expect((await detectCodexPlugins(codex.run, HOME)).map(({ name, dir: found, blocked }) => ({ name, found, blocked }))).toEqual([
+      { name: "no-source", found: undefined, blocked: { reason: "no_folder" } },
+      { name: "no-path", found: undefined, blocked: { reason: "no_folder" } },
+      { name: "relative", found: undefined, blocked: { reason: "no_folder" } },
+      { name: "gone", found: undefined, blocked: { reason: "folder_missing" } },
+      { name: "a-file", found: undefined, blocked: { reason: "folder_missing" } },
+    ]);
+  });
+
+  it("turns a row off when the folder holds another version than the installed one", async () => {
+    const newer = await folder("newer", "1.1.0");
+    const unnamed = await folder("unnamed", null);
+    const codex = codexList({ "warp-market": [entry("newer", local(newer)), entry("unnamed", local(unnamed))] });
+    expect((await detectCodexPlugins(codex.run, HOME)).map(({ name, dir, blocked }) => ({ name, dir, blocked }))).toEqual([
+      { name: "newer", dir: undefined, blocked: { reason: "version_differs", marketplaceVersion: "1.1.0", installedVersion: "1.0.0" } },
+      { name: "unnamed", dir: undefined, blocked: { reason: "version_differs", marketplaceVersion: "", installedVersion: "1.0.0" } },
+    ]);
+  });
+
+  it("compares the version of the Codex manifest, not the one of another tool in the same folder", async () => {
+    const dir = await folder("both", "1.0.0");
+    await writeJson(dir, ".claude-plugin/plugin.json", { name: "both", version: "9.9.9" });
+    const codex = codexList({ "warp-market": [entry("both", local(dir))] });
+    expect((await detectCodexPlugins(codex.run, HOME))[0]).toMatchObject({ dir });
+  });
+
+  const reads = [
+    ["the whole list", undefined],
+    ["one marketplace again", "warp-market"],
+  ] as const;
+  const outcome = (found: Awaited<ReturnType<typeof detectCodexPlugins>>) => found.map(({ name, dir, blocked }) => ({ name, dir, reason: blocked?.reason }));
+
+  it.each(reads)("takes only the marketplace folder or a folder inside it, reading %s", async (_, only) => {
+    const inside = await folder("market/plugins/inside");
+    // Another version: the folder outside must not even be read for its version.
+    const outside = await folder("outside", "2.0.0");
+    // A repository can be one plugin and its own marketplace.
+    const market = await folder("market");
+    await symlink(outside, join(market, "plugins", "link"));
+    const codex = codexList(
+      {
+        "warp-market": [
+          entry("inside", local(inside)),
+          entry("outside", local(outside)),
+          entry("link", local(join(market, "plugins", "link"))),
+          entry("way-up", local(`${market}/../outside`)),
+          entry("the-root", local(market)),
+        ],
+      },
+      { "warp-market": market },
+    );
+    expect(outcome(await detectCodexPlugins(codex.run, HOME, only))).toEqual([
+      { name: "inside", dir: inside, reason: undefined },
+      { name: "outside", dir: undefined, reason: "outside_marketplace" },
+      { name: "link", dir: undefined, reason: "outside_marketplace" },
+      { name: "way-up", dir: undefined, reason: "outside_marketplace" },
+      { name: "the-root", dir: market, reason: undefined },
+    ]);
+  });
+
+  it.each(reads)("never takes the home folder or a folder above it, reading %s", async (_, only) => {
+    // Invented folders only: the home folder of the test is injected.
+    const above = await folder("above");
+    const home = await folder("above/home");
+    const plugin = await folder("above/home/tools/warp");
+    await symlink(home, join(home, "tools", "back"));
+    await symlink(home, join(tmp, "home-link"));
+    const roots = { "at-home": home, "above-home": above, "at-top": "/" };
+    const codex = codexList(
+      {
+        "at-home": [entry("the-home", local(home), "at-home"), entry("link-home", local(join(home, "tools", "back")), "at-home"), entry("under-home", local(plugin), "at-home")],
+        "above-home": [entry("the-root-above", local(above), "above-home"), entry("home-inside", local(home), "above-home")],
+        "at-top": [entry("the-top", local("/"), "at-top")],
+      },
+      roots,
+    );
+    // The home folder may itself be given through a link.
+    for (const given of [home, join(tmp, "home-link")]) {
+      const found: ReturnType<typeof outcome> = [];
+      for (const name of only ? Object.keys(roots) : [undefined]) found.push(...outcome(await detectCodexPlugins(codex.run, given, name)));
+      expect(found).toEqual([
+        { name: "the-home", dir: undefined, reason: "outside_marketplace" },
+        { name: "link-home", dir: undefined, reason: "outside_marketplace" },
+        { name: "under-home", dir: plugin, reason: undefined },
+        { name: "the-root-above", dir: undefined, reason: "outside_marketplace" },
+        { name: "home-inside", dir: undefined, reason: "outside_marketplace" },
+        { name: "the-top", dir: undefined, reason: "outside_marketplace" },
+      ]);
+    }
+  });
+
+  it.each(reads)("takes no folder when Codex gives no usable marketplace folder, reading %s", async (_, only) => {
+    const dir = await folder("warp");
+    for (const root of [undefined, "", "relative/market", join(tmp, "no-such-market")]) {
+      const codex = codexList({ "warp-market": [entry("warp", local(dir))] }, { "warp-market": root });
+      expect(outcome(await detectCodexPlugins(codex.run, HOME, only)), String(root)).toEqual([{ name: "warp", dir: undefined, reason: "outside_marketplace" }]);
+    }
+  });
+
+  it("takes no folder for a marketplace that the marketplace list does not name", async () => {
+    const dir = await folder("warp");
+    const run = async (argv: string[]) =>
+      argv[1] === "marketplace" ? JSON.stringify({ marketplaces: [] }) : JSON.stringify({ installed: [entry("warp", local(dir))] });
+    expect(outcome(await detectCodexPlugins(run, HOME, "warp-market"))).toEqual([{ name: "warp", dir: undefined, reason: "outside_marketplace" }]);
+  });
+
+  it("never keeps a login part of a marketplace address, and shows an unknown source as nothing", async () => {
+    const codex = codexList({
+      "warp-market": [
+        entry("hub", git("https://someone:t0ken-value@github.com/acme/warp.git")),
+        entry("other", git("https://someone:t0ken-value@git.example.com/acme/warp.git")),
+        entry("folder", { marketplaceSource: { sourceType: "local", source: "/srv/market" } }),
+        entry("nothing"),
+      ],
+    });
+    const rows = await detectCodexPlugins(codex.run, HOME);
+    expect(rows.map((row) => row.source)).toEqual([{ kind: "github", repo: "acme/warp" }, { kind: "marketplace", name: "warp-market" }, { kind: "local" }, null]);
+    expect(JSON.stringify(rows)).not.toMatch(/t0ken|someone|srv/);
+  });
+
+  it("keeps a team plugin as ours, with no folder to upload", async () => {
+    const dir = await folder("studio");
+    const codex = codexList({ [MARKETPLACE_NAME]: [entry("studio", local(dir), MARKETPLACE_NAME)] });
+    expect(await detectCodexPlugins(codex.run, HOME)).toEqual([{ name: "studio", marketplace: MARKETPLACE_NAME, version: "1.0.0", source: { kind: "team" } }]);
   });
 });

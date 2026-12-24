@@ -14,6 +14,7 @@ import {
   logoutRpc,
   loginKeyRpc,
   loginRpc,
+  pluginsDetectedRpc,
   pluginsInstalledRpc,
   pollRpc,
   skillHubRpc,
@@ -79,6 +80,8 @@ import { createPluginDescriber, listClaudePlugins } from "./server/claude-plugin
 import { buildSyncReport, createSkillHub } from "./server/skill-hub";
 import type { HubSyncReport } from "./shared/skill-hub";
 import { createSkillPublish } from "./server/skill-publish";
+import { detectPlugins } from "./server/detected-plugins";
+import { detectCodexPlugins } from "./server/provider-marketplace";
 import { scanLocatedSkills } from "./server/skill-scanner";
 import { createPluginChange } from "./server/plugin-change";
 import { createStore } from "./server/store";
@@ -589,6 +592,20 @@ export default function contribute(server: PluginServerContext) {
     const workspaces = (await workspaceDirs(context.paseo)) ?? [];
     return { plugins: await describePlugins(paths, await listClaudePlugins({ paths, workspaces })) };
   });
+  const codexPlugins = async (marketplace?: string) => {
+    const run = await managedHome.codexRunner();
+    return run ? detectCodexPlugins(run, paths.home, marketplace) : [];
+  };
+  // Asked only when the upload form opens: it runs the Codex command.
+  server.handle(pluginsDetectedRpc, async (_input, context) => {
+    await ready();
+    return detectPlugins({
+      paths,
+      claudePlugins: async () => listClaudePlugins({ paths, workspaces: (await workspaceDirs(context.paseo)) ?? [] }),
+      codexPlugins,
+      readManaged: () => store.readManaged(),
+    });
+  });
   // The folder is read on this machine only. The workspaces are read per call, like the inventory scan.
   const publisher = (context: PluginHandlerContext) =>
     createSkillPublish({
@@ -601,6 +618,7 @@ export default function contribute(server: PluginServerContext) {
         await teamCatalog.optIn(item);
       },
       trackUpload: teamCatalog.trackUpload,
+      codexPlugins,
       locateSkills: async () => {
         const workspaces = await workspaceDirs(context.paseo);
         if (workspaces === null) throw new Error("workspaces unavailable");

@@ -4,7 +4,8 @@ import { useRpc, useTranslation } from "@getpaseo/plugin/client";
 import { Modal, SettingsSelect, TextInput } from "@getpaseo/plugin/client/ui";
 import { messages } from "./messages";
 import type { useStyles } from "./skill-hub-screen";
-import { skillPublishPreviewRpc, skillPublishRpc } from "../shared/rpc";
+import { pluginsDetectedRpc, skillPublishPreviewRpc, skillPublishRpc } from "../shared/rpc";
+import type { DetectedPlugin, DetectedPlugins, PluginSource } from "../shared/plugins";
 import type { PublishErrorCode, PublishPreview, PublishResult, PublishSkillChange, PublishSource } from "../shared/publish";
 import type { HubBranchCode } from "../shared/skill-hub";
 
@@ -12,9 +13,10 @@ type Ready = Extract<PublishPreview, { state: "ok" }>;
 type Done = Exclude<PublishResult, { state: "error" }>;
 type Phase =
   | { step: "source" }
-  | { step: "loading" }
+  | { step: "loading"; source: PublishSource }
   // The review keeps the source that was read. Publish sends it, never what the form shows now.
-  | { step: "review"; preview: Ready; source: PublishSource }
+  // `folder` is shown when the answer carries none: the folder of the other copy that was picked.
+  | { step: "review"; preview: Ready; source: PublishSource; folder?: string }
   | { step: "done"; result: Done; name: string };
 
 /** A plugin in the team catalog that a skill can be added to. */
@@ -36,9 +38,9 @@ export function formatBytes(bytes: number): string {
 export interface PublishDialogProps {
   open: boolean;
   onClose: () => void;
-  /** Set when the dialog opens from an installed skill: the skill is added to a team plugin, no path is typed. */
+  /** Set when the dialog opens from an installed skill: the skill is added to a team plugin. */
   skillName?: string | null;
-  /** Set when the dialog opens from a plugin Claude Code installed: `<name>@<marketplace>`, never a path. */
+  /** Set when the dialog opens from a plugin Claude Code installed: `<name>@<marketplace>`. With neither, the form lists the plugins of this machine. */
   pluginKey?: string | null;
   /** The plugins in the team catalog, for adding a skill to one of them. */
   teamPlugins?: readonly TeamPluginChoice[];
@@ -55,7 +57,8 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, teamPlugins
   const { t } = useTranslation(messages);
   const previewRpc = useRpc(skillPublishPreviewRpc);
   const publishRpc = useRpc(skillPublishRpc);
-  const [path, setPath] = useState("");
+  const detectRpc = useRpc(pluginsDetectedRpc);
+  const [detected, setDetected] = useState<DetectedPlugins | null>(null);
   const [phase, setPhase] = useState<Phase>({ step: "source" });
   const [error, setError] = useState<PublishErrorCode | null>(null);
   const [name, setName] = useState("");
@@ -74,6 +77,8 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, teamPlugins
   // The host may hand out a new RPC function on every render. The open effect must not restart for that.
   const previewRef = useRef(previewRpc);
   previewRef.current = previewRpc;
+  const detectRef = useRef(detectRpc);
+  detectRef.current = detectRpc;
   const onPublishedRef = useRef(onPublished);
   onPublishedRef.current = onPublished;
   const teamPluginsRef = useRef(teamPlugins);
@@ -85,13 +90,14 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, teamPlugins
   const fixed = useMemo<PublishSource | null>(() => (pluginKey ? { claudePlugin: pluginKey } : null), [pluginKey]);
   const pluginName = pluginKey ? pluginKey.slice(0, pluginKey.indexOf("@")) : "";
   const adding = !fixed && !!skillName;
+  const listing = !fixed && !adding;
   const picked = teamPlugins.find((plugin) => choiceKey(plugin) === choice) ?? teamPlugins[0] ?? null;
 
-  const runPreview = useCallback(async (nextSource: PublishSource) => {
+  const runPreview = useCallback(async (nextSource: PublishSource, folder?: string) => {
     const mine = ++round.current;
     replaceRound.current++;
     setError(null);
-    setPhase({ step: "loading" });
+    setPhase({ step: "loading", source: nextSource });
     let result: PublishPreview;
     try {
       result = await previewRef.current({ kind: "plugin", source: nextSource });
@@ -115,7 +121,7 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, teamPlugins
       const target = teamPluginsRef.current.find((plugin) => plugin.teamId === nextSource.teamId && plugin.name === nextSource.teamPlugin);
       setDescription(result.defaultDescription ?? target?.description ?? "");
     }
-    setPhase({ step: "review", preview: result, source: nextSource });
+    setPhase({ step: "review", preview: result, source: nextSource, ...(folder ? { folder } : {}) });
   }, []);
 
   useEffect(() => {
@@ -125,7 +131,7 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, teamPlugins
       replaceRound.current++;
       return;
     }
-    setPath("");
+    setDetected(null);
     setName("");
     setDescription("");
     setError(null);
@@ -136,11 +142,20 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, teamPlugins
     setReplaceLoading(false);
     setPhase({ step: "source" });
     if (fixed) void runPreview(fixed);
+    // A list that arrives after the dialog closed must not fill the next one.
+    let live = true;
+    if (listing) {
+      void detectRef.current({}).then(
+        (result) => { if (live) setDetected(result); },
+        () => { if (live) setError("bad_response"); },
+      );
+    }
     return () => {
+      live = false;
       round.current++;
       replaceRound.current++;
     };
-  }, [open, fixed, runPreview]);
+  }, [open, fixed, listing, runPreview]);
 
   const publish = useCallback(async () => {
     if (phase.step !== "review" || activePublish.current !== null) return;
@@ -201,6 +216,10 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, teamPlugins
 
   const review = phase.step === "review" ? phase.preview : null;
   const reviewSource = phase.step === "review" ? phase.source : null;
+  const folder = phase.step === "review" ? phase.preview.folder || phase.folder : "";
+  const current = phase.step === "review" || phase.step === "loading" ? JSON.stringify(phase.source) : "";
+  const isChosen = (row: DetectedPlugin) => row.choice !== undefined && JSON.stringify(row.choice) === current;
+  const secrets = review ? review.files.filter((file) => file.skipped === "secret").map((file) => file.path) : [];
   const sent = review ? review.files.filter((file) => !file.skipped && !unticked.includes(file.path)) : [];
   const sentBytes = sent.reduce((sum, file) => sum + file.bytes, 0);
   const canPublish =
@@ -210,6 +229,80 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, teamPlugins
     teamId !== "" &&
     sent.length > 0 &&
     (!review.replacedSkill || (confirmReplace && replace !== null));
+
+  const sourceText = (source: PluginSource | null) => {
+    if (!source) return "—";
+    if (source.kind === "github") return `github.com/${source.repo}`;
+    if (source.kind === "marketplace") return t("publish.source.marketplace", { name: source.name });
+    return t(`publish.source.${source.kind}`);
+  };
+  const inTeamText = (row: DetectedPlugin) => {
+    if (row.source?.kind === "team") return t("publish.inTeam.installed");
+    if (teamPlugins.some((plugin) => plugin.name === row.name)) return t("publish.inTeam.same");
+    // A catalog that did not load says nothing about what the team has.
+    return catalogError ? "—" : t("publish.inTeam.no");
+  };
+  const blockedText = (blocked: NonNullable<DetectedPlugin["blocked"]>) =>
+    blocked.reason === "version_differs"
+      ? t("publish.blocked.version_differs", { marketplace: blocked.marketplaceVersion || "—", installed: blocked.installedVersion || "—" })
+      : t(`publish.blocked.${blocked.reason}`);
+
+  const list = (
+    <View style={{ gap: 8 }}>
+      {detected ? (
+        <>
+          {detected.plugins.map((row, at) => {
+            const on = isChosen(row);
+            const testID = `publish-pick-${row.tool}-${row.name}`;
+            const cells = (
+              <View style={{ flexShrink: 1, gap: 2 }}>
+                <Text style={styles.strong}>{row.name}</Text>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", columnGap: 12, rowGap: 2 }}>
+                  <Text style={styles.muted}>{t(`hub.harness.${row.tool}`)}</Text>
+                  <Text style={styles.muted}>{row.version ? t("publish.version", { version: row.version }) : "—"}</Text>
+                  <Text style={styles.muted}>{sourceText(row.source)}</Text>
+                </View>
+                <Text style={styles.muted}>{inTeamText(row)}</Text>
+                {row.blocked ? <Text style={styles.muted}>{blockedText(row.blocked)}</Text> : null}
+              </View>
+            );
+            const choice = row.choice;
+            // A row that cannot be uploaded has no control: its text says why.
+            return choice ? (
+              <Pressable
+                key={at}
+                testID={testID}
+                accessibilityRole="radio"
+                accessibilityState={{ checked: on, selected: on }}
+                accessibilityLabel={`${row.name} · ${t(`hub.harness.${row.tool}`)}`}
+                onPress={() => {
+                  if (activePublish.current !== null) return;
+                  // A description typed for another plugin must not go with this one.
+                  if (!on) setDescription("");
+                  void runPreview(choice);
+                }}
+                style={[styles.choice, on ? styles.selected : null]}
+              >
+                <View style={[styles.radio, on ? styles.selected : null]}>{on ? <View style={styles.radioDot} /> : null}</View>
+                {cells}
+              </Pressable>
+            ) : (
+              <View key={at} testID={testID} style={styles.choice}>
+                <View style={{ width: 18 }} />
+                {cells}
+              </View>
+            );
+          })}
+          {detected.emptyTools.length > 0 ? (
+            <Text style={styles.muted}>{t("publish.noPlugins", { tools: detected.emptyTools.map((tool) => t(`hub.harness.${tool}`)).join(", ") })}</Text>
+          ) : null}
+        </>
+      ) : error ? null : (
+        <Text style={styles.muted}>{t("publish.detecting")}</Text>
+      )}
+      {phase.step === "loading" ? <Text style={styles.muted}>{t("publish.checking")}</Text> : null}
+    </View>
+  );
 
   return (
     <Modal open={open} title={adding ? t("publish.addTitle") : t("publish.title")} onOpenChange={(next) => { if (!next) onClose(); }}>
@@ -228,12 +321,13 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, teamPlugins
             </View>
           ) : (
             <>
-              <Text style={styles.lead}>{adding ? t("publish.addLead", { name: skillName ?? "" }) : t("publish.lead")}</Text>
-              {phase.step === "source" || phase.step === "loading" ? (
+              <Text style={styles.lead}>{adding ? t("publish.addLead", { name: skillName ?? "" }) : listing ? t("publish.pickLead") : t("publish.lead")}</Text>
+              {listing ? list : null}
+              {!listing && (phase.step === "source" || phase.step === "loading") ? (
                 <View style={{ gap: 8 }}>
                   {fixed ? (
                     <Text style={styles.text}>{t("publish.fromPlugin", { name: pluginName })}</Text>
-                  ) : adding ? (
+                  ) : (
                     <>
                       <Text style={styles.text}>{t("publish.fromSkill", { name: skillName ?? "" })}</Text>
                       {picked ? (
@@ -263,22 +357,6 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, teamPlugins
                         <Text style={styles.muted}>{t("publish.noTeamPlugins")}</Text>
                       )}
                     </>
-                  ) : (
-                    <>
-                      <Text style={styles.label}>{t("publish.sourceLabel")}</Text>
-                      <TextInput value={path} onChangeText={setPath} editable={phase.step !== "loading"} placeholder={t("publish.sourcePlaceholder")} style={styles.input} />
-                      <Text style={styles.muted}>{t("publish.sourceHint")}</Text>
-                      <Pressable
-                        testID="publish-check"
-                        accessibilityRole="button"
-                        accessibilityLabel={t("publish.check")}
-                        disabled={phase.step === "loading" || path.trim() === ""}
-                        onPress={() => void runPreview({ path: path.trim() })}
-                        style={styles.primary}
-                      >
-                        <Text style={styles.primaryText}>{phase.step === "loading" ? t("publish.checking") : t("publish.check")}</Text>
-                      </Pressable>
-                    </>
                   )}
                   {fixed && phase.step === "loading" ? <Text style={styles.muted}>{t("publish.checking")}</Text> : null}
                   {fixed && phase.step === "source" && error !== null ? (
@@ -297,7 +375,15 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, teamPlugins
 
               {review && reviewSource ? (
                 <View style={{ gap: 8 }}>
-                  <Text style={styles.muted}>{t("publish.folder", { folder: review.folder })}</Text>
+                  {listing ? (
+                    <View style={{ gap: 4 }}>
+                      <Text style={styles.sectionTitle}>{t("publish.checkTitle", { name: detected?.plugins.find(isChosen)?.name ?? review.defaultName })}</Text>
+                      <Text style={styles.text}>{t("publish.checkSize", { count: sent.length, size: formatBytes(sentBytes) })}</Text>
+                      {secrets.length > 0 ? <Text style={styles.text}>{t("publish.checkSecrets", { files: secrets.join(", ") })}</Text> : null}
+                    </View>
+                  ) : folder ? (
+                    <Text style={styles.muted}>{t("publish.folder", { folder })}</Text>
+                  ) : null}
                   {(review.otherCopies ?? []).map((copy) => (
                     <View key={copy.folder} style={{ gap: 4 }}>
                       <Text style={styles.error}>
@@ -310,7 +396,8 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, teamPlugins
                         disabled={busy}
                         onPress={() => {
                           if (activePublish.current !== null) return;
-                          void runPreview({ path: copy.folder });
+                          // The last part of that folder is the slot of the tool.
+                          void runPreview({ tool: copy.tool, slot: copy.folder.split(/[\\/]/).pop() ?? "" }, copy.folder);
                         }}
                         style={styles.ghost}
                       >
@@ -381,7 +468,7 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, teamPlugins
                       </Pressable>
                     </View>
                   ) : null}
-                  <Text style={styles.label}>{t("publish.filesTitle", { count: sent.length, size: formatBytes(sentBytes) })}</Text>
+                  {listing ? null : <Text style={styles.label}>{t("publish.filesTitle", { count: sent.length, size: formatBytes(sentBytes) })}</Text>}
                   <View>
                     {review.files.map((file) =>
                       file.skipped ? (
@@ -416,13 +503,13 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, teamPlugins
                     <Pressable
                       testID="publish-submit"
                       accessibilityRole="button"
-                      accessibilityLabel={t("publish.request")}
+                      accessibilityLabel={listing ? t("publish.requestForAdmin") : t("publish.request")}
                       disabled={!canPublish}
                       onPress={() => void publish()}
                       style={styles.primary}
                     >
                       <Text style={styles.primaryText}>
-                        {busy ? t("publish.requesting") : t("publish.request")}
+                        {busy ? t("publish.requesting") : listing ? t("publish.requestForAdmin") : t("publish.request")}
                       </Text>
                     </Pressable>
                     {fixed ? (
@@ -433,13 +520,13 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, teamPlugins
                         disabled={busy}
                         onPress={() => {
                           if (activePublish.current !== null) return;
-                          void runPreview(reviewSource);
+                          void runPreview(reviewSource, phase.step === "review" ? phase.folder : undefined);
                         }}
                         style={styles.ghost}
                       >
                         <Text style={styles.text}>{t("publish.check")}</Text>
                       </Pressable>
-                    ) : (
+                    ) : listing ? null : (
                       <Pressable
                         testID="publish-back"
                         accessibilityRole="button"

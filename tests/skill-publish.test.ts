@@ -8,6 +8,23 @@ import { sealTree } from "./seal-tree";
 import { createSkillPublish, type SkillPublishDeps } from "../server/skill-publish";
 import type { LocatedSkill } from "../server/skill-scanner";
 import type { CredentialFile, ManagedFile } from "../server/store";
+import type { ClaudePlugin } from "../server/claude-plugins";
+import { agyPluginsDir, cursorLocalPluginsDir } from "../server/harness-paths";
+import { detectCodexPlugins } from "../server/provider-marketplace";
+
+// `realpath` merges every second name of a folder that a test can make without root. A test therefore says here
+// which other folder a path is: `stat` then gives the device and inode of that folder.
+const secondNames = vi.hoisted(() => new Map<string, string>());
+// A path here is on a file system that gives no inode number: `stat` reports 0 for it.
+const noInode = vi.hoisted(() => new Set<string>());
+vi.mock("node:fs/promises", async (original) => {
+  const fs = await original<typeof import("node:fs/promises")>();
+  const stat = (async (path: string, options?: { bigint?: boolean }) => {
+    const found = await fs.stat(secondNames.get(path) ?? path, options);
+    return noInode.has(path) ? Object.assign(found, { ino: options?.bigint ? 0n : 0 }) : found;
+  }) as typeof fs.stat;
+  return { ...fs, stat };
+});
 
 const SECRET = "pam-test-key-9f3a/SECRET";
 const REQUEST_ID = "tcreq-AbCdEf123456";
@@ -22,6 +39,8 @@ let dir = "";
 
 beforeEach(async () => {
   vi.spyOn(console, "error").mockImplementation(() => {});
+  secondNames.clear();
+  noInode.clear();
   root = await realpath(await mkdtemp(join(tmpdir(), "skill-publish-")));
   dir = join(root, "cocos-build-ios");
   await mkdir(join(dir, "scripts"), { recursive: true });
@@ -65,6 +84,7 @@ function setup(overrides: SetupOverrides = {}) {
     readSettings: async () => ({ origin: "https://panel.example", instanceId: "inst-1" }) as Awaited<ReturnType<SkillPublishDeps["readSettings"]>>,
     paths: resolvePaths({ SHELL: "/bin/zsh" }, root),
     locateSkills: async () => [],
+    claudePlugins: async () => [atFolder(dir, "cocos-build-ios")],
     now: () => NOW,
     home: () => root,
     ...rest,
@@ -74,7 +94,12 @@ function setup(overrides: SetupOverrides = {}) {
   return { svc: createSkillPublish(deps), submit, listTeams };
 }
 
-const source = () => ({ path: dir });
+/** An installed plugin whose folder is `installReal`: what a key resolves to. */
+function atFolder(installReal: string, name: string): ClaudePlugin {
+  return { key: `${name}@market`, name, marketplace: "market", version: "1.0.0", installReal, scope: "user" };
+}
+
+const source = () => ({ claudePlugin: "cocos-build-ios@market" });
 
 describe("preview", () => {
   it("lists the files, marks the skipped one, and offers the user's teams", async () => {
@@ -121,9 +146,8 @@ describe("preview", () => {
     expect(JSON.stringify(result)).not.toContain(SECRET);
   });
 
-  it("reports signed out, a zip and a user with no team", async () => {
+  it("reports signed out and a user with no team", async () => {
     expect(await setup({ store: { readCredential: async () => null } }).svc.preview({ kind: "plugin", source: source() })).toEqual({ state: "error", code: "signed_out" });
-    expect(await setup().svc.preview({ kind: "plugin", source: { path: join(root, "p.zip") } })).toEqual({ state: "error", code: "zip_unsupported" });
     const none = setup({ api: { listTeams: async () => [] } });
     expect(await none.svc.preview({ kind: "plugin", source: source() })).toEqual({ state: "error", code: "no_team" });
   });
@@ -171,16 +195,17 @@ describe("publish", () => {
     await writeFile(join(pluginDir, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "my-plugin" }));
     await writeFile(join(pluginDir, "plugin.json"), "{invalid");
     await writeFile(join(pluginDir, "README.md"), "# plugin\n");
-    const { svc, submit } = setup();
+    const { svc, submit } = setup({ claudePlugins: async () => [atFolder(pluginDir, "my-plugin")] });
+    const picked = { claudePlugin: "my-plugin@market" };
 
-    const preview = await svc.preview({ kind: "plugin", source: { path: pluginDir } });
+    const preview = await svc.preview({ kind: "plugin", source: picked });
     expect(preview).toMatchObject({ state: "ok", defaultName: "my-plugin" });
 
     const reviewed = [".claude-plugin/plugin.json", "README.md", "plugin.json"];
     expect(
       await svc.publish({
         kind: "plugin",
-        source: { path: pluginDir },
+        source: picked,
         name: "my-plugin",
         description: "desc",
         teamId: "team-a",
@@ -194,7 +219,7 @@ describe("publish", () => {
     expect(
       await svc.publish({
         kind: "plugin",
-        source: { path: pluginDir },
+        source: picked,
         name: "my-plugin",
         description: "desc",
         teamId: "team-a",
@@ -360,9 +385,9 @@ describe("a plugin Claude Code installed", () => {
     expect(result.otherCopies).toEqual([{ tool: "agy", folder: "~/.gemini/config/plugins/pengi", differ: 1, onlyThere: 1, managed: false }]);
     expect(JSON.stringify(result)).not.toContain(root);
 
-    // The copy it names is a path source the preview accepts as it is.
-    const switched = await withPlugin().svc.preview({ kind: "plugin", source: { path: result.otherCopies![0]!.folder } });
-    expect(switched).toMatchObject({ state: "ok", defaultName: "pengi" });
+    // The last part of the folder it names is the slot of that tool: the source the preview accepts.
+    const switched = await withPlugin().svc.preview({ kind: "plugin", source: { tool: "agy", slot: result.otherCopies![0]!.folder.split("/").pop()! } });
+    expect(switched).toMatchObject({ state: "ok", defaultName: "pengi", folder: "" });
     if (switched.state !== "ok") throw new Error("expected ok");
     expect(switched.files.map((file) => file.path)).toContain("hooks/agy-hooks.json");
     expect(switched.otherCopies).toBeUndefined();
@@ -509,7 +534,7 @@ describe("adding a skill to a team plugin", () => {
     const plain = setup();
     await writeFile(join(dir, "plugin.json"), JSON.stringify({ name: "cocos-build-ios" }));
     const all = ["SKILL.md", "plugin.json", "scripts/build.sh"];
-    await plain.svc.publish({ kind: "plugin", source: { path: dir }, name: "cocos-build-ios", teamId: "team-a", reviewedPaths: all, includePaths: all });
+    await plain.svc.publish({ kind: "plugin", source: source(), name: "cocos-build-ios", teamId: "team-a", reviewedPaths: all, includePaths: all });
     expect((plain.submit.mock.calls[0] as unknown as [string, string, string, { baseVersion: number }])[3].baseVersion).toBe(0);
   });
 
@@ -560,7 +585,7 @@ describe("adding a skill to a team plugin", () => {
     });
     const plain = setup({ trackUpload });
     await writeFile(join(dir, "plugin.json"), JSON.stringify({ name: "cocos-build-ios" }));
-    const result = await plain.svc.publish({ kind: "plugin", source: { path: dir }, name: "cocos-build-ios", teamId: "team-a", reviewedPaths: ["SKILL.md", "plugin.json", "scripts/build.sh"], includePaths: ["SKILL.md", "plugin.json", "scripts/build.sh"] });
+    const result = await plain.svc.publish({ kind: "plugin", source: source(), name: "cocos-build-ios", teamId: "team-a", reviewedPaths: ["SKILL.md", "plugin.json", "scripts/build.sh"], includePaths: ["SKILL.md", "plugin.json", "scripts/build.sh"] });
     expect(result).toEqual({ state: "requested", fileCount: 2 });
     expect(trackUpload).toHaveBeenCalledWith({ requestId: REQUEST_ID, userId: "u1", teamId: "team-a", name: "cocos-build-ios", optIn: true });
     // An upload from a folder deletes nothing.
@@ -942,7 +967,7 @@ describe("a member uploading a plugin", () => {
     setup({ store: { readCredential: async () => ({ ...credential(), teams: [{ name: "game-studio", role: "member" }] }) }, ...extra });
   const input = (extra: Record<string, unknown> = {}) => ({
     kind: "plugin",
-    source: { path: dir },
+    source: source(),
     name: "cocos-build-ios",
     description: "Build and sign the iOS bundle",
     teamId: "team-a",
@@ -982,5 +1007,198 @@ describe("a member uploading a plugin", () => {
   it("does not let a failed record of the request undo it", async () => {
     const { svc } = member({ api: { listTeamCatalog: async () => [ITEM] }, trackUpload: async () => { throw new Error("disk full"); } });
     expect(await svc.publish(input())).toMatchObject({ state: "requested" });
+  });
+});
+
+describe("a plugin of Codex, Cursor or Antigravity", () => {
+  let codexDir = "";
+  let row: {
+    name: string;
+    marketplace: string;
+    version: string;
+    source: null;
+    dir?: string;
+    blocked?: { reason: "folder_missing" } | { reason: "version_differs"; marketplaceVersion: string; installedVersion: string };
+  };
+  const asked: (string | undefined)[] = [];
+  const codexSource = { codexMarketplace: "warp-market", codexPlugin: "warp" };
+  const withCodex = () =>
+    setup({
+      codexPlugins: async (marketplace) => {
+        asked.push(marketplace);
+        return [row];
+      },
+    });
+
+  beforeEach(async () => {
+    asked.length = 0;
+    codexDir = join(root, "codex-home", "marketplaces", "warp-market", "plugins", "warp");
+    await mkdir(join(codexDir, ".codex-plugin"), { recursive: true });
+    await writeFile(join(codexDir, ".codex-plugin", "plugin.json"), JSON.stringify({ name: "warp", version: "1.0.0" }));
+    await writeFile(join(codexDir, "README.md"), "# warp");
+    // A file with a secret name, which the upload must leave out.
+    await writeFile(join(codexDir, "server.pem"), SECRET);
+    row = { name: "warp", marketplace: "warp-market", version: "1.0.0", source: null, dir: codexDir };
+  });
+
+  const input = (source: unknown, files: string[], name: string) => ({
+    kind: "plugin",
+    source,
+    name,
+    description: "",
+    teamId: "team-a",
+    reviewedPaths: files,
+    includePaths: files,
+  });
+  const FILES = [".codex-plugin/plugin.json", "README.md"];
+
+  it("refuses a folder outside the marketplace folder, at preview and at publish", async () => {
+    const market = join(root, "codex-home", "marketplaces", "warp-market");
+    const elsewhere = join(root, "elsewhere");
+    await mkdir(join(elsewhere, ".codex-plugin"), { recursive: true });
+    await writeFile(join(elsewhere, ".codex-plugin", "plugin.json"), JSON.stringify({ name: "warp", version: "1.0.0" }));
+    await writeFile(join(elsewhere, "README.md"), "# not a plugin");
+    let path = codexDir;
+    const run = async (argv: string[]) =>
+      argv[1] === "marketplace"
+        ? JSON.stringify({ marketplaces: [{ name: "warp-market", root: market }] })
+        : JSON.stringify({ installed: [{ pluginId: "warp@warp-market", name: "warp", marketplaceName: "warp-market", version: "1.0.0", enabled: true, source: { source: "local", path } }] });
+    const { svc, submit } = setup({ codexPlugins: (marketplace) => detectCodexPlugins(run, "/no-such-home", marketplace) });
+    expect((await svc.preview({ kind: "plugin", source: codexSource })).state).toBe("ok");
+    // The entry now points elsewhere, between the preview and the publish.
+    path = elsewhere;
+    expect(await svc.publish(input(codexSource, FILES, "warp"))).toEqual({ state: "error", code: "not_found" });
+    expect(await svc.preview({ kind: "plugin", source: codexSource })).toEqual({ state: "error", code: "not_found" });
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it("takes a plugin that is its own marketplace folder, at preview and at publish", async () => {
+    const run = async (argv: string[]) =>
+      argv[1] === "marketplace"
+        ? JSON.stringify({ marketplaces: [{ name: "warp-market", root: codexDir }] })
+        : JSON.stringify({ installed: [{ pluginId: "warp@warp-market", name: "warp", marketplaceName: "warp-market", version: "1.0.0", enabled: true, source: { source: "local", path: codexDir } }] });
+    const { svc } = setup({ codexPlugins: (marketplace) => detectCodexPlugins(run, "/no-such-home", marketplace) });
+    expect((await svc.preview({ kind: "plugin", source: codexSource })).state).toBe("ok");
+    expect(await svc.publish(input(codexSource, FILES, "warp"))).toEqual({ state: "requested", fileCount: 2 });
+  });
+
+  it.each([
+    ["the home folder", "person", undefined],
+    ["a folder above the home folder", ".", undefined],
+    ["a second name of the home folder", "second", "person"],
+    ["a second name of a folder above the home folder", "second", "."],
+  ])("refuses %s, at detection, preview and publish", async (_, taken, same) => {
+    // Invented folders only: the home folder of the test is injected.
+    const person = join(root, "person");
+    if (same) secondNames.set(join(root, "second"), join(root, same));
+    for (const dir of [root, person, join(root, "second")]) {
+      await mkdir(join(dir, ".codex-plugin"), { recursive: true });
+      await writeFile(join(dir, ".codex-plugin", "plugin.json"), JSON.stringify({ name: "warp", version: "1.0.0" }));
+    }
+    let path = codexDir;
+    const run = async (argv: string[]) =>
+      argv[1] === "marketplace"
+        ? JSON.stringify({ marketplaces: [{ name: "warp-market", root }] })
+        : JSON.stringify({ installed: [{ pluginId: "warp@warp-market", name: "warp", marketplaceName: "warp-market", version: "1.0.0", enabled: true, source: { source: "local", path } }] });
+    const { svc, submit } = setup({ codexPlugins: (marketplace) => detectCodexPlugins(run, person, marketplace) });
+    expect((await svc.preview({ kind: "plugin", source: codexSource })).state).toBe("ok");
+    // The entry now points there, between the preview and the publish.
+    path = join(root, taken);
+    expect((await detectCodexPlugins(run, person)).map((row) => row.blocked)).toEqual([{ reason: "outside_marketplace" }]);
+    expect(await svc.publish(input(codexSource, FILES, "warp"))).toEqual({ state: "error", code: "not_found" });
+    expect(await svc.preview({ kind: "plugin", source: codexSource })).toEqual({ state: "error", code: "not_found" });
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it("does not tell folders apart by an inode number of 0, and still refuses the home folder by its path", async () => {
+    const person = join(root, "person");
+    await mkdir(person);
+    noInode.add(codexDir).add(person);
+    let path = codexDir;
+    const run = async (argv: string[]) =>
+      argv[1] === "marketplace"
+        ? JSON.stringify({ marketplaces: [{ name: "warp-market", root }] })
+        : JSON.stringify({ installed: [{ pluginId: "warp@warp-market", name: "warp", marketplaceName: "warp-market", version: "1.0.0", enabled: true, source: { source: "local", path } }] });
+    const { svc } = setup({ codexPlugins: (marketplace) => detectCodexPlugins(run, person, marketplace) });
+    expect((await detectCodexPlugins(run, person))[0]).toMatchObject({ dir: codexDir });
+    expect((await svc.preview({ kind: "plugin", source: codexSource })).state).toBe("ok");
+    expect(await svc.publish(input(codexSource, FILES, "warp"))).toEqual({ state: "requested", fileCount: 2 });
+    path = person;
+    expect((await detectCodexPlugins(run, person)).map((row) => row.blocked)).toEqual([{ reason: "outside_marketplace" }]);
+    expect(await svc.preview({ kind: "plugin", source: codexSource })).toEqual({ state: "error", code: "not_found" });
+  });
+
+  it("reads the folder Codex names now, and sends today's request without a path or an upstream field", async () => {
+    const { svc, submit } = withCodex();
+    const preview = await svc.preview({ kind: "plugin", source: codexSource });
+    expect(preview).toMatchObject({ state: "ok", defaultName: "warp", folder: "" });
+    if (preview.state !== "ok") throw new Error("expected ok");
+    expect(preview.files.find((file) => file.path === "server.pem")?.skipped).toBe("secret");
+    expect(JSON.stringify(preview)).not.toContain(root);
+    expect(await svc.publish(input(codexSource, FILES, "warp"))).toEqual({ state: "requested", fileCount: 2 });
+    expect(asked).toEqual(["warp-market", "warp-market"]);
+    const sent = (submit.mock.calls[0] as unknown as [string, string, string, Record<string, unknown> & { files: { path: string }[] }])[3];
+    expect(Object.keys(sent).sort()).toEqual(["baseVersion", "description", "files", "name", "teamId"]);
+    expect(sent.files.map((file) => file.path).sort()).toEqual(FILES);
+    expect(JSON.stringify(sent)).not.toContain(SECRET);
+  });
+
+  it("refuses at publish a Codex plugin whose folder vanished or whose version changed after the preview", async () => {
+    const { svc, submit } = withCodex();
+    expect(await svc.preview({ kind: "plugin", source: codexSource })).toMatchObject({ state: "ok" });
+    row = { name: "warp", marketplace: "warp-market", version: "1.0.0", source: null, blocked: { reason: "version_differs", marketplaceVersion: "1.1.0", installedVersion: "1.0.0" } };
+    expect(await svc.publish(input(codexSource, FILES, "warp"))).toEqual({ state: "error", code: "changed" });
+    row = { name: "warp", marketplace: "warp-market", version: "1.0.0", source: null, blocked: { reason: "folder_missing" } };
+    expect(await svc.publish(input(codexSource, FILES, "warp"))).toEqual({ state: "error", code: "not_found" });
+    expect(await svc.preview({ kind: "plugin", source: codexSource })).toEqual({ state: "error", code: "not_found" });
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it("refuses a Codex row that is not listed, and a source that carries a path or a flag", async () => {
+    const { svc } = withCodex();
+    expect(await svc.preview({ kind: "plugin", source: { codexMarketplace: "warp-market", codexPlugin: "other" } })).toEqual({ state: "error", code: "not_found" });
+    expect(await setup().svc.preview({ kind: "plugin", source: codexSource })).toEqual({ state: "error", code: "not_found" });
+    for (const source of [{ ...codexSource, path: codexDir }, { codexMarketplace: "--remote", codexPlugin: "warp" }, { codexMarketplace: "a/b", codexPlugin: "warp" }]) {
+      expect(await svc.preview({ kind: "plugin", source } as never)).toEqual({ state: "error", code: "bad_response" });
+    }
+    expect(asked).toEqual(["warp-market"]);
+  });
+
+  it.each([
+    ["cursor", cursorLocalPluginsDir],
+    ["agy", agyPluginsDir],
+  ] as const)("finds a %s plugin by its slot and sends today's request", async (tool, rootOf) => {
+    const folder = join(rootOf(resolvePaths({ SHELL: "/bin/zsh" }, root)), "notes");
+    await mkdir(join(folder, ".claude-plugin"), { recursive: true });
+    await writeFile(join(folder, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "notes" }));
+    const { svc, submit } = setup();
+    const picked = { tool, slot: "notes" };
+    const preview = await svc.preview({ kind: "plugin", source: picked });
+    expect(preview).toMatchObject({ state: "ok", defaultName: "notes", folder: "" });
+    expect(JSON.stringify(preview)).not.toContain(root);
+    expect(await svc.publish(input(picked, [".claude-plugin/plugin.json"], "notes"))).toEqual({ state: "requested", fileCount: 2 });
+    expect(submit).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses a slot the tool does not list, a path as a slot, and a link that leaves the tool's folder", async () => {
+    const cursor = cursorLocalPluginsDir(resolvePaths({ SHELL: "/bin/zsh" }, root));
+    await mkdir(join(cursor, "notes"), { recursive: true });
+    await symlink(dir, join(cursor, "away"));
+    const { svc, submit } = setup();
+    for (const slot of ["absent", "away"]) {
+      expect(await svc.preview({ kind: "plugin", source: { tool: "cursor", slot } }), slot).toEqual({ state: "error", code: "not_found" });
+    }
+    for (const slot of ["..", "a..b", "notes/..", "notes\\x", dir]) {
+      expect(await svc.preview({ kind: "plugin", source: { tool: "cursor", slot } }), slot).toEqual({ state: "error", code: "bad_response" });
+    }
+    expect(await svc.preview({ kind: "plugin", source: { tool: "claude", slot: "notes" } } as never)).toEqual({ state: "error", code: "bad_response" });
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it("no longer takes a folder path from the client", async () => {
+    const { svc, submit } = setup();
+    expect(await svc.preview({ kind: "plugin", source: { path: dir } } as never)).toEqual({ state: "error", code: "bad_response" });
+    expect(await svc.publish(input({ path: dir }, ["SKILL.md", "plugin.json"], "cocos-build-ios"))).toEqual({ state: "error", code: "bad_response" });
+    expect(submit).not.toHaveBeenCalled();
   });
 });

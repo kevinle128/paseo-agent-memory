@@ -126,10 +126,15 @@ export function installedVersion(versions: Partial<Record<string, string>>): str
   return undefined;
 }
 
+/** The version each manifest of the plugin folder `dir` declares, by manifest path. */
+export async function readVersions(dir: string): Promise<Record<string, string>> {
+  return versionsOf(await readManifests(await realpath(dir)));
+}
+
 /** `installedVersion` of the plugin folder `dir`, read from its own manifests. */
 export async function readInstalledVersion(dir: string): Promise<string | undefined> {
   try {
-    return installedVersion(versionsOf(await readManifests(await realpath(dir))));
+    return installedVersion(await readVersions(dir));
   } catch {
     return undefined;
   }

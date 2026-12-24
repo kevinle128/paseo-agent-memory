@@ -42,7 +42,6 @@ type CloseResult = "installed" | "kept_existing" | "cancelled" | "failed";
 const SEND_REASONS: Record<PublishLocalCode, SendReason> = {
   not_found: "not_found",
   not_a_folder: "not_found",
-  zip_unsupported: "not_a_skill",
   not_a_skill: "not_a_skill",
   not_a_plugin: "not_a_skill",
   too_many_files: "too_many_files",

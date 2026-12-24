@@ -1,5 +1,4 @@
 import { lstat, readFile, readdir, realpath } from "node:fs/promises";
-import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import {
   PUBLISH_MAX_FILES,
@@ -15,7 +14,7 @@ const MAX_DEPTH = 8;
 // Skipped entries (dependencies, links) count too, so this sits well above PUBLISH_MAX_FILES.
 const MAX_VISITED = 10_000;
 
-export type PublishLocalCode = "not_found" | "not_a_folder" | "zip_unsupported" | "not_a_skill" | "not_a_plugin" | "too_many_files" | "too_large" | "unreadable" | "case_collision";
+export type PublishLocalCode = "not_found" | "not_a_folder" | "not_a_skill" | "not_a_plugin" | "too_many_files" | "too_large" | "unreadable" | "case_collision";
 
 /** Fixed text only: a path or a file body never reaches the message. */
 export class PublishLocalError extends Error {
@@ -86,15 +85,12 @@ export function checkSendableTree(files: readonly { path: string; bytes: Buffer 
   return { unsendable, oversize, tooLarge: oversize.length > 0 || files.length > PUBLISH_MAX_FILES || total > PUBLISH_MAX_TOTAL_BYTES };
 }
 
-/** An absolute path, or `~/...` from the home directory. A relative path has no base and is refused. */
-export async function resolveSourceDir(input: string, home: string = homedir()): Promise<string> {
-  if (/\.zip$/i.test(input.trim())) throw new PublishLocalError("zip_unsupported");
-  const isTildeSubpath = input.startsWith("~/") || (process.platform === "win32" && input.startsWith("~\\"));
-  const expanded = input === "~" ? home : isTildeSubpath ? join(home, input.slice(2)) : input;
-  if (!isAbsolute(expanded)) throw new PublishLocalError("not_found");
+/** The real folder behind an absolute path. A relative path has no base and is refused. */
+export async function resolveSourceDir(input: string): Promise<string> {
+  if (!isAbsolute(input)) throw new PublishLocalError("not_found");
   let real: string;
   try {
-    real = await realpath(resolve(expanded));
+    real = await realpath(resolve(input));
   } catch {
     throw new PublishLocalError("not_found");
   }

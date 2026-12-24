@@ -19,14 +19,20 @@ export const PUBLISH_UPSERT_TIMEOUT_MS = 60_000;
 /** `<name>@<marketplace>` as Claude Code writes it in installed_plugins.json. */
 export const CLAUDE_PLUGIN_KEY = /^[^@/\\\s]{1,128}@[^@/\\\s]{1,128}$/u;
 
+// A name Codex gives. It goes into a command line, so it is never a path and never reads as a flag.
+const CodexName = z.string().regex(/^[^-@/\\\s][^@/\\\s]{0,127}$/u);
+// The folder name of one entry of a tool's plugin folder: never a path and never a way up.
+const PluginSlot = z.string().regex(/^(?!.*\.\.)[^/\\]{1,255}$/u);
+
 /**
- * A plugin folder, a plugin Claude Code installed, or an installed skill added to a team plugin: the
- * server reads it, the client never sends file bytes. A Claude plugin is named by key only, and a team
- * plugin by team and name, so the client never sends their paths.
+ * A plugin found on this machine, or an installed skill added to a team plugin: the server reads it, the
+ * client never sends file bytes or a path. A Claude plugin is named by key, a Codex plugin by marketplace
+ * and name, a Cursor or Antigravity plugin by tool and slot, and a team plugin by team and name.
  */
 export const PublishSource = z.union([
-  z.object({ path: z.string().min(1).max(4096) }).strict(),
   z.object({ claudePlugin: z.string().regex(CLAUDE_PLUGIN_KEY) }).strict(),
+  z.object({ codexMarketplace: CodexName, codexPlugin: CodexName }).strict(),
+  z.object({ tool: z.enum(["cursor", "agy"]), slot: PluginSlot }).strict(),
   z
     .object({
       skillName: z.string().min(1).max(128),
@@ -44,7 +50,6 @@ export const PublishErrorCode = z.enum([
   "signed_out",
   "not_found",
   "not_a_folder",
-  "zip_unsupported",
   "not_a_skill",
   "not_a_plugin",
   "too_many_files",
@@ -99,7 +104,7 @@ export type PublishPreviewInput = z.infer<typeof PublishPreviewInput>;
 export const PublishOtherCopy = z
   .object({
     tool: z.enum(["agy", "cursor"]),
-    /** The folder of that copy, with the home directory shown as `~`. A path source accepts it as is. */
+    /** The folder of that copy, with the home directory shown as `~`. Its last part is the slot that names it as a source. */
     folder: z.string(),
     /** Files whose content differs, plus files the previewed folder has and that copy lacks. */
     differ: z.number(),
@@ -124,7 +129,7 @@ export const PublishPreview = z.discriminatedUnion("state", [
   z
     .object({
       state: z.literal("ok"),
-      /** The folder that was read, with the home directory shown as `~`. */
+      /** The folder that was read, with the home directory shown as `~`. Empty for a source that must not carry one. */
       folder: z.string(),
       files: z.array(PublishFile),
       sentBytes: z.number(),

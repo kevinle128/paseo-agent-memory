@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -6,7 +6,9 @@ import { inboxMessages } from "../client/skill-hub-view";
 import { resolvePaths } from "../server/harness-paths";
 import {
   CatalogRequestRefused,
+  createInventoryApi,
   InventoryApiError,
+  type CatalogChangesInput,
   type CatalogRequestInput,
   type TeamCatalogFile,
   type TeamCatalogItemSummary,
@@ -14,7 +16,7 @@ import {
 } from "../server/inventory-api";
 import { createStore, type CredentialFile, type ManagedFile } from "../server/store";
 import { createTeamCatalogSync, hashDiskTree, hashTeamCatalogFiles, type PreparedCatalogFile } from "../server/team-catalog";
-import { createTeamChanges } from "../server/team-changes";
+import { createTeamChanges, type TeamChangesDeps } from "../server/team-changes";
 import { createWorkQueue } from "../server/work-queue";
 import { GIT } from "./support/git-binary";
 
@@ -81,6 +83,10 @@ interface Options {
   versions?: Record<number, PreparedCatalogFile[]>;
   history?: TeamCatalogVersion[];
   submit?: (input: CatalogRequestInput) => Promise<{ requestId: string; fileCount: number }>;
+  /** Left out: the server has no changes action, so a send carries the full package. */
+  submitChanges?: (input: CatalogChangesInput) => Promise<{ requestId: string; fileCount: number }>;
+  /** A real client over a fake `fetch`, in place of the fake calls below. */
+  client?: TeamChangesDeps["api"];
   signedIn?: boolean;
   /** The files the copy on disk and its install record start as; V1 when left out. */
   installed?: PreparedCatalogFile[];
@@ -129,6 +135,14 @@ async function fixture(options: Options = {}) {
     getTeamCatalogRequest: vi.fn(async (): Promise<{ request: never; files: TeamCatalogFile[] }> => ({ request: {} as never, files: [] })),
     submitTeamCatalogRequest: vi.fn((_origin: string, _instance: string, _key: string, input: CatalogRequestInput) => submit(input)),
   };
+  const submitChanges =
+    options.submitChanges ??
+    (async () => {
+      throw new CatalogRequestRefused("server_outdated");
+    });
+  Object.assign(api, {
+    submitTeamCatalogChanges: vi.fn((_origin: string, _instance: string, _key: string, input: CatalogChangesInput) => submitChanges(input)),
+  });
   const reconcile = vi.fn(async () => {
     calls.push("reconcile");
   });
@@ -136,7 +150,7 @@ async function fixture(options: Options = {}) {
   const svc = createTeamChanges({
     store,
     readSettings: async () => ({ origin: "https://panel.example", instanceId: "inst-1" }) as never,
-    api,
+    api: options.client ?? (api as typeof api & Pick<TeamChangesDeps["api"], "submitTeamCatalogChanges">),
     paths,
     dataDir: join(root, "data"),
     findGit: async () => GIT,
@@ -144,7 +158,13 @@ async function fixture(options: Options = {}) {
     reconcile,
     now: () => NOW,
   });
-  return { svc, api, reconcile, dest, store };
+  return {
+    svc,
+    api: api as typeof api & { submitTeamCatalogChanges: ReturnType<typeof vi.fn<TeamChangesDeps["api"]["submitTeamCatalogChanges"]>> },
+    reconcile,
+    dest,
+    store,
+  };
 }
 
 describe("team changes: look", () => {
@@ -346,6 +366,228 @@ describe("team changes: send", () => {
     });
     await writeFile(join(dest, "skills", "a", "SKILL.md"), "mine\n");
     expect(await svc.send(input)).toEqual({ state: "error", code: "member_required" });
+  });
+});
+
+/** 20 files: the manifest and 19 skills. */
+const BASE20 = [file("plugin.json", "{}"), ...Array.from({ length: 19 }, (_, i) => file(`skills/s${String(i).padStart(2, "0")}/SKILL.md`, `skill ${i}\n`))];
+const PACK = { teamId: "team-a", name: "pack", note: " why " };
+
+const unwire = (files: CatalogRequestInput["files"]): PreparedCatalogFile[] =>
+  files.map((item) => ({ path: item.path, bytes: Buffer.from(item.content, "base64"), executable: item.is_executable }));
+
+/** What the server builds: the base without the deleted and the replaced paths, plus the sent files. */
+function applyChanges(base: readonly PreparedCatalogFile[], input: Pick<CatalogChangesInput, "files" | "deleted">): PreparedCatalogFile[] {
+  const dropped = new Set([...input.deleted, ...input.files.map((item) => item.path)]);
+  return [...base.filter((item) => !dropped.has(item.path)), ...unwire(input.files)];
+}
+
+const sentAll = async () => ({ requestId: "tcreq-000000000001", fileCount: 20 });
+
+/** The Panel routes of a send, over a fake `fetch`. The server keeps no version history, like the oldest one that takes requests. */
+function panel(base: PreparedCatalogFile[], changesAnswer: () => Response | Promise<Response>, fullAnswer?: (init: RequestInit) => Promise<Response>) {
+  const fullBodies: { files: CatalogRequestInput["files"] }[] = [];
+  const changeBodies: Record<string, unknown>[] = [];
+  const routes: string[] = [];
+  const ok = (data: unknown) => new Response(JSON.stringify({ code: 0, data }));
+  const impl = (async (url: string, init: RequestInit) => {
+    const route = url.slice(url.indexOf("/skill/") + "/skill/".length);
+    routes.push(route);
+    if (route === "team-catalog/list") return ok({ items: [summary(base, 1)] });
+    if (route === "team-catalog/get") return ok({ item: summary(base, 1), files: wire(base) });
+    if (route === "team-catalog/history/get") return new Response(JSON.stringify({ code: 404, message: "UNKNOWN_SKILL_ACTION", data: null }), { status: 404 });
+    if (route === "team-catalog/request/submit-changes") {
+      changeBodies.push(JSON.parse(init.body as string));
+      // Like `fetch`, the call rejects when its signal aborts, so a route timer ends an answer that never comes.
+      return Promise.race([
+        changesAnswer(),
+        new Promise<never>((_, reject) => init.signal!.addEventListener("abort", () => reject(new Error("aborted")))),
+      ]);
+    }
+    const body = JSON.parse(init.body as string);
+    fullBodies.push(body);
+    if (fullAnswer) return fullAnswer(init);
+    return ok({ request: { request_id: "tcreq-000000000002", file_count: body.files.length } });
+  }) as unknown as typeof fetch;
+  const client = (timeoutMs?: number) => createInventoryApi({ fetch: impl, signal: new AbortController().signal, ...(timeoutMs ? { timeoutMs } : {}) });
+  return { client, fullBodies, changeBodies, routes };
+}
+
+const answer = (body: unknown, status: number) => () => new Response(JSON.stringify(body), { status });
+const oldServer = answer({ code: 404, message: "UNKNOWN_SKILL_ACTION", data: null }, 404);
+const never = () => new Promise<Response>(() => {});
+
+async function changedCopy(options: Options = {}) {
+  const fx = await fixture({ installed: BASE20, catalog: { files: BASE20, version: 1 }, ...options });
+  await writeFile(join(fx.dest, "skills", "s00", "SKILL.md"), "mine\n");
+  await writeFile(join(fx.dest, "skills", "s01", "SKILL.md"), "mine too\n");
+  await mkdir(join(fx.dest, "skills", "new"), { recursive: true });
+  await writeFile(join(fx.dest, "skills", "new", "SKILL.md"), "new\n");
+  await rm(join(fx.dest, "skills", "s18"), { recursive: true });
+  return fx;
+}
+
+/** The files `changedCopy` leaves on disk. */
+const MINE20 = [
+  ...BASE20.filter((item) => !["skills/s00/SKILL.md", "skills/s01/SKILL.md", "skills/s18/SKILL.md"].includes(item.path)),
+  file("skills/s00/SKILL.md", "mine\n"),
+  file("skills/s01/SKILL.md", "mine too\n"),
+  file("skills/new/SKILL.md", "new\n"),
+];
+
+describe("team changes: send only the changed files", () => {
+  it("sends the changed and added files, the deleted paths and the hash of the full copy", async () => {
+    const { svc, api } = await changedCopy({ submitChanges: sentAll });
+    expect(await svc.send(PACK)).toEqual({ state: "ok", requestId: "tcreq-000000000001", baseVersion: 1, fileCount: 20 });
+    expect(api.submitTeamCatalogRequest).not.toHaveBeenCalled();
+    const sent = api.submitTeamCatalogChanges.mock.calls[0]![3];
+    expect(sent).toMatchObject({ teamId: "team-a", name: "pack", baseVersion: 1, note: "why", contentHash: hashTeamCatalogFiles(MINE20) });
+    expect(sent.files.map((item) => item.path).sort()).toEqual(["skills/new/SKILL.md", "skills/s00/SKILL.md", "skills/s01/SKILL.md"]);
+    expect(sent.deleted).toEqual(["skills/s18/SKILL.md"]);
+    expect(hashTeamCatalogFiles(applyChanges(BASE20, sent))).toBe(sent.contentHash);
+  });
+
+  it("puts both lists in the body, also when one is empty: the server requires them", async () => {
+    const server = panel(V1, answer({ code: 0, data: { request: { request_id: "tcreq-000000000001", file_count: 2 } } }, 200));
+    const { svc, dest } = await fixture({ client: server.client() });
+    await writeFile(join(dest, "skills", "a", "SKILL.md"), "mine\n");
+    expect((await svc.send(PACK)).state).toBe("ok");
+    expect(server.changeBodies[0]).toMatchObject({ deleted: [], files: [{ path: "skills/a/SKILL.md" }] });
+  });
+
+  it.skipIf(process.platform === "win32")("sends a file when only its executable bit changed", async () => {
+    const { svc, dest, api } = await fixture({ submitChanges: sentAll });
+    await chmod(join(dest, "plugin.json"), 0o755);
+    expect((await svc.send(PACK)).state).toBe("ok");
+    const sent = api.submitTeamCatalogChanges.mock.calls[0]![3];
+    expect(sent.files).toEqual([{ path: "plugin.json", content: Buffer.from("{}").toString("base64"), encoding: "base64", is_executable: true }]);
+    expect(sent.deleted).toEqual([]);
+  });
+
+  it("deletes a base path that the read of the copy leaves out, so the built package has the same hash", async () => {
+    const junk = ".DS_Store";
+    const base = [...V1, file(junk, "finder")];
+    const { svc, dest, api } = await fixture({ installed: base, catalog: { files: base, version: 1 }, submitChanges: sentAll });
+    await writeFile(join(dest, "skills", "a", "SKILL.md"), "mine\n");
+    expect((await svc.send(PACK)).state).toBe("ok");
+    const sent = api.submitTeamCatalogChanges.mock.calls[0]![3];
+    expect(sent.deleted).toEqual([junk]);
+    expect(hashTeamCatalogFiles(applyChanges(base, sent))).toBe(sent.contentHash);
+  });
+
+  it("sends the full package, and only that, to a server without the changes action", async () => {
+    const server = panel(BASE20, oldServer);
+    const { svc } = await changedCopy({ client: server.client() });
+    expect(await svc.send(PACK)).toEqual({ state: "ok", requestId: "tcreq-000000000002", baseVersion: 1, fileCount: 20 });
+    expect(server.routes.filter((route) => route.startsWith("team-catalog/request/"))).toEqual(["team-catalog/request/submit-changes", "team-catalog/request/submit"]);
+    expect(server.fullBodies).toHaveLength(1);
+    expect(hashTeamCatalogFiles(unwire(server.fullBodies[0]!.files))).toBe(hashTeamCatalogFiles(MINE20));
+  });
+
+  it.each([
+    ["the Panel cannot reach the Core action", answer({ code: 502, message: "KERNEL_UNAVAILABLE" }, 502), "server_unavailable"],
+    ["the request is stale", answer({ code: 40_901, message: "m", data: { error_code: "TEAM_CATALOG_REQUEST_STALE", current_version: 2 } }, 502), "server_moved"],
+    ["the server rejects the changes", answer({ code: 40_001, message: "m" }, 502), "rejected"],
+    ["the changes are too large", answer({ code: 41_301, message: "m" }, 413), "rejected"],
+    ["the network fails", () => Promise.reject(new TypeError("fetch failed")), "network"],
+  ])("sends no full package when %s", async (_case, changesAnswer, code) => {
+    const server = panel(BASE20, changesAnswer as () => Response);
+    const { svc } = await changedCopy({ client: server.client() });
+    expect(await svc.send(PACK)).toEqual({ state: "error", code });
+    expect(server.fullBodies).toEqual([]);
+  });
+
+  it("answers timed_out when the changes send takes too long, and sends no full package", async () => {
+    const server = panel(BASE20, never);
+    const { svc } = await changedCopy({ client: server.client(200) });
+    expect(await svc.send(PACK)).toEqual({ state: "error", code: "timed_out" });
+    expect(server.fullBodies).toEqual([]);
+  });
+
+  it("answers timed_out when the full send to an older server takes too long", async () => {
+    const server = panel(BASE20, oldServer, (init) => new Promise((_, reject) => init.signal!.addEventListener("abort", () => reject(new Error("aborted")))));
+    const { svc } = await changedCopy({ client: server.client(200) });
+    expect(await svc.send(PACK)).toEqual({ state: "error", code: "timed_out" });
+  });
+
+  it("keeps the network code for a timeout of a call that sends nothing", async () => {
+    const { svc, api } = await fixture();
+    api.listTeamCatalogVersions.mockRejectedValueOnce(new InventoryApiError("network", "timeout"));
+    expect(await svc.history({ teamId: "team-a", name: "pack" })).toEqual({ state: "error", code: "network" });
+  });
+
+  it("takes the base that a look at the changes already read", async () => {
+    const { svc, dest, api } = await fixture({ submitChanges: sentAll });
+    await writeFile(join(dest, "skills", "a", "SKILL.md"), "mine\n");
+    await svc.changes({ source: "local", teamId: "team-a", name: "pack" });
+    expect((await svc.send(PACK)).state).toBe("ok");
+    expect(api.getTeamCatalogItem).not.toHaveBeenCalled();
+    expect(api.getTeamCatalogVersion).toHaveBeenCalledTimes(1);
+  });
+
+  it("reads the live package when the base it holds does not match the live hash", async () => {
+    const { svc, dest, api } = await fixture({ submitChanges: sentAll });
+    await writeFile(join(dest, "skills", "a", "SKILL.md"), "mine\n");
+    api.getTeamCatalogVersion.mockResolvedValueOnce({ version: {} as never, files: wire(V2) });
+    await svc.changes({ source: "local", teamId: "team-a", name: "pack" });
+    expect((await svc.send(PACK)).state).toBe("ok");
+    expect(api.getTeamCatalogItem).toHaveBeenCalledTimes(1);
+    expect(api.submitTeamCatalogChanges.mock.calls[0]![3].deleted).toEqual([]);
+  });
+
+  it("sends nothing when the live package does not match the live hash", async () => {
+    const { svc, dest, api } = await fixture({ submitChanges: sentAll });
+    await writeFile(join(dest, "skills", "a", "SKILL.md"), "mine\n");
+    api.getTeamCatalogItem.mockResolvedValueOnce({ item: summary(V1, 1), files: wire(V2) });
+    expect(await svc.send(PACK)).toEqual({ state: "error", code: "bad_response" });
+    expect(api.submitTeamCatalogChanges).not.toHaveBeenCalled();
+    expect(api.submitTeamCatalogRequest).not.toHaveBeenCalled();
+  });
+
+  it("finds a secret file in a folder with no other change before any send", async () => {
+    const { svc, dest, api } = await fixture({ installed: BASE20, catalog: { files: BASE20, version: 1 }, submitChanges: sentAll });
+    await writeFile(join(dest, "skills", "s00", "SKILL.md"), "mine\n");
+    const secret = `skills/s05/${[".", "env"].join("")}`;
+    await writeFile(join(dest, secret), "KEY=1");
+    expect(await svc.send(PACK)).toEqual({ state: "error", code: "unsendable_files", paths: [secret] });
+    expect(api.submitTeamCatalogChanges).not.toHaveBeenCalled();
+    expect(api.submitTeamCatalogRequest).not.toHaveBeenCalled();
+  });
+
+  it("shows only the changed paths of a changes send in the review and in the compare", async () => {
+    const catalog = { files: BASE20, version: 1 };
+    const versions: Record<number, PreparedCatalogFile[]> = { 1: BASE20 };
+    let built: PreparedCatalogFile[] = [];
+    const { svc, dest, api } = await changedCopy({
+      catalog,
+      versions,
+      submitChanges: async (input) => {
+        built = applyChanges(BASE20, input);
+        return { requestId: "tcreq-000000000001", fileCount: built.length };
+      },
+    });
+    const changed = [
+      ["skills/new/SKILL.md", "A"],
+      ["skills/s00/SKILL.md", "M"],
+      ["skills/s01/SKILL.md", "M"],
+      ["skills/s18/SKILL.md", "D"],
+    ];
+    expect((await svc.send(PACK)).state).toBe("ok");
+    expect(built).toHaveLength(20);
+    api.getTeamCatalogRequest.mockResolvedValueOnce({ request: { team_id: "team-a", name: "pack", base_version: 1, status: "pending" } as never, files: wire(built) });
+    const review = await svc.changes({ source: "request", requestId: "tcreq-000000000001" });
+    if (review.state !== "ok") throw new Error(review.code);
+    expect(review.changes.files.map((item) => [item.path, item.status])).toEqual(changed);
+
+    // The request is approved, and the copy of a member who is still at version 1 is compared with the new version.
+    versions[2] = built;
+    catalog.files = built;
+    catalog.version = 2;
+    await rm(dest, { recursive: true });
+    await writeTree(dest, BASE20);
+    const compare = await svc.changes({ source: "compare", teamId: "team-a", name: "pack" });
+    if (compare.state !== "ok") throw new Error(compare.code);
+    expect(compare.changes.files.map((item) => [item.path, item.status])).toEqual(changed);
   });
 });
 

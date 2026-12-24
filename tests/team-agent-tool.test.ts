@@ -50,6 +50,14 @@ describe("send_team_plugin_change", () => {
     expect(result.text).toContain("Version 5 is on the server. Open Skill Hub > Manage skills > Plugin > pack > Compare with version 5, merge, then send again.");
   });
 
+  it("says that a send which took too long changed nothing, and that a new call is safe", async () => {
+    const result = await run(tool(async () => ({ state: "error", code: "timed_out" })), { plugin: "pack", note: "n" });
+    expect(result.isError).toBe(true);
+    expect(result.text).toBe(
+      "Sending the request for pack took too long and stopped. Nothing changed for the team. Call this tool again: if the first request arrived after all, the new one replaces it.",
+    );
+  });
+
   it("returns a text, not a throw, for the other refusals", async () => {
     const cases: [TeamSendResult, string][] = [
       [{ state: "error", code: "no_changes" }, "no changes"],

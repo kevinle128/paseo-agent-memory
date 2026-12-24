@@ -30,6 +30,8 @@ function textFor(plugin: string, result: TeamSendResult): string {
       return `These files cannot be sent: ${(result.paths ?? []).join(", ")}. Remove them from the plugin folder, then call this tool again.`;
     case "not_installed":
       return `${plugin} is not a team plugin installed on this machine.`;
+    case "timed_out":
+      return `Sending the request for ${plugin} took too long and stopped. Nothing changed for the team. Call this tool again: if the first request arrived after all, the new one replaces it.`;
     case "signed_out":
     case "auth_failed":
       return "Agent-Memory is not signed in on this machine. Sign in from the Agent-Memory account screen, then try again.";

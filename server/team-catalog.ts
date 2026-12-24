@@ -56,6 +56,8 @@ export interface CatalogSyncResult {
   /** The catalog list failed, so no item was checked. */
   listFailed: boolean;
   issues: CatalogSyncIssue[];
+  /** Of the list this pass acted on. Left out when signed out or when the list failed. */
+  stamp?: string;
 }
 
 /** `name_taken`: another team's plugin of this name is installed, or asked for, on this machine. */
@@ -477,6 +479,18 @@ export async function installedTreeMatches(
 }
 
 /**
+ * What a pass would act on: the account, the plugins it asked for and their server rows. Equal stamps mean that a
+ * pass has nothing new to do. `asked` holds `teamId\0name` keys.
+ */
+function stampOf(userId: string, asked: ReadonlySet<string>, listed: readonly TeamCatalogItemSummary[]): string {
+  const rows = listed
+    .filter((item) => item.kind === "plugin" && asked.has(`${item.team_id}\0${item.name}`))
+    .map((item) => JSON.stringify([item.team_id, item.name, item.item_id, item.version, item.content_hash.toLowerCase()]))
+    .sort();
+  return createHash("sha256").update(JSON.stringify([userId, [...asked].sort(), rows])).digest("hex");
+}
+
+/**
  * Syncs the signed-in user's team catalog into `~/.agent-memory`: the plugins this member asked for (Install, or
  * an upload), each at the server version. Other catalog items are listed by the hub but never downloaded.
  * A list failure leaves the previous directories of the signed-in account in place; another account's are removed.
@@ -723,7 +737,22 @@ export function createTeamCatalogSync(deps: TeamCatalogDeps) {
     const latest = (await deps.store.readManaged()) ?? previous;
     // The opt-in list is written here too, so a file from an older build keeps what it installed, for this account.
     await deps.store.writeManaged({ ...latest, catalogItems: next, optedIn: adoptOptIns(latest, current.userId) });
-    return { userId: current.userId, listFailed, issues };
+    return { userId: current.userId, listFailed, issues, ...(listFailed ? {} : { stamp: stampOf(current.userId, asked, listed) }) };
+  }
+
+  /** The stamp of the catalog as it is now, from one list request. Null: signed out, or the list failed. Writes nothing. */
+  async function catalogStamp(): Promise<string | null> {
+    const current = await session();
+    if (!current) return null;
+    let listed: TeamCatalogItemSummary[];
+    try {
+      listed = await deps.api.listTeamCatalog(current.origin, current.instanceId, current.key);
+    } catch (error) {
+      console.error(`team catalog check failed (${error instanceof InventoryApiError ? error.kind : error instanceof Error ? error.name : "unknown"})`);
+      return null;
+    }
+    const file = (await deps.store.readManaged()) ?? EMPTY_MANAGED;
+    return stampOf(current.userId, new Set(optedInOf(file, current.userId).map((item) => `${item.teamId}\0${item.name}`)), listed);
   }
 
   /**
@@ -768,6 +797,7 @@ export function createTeamCatalogSync(deps: TeamCatalogDeps) {
   return {
     /** Unqueued body. Callers that already hold `enqueue` use this; `sync` takes the queue. */
     syncOnce,
+    catalogStamp,
     changeUploads,
     /** A member's request is waiting: remember what to do on this machine when it is decided. */
     trackUpload: (upload: PendingUpload) =>

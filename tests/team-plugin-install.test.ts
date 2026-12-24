@@ -4,6 +4,7 @@ import { basename, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MARKETPLACE_NAME, resolvePaths, type ManagedTargetId } from "../server/harness-paths";
 import { createInventoryApi, type TeamCatalogFile, type TeamCatalogItemSummary } from "../server/inventory-api";
+import { hashTree } from "../server/local-tree";
 import { createManagedHome, type AgyRunner } from "../server/managed-home";
 import { createStore, type CredentialFile } from "../server/store";
 import { createTeamCatalogSync, hashTeamCatalogFiles, type PreparedCatalogFile } from "../server/team-catalog";
@@ -37,14 +38,22 @@ async function writeAt(dir: string, rel: string, text: string): Promise<void> {
   await writeFile(join(dir, rel), text);
 }
 
-/** The files of a plugin that every tool accepts: both manifests, an Antigravity manifest, and one skill. */
-function pluginFiles(body: string, name = "pengi"): { path: string; text: string }[] {
+/** Skill name to the text of its SKILL.md. */
+type Skills = Record<string, string>;
+
+/** The files of a plugin that every tool accepts: both manifests, an Antigravity manifest, and its skills. A string is the text of the one skill `child`. */
+function pluginFiles(body: string | Skills, name = "pengi"): { path: string; text: string }[] {
   return [
     { path: ".claude-plugin/plugin.json", text: JSON.stringify({ name, version: "1.0.0" }) },
     { path: ".codex-plugin/plugin.json", text: JSON.stringify({ name, version: "1.0.0" }) },
     { path: ".antigravity-plugin/plugin.json", text: JSON.stringify({ name }) },
-    { path: "skills/child/SKILL.md", text: body },
+    ...Object.entries(typeof body === "string" ? { child: body } : body).map(([skill, text]) => ({ path: `skills/${skill}/SKILL.md`, text })),
   ];
+}
+
+async function skillsIn(dir: string): Promise<Skills> {
+  const names = await readdir(join(dir, "skills"));
+  return Object.fromEntries(await Promise.all(names.map(async (skill) => [skill, await readFile(join(dir, "skills", skill, "SKILL.md"), "utf8")] as const)));
 }
 
 async function toolWorld() {
@@ -57,8 +66,9 @@ async function toolWorld() {
   const paths = resolvePaths({ SHELL: "/bin/zsh", CODEX_HOME: codexHome }, home);
   const store = createStore(storeDir);
   const configFile = join(codexHome, "config.toml");
+  const codexCache = join(codexHome, "plugins", "cache");
   const claude = fakeClaude();
-  const codex = fakeCodex(configFile);
+  const codex = fakeCodex(configFile, [], codexCache);
   const agy = { calls: [] as string[][], failInstall: false };
   const agyPlugins = join(home, ".gemini", "config", "plugins");
   const runAgy: AgyRunner = async (run) => {
@@ -114,7 +124,14 @@ async function toolWorld() {
       },
     };
   };
-  return { home, codexHome, store, storeDir, paths, claude, codex, agy, agyPlugins, managed, plugin, put, asTeam, state, configFile };
+  /** The folder each tool takes the plugin from. Claude Code loads a folder marketplace in place, so it has no copy of its own here. */
+  const copies: Record<ManagedTargetId, string> = {
+    claude: join(home, ".agent-memory", "marketplaces", "claude", "plugins", "pengi"),
+    codex: join(codexCache, MARKETPLACE_NAME, "pengi", "1.0.0"),
+    agy: join(agyPlugins, "pengi"),
+    cursor: join(home, ".cursor", "plugins", "local", "pengi"),
+  };
+  return { home, codexHome, store, storeDir, paths, claude, codex, agy, agyPlugins, managed, plugin, put, asTeam, state, configFile, copies };
 }
 
 describe("one install flow for Claude Code, Codex, Antigravity and Cursor", () => {
@@ -330,7 +347,7 @@ describe("a team plugin is installed only on request, kept up to date, and remov
       await catalog.syncOnce();
       return home.reconcileOnce();
     };
-    const publish = (version: number, body: string, name = "pengi", teamId = "team-a") => {
+    const publish = (version: number, body: string | Skills, name = "pengi", teamId = "team-a") => {
       const files = pluginFiles(body, name).map((file) => wire(file.path, file.text));
       const prepared = files.map((file) => file.prepared);
       const item: TeamCatalogItemSummary = {
@@ -401,6 +418,23 @@ describe("a team plugin is installed only on request, kept up to date, and remov
     await w.sync();
     expect(await w.state()).toEqual(nothing);
     expect(await exists(join(w.home, ".agent-memory", "backups"))).toBe(false);
+    w.close();
+  });
+
+  it.each(ALL)("removes from %s a skill that the new version of the team plugin no longer has", async (tool) => {
+    const w = await world();
+    await w.catalog.changeOptIn({ teamId: "team-a", name: "pengi" }, true);
+    w.serve(w.publish(1, { a: "body-a", b: "body-b" }));
+    await w.sync();
+    expect(await skillsIn(w.copies[tool])).toEqual({ a: "body-a", b: "body-b" });
+    const before = await hashTree(w.copies[tool]);
+
+    w.serve(w.publish(2, { a: "body-a" }));
+    await w.sync();
+
+    expect(await skillsIn(w.plugin)).toEqual({ a: "body-a" });
+    expect(await skillsIn(w.copies[tool])).toEqual({ a: "body-a" });
+    expect(await hashTree(w.copies[tool])).not.toEqual(before);
     w.close();
   });
 

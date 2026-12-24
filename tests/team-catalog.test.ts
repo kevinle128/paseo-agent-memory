@@ -203,6 +203,49 @@ function alphaVersion(text: string, version = 1) {
   return { files, item, list: envelope({ items: [item] }), get: envelope({ item, files: files.map((file) => file.wire) }) };
 }
 
+/** One version of the plugin `alpha` that holds these skills, with the answers the fake panel gives for it. */
+function alphaSkills(version: number, ...skills: string[]) {
+  const files = [MANIFEST, ...skills.map((skill) => textFile(`skills/${skill}/SKILL.md`, `body of ${skill}`))];
+  const item = summary(files.map((file) => file.prepared), { kind: "plugin", name: "alpha", team_id: "team-a", version });
+  const wire = files.map((file) => file.wire);
+  const kept = {
+    version,
+    content_hash: item.content_hash,
+    file_count: item.file_count,
+    total_bytes: item.total_bytes,
+    description: "",
+    note: "",
+    updated_by: "ann",
+    approved_by: null,
+    request_id: null,
+    changes: null,
+    created_at_ms: 1,
+  };
+  return { item, list: envelope({ items: [item] }), get: envelope({ item, files: wire }), history: envelope({ version: kept, files: wire }) };
+}
+
+/** Version 1 of `alpha` with the skills `a`, `b` and `c`, installed and then edited by the member. */
+async function heldAlpha() {
+  const context = await fixture();
+  const v1 = alphaSkills(1, "a", "b", "c");
+  panel.queue("team-catalog-list", v1.list);
+  panel.queue("team-catalog-get", v1.get);
+  await context.catalog.sync();
+  const plugin = join(context.home, ".agent-memory", "plugins", "alpha");
+  const edited = join(plugin, "skills", "a", "SKILL.md");
+  await writeFile(edited, "my edit");
+  /** One sync against this server version, which the recorded version 1 is read next to. */
+  const syncTo = async (next: ReturnType<typeof alphaSkills>) => {
+    panel.queue("team-catalog-list", next.list);
+    panel.queue("team-catalog-get", next.get);
+    panel.queue("team-catalog-history-get", v1.history);
+    return (await context.catalog.syncOnce()).issues;
+  };
+  return { ...context, v1, plugin, edited, syncTo };
+}
+
+const removalHeld = (...removedSkills: string[]) => ({ kind: "plugin", name: "alpha", teamId: "team-a", code: "removal_held", removedSkills });
+
 describe("team catalog sync", () => {
   it("installs a plugin, ignores a skill item, reconciles, skips an unchanged hash, and keeps a manual skill", async () => {
     const { home, store, catalog, managed, calls } = await fixture();
@@ -303,6 +346,64 @@ describe("team catalog sync", () => {
     for (const link of links) expect(await readlink(link).then(() => true, () => false)).toBe(false);
   });
 
+  it.each([
+    { left: ["a", "c"], removed: ["b"] },
+    { left: ["new"], removed: ["a", "b", "c"] },
+  ])("names the skills $removed that a held copy keeps and the server version no longer has", async ({ left, removed }) => {
+    const { plugin, edited, syncTo, store } = await heldAlpha();
+    const record = (await store.readManaged())!.catalogItems[0]!;
+
+    expect(await syncTo(alphaSkills(2, ...left))).toEqual([removalHeld(...removed)]);
+
+    // The read of the two file lists touches nothing on this machine.
+    expect(await readFile(edited, "utf8")).toBe("my edit");
+    expect(await readdir(join(plugin, "skills"))).toEqual(["a", "b", "c"]);
+    expect((await store.readManaged())!.catalogItems).toEqual([record]);
+    expect(panel.requests.filter((request) => request.route === "team-catalog-history-get").map((request) => request.body.version)).toEqual([1]);
+  });
+
+  it("reports nothing for a held copy when the newer version removes no skill", async () => {
+    const { syncTo } = await heldAlpha();
+    expect(await syncTo(alphaSkills(2, "a", "b", "c", "d"))).toEqual([]);
+  });
+
+  it.each(["team-catalog-get", "team-catalog-history-get"] as const)("reports nothing and keeps the held copy when %s fails", async (route) => {
+    const { edited, catalog, v1 } = await heldAlpha();
+    const next = alphaSkills(2, "a");
+    panel.queue("team-catalog-list", next.list);
+    panel.queue("team-catalog-get", route === "team-catalog-get" ? { status: 500, body: {} } : next.get);
+    panel.queue("team-catalog-history-get", route === "team-catalog-history-get" ? { status: 500, body: {} } : v1.history);
+
+    expect((await catalog.syncOnce()).issues).toEqual([]);
+    expect(await readFile(edited, "utf8")).toBe("my edit");
+  });
+
+  it("stops reporting the removal once the member drops the edit, and applies the version", async () => {
+    const { plugin, edited, syncTo, catalog } = await heldAlpha();
+    const next = alphaSkills(2, "a", "c");
+    expect(await syncTo(next)).toEqual([removalHeld("b")]);
+
+    await writeFile(edited, "body of a");
+    panel.queue("team-catalog-list", next.list);
+    panel.queue("team-catalog-get", next.get);
+
+    expect((await catalog.syncOnce()).issues).toEqual([]);
+    expect((await readdir(join(plugin, "skills"))).sort()).toEqual(["a", "c"]);
+  });
+
+  it("stops reporting the removal once the copy equals the server version", async () => {
+    const { plugin, edited, syncTo, catalog, store } = await heldAlpha();
+    const next = alphaSkills(2, "a", "c");
+    expect(await syncTo(next)).toEqual([removalHeld("b")]);
+
+    await writeFile(edited, "body of a");
+    await rm(join(plugin, "skills", "b"), { recursive: true });
+    panel.queue("team-catalog-list", next.list);
+
+    expect((await catalog.syncOnce()).issues).toEqual([]);
+    expect((await store.readManaged())!.catalogItems[0]).toMatchObject({ version: 2 });
+  });
+
   it("keeps a recorded team copy that was edited, whatever version the server has", async () => {
     const { home, store, catalog } = await fixture();
     const v1 = alphaVersion("v1");
@@ -320,7 +421,8 @@ describe("team catalog sync", () => {
     // Newer version: the edit stays, the record still names the version the edit started from.
     panel.queue("team-catalog-list", v2.list);
     expect((await catalog.syncOnce()).issues).toEqual([]);
-    expect(panel.count("team-catalog-get")).toBe(1);
+    // The newer version is read once for its file list, to tell which skills it removes; nothing of it is written.
+    expect(panel.count("team-catalog-get")).toBe(2);
     expect(await readFile(skill, "utf8")).toBe("v1 with my edits");
     expect((await store.readManaged())!.catalogItems).toEqual([record]);
     // The kept record gives the edited folder no team rights.
@@ -563,6 +665,7 @@ describe("team catalog sync", () => {
           repo = await linkCatalogIntoRepo(home);
           return api.getTeamCatalogItem(...args);
         },
+        getTeamCatalogVersion: api.getTeamCatalogVersion,
       },
       readSettings: async () => ({ origin: panel.origin, deviceName: "laptop", instanceId: "inst-1" }),
     });
@@ -662,7 +765,8 @@ describe("team catalog sync", () => {
     expect((await catalog.syncOnce()).issues).toEqual([]);
     expect((await store.readManaged())?.catalogItems.map((row) => row.version)).toEqual([1]);
     expect(await readFile(join(home, ".agent-memory", "plugins", "alpha", "SKILL.md"), "utf8")).toBe("v1 edited");
-    expect(panel.count("team-catalog-get")).toBe(2);
+    // The third read is the file list of the newer version, for the held copy.
+    expect(panel.count("team-catalog-get")).toBe(3);
   });
 
   it("replaces a clean copy that only has the files a file manager adds, and keeps its record", async () => {

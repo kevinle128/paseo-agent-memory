@@ -262,6 +262,8 @@ export function historyKind(row: Pick<TeamHistoryVersion, "baseline" | "first">)
 
 /** `other_team`: another team's item with the same name is the copy on this machine. */
 export interface TeamIssue {
+  /** With `removal_held`: the skills the newer version removes. */
+  removedSkills?: string[];
   code: HubSyncIssueCode | "other_team";
   targetId?: HubSyncTarget;
 }
@@ -539,7 +541,7 @@ function teamIssues(
     const key = `${issue.code}\0${issue.targetId ?? ""}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    issues.push(issue.targetId ? { code: issue.code, targetId: issue.targetId } : { code: issue.code });
+    issues.push({ code: issue.code, ...(issue.targetId ? { targetId: issue.targetId } : {}), ...(issue.removedSkills ? { removedSkills: issue.removedSkills } : {}) });
   }
   if (managed.some((row) => row.kind === item.kind && row.name === item.name && row.teamId !== item.teamId)) {
     issues.push({ code: "other_team" });
@@ -734,7 +736,9 @@ export function buildHubScreen(input: HubScreenInput): HubScreenModel {
       const tools = teamTools(item, status, sync);
       const requested = hub?.requested?.some((row) => row.teamId === item.teamId && row.name === item.name) ?? false;
       // A folder with no tool that took it, and a reported problem, is a failed install: it needs Retry and Cancel.
-      const failedInTools = requested && sync !== undefined && tools.length === 0 && issues.some((issue) => issue.code !== "replaced_local_copy" && issue.code !== "other_team");
+      // A held copy is installed, so the notice about it is not a failed install.
+      const failedInTools =
+        requested && sync !== undefined && tools.length === 0 && issues.some((issue) => issue.code !== "replaced_local_copy" && issue.code !== "other_team" && issue.code !== "removal_held");
       return {
         itemId: item.itemId,
         teamId: item.teamId,
@@ -823,12 +827,20 @@ export function buildHubScreen(input: HubScreenInput): HubScreenModel {
 
 export type InboxEntry =
   | { kind: "choice" | "arrived" | "waiting" | "failed"; key: string; at: number; copy: CopyView }
-  | { kind: "given"; key: string; at: number; given: SkillCopiesState["given"][number] };
+  | { kind: "given"; key: string; at: number; given: SkillCopiesState["given"][number] }
+  /** A team plugin whose removed skills stay here because of the member's edits. */
+  | { kind: "removal_held"; key: string; plugin: string; skills: string[] };
 
-/** "Needs action" holds the arrivals that wait for a choice; "All" adds what only informs. Newest first. */
-export function inboxMessages(filter: InboxFilter, state: SkillCopiesState | undefined): InboxEntry[] {
-  if (!state) return [];
-  const entries: InboxEntry[] = [];
+/**
+ * "Needs action" holds the held removals of the last sync and the arrivals that wait for a choice; "All" adds what
+ * only informs. The held removals are the state now, so they come first; the rest is newest first.
+ */
+export function inboxMessages(filter: InboxFilter, state: SkillCopiesState | undefined, sync?: HubSyncReport): InboxEntry[] {
+  const held: InboxEntry[] = (sync?.issues ?? []).flatMap((issue) =>
+    issue.removedSkills ? [{ kind: "removal_held" as const, key: `removal_held:${issue.teamId}:${issue.name}`, plugin: issue.name, skills: issue.removedSkills }] : [],
+  );
+  if (!state) return held;
+  const entries: Exclude<InboxEntry, { kind: "removal_held" }>[] = [];
   for (const copy of state.copies) {
     if (copy.status === "kept_existing" || copy.status === "cancelled") continue;
     const kind = copy.needsChoice ? "choice" : copy.status === "installed" ? "arrived" : copy.status === "failed" ? "failed" : "waiting";
@@ -838,7 +850,7 @@ export function inboxMessages(filter: InboxFilter, state: SkillCopiesState | und
   if (filter === "all") {
     for (const given of state.given) entries.push({ kind: "given", key: `given:${given.copyId}`, at: given.at, given });
   }
-  return entries.sort((left, right) => right.at - left.at);
+  return [...held, ...entries.sort((left, right) => right.at - left.at)];
 }
 
 /**

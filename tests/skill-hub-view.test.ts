@@ -295,6 +295,20 @@ describe("Skill Hub view", () => {
     });
     expect(dupIssues.team[0]?.issues).toEqual([{ code: "tool_folder_taken", targetId: "codex" }]);
 
+    // A held copy reaches no tool. Its removed skills are listed, and it is not taken for a failed install.
+    const held = buildHubScreen({
+      ...homeInput(
+        hub({
+          catalog: teamCatalog,
+          managed: [{ kind: "plugin", name: "alpha-plugin", teamId: "team-1", itemId: "item-1", version: 3, local: "changed" }],
+          requested: [{ teamId: "team-1", name: "alpha-plugin" }],
+          sync: { listFailed: false, delivered: [], issues: [{ kind: "plugin", name: "alpha-plugin", teamId: "team-1", code: "removal_held", removedSkills: ["review"] }] },
+        }),
+      ),
+      tab: "team",
+    });
+    expect(held.team[0]).toMatchObject({ installed: true, issues: [{ code: "removal_held", removedSkills: ["review"] }] });
+
     // The approvals live in the team tab: a snapshot without a request list shows none.
     expect(buildHubScreen({ ...homeInput(connected), tab: "review" }).tab).toBe("team");
     expect(buildHubScreen({ ...homeInput(connected), tab: "team" }).requests).toEqual({ review: [], mine: [], pending: 0 });

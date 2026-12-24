@@ -224,10 +224,10 @@ function alphaSkills(version: number, ...skills: string[]) {
   return { item, list: envelope({ items: [item] }), get: envelope({ item, files: wire }), history: envelope({ version: kept, files: wire }) };
 }
 
-/** Version 1 of `alpha` with the skills `a`, `b` and `c`, installed and then edited by the member. */
-async function heldAlpha() {
+/** Version 1 of `alpha` with these skills, listed in this order, installed and then edited by the member in skill `a`. */
+async function heldAlpha(skills = ["a", "b", "c"]) {
   const context = await fixture();
-  const v1 = alphaSkills(1, "a", "b", "c");
+  const v1 = alphaSkills(1, ...skills);
   panel.queue("team-catalog-list", v1.list);
   panel.queue("team-catalog-get", v1.get);
   await context.catalog.sync();
@@ -360,6 +360,37 @@ describe("team catalog sync", () => {
     expect(await readdir(join(plugin, "skills"))).toEqual(["a", "b", "c"]);
     expect((await store.readManaged())!.catalogItems).toEqual([record]);
     expect(panel.requests.filter((request) => request.route === "team-catalog-history-get").map((request) => request.body.version)).toEqual([1]);
+  });
+
+  it("reports the removed skills in name order, whatever order the server lists the files in", async () => {
+    const { syncTo } = await heldAlpha(["c", "a", "b"]);
+    expect(await syncTo(alphaSkills(2, "new"))).toEqual([removalHeld("a", "b", "c")]);
+  });
+
+  it("reads the two file lists once per pair of versions, and again after a failed read", async () => {
+    const { catalog, v1 } = await heldAlpha();
+    const v2 = alphaSkills(2, "a", "c");
+    const v3 = alphaSkills(3, "a");
+    /** One sync against this server version: its issues and how many of the two reads it made. */
+    const syncTo = async (next: ReturnType<typeof alphaSkills>, history?: { status?: number; body: unknown }) => {
+      const reads = () => panel.count("team-catalog-get") + panel.count("team-catalog-history-get");
+      const before = reads();
+      panel.queue("team-catalog-list", next.list);
+      if (history) {
+        panel.queue("team-catalog-get", next.get);
+        panel.queue("team-catalog-history-get", history);
+      }
+      const { issues } = await catalog.syncOnce();
+      return { issues, reads: reads() - before };
+    };
+
+    expect(await syncTo(v2, { status: 500, body: {} })).toEqual({ issues: [], reads: 2 });
+    expect(await syncTo(v2, v1.history)).toEqual({ issues: [removalHeld("b")], reads: 2 });
+    expect(await syncTo(v2)).toEqual({ issues: [removalHeld("b")], reads: 0 });
+    expect(await syncTo(v3, v1.history)).toEqual({ issues: [removalHeld("b", "c")], reads: 2 });
+    expect(await syncTo(v3)).toEqual({ issues: [removalHeld("b", "c")], reads: 0 });
+    // Only the last pair of versions of a plugin is kept, so an older pair is read again.
+    expect(await syncTo(v2, v1.history)).toEqual({ issues: [removalHeld("b")], reads: 2 });
   });
 
   it("reports nothing for a held copy when the newer version removes no skill", async () => {

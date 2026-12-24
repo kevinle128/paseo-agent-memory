@@ -200,9 +200,12 @@ export function useStyles(theme: Theme, compact: boolean) {
 
 type Styles = ReturnType<typeof useStyles>;
 
-/** The issues that need action; a replaced local copy is only a note. */
+/** A replaced local copy, and removed skills that an edited copy still holds, only inform the member. */
+const isNote = (issue: TeamCard["issues"][number]) => issue.code === "replaced_local_copy" || issue.code === "removal_held";
+
+/** The issues that need action. */
 function problems(item: Pick<TeamCard, "issues">): TeamCard["issues"] {
-  return item.issues.filter((issue) => issue.code !== "replaced_local_copy");
+  return item.issues.filter((issue) => !isNote(issue));
 }
 
 function branchLabel(
@@ -1300,7 +1303,14 @@ export function SkillHubScreen({
               {updateLine(item)}
               {item.tools.length > 0 ? <Text style={styles.muted}>{t("hub.tools", { tools: item.tools.map(harnessLabel).join(", ") })}</Text> : null}
               {problems(item).length > 0 ? <Text style={styles.error}>{t("hub.issueCount", { count: problems(item).length })}</Text> : null}
-              {problems(item).length < item.issues.length ? <Text style={styles.muted}>{t("hub.issue.replaced_local_copy")}</Text> : null}
+              {item.issues.some((issue) => issue.code === "replaced_local_copy") ? <Text style={styles.muted}>{t("hub.issue.replaced_local_copy")}</Text> : null}
+              {item.issues.map((issue) =>
+                issue.removedSkills ? (
+                  <Text key={issue.code} style={styles.muted}>
+                    {t(`hub.issue.${issue.code}`, { skills: issue.removedSkills.join(", "), plugin: item.name })}
+                  </Text>
+                ) : null,
+              )}
             </Pressable>
             {teamFailure(item)}
             {changeBlock(item)}
@@ -1526,7 +1536,7 @@ export function SkillHubScreen({
                 <Text style={styles.muted}>{t("hub.tools", { tools: selectedTeam.tools.map(harnessLabel).join(", ") })}</Text>
               ) : null}
               {selectedTeam.issues.map((issue) => (
-                <Text key={`${issue.code}:${issue.targetId ?? ""}`} style={issue.code === "replaced_local_copy" ? styles.muted : styles.error}>
+                <Text key={`${issue.code}:${issue.targetId ?? ""}`} style={isNote(issue) ? styles.muted : styles.error}>
                   {issue.targetId ? `${harnessLabel(issue.targetId)}: ` : ""}
                   {issue.removedSkills
                     ? t(`hub.issue.${issue.code}`, { skills: issue.removedSkills.join(", "), plugin: selectedTeam.name })

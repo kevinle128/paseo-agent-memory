@@ -86,6 +86,7 @@ import { scanLocatedSkills } from "./server/skill-scanner";
 import { createPluginChange } from "./server/plugin-change";
 import { createStore } from "./server/store";
 import { createSkillCopies } from "./server/skill-copies";
+import { createTeamUpdateCheck, passSettled, TEAM_UPDATE_CHECK_MS } from "./server/team-update-check";
 import { createWorkQueue } from "./server/work-queue";
 import { createCredentialSessionReload } from "./server/credential-session-reload";
 
@@ -165,6 +166,18 @@ export default function contribute(server: PluginServerContext) {
   });
   // Kept in memory with its user, so the hub can say why a team item is missing or only partly set up.
   let lastSync: { userId: string; report: HubSyncReport } | undefined;
+  // Finds a new team version while the daemon runs; every pass below tells it how it ended.
+  const updateCheck = createTeamUpdateCheck({
+    stamp: teamCatalog.catalogStamp,
+    sync: () => publishLocal(),
+    intervalMs: TEAM_UPDATE_CHECK_MS,
+    setTimer: (fn, ms) => {
+      const timer = setTimeout(fn, ms);
+      timer.unref?.();
+      return () => clearTimeout(timer);
+    },
+    log: (message) => console.error(message),
+  });
   // One queue slot covers sync and reconcile, so a later publish cannot start during an earlier reconcile.
   const syncPass = async (options?: { force?: boolean }): Promise<ManagedReport | null> => {
     try {
@@ -176,15 +189,19 @@ export default function contribute(server: PluginServerContext) {
       const userId = pulled.userId;
       if (!userId) {
         lastSync = undefined;
+        updateCheck.passEnded(undefined);
         return null;
       }
       // Reconcile knows names only; the installed record says which team's copy is on disk.
-      const owners = new Map(((await store.readManaged())?.catalogItems ?? []).map((row) => [`${row.kind}\0${row.name}`, row.teamId]));
+      const items = (await store.readManaged())?.catalogItems ?? [];
+      const owners = new Map(items.map((row) => [`${row.kind}\0${row.name}`, row.teamId]));
+      updateCheck.passEnded(passSettled(pulled, report, new Set(items.map((row) => row.name))) ? pulled.stamp : undefined);
       lastSync = { userId, report: buildSyncReport({ pulled: { ...pulled, userId }, report, owners, previous: lastSync }) };
       return report;
     } catch (error) {
       // Cleared on failure, so a pull that throws does not leave an older report on screen.
       lastSync = undefined;
+      updateCheck.passEnded(undefined);
       throw error;
     }
   };
@@ -372,6 +389,7 @@ export default function contribute(server: PluginServerContext) {
       // workspaces: []. Project skills already on Core stay absent until
       // inventoryListRpc calls context.paseo.workspaces.list().
       void inventory.startup();
+      updateCheck.start();
       void deviceAgent.start();
       // The daemon does not restart a crashed plugin, so an OS service does (it needs the paseo command to do so).
       void (async () => {
@@ -699,6 +717,7 @@ export default function contribute(server: PluginServerContext) {
 
   return async () => {
     clearInterval(captureTimer);
+    updateCheck.stop();
     capture.stop();
     skillCopies.stop();
     void taskSessions.stop();

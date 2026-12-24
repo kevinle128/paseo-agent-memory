@@ -200,16 +200,27 @@ async function codexMarketplaces(run: ProviderRun): Promise<z.infer<typeof Codex
   return rows(CodexMarketplace, field(JSON.parse(await run(["plugin", "marketplace", "list", "--json"])), "marketplaces"));
 }
 
-/** What `codex plugin list` gives as installed, for the named marketplaces or for every configured one. */
-async function codexInstalled(run: ProviderRun, marketplaces?: readonly string[]): Promise<z.infer<typeof CodexPlugin>[]> {
+/**
+ * What `codex plugin list` gives as installed, for the named marketplaces or for every configured one. A list that
+ * fails throws. Only for a caller that passes `onSkipped`, a marketplace other than ours that cannot be listed is left
+ * out, and `onSkipped` says so.
+ */
+async function codexInstalled(run: ProviderRun, marketplaces?: readonly string[], onSkipped?: () => void): Promise<z.infer<typeof CodexPlugin>[]> {
   // An unfiltered `codex plugin list` also asks OpenAI for its remote marketplace and can wait without end.
   // Each configured marketplace is listed from disk, so a plugin of the remote marketplace is not seen.
   const names = marketplaces ?? (await codexMarketplaces(run)).map((row) => row.name);
   const installed: unknown[] = [];
   for (const name of names) {
-    const listed = field(JSON.parse(await run(["plugin", "list", "--json", "-m", name])), "installed");
-    if (!Array.isArray(listed)) throw new Error("not a list");
-    installed.push(...listed);
+    try {
+      const listed = field(JSON.parse(await run(["plugin", "list", "--json", "-m", name])), "installed");
+      if (!Array.isArray(listed)) throw new Error("not a list");
+      installed.push(...listed);
+    } catch (error) {
+      // Only our own list is needed to keep the team copy current. The name and the error stay out of the log.
+      if (name === MARKETPLACE_NAME || !onSkipped) throw error;
+      onSkipped();
+      console.error("codex plugin list of another marketplace failed");
+    }
   }
   return rows(CodexPlugin, installed);
 }
@@ -294,12 +305,15 @@ export async function detectCodexPlugins(run: ProviderRun, home: string, marketp
   return out;
 }
 
-async function listInstalled(tool: ProviderTool, run: ProviderRun): Promise<Installed[]> {
+/** `incomplete`: a marketplace other than ours could not be listed, so a plugin of it may be missing from `rows`. */
+async function listInstalled(tool: ProviderTool, run: ProviderRun): Promise<{ rows: Installed[]; incomplete: boolean }> {
   if (tool === "claude") {
     const out = JSON.parse(await run(["plugin", "list", "--json"])) as unknown;
-    return rows(ClaudePlugin, out).map((row) => ({ id: row.id, ...splitId(row.id), enabled: row.enabled, scope: row.scope, ...(row.version ? { version: row.version } : {}) }));
+    const listed = rows(ClaudePlugin, out).map((row) => ({ id: row.id, ...splitId(row.id), enabled: row.enabled, scope: row.scope, ...(row.version ? { version: row.version } : {}) }));
+    return { rows: listed, incomplete: false };
   }
-  return (await codexInstalled(run)).map((row) => ({
+  let incomplete = false;
+  const found = (await codexInstalled(run, undefined, () => (incomplete = true))).map((row) => ({
     id: row.pluginId,
     name: row.name,
     marketplace: row.marketplaceName,
@@ -307,6 +321,7 @@ async function listInstalled(tool: ProviderTool, run: ProviderRun): Promise<Inst
     scope: "user",
     ...(row.version ? { version: row.version } : {}),
   }));
+  return { rows: found, incomplete };
 }
 
 export interface MarketplaceAdapterDeps {
@@ -341,6 +356,7 @@ function createMarketplaceAdapter(tool: ProviderTool, deps: MarketplaceAdapterDe
     if (!run) throw new Error("command missing");
     return run;
   };
+  let incomplete = false;
   return {
     id: tool,
     // Only a team plugin goes through the marketplace: a plugin of ~/.agent-memory that the user wrote is not published to the tool.
@@ -358,7 +374,9 @@ function createMarketplaceAdapter(tool: ProviderTool, deps: MarketplaceAdapterDe
     },
     async list() {
       const out: ToolCopy[] = [];
-      for (const row of await listInstalled(tool, need())) {
+      const listed = await listInstalled(tool, need());
+      incomplete = listed.incomplete;
+      for (const row of listed.rows) {
         if (row.scope !== "user") continue; // A copy in another scope is not the user-scope install, so the install is made.
         const version = row.version ? { version: row.version } : {};
         if (row.marketplace === MARKETPLACE_NAME) out.push({ slot: row.id, name: row.name, ours: true, ...(row.enabled ? {} : { disabled: true }), ...version });
@@ -367,6 +385,7 @@ function createMarketplaceAdapter(tool: ProviderTool, deps: MarketplaceAdapterDe
       }
       return out;
     },
+    ...(tool === "codex" ? { listIncomplete: () => incomplete } : {}),
     expectedVersion: (plugin) => plugin.versions?.[tool === "claude" ? ".claude-plugin/plugin.json" : CODEX_MANIFEST],
     slot: (plugin) => pluginId(plugin.name),
     sameSlot: async (left, right) => left === right,

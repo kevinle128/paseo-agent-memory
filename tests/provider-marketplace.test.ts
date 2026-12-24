@@ -1,10 +1,11 @@
 import { chmod, lstat, mkdir, mkdtemp, readFile, readlink, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createManagedHome, type ManagedHomeDeps, type ProviderCliRunner } from "../server/managed-home";
 import { detectCodexPlugins } from "../server/provider-marketplace";
 import { MARKETPLACE_NAME, resolvePaths } from "../server/harness-paths";
+import { createCodexAdapter } from "../server/provider-marketplace";
 import { createStore } from "../server/store";
 import { fakeClaude, fakeCodex } from "./fake-tools";
 import { sealTree } from "./seal-tree";
@@ -1031,5 +1032,127 @@ describe("detectCodexPlugins", () => {
     const dir = await folder("studio");
     const codex = codexList({ [MARKETPLACE_NAME]: [entry("studio", local(dir), MARKETPLACE_NAME)] });
     expect(await detectCodexPlugins(codex.run, HOME)).toEqual([{ name: "studio", marketplace: MARKETPLACE_NAME, version: "1.0.0", source: { kind: "team" } }]);
+  });
+});
+
+describe("a Codex marketplace that cannot be listed, next to the team marketplace", () => {
+  const LOG = "codex plugin list of another marketplace failed";
+  /** How the list of the other marketplace fails: the command is refused, or its answer cannot be read. */
+  const BROKEN = { "is refused": null, "is not JSON": "oops", "is not a list": '{"installed":1}' };
+  type Kind = keyof typeof BROKEN;
+
+  const listsOf = (argv: readonly string[], marketplace: string) => argv[1] === "list" && argv[argv.indexOf("-m") + 1] === marketplace;
+
+  async function world(others: Parameters<typeof fakeCodex>[1] = []) {
+    let codex!: ReturnType<typeof fakeCodex>;
+    let broken: Kind | null = null;
+    const claude = fakeClaude();
+    const f = await fixture({
+      claude,
+      codexFor: (configFile) => (codex = fakeCodex(configFile, others, join(configFile, "..", "plugins", "cache"))),
+    });
+    codex.marketplaces.set("other", join(tmp, "other"));
+    const run: ProviderCliRunner = async (input) => {
+      const answer = await codex.run(input);
+      if (!broken || !listsOf(input.argv, "other")) return answer;
+      const text = BROKEN[broken];
+      if (text === null) throw new Error("codex failed");
+      return text;
+    };
+    await teamPlugin(f, "pengi");
+    await ownByTeam(f, "pengi");
+    const reconcile = () => f.homeApi({ runCodex: run }).reconcile();
+    const added = () => codex.calls.filter((argv) => argv[1] === "add");
+    const copy = () => readFile(join(f.codexHome, "plugins", "cache", MARKETPLACE_NAME, "pengi", "1.0.0", "skills", "child", "SKILL.md"), "utf8");
+    return { f, claude, codex, reconcile, added, copy, breaks: (kind: Kind | null) => (broken = kind) };
+  }
+
+  const codexLimitations = (report: { limitations: { targetId?: string }[] }) => report.limitations.filter((row) => row.targetId === "codex");
+
+  afterEach(() => vi.restoreAllMocks());
+
+  it.each(Object.keys(BROKEN) as Kind[])("still updates its own copy when the other list %s", async (kind) => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const w = await world();
+    await w.reconcile();
+    w.codex.calls.length = 0;
+    w.breaks(kind);
+    await teamPlugin(w.f, "pengi", "body-2");
+    await ownByTeam(w.f, "pengi");
+
+    const report = await w.reconcile();
+
+    expect(w.added()).toEqual([["plugin", "add", "--json", ID]]);
+    expect(await w.copy()).toBe("body-2");
+    expect(codexLimitations(report)).toEqual([]);
+    expect((await w.f.store.readManaged())?.providerFingerprints?.codex).toBeTruthy();
+    expect(w.claude.calls).toContainEqual(["plugin", "update", "--json", "-s", "user", ID]);
+    expect(log.mock.calls.filter(([line]) => line === LOG)).toHaveLength(1);
+  });
+
+  it("makes no first install and removes no visible copy until the other marketplace lists again", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const w = await world([{ id: "pengi@mine", name: "pengi", marketplace: "mine" }]);
+    w.breaks("is refused");
+
+    const report = await w.reconcile();
+
+    expect(w.added()).toEqual([]);
+    expect(w.codex.calls.filter((argv) => argv[1] === "remove")).toEqual([]);
+    expect(codexLimitations(report)).toEqual([{ code: "codex_plugin_command_failed", targetId: "codex", name: "pengi" }]);
+    // The hold comes from the other list: the pass itself did not fail on it.
+    expect(log.mock.calls.filter(([line]) => line === LOG)).toHaveLength(1);
+
+    w.breaks(null);
+    await w.reconcile();
+
+    expect([...w.codex.installed]).toEqual([ID]);
+    expect(w.codex.others).toEqual([]);
+  });
+
+  it("fails the whole Codex pass when the list of the team marketplace fails", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const w = await world();
+    await w.reconcile();
+    w.codex.calls.length = 0;
+    w.codex.fail.when = (argv) => listsOf(argv, MARKETPLACE_NAME);
+    await teamPlugin(w.f, "pengi", "body-2");
+    await ownByTeam(w.f, "pengi");
+
+    const report = await w.reconcile();
+
+    expect(w.added()).toEqual([]);
+    expect(codexLimitations(report)).toEqual([{ code: "codex_plugin_command_failed", targetId: "codex", name: "pengi" }]);
+  });
+
+  it.each([["the whole list", undefined], ["one marketplace again", "other"]])("still fails detection when the other list fails, reading %s", async (_, only) => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const codex = fakeCodex();
+    codex.marketplaces.set("other", "/other");
+    const run = (argv: string[]) => (listsOf(argv, "other") ? Promise.reject(new Error("refused")) : codex.run({ argv } as Parameters<ProviderCliRunner>[0]));
+
+    await expect(detectCodexPlugins(run, "/no-such-home", only)).rejects.toThrow("refused");
+    expect(log.mock.calls.filter(([line]) => line === LOG)).toEqual([]);
+  });
+
+  it("forgets the incomplete list once a later list is complete", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const codex = fakeCodex();
+    codex.marketplaces.set("other", "/other");
+    let broken = true;
+    const adapter = createCodexAdapter({
+      run: (argv) => (broken && listsOf(argv, "other") ? Promise.reject(new Error("refused")) : codex.run({ argv } as Parameters<ProviderCliRunner>[0])),
+      root: "/unused",
+      guard: async () => true,
+      platform: process.platform,
+      stateFiles: [],
+      stateGuard: async () => true,
+    });
+
+    await adapter.list();
+    expect(adapter.listIncomplete?.()).toBe(true);
+    broken = false;
+    await adapter.list();
+    expect(adapter.listIncomplete?.()).toBe(false);
   });
 });

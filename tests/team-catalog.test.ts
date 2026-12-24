@@ -526,6 +526,7 @@ describe("team catalog sync", () => {
         { kind: "plugin", name: "alpha", teamId: "team-a", code: "package_rejected" },
         { kind: "plugin", name: "beta", teamId: "team-a", code: "package_rejected" },
       ],
+      stamp: expect.any(String),
     });
     expect(await readFile(join(home, ".agent-memory", "plugins", "alpha", "SKILL.md"), "utf8")).toBe("safe-body");
     expect((await store.readManaged())?.catalogItems).toEqual(before?.catalogItems);

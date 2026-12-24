@@ -38,6 +38,8 @@ export interface ToolAdapter {
   /** Makes the tool ready for these plugins. `cli_missing`: no plugin can be installed at all. Throws when the tool fails. */
   open(wanted: readonly ToolPlugin[]): Promise<"ready" | "cli_missing">;
   list(): Promise<ToolCopy[]>;
+  /** True when the last `list` could not read every other source, so a copy of another source may be unseen. */
+  listIncomplete?(): boolean;
   /** The slot of the team copy of this plugin. */
   slot(plugin: Pick<ToolPlugin, "name" | "installedName">): string;
   /** Two slots that are one entry in the tool (a disk that ignores case). */
@@ -241,6 +243,14 @@ async function pass(
       result.conflicts.set(plugin.name, slot);
       continue;
     }
+    const ownInPlace = here !== undefined && !unmanaged.includes(here);
+    // A first install is not made next to a copy that may exist but cannot be seen. Nothing is removed either:
+    // without the team copy, that would leave the person with no copy of the plugin.
+    if (!ownInPlace && adapter.listIncomplete?.()) {
+      result.failed.set(plugin.name, "command_failed");
+      stay(here);
+      continue;
+    }
     let removed = true;
     let slotBlocked = false;
     for (const copy of unmanaged) {
@@ -257,7 +267,6 @@ async function pass(
     // The team copy is not put on top of a copy that stays in its own slot, and a first install is not made next to a
     // copy of another source that stays. Its own copy that is already there is still updated: leaving it would keep the
     // tool on an old version for as long as the other copy cannot be removed. The failure is reported and retried.
-    const ownInPlace = here !== undefined && !unmanaged.includes(here);
     if (!removed && (slotBlocked || !ownInPlace)) {
       stay(here);
       continue;

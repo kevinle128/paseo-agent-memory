@@ -6,7 +6,7 @@ import { buildViewerModel } from "./change-viewer-model";
 import { messages } from "./messages";
 import type { useStyles } from "./skill-hub-screen";
 import { teamChangesRpc } from "../shared/rpc";
-import type { ChangeSet, TeamChangeErrorCode, TeamChangesInput } from "../shared/team-changes";
+import type { ChangeHunk, ChangeLine, ChangeSet, TeamChangeErrorCode, TeamChangesInput } from "../shared/team-changes";
 
 const ADD_BACKGROUND = "rgba(46, 160, 67, 0.18)";
 const DEL_BACKGROUND = "rgba(248, 81, 73, 0.18)";
@@ -36,6 +36,28 @@ export function useLoadedChanges(input: TeamChangesInput | null): LoadedChanges 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key]);
   return loaded;
+}
+
+/** The line that opens a hunk: where it is in the old and the new file. */
+export function HunkHead({ hunk, styles }: { hunk: ChangeHunk; styles: ReturnType<typeof useStyles> }) {
+  return <Text style={[styles.muted, MONO, { backgroundColor: HUNK_BACKGROUND }]}>{`@@ -${hunk.oldStart},${hunk.oldLines} +${hunk.newStart},${hunk.newLines} @@`}</Text>;
+}
+
+/** One line of a diff with its old and new line numbers. */
+export function DiffLine({ line, styles }: { line: ChangeLine; styles: ReturnType<typeof useStyles> }) {
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        gap: 8,
+        backgroundColor: line.kind === "add" ? ADD_BACKGROUND : line.kind === "del" ? DEL_BACKGROUND : undefined,
+      }}
+    >
+      <Text style={[styles.muted, MONO, { width: 36, textAlign: "right" }]}>{line.oldNo ?? ""}</Text>
+      <Text style={[styles.muted, MONO, { width: 36, textAlign: "right" }]}>{line.newNo ?? ""}</Text>
+      <Text style={[styles.text, MONO, { flexShrink: 1 }]}>{`${line.kind === "add" ? "+" : line.kind === "del" ? "-" : " "}${line.text}`}</Text>
+    </View>
+  );
 }
 
 export interface ChangeViewerProps {
@@ -102,22 +124,9 @@ export function ChangeViewer({ changes, filterSkill, sideLabels, styles }: Chang
               ) : (
                 current.file.hunks.map((hunk) => (
                   <View key={`${hunk.oldStart}:${hunk.newStart}`}>
-                    <Text style={[styles.muted, MONO, { backgroundColor: HUNK_BACKGROUND }]}>
-                      {`@@ -${hunk.oldStart},${hunk.oldLines} +${hunk.newStart},${hunk.newLines} @@`}
-                    </Text>
+                    <HunkHead hunk={hunk} styles={styles} />
                     {hunk.lines.map((line, at) => (
-                      <View
-                        key={at}
-                        style={{
-                          flexDirection: "row",
-                          gap: 8,
-                          backgroundColor: line.kind === "add" ? ADD_BACKGROUND : line.kind === "del" ? DEL_BACKGROUND : undefined,
-                        }}
-                      >
-                        <Text style={[styles.muted, MONO, { width: 36, textAlign: "right" }]}>{line.oldNo ?? ""}</Text>
-                        <Text style={[styles.muted, MONO, { width: 36, textAlign: "right" }]}>{line.newNo ?? ""}</Text>
-                        <Text style={[styles.text, MONO, { flexShrink: 1 }]}>{`${line.kind === "add" ? "+" : line.kind === "del" ? "-" : " "}${line.text}`}</Text>
-                      </View>
+                      <DiffLine key={at} line={line} styles={styles} />
                     ))}
                   </View>
                 ))

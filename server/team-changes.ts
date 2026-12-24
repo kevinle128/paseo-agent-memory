@@ -4,6 +4,7 @@ import { localSkillNameError } from "../shared/inventory";
 import {
   skillOfPath,
   summarizeChanges,
+  takeBoth,
   TeamChangesInput,
   TeamDiscardInput,
   TeamHistoryInput,
@@ -16,6 +17,7 @@ import {
   type TeamHistoryResult,
   type TeamMergeAcceptResult,
   type TeamMergePrepareResult,
+  type TeamMergePreviewResult,
   type TeamSendResult,
 } from "../shared/team-changes";
 import { credentialMatchesOrigin } from "../shared/view";
@@ -392,40 +394,68 @@ export function createTeamChanges(deps: TeamChangesDeps) {
       if (local.unsendable.length > 0) throw new Refused("unsendable_files", local.unsendable);
       const live = await liveItem(s, teamId, name);
       const base = await basePackage(s, teamId, name, record.version);
-      const plan = await planMerge(base, treeOfFiles(local.files), treeOfFiles(await liveFiles(s, live)), await gitOptions());
-      return { state: "ok", treeHash: local.hash, baseVersion: base ? record.version : null, serverVersion: live.version, files: summarizePlan(plan) };
+      const mine = treeOfFiles(local.files);
+      const plan = await planMerge(base, mine, treeOfFiles(await liveFiles(s, live)), await gitOptions());
+      const files = summarizePlan(plan);
+      // What accepting the start texts writes. A whole file has no start side, so it is left as my copy has it.
+      const results = files.flatMap((item) => item.conflicts.map((conflict) => ({ path: item.path, index: conflict.index, text: takeBoth(conflict.mine, conflict.server) })));
+      const merged = applyMerge(plan.filter((item) => item.kind !== "whole"), mine, results, []);
+      const changes = summarizeChanges(await diffTrees(mine, treeOfFiles(merged), await gitOptions()), null);
+      return { state: "ok", treeHash: local.hash, baseVersion: base ? record.version : null, serverVersion: live.version, files, changes };
     } catch (error) {
       return { state: "error", code: codeOf(error), ...(error instanceof Refused && error.paths ? { paths: error.paths } : {}) };
     }
+  }
+
+  /** The merge the member settled, with every check that comes before the folder is written. */
+  async function settledMerge(input: TeamMergeAcceptInput) {
+    const { teamId, name, treeHash, serverVersion, results, takes } = input;
+    const s = await signedIn();
+    const held = await lookedAt(teamId, name, treeHash);
+    const live = await liveItem(s, teamId, name);
+    if (live.version !== serverVersion) throw new Refused("server_moved");
+    const serverFiles = await liveFiles(s, live);
+    const base = await basePackage(s, teamId, name, held.record.version);
+    const mine = treeOfFiles(held.local.files);
+    const plan = await planMerge(base, mine, treeOfFiles(serverFiles), await gitOptions());
+    let merged: PreparedCatalogFile[];
+    try {
+      merged = applyMerge(plan, mine, results, takes);
+    } catch (error) {
+      if (error instanceof MergeUnresolvedError) throw new Refused(error.known ? "bad_response" : "unresolved");
+      throw error;
+    }
+    if (!hasManifest(merged)) throw new Refused("not_a_plugin");
+    // The folder must stay sendable: a request reads it by the same name and size rules.
+    const sendable = checkSendableTree(merged);
+    if (sendable.unsendable.length > 0) throw new Refused("unsendable_files", sendable.unsendable);
+    if (sendable.tooLarge) throw new Refused("too_large", sendable.oversize.length > 0 ? sendable.oversize : undefined);
+    return { held, live, serverFiles, mine, merged };
+  }
+
+  /** What accepting these answers would change in the copy. Nothing is written or sent. */
+  async function mergePreview(raw: unknown): Promise<TeamMergePreviewResult> {
+    const parsed = TeamMergeAcceptInput.safeParse(raw);
+    if (!parsed.success) return { state: "error", code: "bad_response" };
+    // Queued like the accept, so it never reads a folder that a write is replacing.
+    return deps.enqueue(async (): Promise<TeamMergePreviewResult> => {
+      try {
+        const { mine, merged } = await settledMerge(parsed.data);
+        return { state: "ok", changes: summarizeChanges(await diffTrees(mine, treeOfFiles(merged), await gitOptions()), null) };
+      } catch (error) {
+        return { state: "error", code: codeOf(error), ...(error instanceof Refused && error.paths ? { paths: error.paths } : {}) };
+      }
+    });
   }
 
   /** Writes the merge the member settled. The copy is then based on the server version and counts as changed. */
   async function mergeAccept(raw: unknown): Promise<TeamMergeAcceptResult> {
     const parsed = TeamMergeAcceptInput.safeParse(raw);
     if (!parsed.success) return { state: "error", code: "bad_response" };
-    const { teamId, name, treeHash, serverVersion, results, takes } = parsed.data;
+    const { teamId, name, treeHash } = parsed.data;
     const result = await deps.enqueue(async (): Promise<TeamMergeAcceptResult> => {
       try {
-        const s = await signedIn();
-        const held = await lookedAt(teamId, name, treeHash);
-        const live = await liveItem(s, teamId, name);
-        if (live.version !== serverVersion) throw new Refused("server_moved");
-        const serverFiles = await liveFiles(s, live);
-        const base = await basePackage(s, teamId, name, held.record.version);
-        const mine = treeOfFiles(held.local.files);
-        const plan = await planMerge(base, mine, treeOfFiles(serverFiles), await gitOptions());
-        let merged: PreparedCatalogFile[];
-        try {
-          merged = applyMerge(plan, mine, results, takes);
-        } catch (error) {
-          if (error instanceof MergeUnresolvedError) throw new Refused(error.known ? "bad_response" : "unresolved");
-          throw error;
-        }
-        if (!hasManifest(merged)) throw new Refused("not_a_plugin");
-        // The folder must stay sendable: a request reads it by the same name and size rules.
-        const sendable = checkSendableTree(merged);
-        if (sendable.unsendable.length > 0) throw new Refused("unsendable_files", sendable.unsendable);
-        if (sendable.tooLarge) throw new Refused("too_large", sendable.oversize.length > 0 ? sendable.oversize : undefined);
+        const { held, live, serverFiles, merged } = await settledMerge(parsed.data);
         await replaceFolder(teamId, name, held, treeHash, merged, live, serverFiles);
         return { state: "ok" };
       } catch (error) {
@@ -437,7 +467,7 @@ export function createTeamChanges(deps: TeamChangesDeps) {
     return result;
   }
 
-  return { changes, history, send, discard, mergePrepare, mergeAccept };
+  return { changes, history, send, discard, mergePrepare, mergePreview, mergeAccept };
 }
 
 export type TeamChanges = ReturnType<typeof createTeamChanges>;

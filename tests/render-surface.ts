@@ -19,6 +19,8 @@ export interface PressHit {
   disabled?: boolean;
   selected?: boolean;
   onPress?: () => void;
+  /** The texts drawn inside the control, in draw order. */
+  text: string[];
 }
 
 export interface SelectHit {
@@ -200,14 +202,17 @@ export function renderSurface(node: unknown): Surface {
         if (option && typeof option === "object" && "label" in option && typeof option.label === "string") texts.push(option.label);
       }
     }
+    let hit: PressHit | null = null;
     if (typeof props.onPress === "function") {
-      press.push({
+      hit = {
         label: typeof props.accessibilityLabel === "string" ? props.accessibilityLabel : typeof props.label === "string" ? props.label : undefined,
         testID: typeof props.testID === "string" ? props.testID : undefined,
         disabled: typeof props.disabled === "boolean" ? props.disabled : undefined,
         selected: (props.accessibilityState as { selected?: boolean } | undefined)?.selected,
         onPress: props.onPress as () => void,
-      });
+        text: [],
+      };
+      press.push(hit);
     }
     if (typeof props.onChangeText === "function") {
       inputs.push({
@@ -224,7 +229,9 @@ export function renderSurface(node: unknown): Surface {
         onValueChange: props.onValueChange as (value: string) => void,
       });
     }
+    const from = texts.length;
     walk(props.children, parent);
+    if (hit) hit.text = texts.slice(from);
   };
 
   const draw = () => {

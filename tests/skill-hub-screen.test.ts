@@ -6,6 +6,8 @@ import type { InstalledPlugin } from "../shared/plugins";
 import type { HubRequest, SkillHubSnapshot } from "../shared/skill-hub";
 import { renderSurface } from "./render-surface";
 
+const modal = vi.hoisted(() => ({ askToClose: () => {} }));
+
 vi.mock("react-native", () => ({
   ActivityIndicator: "ActivityIndicator",
   Pressable: "Pressable",
@@ -16,7 +18,8 @@ vi.mock("react-native", () => ({
 
 vi.mock("@getpaseo/plugin/client/ui", () => ({
   Icon: "Icon",
-  Modal: Object.assign(function Modal(props: { children?: unknown; open?: boolean }) {
+  Modal: Object.assign(function Modal(props: { children?: unknown; open?: boolean; onOpenChange?: (next: boolean) => void }) {
+    if (props.open) modal.askToClose = () => props.onOpenChange?.(false);
     return props.open ? props.children ?? null : null;
   }, {
     Content: function Content(props: { children?: unknown }) {
@@ -92,6 +95,7 @@ vi.mock("@tanstack/react-query", () => ({
   }),
 }));
 
+import { MergeDialog } from "../client/merge-dialog";
 import { ScoreCopy, SkillHubScreen } from "../client/skill-hub-screen";
 
 const seenQueryKeys: Array<{ queryKey: readonly unknown[]; enabled?: boolean }> = [];
@@ -1330,17 +1334,52 @@ describe("SkillHubScreen compare and merge of a changed copy", () => {
       totals: { files: 2, skills: 2, added: 2, removed: 2 },
     },
   };
+  const diffRow = (path: string, skill: string, lines: { kind: "context" | "add" | "del"; oldNo?: number; newNo?: number; text: string }[], start = 1) => ({
+    path,
+    skill,
+    status: "M" as const,
+    added: lines.filter((line) => line.kind === "add").length,
+    removed: lines.filter((line) => line.kind === "del").length,
+    binary: false,
+    hunks: [{ oldStart: start, oldLines: lines.filter((line) => line.kind !== "add").length, newStart: start, newLines: lines.filter((line) => line.kind !== "del").length, lines }],
+  });
+  const diffOf = (...files: ReturnType<typeof diffRow>[]) => ({
+    baseVersion: null,
+    files,
+    totals: { files: files.length, skills: files.length, added: files.reduce((sum, file) => sum + file.added, 0), removed: files.reduce((sum, file) => sum + file.removed, 0) },
+  });
+  const CHANGES = diffOf(
+    diffRow("skills/release-notes/SKILL.md", "release-notes", [
+      { kind: "del", oldNo: 1, text: "old line" },
+      { kind: "add", newNo: 1, text: "new line" },
+    ]),
+    diffRow(
+      "skills/watch-pr/SKILL.md",
+      "watch-pr",
+      [
+        { kind: "context", oldNo: 18, newNo: 18, text: "before" },
+        { kind: "context", oldNo: 19, newNo: 19, text: "mine text" },
+        { kind: "add", newNo: 20, text: "server text" },
+        { kind: "context", oldNo: 20, newNo: 21, text: "after" },
+      ],
+      18,
+    ),
+  );
+  const previewOf = (text: string) => ({ state: "ok", changes: diffOf(diffRow("skills/watch-pr/SKILL.md", "watch-pr", [{ kind: "add", newNo: 1, text }])) });
   const PREPARED = {
     state: "ok",
     treeHash: HASH_A,
     baseVersion: 1,
     serverVersion: 2,
     files: [
-      { path: "skills/watch-pr/SKILL.md", skill: "watch-pr", side: "both", state: "conflict", binary: false, conflicts: [{ index: 0, line: 19, mine: "mine text\n", server: "server text\n" }] },
+      { path: "skills/watch-pr/SKILL.md", skill: "watch-pr", side: "both", state: "conflict", binary: false, conflicts: [{ index: 0, line: 19, mine: "mine text\n", server: "server text\n", base: "base text\n" }] },
       { path: "skills/logo/icon.png", skill: "logo", side: "both", state: "conflict", binary: true, conflicts: [] },
       { path: "skills/release-notes/SKILL.md", skill: "release-notes", side: "server", state: "auto", binary: false, conflicts: [] },
     ],
+    changes: CHANGES,
   };
+  /** The same merge with one more file that only my copy changed, so it has no row in the diff. */
+  const WITH_MINE = { ...PREPARED, files: [...PREPARED.files, { path: "skills/watch-pr/notes.md", skill: "watch-pr", side: "mine", state: "auto", binary: false, conflicts: [] }] };
   const calls: Array<[string | undefined, unknown]> = [];
   const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
   const open = async (answers: Record<string, unknown> = {}) => {
@@ -1348,7 +1387,8 @@ describe("SkillHubScreen compare and merge of a changed copy", () => {
     (hub as { requests?: unknown }).requests = { review: [], mine: [] };
     rescanHandler = async (input, name) => {
       calls.push([name, input]);
-      return name && name in answers ? answers[name] : name === "team.changes" ? COMPARE : name === "team.merge.prepare" ? PREPARED : { state: "ok" };
+      const given = name && name in answers ? answers[name] : name === "team.changes" ? COMPARE : name === "team.merge.prepare" ? PREPARED : name === "team.merge.preview" ? previewOf("previewed") : { state: "ok" };
+      return typeof given === "function" ? given(input) : given;
     };
     const team = renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab: "team" } } as unknown as PluginScreenProps));
     team.press.find((item) => item.testID === "hub-change-compare:item-1")?.onPress?.();
@@ -1363,6 +1403,45 @@ describe("SkillHubScreen compare and merge of a changed copy", () => {
     calls.length = 0;
   };
   const press = (team: Awaited<ReturnType<typeof open>>, id: string) => team.press.find((item) => item.testID === id)?.onPress?.();
+  type View = ReturnType<typeof renderSurface>;
+  const WATCH = "skills/watch-pr/SKILL.md";
+  const LOGO = "skills/logo/icon.png";
+  const at = `${WATCH}\u00000`;
+  const click = (view: View, id: string) => {
+    const hit = view.press.find((item) => item.testID === id);
+    if (!hit) throw new Error(`no control ${id}`);
+    if (!hit.disabled) hit.onPress?.();
+    view.rerender();
+  };
+  const button = (view: View, id: string) => view.press.find((item) => item.testID === id);
+  const wait = async (view: View) => {
+    await settle();
+    view.rerender();
+  };
+  const openMerge = async (answers: Record<string, unknown> = {}) => {
+    const team = await open(answers);
+    click(team, "compare-merge");
+    await wait(team);
+    return team;
+  };
+  /** A side for the binary file and a button for the text conflict, so the result can be asked for. */
+  const decide = (view: View, watch: "mine" | "server" | "both" = "both") => {
+    click(view, `merge-file:${LOGO}`);
+    click(view, `merge-take-server:${LOGO}`);
+    click(view, `merge-file:${WATCH}`);
+    click(view, `merge-take-${watch}:${at}`);
+  };
+  const viewResult = async (view: View) => {
+    click(view, "merge-view-result");
+    await wait(view);
+  };
+  const sent = (name: string) => calls.filter(([called]) => called === name).map(([, input]) => input);
+  /** Answers that the test gives when it wants to, one for each call. */
+  const held = () => {
+    const release: ((value: unknown) => void)[] = [];
+    return { release, answer: () => new Promise((resolve) => release.push(resolve)) };
+  };
+  const shownText = (view: View) => view.texts.join("\n");
 
   it("compares the copy with the server version, labels each file, and offers both ways on", async () => {
     try {
@@ -1425,7 +1504,7 @@ describe("SkillHubScreen compare and merge of a changed copy", () => {
       const result = () => team.inputs[team.inputs.length - 1]!;
       expect(result().value).toBe("mine text\nserver text\n");
       const ids = team.press.map((item) => item.testID);
-      expect(ids).toEqual(expect.arrayContaining(["merge-take-mine:skills/watch-pr/SKILL.md\u00000", "merge-take-server:skills/watch-pr/SKILL.md\u00000", "merge-take-both:skills/watch-pr/SKILL.md\u00000", "merge-cancel", "merge-accept"]));
+      expect(ids).toEqual(expect.arrayContaining(["merge-take-mine:skills/watch-pr/SKILL.md\u00000", "merge-take-server:skills/watch-pr/SKILL.md\u00000", "merge-take-both:skills/watch-pr/SKILL.md\u00000", "merge-cancel", "merge-view-result"]));
       press(team, "merge-take-server:skills/watch-pr/SKILL.md\u00000");
       team.rerender();
       expect(result().value).toBe("server text\n");
@@ -1442,19 +1521,24 @@ describe("SkillHubScreen compare and merge of a changed copy", () => {
     }
   });
 
-  it("accepts only after the file that has no text got a side, and sends the answers", async () => {
+  it("accepts only after every conflict is decided and the result was shown, and sends the answers", async () => {
     try {
       const team = await open();
       press(team, "compare-merge");
       team.rerender();
       await settle();
       team.rerender();
-      expect(team.press.find((item) => item.testID === "merge-accept")?.disabled).toBe(true);
+      expect(button(team, "merge-view-result")?.disabled).toBe(true);
+      expect(button(team, "merge-accept")).toBeUndefined();
       press(team, "merge-file:skills/logo/icon.png");
       team.rerender();
       press(team, "merge-take-server:skills/logo/icon.png");
       team.rerender();
-      expect(team.press.find((item) => item.testID === "merge-accept")?.disabled).toBe(false);
+      expect(button(team, "merge-view-result")?.disabled).toBe(true);
+      click(team, `merge-file:${WATCH}`);
+      click(team, `merge-take-both:${at}`);
+      expect(button(team, "merge-view-result")?.disabled).toBe(false);
+      await viewResult(team);
       press(team, "merge-accept");
       await settle();
       team.rerender();
@@ -1497,21 +1581,18 @@ describe("SkillHubScreen compare and merge of a changed copy", () => {
   it("cannot be cancelled while the merge is being written", async () => {
     try {
       let release: (value: unknown) => void = () => undefined;
-      const team = await open({ "team.merge.accept": new Promise((resolve) => (release = resolve)) });
-      press(team, "compare-merge");
+      const team = await openMerge({ "team.merge.accept": new Promise((resolve) => (release = resolve)) });
+      decide(team);
+      await viewResult(team);
+      click(team, "merge-accept");
+      expect(button(team, "merge-back")?.disabled).toBe(true);
+      expect(button(team, "merge-accept")?.disabled).toBe(true);
+      modal.askToClose();
       team.rerender();
-      await settle();
-      team.rerender();
-      press(team, "merge-file:skills/logo/icon.png");
-      team.rerender();
-      press(team, "merge-take-mine:skills/logo/icon.png");
-      team.rerender();
-      press(team, "merge-accept");
-      team.rerender();
-      expect(team.press.find((item) => item.testID === "merge-cancel")?.disabled).toBe(true);
+      expect(button(team, "merge-accept")).toBeDefined();
       release({ state: "ok" });
-      await settle();
-      team.rerender();
+      await wait(team);
+      expect(button(team, "merge-accept")).toBeUndefined();
     } finally {
       finish();
     }
@@ -1519,24 +1600,374 @@ describe("SkillHubScreen compare and merge of a changed copy", () => {
 
   it("keeps the merge open and says why when the daemon refuses, and Cancel closes it without a call", async () => {
     try {
-      const team = await open({ "team.merge.accept": { state: "error", code: "changed_again" } });
-      press(team, "compare-merge");
-      team.rerender();
-      await settle();
-      team.rerender();
-      press(team, "merge-file:skills/logo/icon.png");
-      team.rerender();
-      press(team, "merge-take-mine:skills/logo/icon.png");
-      team.rerender();
-      press(team, "merge-accept");
-      await settle();
-      team.rerender();
+      const team = await openMerge({ "team.merge.accept": { state: "error", code: "changed_again" } });
+      decide(team, "mine");
+      await viewResult(team);
+      click(team, "merge-accept");
+      await wait(team);
       expect(team.texts).toContain("changeErrors.changed_again");
-      expect(team.press.some((item) => item.testID === "merge-accept")).toBe(true);
-      press(team, "merge-cancel");
+      expect(button(team, "merge-accept")?.disabled).toBe(false);
+      click(team, "merge-back");
+      expect(team.inputs[team.inputs.length - 1]!.value).toBe("mine text\n");
+      expect(team.texts).not.toContain("changeErrors.changed_again");
+      expect(button(team, "merge-view-result")?.disabled).toBe(false);
+      click(team, "merge-cancel");
+      expect(button(team, "merge-view-result")).toBeUndefined();
+      expect(sent("team.merge.accept")).toHaveLength(1);
+    } finally {
+      finish();
+    }
+  });
+
+  it("lets every file be selected and shows its rows with their status and line counts", async () => {
+    try {
+      const team = await openMerge();
+      expect(team.texts).toContain('changes.summary {"files":2,"skills":2,"added":2,"removed":1}');
+      expect(button(team, "merge-file:skills/release-notes/SKILL.md")?.text).toEqual(["M", "SKILL.md", "+1", " ", "−1"]);
+      expect(button(team, `merge-file:${WATCH}`)?.text).toEqual(["M", "SKILL.md", "⚠", "+1", " ", "−0"]);
+      click(team, "merge-file:skills/release-notes/SKILL.md");
+      expect(team.texts).toEqual(expect.arrayContaining(["skills/release-notes/SKILL.md", "merge.autoTag", "-old line", "+new line"]));
+      click(team, `merge-file:${WATCH}`);
+      expect(team.texts).toEqual(expect.arrayContaining([WATCH, 'merge.toChoose {"count":1}', " before", " after"]));
+      // The lines of the conflict are in its panel, so the rows do not draw them a second time.
+      expect(team.texts).not.toContain("+server text");
+      expect(team.texts).not.toContain(" mine text");
+    } finally {
+      finish();
+    }
+  });
+
+  it("says that a file only my copy changed is kept, with my side's name in place of its status", async () => {
+    try {
+      const team = await openMerge({ "team.merge.prepare": WITH_MINE });
+      expect(button(team, "merge-file:skills/watch-pr/notes.md")?.text).toEqual(["merge.mine", "notes.md"]);
+      click(team, "merge-file:skills/watch-pr/notes.md");
+      expect(team.texts).toContain('merge.kept {"side":"merge.mine"}');
+      expect(team.texts).toContain('changes.summary {"files":2,"skills":2,"added":2,"removed":1}');
+    } finally {
+      finish();
+    }
+  });
+
+  it("shows a whole-file conflict without status or counts until a side is taken, then the side's name", async () => {
+    try {
+      const team = await openMerge();
+      expect(button(team, `merge-file:${LOGO}`)?.text).toEqual(["icon.png", "⚠"]);
+      expect(team.texts).toContain("changes.binaryFile");
+      click(team, `merge-take-server:${LOGO}`);
+      expect(button(team, `merge-file:${LOGO}`)?.text).toEqual(['merge.server {"version":2}', "icon.png"]);
+      click(team, `merge-take-mine:${LOGO}`);
+      expect(button(team, `merge-file:${LOGO}`)?.text).toEqual(["merge.mine", "icon.png"]);
+    } finally {
+      finish();
+    }
+  });
+
+  it("shows the base, my text, the server text and the result of a conflict in that order", async () => {
+    try {
+      const team = await openMerge();
+      click(team, `merge-file:${WATCH}`);
+      const panel = team.texts.slice(team.texts.findIndex((text) => text.startsWith("merge.conflictTitle")));
+      const order = ["merge.base", "base text", "merge.mine", "mine text", 'merge.server {"version":2}', "server text", "merge.result", "merge.resultHelp"].map((text) => panel.indexOf(text));
+      expect(order).not.toContain(-1);
+      expect(order).toEqual([...order].sort((a, b) => a - b));
+    } finally {
+      finish();
+    }
+  });
+
+  it("keeps the panel of a conflict whose server part is empty, though the file has no row in the diff", async () => {
+    try {
+      // The server removed the line that my copy changed: the start text equals my text, so nothing differs from my copy.
+      const [watch, ...others] = PREPARED.files;
+      const files = [{ ...watch!, conflicts: [{ ...watch!.conflicts[0]!, server: "" }] }, ...others];
+      const changes = diffOf(CHANGES.files[0]!);
+      const team = await openMerge({ "team.merge.prepare": { ...PREPARED, files, changes } });
+      expect(button(team, `merge-file:${WATCH}`)?.text).toEqual(["merge.mine", "SKILL.md", "⚠"]);
+      click(team, `merge-file:${WATCH}`);
+      expect(team.texts).toEqual(expect.arrayContaining(["merge.base", "base text", "mine text", 'merge.server {"version":2}', "merge.result", 'merge.toChoose {"count":1}']));
+      expect(team.texts.some((text) => text.startsWith("merge.conflictTitle"))).toBe(true);
+      for (const pick of ["mine", "server", "both"]) expect(button(team, `merge-take-${pick}:${at}`)).toBeDefined();
+      // The note about a kept version is only for a file that merged on its own: here the member still chooses.
+      expect(team.texts.some((text) => text.startsWith("merge.kept"))).toBe(false);
+      click(team, `merge-take-server:${at}`);
+      expect(team.inputs[team.inputs.length - 1]!.value).toBe("");
+      expect(team.texts.some((text) => text.startsWith("merge.kept"))).toBe(false);
+    } finally {
+      finish();
+    }
+  });
+
+  it("marks my text and the server text as changed only when they differ from the base", async () => {
+    // Every colour of the test theme is "#111", so the tint of a changed text is that colour with the low opacity.
+    const tinted = (view: View) => view.styles.filter((style) => Object.keys(style).join() === "backgroundColor" && style.backgroundColor === "#11126").length;
+    try {
+      const team = await openMerge();
+      click(team, `merge-file:${WATCH}`);
+      expect(tinted(team)).toBe(2);
+      click(team, "merge-cancel");
+      const [watch, ...others] = PREPARED.files;
+      const files = [{ ...watch!, conflicts: [{ ...watch!.conflicts[0]!, base: "server text\n" }] }, ...others];
+      const same = await openMerge({ "team.merge.prepare": { ...PREPARED, files } });
+      click(same, `merge-file:${WATCH}`);
+      expect(tinted(same)).toBe(1);
+    } finally {
+      finish();
+    }
+  });
+
+  it("says so when the base of a conflict is empty", async () => {
+    try {
+      const [watch, ...others] = PREPARED.files;
+      const team = await openMerge({ "team.merge.prepare": { ...PREPARED, files: [{ ...watch!, conflicts: [{ ...watch!.conflicts[0]!, base: "" }] }, ...others] } });
+      click(team, `merge-file:${WATCH}`);
+      expect(team.texts).toContain("merge.baseEmpty");
+    } finally {
+      finish();
+    }
+  });
+
+  it("opens the result only after each part has a button or an edit, and says what is missing", async () => {
+    try {
+      const team = await openMerge();
+      expect(team.texts).toContain("merge.pickFirst");
+      click(team, `merge-take-mine:${LOGO}`);
+      expect(button(team, "merge-view-result")?.disabled).toBe(true);
+      click(team, `merge-file:${WATCH}`);
+      team.inputs[team.inputs.length - 1]!.onChangeText("by hand\n");
       team.rerender();
-      expect(team.press.some((item) => item.testID === "merge-accept")).toBe(false);
-      expect(calls.filter(([name]) => name === "team.merge.accept")).toHaveLength(1);
+      expect(button(team, "merge-view-result")?.disabled).toBe(false);
+      expect(team.texts).not.toContain("merge.pickFirst");
+    } finally {
+      finish();
+    }
+  });
+
+  /** The merge with three conflict parts in one file. */
+  const [watched, ...rest] = PREPARED.files;
+  const THREE = {
+    ...PREPARED,
+    files: [{ ...watched!, conflicts: [19, 30, 41].map((line, index) => ({ ...watched!.conflicts[0]!, index, line })) }, ...rest],
+  };
+  /** For each conflict panel in view, whether its title carries the open mark. */
+  const marked = (view: View) => view.texts.flatMap((text, i) => (text.startsWith("merge.conflictTitle") ? [view.texts[i - 1] === "⚠ "] : []));
+  const tags = (view: View) => view.texts.filter((text) => text.startsWith("merge.toChoose") || text === "merge.autoTag");
+  const rowMarked = (view: View, path: string) => button(view, `merge-file:${path}`)!.text.includes("⚠");
+
+  it("counts and marks only the open parts of a file, and shows no tag once all are decided", async () => {
+    try {
+      const team = await openMerge({ "team.merge.prepare": THREE });
+      click(team, `merge-file:${WATCH}`);
+      expect(tags(team)).toEqual(['merge.toChoose {"count":3}']);
+      expect(marked(team)).toEqual([true, true, true]);
+      click(team, `merge-take-mine:${WATCH}\u00001`);
+      expect(tags(team)).toEqual(['merge.toChoose {"count":2}']);
+      expect(marked(team)).toEqual([true, false, true]);
+      expect(rowMarked(team, WATCH)).toBe(true);
+      // The result boxes of the three parts are the last three inputs: this is the box of the first part.
+      team.inputs[team.inputs.length - 3]!.onChangeText("by hand\n");
+      team.rerender();
+      expect(tags(team)).toEqual(['merge.toChoose {"count":1}']);
+      expect(marked(team)).toEqual([false, false, true]);
+      click(team, `merge-take-both:${WATCH}\u00002`);
+      expect(tags(team)).toEqual([]);
+      expect(marked(team)).toEqual([false, false, false]);
+      expect(rowMarked(team, WATCH)).toBe(false);
+      // The counts line still counts the files that had a conflict.
+      expect(team.texts.join("\n")).toContain('merge.needMany {"count":2}');
+    } finally {
+      finish();
+    }
+  });
+
+  it("drops the mark and the tag of a whole-file conflict once a side is taken", async () => {
+    try {
+      const team = await openMerge();
+      expect(tags(team)).toEqual(['merge.toChoose {"count":1}']);
+      expect(rowMarked(team, LOGO)).toBe(true);
+      click(team, `merge-take-server:${LOGO}`);
+      expect(tags(team)).toEqual([]);
+      expect(rowMarked(team, LOGO)).toBe(false);
+      expect(rowMarked(team, WATCH)).toBe(true);
+    } finally {
+      finish();
+    }
+  });
+
+  it("keeps the counts and the marks of the current choices after the way back and after a refused accept", async () => {
+    try {
+      const team = await openMerge({ "team.merge.prepare": THREE, "team.merge.accept": { state: "error", code: "changed_again" } });
+      click(team, `merge-take-server:${LOGO}`);
+      click(team, `merge-file:${WATCH}`);
+      for (const index of [0, 1, 2]) click(team, `merge-take-mine:${WATCH}\u0000${index}`);
+      await viewResult(team);
+      click(team, "merge-accept");
+      await wait(team);
+      expect(team.texts).toContain("changeErrors.changed_again");
+      click(team, "merge-back");
+      expect(tags(team)).toEqual([]);
+      expect(marked(team)).toEqual([false, false, false]);
+      expect(rowMarked(team, WATCH)).toBe(false);
+      expect(rowMarked(team, LOGO)).toBe(false);
+    } finally {
+      finish();
+    }
+  });
+
+  it("shows the result from the preview route before anything is accepted", async () => {
+    try {
+      queryCalls.length = 0;
+      const team = await openMerge();
+      decide(team);
+      await viewResult(team);
+      expect(sent("team.merge.preview")).toHaveLength(1);
+      expect(sent("team.merge.accept")).toEqual([]);
+      expect(queryCalls).not.toContain("invalidate:skill-hub");
+      expect(team.texts).toContain('merge.notWritten {"side":"merge.mine"}');
+      expect(team.texts).toContain("+previewed");
+      click(team, "merge-accept");
+      await wait(team);
+      expect(sent("team.merge.accept")).toEqual(sent("team.merge.preview"));
+      expect(queryCalls).toContain("invalidate:skill-hub");
+    } finally {
+      finish();
+    }
+  });
+
+  it("keeps the texts, the taken sides and the decisions on the way back from the result", async () => {
+    try {
+      const team = await openMerge();
+      decide(team, "server");
+      await viewResult(team);
+      click(team, "merge-back");
+      expect(team.inputs[team.inputs.length - 1]!.value).toBe("server text\n");
+      expect(button(team, `merge-file:${LOGO}`)?.text).toEqual(['merge.server {"version":2}', "icon.png"]);
+      expect(button(team, "merge-view-result")?.disabled).toBe(false);
+    } finally {
+      finish();
+    }
+  });
+
+  it("shows why the preview was refused on the result page and keeps the choices", async () => {
+    try {
+      const team = await openMerge({ "team.merge.preview": { state: "error", code: "too_large", paths: ["skills/watch-pr/SKILL.md"] } });
+      decide(team);
+      await viewResult(team);
+      expect(team.texts).toEqual(expect.arrayContaining(["changeErrors.too_large", " skills/watch-pr/SKILL.md"]));
+      expect(button(team, "merge-accept")?.disabled).toBe(true);
+      click(team, "merge-back");
+      expect(button(team, "merge-view-result")?.disabled).toBe(false);
+    } finally {
+      finish();
+    }
+  });
+
+  it("drops the preview answer for choices that are no longer on screen", async () => {
+    try {
+      const preview = held();
+      const team = await openMerge({ "team.merge.preview": preview.answer });
+      decide(team);
+      click(team, "merge-view-result");
+      expect(button(team, "merge-accept")?.disabled).toBe(true);
+      click(team, "merge-back");
+      team.inputs[team.inputs.length - 1]!.onChangeText("edited\n");
+      team.rerender();
+      preview.release[0]!(previewOf("stale"));
+      await wait(team);
+      // Still the merge view, with the edit.
+      expect(team.inputs[team.inputs.length - 1]!.value).toBe("edited\n");
+      expect(team.texts).not.toContain("+stale");
+
+      click(team, "merge-view-result");
+      click(team, "merge-back");
+      team.inputs[team.inputs.length - 1]!.onChangeText("edited again\n");
+      team.rerender();
+      click(team, "merge-view-result");
+      preview.release[2]!(previewOf("newest"));
+      await wait(team);
+      preview.release[1]!(previewOf("older"));
+      await wait(team);
+      expect(team.texts).toContain("+newest");
+      expect(team.texts).not.toContain("+older");
+      click(team, "merge-accept");
+      await wait(team);
+      expect(sent("team.merge.accept")).toEqual([sent("team.merge.preview")[2]]);
+      expect(sent("team.merge.accept")).toMatchObject([{ results: [{ text: "edited again\n" }] }]);
+    } finally {
+      finish();
+    }
+  });
+
+  const styles = new Proxy({}, { get: () => ({}) }) as Parameters<typeof MergeDialog>[0]["styles"];
+  const TARGET = { teamId: "team-1", name: "alpha-plugin" };
+  const dialog = async (answers: Record<string, unknown>) => {
+    rescanHandler = async (input, name) => {
+      calls.push([name, input]);
+      const given = name && name in answers ? answers[name] : name === "team.merge.prepare" ? PREPARED : name === "team.merge.preview" ? previewOf("previewed") : { state: "ok" };
+      return typeof given === "function" ? given(input) : given;
+    };
+    const onClose = vi.fn();
+    const onAccepted = vi.fn();
+    const node = (target: typeof TARGET | null) => createElement(MergeDialog, { target, styles, onClose, onAccepted });
+    const view = renderSurface(node(TARGET));
+    await wait(view);
+    const show = (target: typeof TARGET | null) => view.rerender(node(target));
+    return { view, show, onClose, onAccepted };
+  };
+
+  it("shows nothing when the preview answers after the dialog closed", async () => {
+    try {
+      const preview = held();
+      const { view, show } = await dialog({ "team.merge.preview": preview.answer });
+      decide(view);
+      click(view, "merge-view-result");
+      show(null);
+      preview.release[0]!(previewOf("late"));
+      await wait(view);
+      expect(view.texts).toEqual([]);
+      // Opened again, it starts from the merge view with nothing decided.
+      show(TARGET);
+      await wait(view);
+      expect(button(view, "merge-view-result")?.disabled).toBe(true);
+      expect(view.texts).not.toContain("+late");
+    } finally {
+      finish();
+    }
+  });
+
+  it("does not let a prepare answer for an earlier target replace the newer merge", async () => {
+    try {
+      const prepare = held();
+      const { view, show } = await dialog({ "team.merge.prepare": prepare.answer });
+      show(null);
+      show({ teamId: "team-1", name: "other-plugin" });
+      view.rerender();
+      prepare.release[1]!({ ...PREPARED, serverVersion: 9 });
+      await wait(view);
+      prepare.release[0]!(PREPARED);
+      await wait(view);
+      expect(view.texts).toContain('merge.takeServer {"version":9}');
+      expect(shownText(view)).not.toContain('"version":2');
+    } finally {
+      finish();
+    }
+  });
+
+  it("neither refreshes the hub nor shows anything when accept answers after the dialog is gone", async () => {
+    try {
+      const accept = held();
+      const { view, show, onClose, onAccepted } = await dialog({ "team.merge.accept": accept.answer });
+      decide(view);
+      await viewResult(view);
+      click(view, "merge-accept");
+      modal.askToClose();
+      expect(onClose).not.toHaveBeenCalled();
+      show(null);
+      accept.release[0]!({ state: "ok" });
+      await wait(view);
+      expect(onAccepted).not.toHaveBeenCalled();
+      expect(onClose).not.toHaveBeenCalled();
+      expect(view.texts).toEqual([]);
     } finally {
       finish();
     }

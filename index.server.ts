@@ -31,6 +31,7 @@ import {
   teamHistoryRpc,
   teamMergeAcceptRpc,
   teamMergePrepareRpc,
+  teamMergePreviewRpc,
   teamDiscardRpc,
   teamRequestRpc,
   teamSendRpc,
@@ -634,6 +635,10 @@ export default function contribute(server: PluginServerContext) {
   server.handle(teamMergePrepareRpc, async (input) => {
     await ready();
     return teamChanges.mergePrepare(input);
+  });
+  server.handle(teamMergePreviewRpc, async (input) => {
+    await ready();
+    return teamChanges.mergePreview(input);
   });
   server.handle(teamMergeAcceptRpc, async (input) => {
     await ready();

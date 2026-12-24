@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -459,7 +459,64 @@ describe("team changes: merge", () => {
       ["skills/b/SKILL.md", "mine", "auto"],
       ["skills/d/SKILL.md", "server", "auto"],
     ]);
-    expect(result.files[0]!.conflicts).toEqual([{ index: 0, line: 2, mine: "M2\n", server: "S2\n" }]);
+    expect(result.files[0]!.conflicts).toEqual([{ index: 0, line: 2, mine: "M2\n", server: "S2\n", base: "a2\n" }]);
+  });
+
+  /** The diff of the fixture when the conflict holds both texts: line 2 keeps my text, line 3 is the server's. */
+  const bothTexts = {
+    baseVersion: null,
+    totals: { files: 2, skills: 2, added: 2, removed: 0 },
+    files: [
+      {
+        path: "skills/a/SKILL.md",
+        skill: "a",
+        status: "M",
+        added: 1,
+        removed: 0,
+        binary: false,
+        hunks: [
+          {
+            oldStart: 1,
+            oldLines: 5,
+            newStart: 1,
+            newLines: 6,
+            lines: [
+              { kind: "context", oldNo: 1, newNo: 1, text: "a1" },
+              { kind: "context", oldNo: 2, newNo: 2, text: "M2" },
+              { kind: "add", newNo: 3, text: "S2" },
+              { kind: "context", oldNo: 3, newNo: 4, text: "a3" },
+              { kind: "context", oldNo: 4, newNo: 5, text: "a4" },
+              { kind: "context", oldNo: 5, newNo: 6, text: "a5" },
+            ],
+          },
+        ],
+      },
+      {
+        path: "skills/d/SKILL.md",
+        skill: "d",
+        status: "A",
+        added: 1,
+        removed: 0,
+        binary: false,
+        hunks: [{ oldStart: 0, oldLines: 0, newStart: 1, newLines: 1, lines: [{ kind: "add", newNo: 1, text: "d1" }] }],
+      },
+    ],
+  };
+
+  it("answers the diff from my copy to the merged tree, with no row for a file that keeps my copy", async () => {
+    const { svc, dest } = await mergeFixture();
+    await edit(dest, "skills/a/SKILL.md", mine);
+    await edit(dest, "skills/b/SKILL.md", lines("b1", "mine"));
+    expect((await prepared(svc)).changes).toEqual(bothTexts);
+  });
+
+  it("gives a conflict of a whole file no row and no count", async () => {
+    const { svc, dest } = await mergeFixture();
+    await rm(join(dest, "skills/a/SKILL.md"));
+    const result = await prepared(svc);
+    expect(result.files[0]).toMatchObject({ path: "skills/a/SKILL.md", state: "conflict", conflicts: [] });
+    expect(result.changes.files.map((item) => item.path)).toEqual(["skills/d/SKILL.md"]);
+    expect(result.changes.totals).toEqual({ files: 1, skills: 1, added: 1, removed: 0 });
   });
 
   it("merges against an empty base when the version the copy started from is not kept", async () => {
@@ -638,6 +695,101 @@ describe("team changes: a skill the admin removed while the copy is held", () =>
     expect(await ctx.sync()).toEqual([]);
     const next = await ctx.svc.changes({ source: "local", teamId: "team-a", name: "pack" });
     expect(next.state === "ok" && next.changes.files.find((entry) => entry.path === "skills/b/SKILL.md")?.status).toBe("A");
+  });
+});
+
+describe("team changes: merge preview", () => {
+  const mine = lines("a1", "M2", "a3", "a4", "a5");
+  type Ctx = Awaited<ReturnType<typeof fixture>>;
+
+  async function readTree(dir: string) {
+    const found: Record<string, string> = {};
+    for (const entry of await readdir(dir, { recursive: true, withFileTypes: true })) {
+      if (entry.isDirectory()) continue;
+      const path = join(entry.parentPath, entry.name);
+      found[path.slice(dir.length + 1)] = await readFile(path, "utf8");
+    }
+    return found;
+  }
+  /** Everything an accept can change. */
+  const state = async (ctx: Ctx) => ({
+    files: await readTree(ctx.dest),
+    managed: await ctx.store.readManaged(),
+    reconciles: ctx.reconcile.mock.calls.length,
+    writes: ctx.api.submitTeamCatalogRequest.mock.calls.length,
+  });
+  const inputFor = async (ctx: Ctx, patch: Record<string, unknown> = {}) => {
+    const looked = await prepared(ctx.svc);
+    return {
+      teamId: "team-a",
+      name: "pack",
+      treeHash: looked.treeHash,
+      serverVersion: looked.serverVersion,
+      results: [{ path: "skills/a/SKILL.md", index: 0, text: "M2\nS2\n" }],
+      takes: [],
+      ...patch,
+    };
+  };
+
+  it("answers the diff of the settled merge and writes and sends nothing", async () => {
+    const ctx = await mergeFixture();
+    await edit(ctx.dest, "skills/a/SKILL.md", mine);
+    await edit(ctx.dest, "skills/b/SKILL.md", lines("b1", "mine"));
+    const looked = await prepared(ctx.svc);
+    const before = await state(ctx);
+    const input = await inputFor(ctx);
+    // The start texts give the same diff as the one the merge view shows.
+    expect(await ctx.svc.mergePreview(input)).toEqual({ state: "ok", changes: looked.changes });
+    const edited = await ctx.svc.mergePreview({ ...input, results: [{ path: "skills/a/SKILL.md", index: 0, text: "S2\n" }] });
+    if (edited.state !== "ok") throw new Error(edited.code);
+    expect(edited.changes.files[0]!.hunks[0]!.lines.filter((line) => line.kind !== "context")).toEqual([
+      { kind: "del", oldNo: 2, text: "M2" },
+      { kind: "add", newNo: 2, text: "S2" },
+    ]);
+    expect(await state(ctx)).toEqual(before);
+    expect((await prepared(ctx.svc)).treeHash).toBe(looked.treeHash);
+  });
+
+  it("leaves the accept that follows with the same tree", async () => {
+    const ctx = await mergeFixture();
+    await edit(ctx.dest, "skills/a/SKILL.md", mine);
+    const input = await inputFor(ctx);
+    expect(await ctx.svc.mergePreview(input)).toMatchObject({ state: "ok" });
+    expect(await ctx.svc.mergeAccept(input)).toEqual({ state: "ok" });
+    expect(await readTree(ctx.dest)).toEqual(Object.fromEntries(SERVER_FILES.map((item) => [item.path, item.path === "skills/a/SKILL.md" ? lines("a1", "M2", "S2", "a3", "a4", "a5") : item.bytes.toString()])));
+  });
+
+  const secret = [".", "env"].join("");
+  const answer = (text: string, index = 0) => [{ path: "skills/a/SKILL.md", index, text }];
+  const refusals: { name: string; refusal: Record<string, unknown>; patch?: Record<string, unknown>; after?: (ctx: Ctx) => Promise<unknown> }[] = [
+    { name: "a folder that changed after the member looked", refusal: { code: "changed_again" }, after: (ctx) => edit(ctx.dest, "skills/b/SKILL.md", "later\n") },
+    { name: "a server that moved on", refusal: { code: "server_moved" }, patch: { serverVersion: 1 } },
+    { name: "a missing answer", refusal: { code: "unresolved" }, patch: { results: [] } },
+    { name: "an answer for no conflict", refusal: { code: "bad_response" }, patch: { results: answer("x", 4) } },
+    { name: "a file a request cannot carry", refusal: { code: "unsendable_files", paths: [secret] }, after: (ctx) => edit(ctx.dest, secret, "KEY=1") },
+    { name: "a result that is too large", refusal: { code: "too_large", paths: ["skills/a/SKILL.md"] }, patch: { results: answer("x".repeat(500_001)) } },
+  ];
+  it.each(refusals)("refuses $name the way accept does, and changes nothing", async ({ refusal, patch, after }) => {
+    const ctx = await mergeFixture();
+    await edit(ctx.dest, "skills/a/SKILL.md", mine);
+    const input = await inputFor(ctx, patch);
+    await after?.(ctx);
+    const before = await state(ctx);
+    const expected = { state: "error", ...refusal };
+    expect(await ctx.svc.mergePreview(input)).toEqual(expected);
+    expect(await state(ctx)).toEqual(before);
+    expect(await ctx.svc.mergeAccept(input)).toEqual(expected);
+  });
+
+  it("refuses a result that is not a plugin any more the way accept does", async () => {
+    const json = (first: string) => file("plugin.json", `{\n"a": "${first}",\n"b": 2,\n"c": 3,\n"d": 4\n}\n`);
+    const ctx = await fixture({ installed: [json("base")], versions: { 1: [json("base")], 2: [json("server")] }, catalog: { files: [json("server")], version: 2 } });
+    await edit(ctx.dest, "plugin.json", json("mine").bytes.toString());
+    const input = await inputFor(ctx, { results: [{ path: "plugin.json", index: 0, text: "not json" }] });
+    const before = await state(ctx);
+    expect(await ctx.svc.mergePreview(input)).toEqual({ state: "error", code: "not_a_plugin" });
+    expect(await state(ctx)).toEqual(before);
+    expect(await ctx.svc.mergeAccept(input)).toEqual({ state: "error", code: "not_a_plugin" });
   });
 });
 

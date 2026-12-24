@@ -610,6 +610,17 @@
     "autoOne": "1 file tự gộp được",
     "autoMany": "{{count}} file tự gộp được",
     "needOne": "1 file cần bạn xử lý",
-    "needMany": "{{count}} file cần bạn xử lý"
+    "needMany": "{{count}} file cần bạn xử lý",
+    "base": "Gốc",
+    "baseEmpty": "Bản gốc không có dòng nào ở chỗ này.",
+    "kept": "Giữ nguyên bản “{{side}}”. Không dòng nào đổi.",
+    "toChoose": "{{count}} chỗ cần chọn",
+    "autoTag": "Tự gộp",
+    "viewResult": "Xem kết quả",
+    "previewing": "Đang tạo kết quả...",
+    "pickFirst": "Chọn chỗ có dấu ⚠ trước.",
+    "notWritten": "Chưa ghi gì. Đây là các thay đổi so với bản “{{side}}”.",
+    "back": "Quay lại sửa",
+    "resultHelp": "Mỗi chỗ ⚠ cần một lần bấm hoặc một lần sửa. Muốn sửa nhiều hơn: nhờ agent sửa sau khi gộp. Không có máy tự viết bản gộp."
   }
 }

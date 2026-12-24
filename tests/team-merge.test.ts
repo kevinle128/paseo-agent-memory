@@ -111,9 +111,26 @@ describe("planMerge", () => {
     const [file] = summarizePlan(result);
     expect(file).toMatchObject({ skill: "a", side: "both", state: "conflict", binary: false });
     expect(file!.conflicts).toEqual([
-      { index: 0, line: 2, mine: "M2\n", server: "S2\n" },
-      { index: 1, line: 11, mine: "M5\n", server: "S5\n" },
+      { index: 0, line: 2, mine: "M2\n", server: "S2\n", base: "l2\n" },
+      { index: 1, line: 11, mine: "M5\n", server: "S5\n", base: "l5\n" },
     ]);
+  });
+
+  it("gives each conflict the base lines it replaces, with their line endings", async () => {
+    const base = "a\r\nb\r\nc\r\nd\r\ne\r\nf\r\ng";
+    const result = await plan(tree({ f: base }), tree({ f: "a\r\nM\r\nd\r\ne\r\nf\r\nMG" }), tree({ f: "a\r\nS\r\nd\r\ne\r\nf\r\nSG" }));
+    const bases = summarizePlan(result)[0]!.conflicts.map((conflict) => conflict.base);
+    expect(bases).toHaveLength(2);
+    expect(bases[0]).toBe("b\r\nc\r\n");
+    // git ends a last line that has no line ending, so the marker after it starts a line.
+    expect(bases[1]!.replace(/\r?\n$/, "")).toBe("g");
+  });
+
+  it("gives an empty base text when the base has nothing at the conflict", async () => {
+    const added = await plan(tree({ f: BASE }), tree({ f: BASE.replace("l2\n", "l2\nmine\n") }), tree({ f: BASE.replace("l2\n", "l2\nserver\n") }));
+    expect(summarizePlan(added)[0]!.conflicts).toMatchObject([{ mine: "mine\n", server: "server\n", base: "" }]);
+    const unknown = await plan(null, tree({ f: "m\n" }), tree({ f: "s\n" }));
+    expect(summarizePlan(unknown)[0]!.conflicts).toMatchObject([{ base: "" }]);
   });
 
   it("writes the text of each answer in place of its block and keeps the lines around it", async () => {

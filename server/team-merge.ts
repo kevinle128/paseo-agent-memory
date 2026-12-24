@@ -26,6 +26,7 @@ interface Block {
   line: number;
   /** Lines of each side with their line endings, as bytes read as latin1. */
   mine: string;
+  base: string;
   server: string;
 }
 
@@ -84,7 +85,7 @@ function parseMarkers(output: Buffer, count: number, size: number): { parts: str
     const text = bare(line);
     if (state === "clean") {
       if (text === open) {
-        current = { line: lineNo, mine: "", server: "" };
+        current = { line: lineNo, mine: "", base: "", server: "" };
         state = "mine";
       } else parts[parts.length - 1] += line;
     } else if (state === "mine") {
@@ -92,6 +93,7 @@ function parseMarkers(output: Buffer, count: number, size: number): { parts: str
       else current!.mine += line;
     } else if (state === "base") {
       if (text === equal) state = "server";
+      else current!.base += line;
     } else if (text === close) {
       blocks.push(current!);
       parts.push("");
@@ -147,7 +149,7 @@ export function summarizePlan(plan: readonly FilePlan[]): MergeFile[] {
     side: item.side,
     state: item.kind === "auto" ? "auto" : "conflict",
     binary: item.kind === "whole" && item.binary,
-    conflicts: item.kind === "text" ? item.blocks.map((block, index) => ({ index, line: block.line, mine: utf8(block.mine), server: utf8(block.server) })) : [],
+    conflicts: item.kind === "text" ? item.blocks.map((block, index) => ({ index, line: block.line, mine: utf8(block.mine), server: utf8(block.server), base: utf8(block.base) })) : [],
   }));
 }
 

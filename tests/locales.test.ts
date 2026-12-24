@@ -113,6 +113,17 @@ describe("locale files", () => {
     for (const gone of ["hub.nav.review", "hub.reviewLead", "hub.reviewEmpty"]) expect(english.has(gone), gone).toBe(false);
   });
 
+  it("name the one tab and its parts, and no tab the screen no longer has", () => {
+    expect(vietnamese.get("hub.nav.manage")).toBe("Quản lý Skill");
+    expect(vietnamese.get("hub.parts.skill")).toBe("Skill");
+    expect(vietnamese.get("hub.parts.plugin")).toBe("Plugin");
+    expect(vietnamese.get("hub.allSkills")).toBe("Quản lý Skill →");
+    expect(vietnamese.get("hub.pluginOnlyTeam")).toBe("Phần này chỉ có plugin của team. Plugin bên ngoài không có ở đây.");
+    for (const gone of ["hub.nav.skills", "hub.nav.team"]) expect(english.has(gone), gone).toBe(false);
+    for (const [key, text] of english) expect(text, key).not.toMatch(/Team tab/);
+    for (const [key, text] of vietnamese) expect(text, key).not.toMatch(/tab Team/);
+  });
+
   it("cover every request status, request error and the texts a member and an admin read", async () => {
     const { HubRequestStatus, TeamRequestErrorCode } = await import("../shared/skill-hub");
     for (const status of HubRequestStatus.options) {

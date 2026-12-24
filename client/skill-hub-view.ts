@@ -21,7 +21,7 @@ import {
   type HubSyncIssueCode,
   type HubSyncReport,
   type HubSyncTarget,
-  type HubTab,
+  HubTab,
   type HubUsageEvent,
   type HubUsageOutcome,
   type SkillHubSnapshot,
@@ -29,7 +29,13 @@ import {
 import type { TeamHistoryVersion } from "../shared/team-changes";
 
 export { SKILL_HUB_SCREEN_ID };
-export const HUB_TABS: readonly HubTab[] = ["home", "skills", "team", "health"];
+/** The tab bar. The tab `manage` has no address of its own: each of its parts is a screen tab. */
+export const HUB_TABS = ["home", "manage", "health"] as const;
+export const HUB_PARTS = ["skills", "team"] as const;
+
+export function hubBarTab(tab: HubTab): (typeof HUB_TABS)[number] {
+  return tab === "skills" || tab === "team" ? "manage" : tab;
+}
 
 /** A skill score needs this many uses. Below that the hub shows "Not enough data". */
 export const MIN_USES_FOR_SCORE = 5;
@@ -45,7 +51,8 @@ export type InboxFilter = "action" | "all";
 export function hubTab(value: string | undefined): HubTab {
   // The approvals tab was folded into the team tab: an old route to it lands where the approvals are now.
   if (value === "review") return "team";
-  return (HUB_TABS as readonly string[]).includes(value ?? "") ? (value as HubTab) : "home";
+  const tab = HubTab.safeParse(value);
+  return tab.success ? tab.data : "home";
 }
 
 export function skillHubLocation(tab: HubTab = "home"): PluginOpenScreenInput {
@@ -358,7 +365,7 @@ export interface HubScreenModel {
   requests: {
     review: HubRequest[];
     mine: HubRequest[];
-    /** The number the team tab shows. */
+    /** The count on the managing tab and on its Plugin part. */
     pending: number;
     error?: HubBranchCode;
   };

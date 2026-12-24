@@ -230,10 +230,9 @@
     "settings": "Settings",
     "nav": {
       "home": "Dashboard",
-      "skills": "My skills",
-      "team": "Team's plugin",
+      "manage": "Manage skills",
       "health": "Team health",
-      "teamWaiting": "Team's plugin, {{count}} waiting for approval"
+      "teamWaiting": "Manage skills, {{count}} waiting for approval"
     },
     "scopeLabel": "Scope",
     "periodLabel": "Period",
@@ -268,7 +267,12 @@
     "signedOut": "Not connected",
     "topTitle": "Top scored skills",
     "recentTitle": "Recent sessions",
-    "allSkills": "My skills →",
+    "allSkills": "Manage skills →",
+    "parts": {
+      "skill": "Skill",
+      "plugin": "Plugin"
+    },
+    "pluginOnlyTeam": "This part has team plugins only. External plugins are not here.",
     "myLead": "Skills found on this machine. A score needs at least 5 judged uses and a completed or abandoned result. Uses with no result yet stay in the use count.",
     "searchSkills": "Search skills",
     "filterAll": "All",
@@ -404,7 +408,7 @@
     }
   },
   "publish": {
-    "title": "Upload to Team's plugin",
+    "title": "Upload a team plugin",
     "upload": "Upload",
     "lead": "Publish a plugin folder from this machine. Everyone on the team gets it installed on their machine, so check the files first.",
     "sourceLabel": "Plugin folder on this machine",
@@ -477,7 +481,7 @@
     "ambiguous_skill": "Several folders on this machine hold a skill with this name, so the plugin cannot tell which one to add. Keep one copy, then try again.",
     "case_collision": "Two files or folders in this package have names that differ only in capital letters. Rename one of them, then try again.",
     "plugins_only": "The team catalog holds plugins only. Upload a plugin folder, or add the skill to a team plugin.",
-    "team_copy_missing": "The team copy of this plugin is not installed on this machine. Press Install on its card in the Team tab, then try again.",
+    "team_copy_missing": "The team copy of this plugin is not installed on this machine. Press Install on its card under Manage skills > Plugin, then try again.",
     "team_copy_outdated": "The copy of this plugin on this machine is older than the server version. Press Rescan first.",
     "replace_not_confirmed": "Confirm that the skill with this name in the team plugin is replaced.",
     "team_copy_modified": "The team copy of this plugin was changed on this machine, so the skill is not added on top of it. Undo the changes in that folder, then try again.",

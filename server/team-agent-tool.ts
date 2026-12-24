@@ -22,8 +22,8 @@ function textFor(plugin: string, result: TeamSendResult): string {
   switch (result.code) {
     case "server_moved":
       return result.serverVersion !== undefined
-        ? `Version ${result.serverVersion} is on the server. Open Skill Hub > Team's plugin > ${plugin} > Compare with version ${result.serverVersion}, merge, then send again.`
-        : `A newer version is on the server. Open Skill Hub > Team's plugin > ${plugin} > Compare, merge, then send again.`;
+        ? `Version ${result.serverVersion} is on the server. Open Skill Hub > Manage skills > Plugin > ${plugin} > Compare with version ${result.serverVersion}, merge, then send again.`
+        : `A newer version is on the server. Open Skill Hub > Manage skills > Plugin > ${plugin} > Compare, merge, then send again.`;
     case "no_changes":
       return `There are no changes in ~/.agent-memory/plugins/${plugin}. Edit the files there first, then call this tool again.`;
     case "unsendable_files":

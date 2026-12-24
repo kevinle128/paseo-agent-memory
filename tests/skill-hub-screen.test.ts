@@ -67,6 +67,7 @@ vi.mock("@tanstack/react-query", () => ({
     if (root === "local-inventory" && queryKey[1] === "plugins") {
       return { data: installedData, isError: installedError, isFetching: false };
     }
+    if (root === "skill-hub" && queryKey[1] === "team-skills") return { data: teamSkillsData, isError: false, isFetching: false };
     if (root === "skill-hub" && queryKey[2] === "change-counts") return { data: { "item-1": { files: 7, skills: 4 } }, isError: false, isFetching: false };
     if (root === "skill-hub") {
       if (hub.state !== "connected") return { data: hub, isError: false, isFetching: false };
@@ -167,6 +168,7 @@ const inventory = {
   ],
 };
 let installedData: { plugins: InstalledPlugin[] } | undefined;
+let teamSkillsData: { ok: true; supported: true; skills: [] } | undefined;
 let installedError = false;
 let inventoryData: typeof inventory | { state: "connected"; scanning: false; items: []; error: "bad_response" } = inventory;
 
@@ -224,12 +226,13 @@ describe("SkillHubScreen", () => {
     expect(rendered.texts.join("\n")).toContain('"score":"80.0"');
   });
 
-  it("renders the four tabs from inventory and catalog, and hides unsafe paths", () => {
+  it("renders every tab and part from inventory and catalog, and hides unsafe paths", () => {
     const home = textsFor("home").join("\n");
     expect(home).toContain("hub.nav.home");
-    expect(home).toContain("hub.nav.skills");
-    expect(home).toContain("hub.nav.team");
-    // No separate Approvals tab: the approvals live in the team tab.
+    expect(home).toContain("hub.nav.manage");
+    expect(home).not.toContain("hub.nav.skills");
+    expect(home).not.toContain("hub.nav.team");
+    // No separate Approvals tab: the approvals live in the Plugin part.
     expect(home).not.toContain("hub.nav.review");
     expect(home).not.toContain("hub.reviewLead");
     expect(home).toContain("hub.nav.health");
@@ -682,8 +685,78 @@ describe("SkillHubScreen", () => {
       createElement(SkillHubScreen, { ...screenProps, openScreen } as unknown as PluginScreenProps),
     );
     expect(rendered.press.find((item) => item.testID === "hub-tab-review")).toBeUndefined();
-    rendered.press.find((item) => item.testID === "hub-tab-team")?.onPress?.();
-    expect(openScreen).toHaveBeenCalledWith({ screenId: "skill-hub", params: { tab: "team" } });
+    rendered.press.find((item) => item.testID === "hub-tab-health")?.onPress?.();
+    expect(openScreen).toHaveBeenCalledWith({ screenId: "skill-hub", params: { tab: "health" } });
+  });
+
+  describe("the managing tab and its parts", () => {
+    const open = (tab: string, openScreen = vi.fn()) =>
+      renderSurface(createElement(SkillHubScreen, { ...screenProps, openScreen, params: { tab } } as unknown as PluginScreenProps));
+    const ids = (surface: ReturnType<typeof open>, prefix: string) =>
+      surface.press.flatMap((item) => (item.testID?.startsWith(prefix) ? [item.testID] : []));
+    const selectedPart = (surface: ReturnType<typeof open>) =>
+      surface.press.find((item) => item.testID?.startsWith("hub-part-") && item.selected)?.testID;
+    const press = (surface: ReturnType<typeof open>, testID: string) => surface.press.find((item) => item.testID === testID)?.onPress?.();
+
+    it("has three tabs, and the parts only inside the managing tab", () => {
+      for (const tab of ["home", "health"]) {
+        expect(ids(open(tab), "hub-tab-")).toEqual(["hub-tab-home", "hub-tab-manage", "hub-tab-health"]);
+        expect(ids(open(tab), "hub-part-")).toEqual([]);
+      }
+      const managing = open("skills");
+      expect(ids(managing, "hub-part-")).toEqual(["hub-part-skills", "hub-part-team"]);
+      // The tab's label and text, and the heading.
+      expect(managing.texts.filter((text) => text === "hub.nav.manage")).toHaveLength(3);
+      expect(managing.texts).toContain("hub.parts.skill");
+      expect(managing.texts).toContain("hub.parts.plugin");
+    });
+
+    it("opens the part an old or present address names", () => {
+      expect(selectedPart(open("skills"))).toBe("hub-part-skills");
+      expect(selectedPart(open("team"))).toBe("hub-part-team");
+      expect(selectedPart(open("review"))).toBe("hub-part-team");
+      expect(open("nope").texts.join("\n")).toContain("hub.kpiScore");
+    });
+
+    it("shows today's content in each part, and the team-only sentence in the Plugin part", () => {
+      const skills = open("skills").texts.join("\n");
+      expect(skills).toContain("hub.myLead");
+      expect(skills).not.toContain("hub.teamLead");
+      expect(skills).not.toContain("hub.pluginOnlyTeam");
+      const team = open("team").texts.join("\n");
+      expect(team).toContain("hub.teamLead");
+      expect(team).toContain("hub.pluginOnlyTeam");
+      expect(team).not.toContain("hub.myLead");
+    });
+
+    it("puts the team-only sentence after the team plugins, before the skills of teammates", () => {
+      teamSkillsData = { ok: true, supported: true, skills: [] };
+      try {
+        const text = open("team").texts.join("\n");
+        const sentence = text.indexOf("hub.pluginOnlyTeam");
+        expect(sentence).toBeGreaterThan(text.indexOf("alpha-plugin"));
+        expect(text.indexOf("copies.teamSkills")).toBeGreaterThan(sentence);
+      } finally {
+        teamSkillsData = undefined;
+      }
+    });
+
+    it("opens a part on a press, and the Skill part from another tab", () => {
+      const openScreen = vi.fn();
+      const to = (tab: string) => ({ screenId: "skill-hub", params: { tab } });
+      press(open("skills", openScreen), "hub-part-team");
+      press(open("team", openScreen), "hub-part-skills");
+      press(open("home", openScreen), "hub-tab-manage");
+      // A press on the tab that is open keeps the part.
+      press(open("team", openScreen), "hub-tab-manage");
+      expect(openScreen.mock.calls.map((call) => call[0])).toEqual([to("team"), to("skills"), to("skills"), to("team")]);
+    });
+
+    it("opens the Skill part from the Home link", () => {
+      const openScreen = vi.fn();
+      open("home", openScreen).press.find((item) => item.label === "hub.allSkills")?.onPress?.();
+      expect(openScreen).toHaveBeenCalledWith({ screenId: "skill-hub", params: { tab: "skills" } });
+    });
   });
 
   it("counts a use recorded after open when Rescan returns it", async () => {
@@ -1105,8 +1178,17 @@ describe("SkillHubScreen team requests", () => {
       expect(text).toContain("hub.requests.sentAt");
       // The queue comes before the plugin cards.
       expect(text.indexOf("hub.requests.queueTitle")).toBeLessThan(text.indexOf("alpha-plugin"));
-      expect(team.press.find((item) => item.testID === "hub-tab-team")?.label).toBe('hub.nav.teamWaiting {"count":2}');
-      expect(team.texts).toContain("2");
+      expect(team.press.find((item) => item.testID === "hub-tab-manage")?.label).toBe('hub.nav.teamWaiting {"count":2}');
+      // A badge is a bare number. Other bare numbers on the screen are there without requests too.
+      const twos = (tab: string) =>
+        renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab } } as unknown as PluginScreenProps))
+          .texts.filter((text) => text === "2").length;
+      const tabs = ["home", "skills", "team"];
+      const withTwo = tabs.map(twos);
+      (hub as { requests?: unknown }).requests = { review: [], mine: [] };
+      // The count is on the tab from every tab, and on the Plugin part while either part is open.
+      expect(tabs.map((tab, index) => withTwo[index]! - twos(tab))).toEqual([1, 2, 2]);
+      (hub as { requests?: unknown }).requests = { review: [request(), request({ requestId: OTHER, name: "other" })], mine: [] };
       // Not on the other tabs, and not for a member with nothing to decide.
       expect(renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab: "skills" } } as unknown as PluginScreenProps)).texts.join("\n")).not.toContain("hub.requests.queueTitle");
     }));
@@ -1115,7 +1197,7 @@ describe("SkillHubScreen team requests", () => {
     withRequests({ review: [], mine: [] }, () => {
       const team = teamTab();
       expect(team.texts.join("\n")).not.toContain("hub.requests.");
-      expect(team.press.find((item) => item.testID === "hub-tab-team")?.label).toBe("hub.nav.team");
+      expect(team.press.find((item) => item.testID === "hub-tab-manage")?.label).toBe("hub.nav.manage");
       expect(team.press.some((item) => item.testID === "hub-tab-badge")).toBe(false);
     }));
 
@@ -1218,7 +1300,7 @@ describe("SkillHubScreen team requests", () => {
         expect(team.press.filter((item) => item.testID?.startsWith("hub-request-withdraw:")).map((item) => item.testID)).toEqual([`hub-request-withdraw:${ID}`]);
         // A member decides nothing.
         expect(team.press.some((item) => item.testID?.startsWith("hub-request-approve:"))).toBe(false);
-        expect(team.press.find((item) => item.testID === "hub-tab-team")?.label).toBe("hub.nav.team");
+        expect(team.press.find((item) => item.testID === "hub-tab-manage")?.label).toBe("hub.nav.manage");
       },
     ));
 

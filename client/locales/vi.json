@@ -230,10 +230,9 @@
     "settings": "Cài đặt",
     "nav": {
       "home": "Bảng điều khiển",
-      "skills": "Skill của tôi",
-      "team": "Plugin của team",
+      "manage": "Quản lý Skill",
       "health": "Sức khỏe team",
-      "teamWaiting": "Plugin của team, {{count}} đang chờ duyệt"
+      "teamWaiting": "Quản lý Skill, {{count}} đang chờ duyệt"
     },
     "scopeLabel": "Phạm vi",
     "periodLabel": "Kỳ",
@@ -268,7 +267,12 @@
     "signedOut": "Chưa kết nối",
     "topTitle": "Skill điểm cao",
     "recentTitle": "Phiên gần đây",
-    "allSkills": "Skill của tôi →",
+    "allSkills": "Quản lý Skill →",
+    "parts": {
+      "skill": "Skill",
+      "plugin": "Plugin"
+    },
+    "pluginOnlyTeam": "Phần này chỉ có plugin của team. Plugin bên ngoài không có ở đây.",
     "myLead": "Skill tìm thấy trên máy này. Cần ít nhất 5 lần đã có kết quả, trong đó có hoàn thành hoặc bỏ dở, thì mới có điểm. Lần dùng chưa có kết quả vẫn được tính vào số lần dùng.",
     "searchSkills": "Tìm skill",
     "filterAll": "Tất cả",
@@ -404,7 +408,7 @@
     }
   },
   "publish": {
-    "title": "Tải lên Team's plugin",
+    "title": "Tải lên plugin cho team",
     "upload": "Tải lên",
     "lead": "Đăng một thư mục plugin từ máy này. Mọi người trong team sẽ được cài vào máy của họ, nên hãy kiểm tra các file trước.",
     "sourceLabel": "Thư mục plugin trên máy này",
@@ -477,7 +481,7 @@
     "ambiguous_skill": "Nhiều thư mục trên máy này có skill cùng tên nên plugin không biết thêm bản nào. Hãy chỉ giữ một bản rồi thử lại.",
     "case_collision": "Hai file hoặc thư mục trong gói này có tên chỉ khác nhau ở chữ hoa. Hãy đổi tên một trong hai rồi thử lại.",
     "plugins_only": "Catalog của team chỉ chứa plugin. Hãy tải lên một thư mục plugin, hoặc thêm skill vào một plugin của team.",
-    "team_copy_missing": "Máy này chưa cài bản của team cho plugin này. Bấm Cài đặt trên thẻ của plugin ở tab Team rồi thử lại.",
+    "team_copy_missing": "Máy này chưa cài bản của team cho plugin này. Bấm Cài đặt trên thẻ của plugin ở Quản lý Skill > Plugin rồi thử lại.",
     "team_copy_outdated": "Bản plugin trên máy này cũ hơn bản trên server. Hãy bấm Quét lại trước.",
     "replace_not_confirmed": "Hãy xác nhận thay skill cùng tên trong plugin của team.",
     "team_copy_modified": "Bản plugin của team trên máy này đã bị sửa, nên không thêm skill lên trên nó. Hãy hoàn tác các thay đổi trong thư mục đó rồi thử lại.",

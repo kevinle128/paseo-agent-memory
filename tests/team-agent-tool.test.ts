@@ -47,7 +47,7 @@ describe("send_team_plugin_change", () => {
   it("tells the agent where to compare and merge when the server moved on", async () => {
     const result = await run(tool(async () => ({ state: "error", code: "server_moved", serverVersion: 5 })), { plugin: "pack", note: "n" });
     expect(result.isError).toBe(true);
-    expect(result.text).toContain("Version 5 is on the server. Open Skill Hub > Team's plugin > pack > Compare with version 5, merge, then send again.");
+    expect(result.text).toContain("Version 5 is on the server. Open Skill Hub > Manage skills > Plugin > pack > Compare with version 5, merge, then send again.");
   });
 
   it("returns a text, not a throw, for the other refusals", async () => {

@@ -12,10 +12,13 @@ import { buildReplacePayload, type ScannedSkill } from "./skill-scanner";
 
 /** Fixed text only: a key, header, path, or file body never reaches an error or a log. */
 export class InventoryApiError extends Error {
-  /** `not_found`: Core answered 404 with a code 40401 (a version or a request that does not exist). */
+  /**
+   * `not_found`: Core answered 404 with a code 40401 (a version or a request that does not exist).
+   * `timeout`: the timer of the route ended a `network` failure.
+   */
   constructor(
     readonly kind: InventoryErrorCode,
-    readonly detail?: "not_found",
+    readonly detail?: "not_found" | "timeout",
   ) {
     super(`inventory api ${kind}`);
     this.name = "InventoryApiError";
@@ -151,6 +154,16 @@ export interface CatalogRequestInput {
   baseVersion: number;
   /** Why the package changed. Shown in the version history. */
   note?: string;
+}
+
+/** A package as the changes against a version the server has. */
+export interface CatalogChangesInput extends Pick<CatalogRequestInput, "teamId" | "name" | "baseVersion" | "note"> {
+  /** Catalog hash of the full package the member has: the package the server builds must have the same one. */
+  contentHash: string;
+  /** Every added or changed file. */
+  files: CatalogRequestInput["files"];
+  /** Paths of the base version that the package does not have. */
+  deleted: readonly string[];
 }
 
 export const TeamCatalogFile = z.object({
@@ -339,8 +352,13 @@ export function createInventoryApi(opts: InventoryApiOptions) {
   ): Promise<{ status: number; json: unknown }> {
     const controller = new AbortController();
     const abort = () => controller.abort();
+    let timedOut = false;
+    const failure = () => new InventoryApiError("network", timedOut ? "timeout" : undefined);
     // An injected timeout still wins, so a test can shorten every route.
-    const timer = setTimeout(abort, opts.timeoutMs ?? routeTimeoutMs ?? HTTP_TIMEOUT_MS);
+    const timer = setTimeout(() => {
+      timedOut = true;
+      abort();
+    }, opts.timeoutMs ?? routeTimeoutMs ?? HTTP_TIMEOUT_MS);
     if (opts.signal.aborted) abort();
     else opts.signal.addEventListener("abort", abort, { once: true });
     try {
@@ -362,12 +380,12 @@ export function createInventoryApi(opts: InventoryApiOptions) {
       } catch {
         json = undefined;
       }
-      if (controller.signal.aborted) throw new InventoryApiError("network");
+      if (controller.signal.aborted) throw failure();
       return { status: response.status, json };
     } catch (error) {
       if (error instanceof InventoryApiError) throw error;
       console.error(`${route} failed (network)`);
-      throw new InventoryApiError("network");
+      throw failure();
     } finally {
       clearTimeout(timer);
       opts.signal.removeEventListener("abort", abort);
@@ -411,6 +429,16 @@ export function createInventoryApi(opts: InventoryApiOptions) {
       throw new CatalogRequestRefused(refused);
     }
     return interpret(route, status, json);
+  }
+
+  /** The answer of a route that stages a request. */
+  function stagedRequest(route: string, data: unknown): { requestId: string; fileCount: number } {
+    const parsed = z.object({ request: z.object({ request_id: z.string(), file_count: z.number() }).loose() }).safeParse(data);
+    if (!parsed.success) {
+      console.error(`${route} failed (bad_response)`);
+      throw new InventoryApiError("bad_response");
+    }
+    return { requestId: parsed.data.request.request_id, fileCount: parsed.data.request.file_count };
   }
 
   /** One task-session call. A network failure or a timeout is an outcome, not a throw. */
@@ -603,12 +631,37 @@ export function createInventoryApi(opts: InventoryApiOptions) {
         },
         PUBLISH_UPSERT_TIMEOUT_MS,
       );
-      const parsed = z.object({ request: z.object({ request_id: z.string(), file_count: z.number() }).loose() }).safeParse(envelope.data);
-      if (!parsed.success) {
-        console.error("team-catalog/request/submit failed (bad_response)");
-        throw new InventoryApiError("bad_response");
-      }
-      return { requestId: parsed.data.request.request_id, fileCount: parsed.data.request.file_count };
+      return stagedRequest("team-catalog/request/submit", envelope.data);
+    },
+
+    /**
+     * The same request, sent as the changes against `baseVersion`: the server builds the full package from its own
+     * copy of that version. A server without this action answers 404, which is `server_outdated`.
+     */
+    async submitTeamCatalogChanges(
+      origin: string,
+      instanceId: string,
+      key: string,
+      input: CatalogChangesInput,
+    ): Promise<{ requestId: string; fileCount: number }> {
+      const envelope = await requestCall(
+        "team-catalog/request/submit-changes",
+        origin,
+        instanceId,
+        key,
+        {
+          team_id: input.teamId,
+          kind: "plugin",
+          name: input.name,
+          base_version: input.baseVersion,
+          ...(input.note ? { note: input.note } : {}),
+          content_hash: input.contentHash,
+          files: input.files,
+          deleted: input.deleted,
+        },
+        PUBLISH_UPSERT_TIMEOUT_MS,
+      );
+      return stagedRequest("team-catalog/request/submit-changes", envelope.data);
     },
 
     /** `review`: pending requests of the teams where the user is an admin. `mine`: the user's own, in any status. */

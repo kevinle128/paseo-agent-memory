@@ -28,7 +28,7 @@ import { ownParentInside } from "./own-parent";
 import { checkSendableTree } from "./publish-local";
 import { hasSecret, publicText } from "./skill-hub";
 import type { ManagedCatalogItem, Store } from "./store";
-import { catalogDest, catalogRoot, hashDiskTree, installTree, ownedRecord, verifyTeamPackage, type OldTree, type PreparedCatalogFile } from "./team-catalog";
+import { catalogDest, catalogRoot, hashDiskTree, hashTeamCatalogFiles, installTree, ownedRecord, verifyTeamPackage, type OldTree, type PreparedCatalogFile } from "./team-catalog";
 import { errorFor } from "./team-requests";
 import { readLocalTeamTree } from "./team-local";
 import { applyMerge, classify, hasManifest, MergeFailedError, MergeUnresolvedError, planMerge, summarizePlan } from "./team-merge";
@@ -40,7 +40,13 @@ export interface TeamChangesDeps {
   readSettings(): Promise<MachineSettings>;
   api: Pick<
     InventoryApi,
-    "listTeamCatalog" | "getTeamCatalogItem" | "getTeamCatalogVersion" | "listTeamCatalogVersions" | "getTeamCatalogRequest" | "submitTeamCatalogRequest"
+    | "listTeamCatalog"
+    | "getTeamCatalogItem"
+    | "getTeamCatalogVersion"
+    | "listTeamCatalogVersions"
+    | "getTeamCatalogRequest"
+    | "submitTeamCatalogRequest"
+    | "submitTeamCatalogChanges"
   >;
   paths: Paths;
   /** Where the diff may keep its temporary folder. */
@@ -86,6 +92,10 @@ function treeOf(files: readonly TeamCatalogFile[]): TreeMap {
   return new Map(files.map((file) => [file.path, { bytes: Buffer.from(file.content, "base64"), executable: file.is_executable }]));
 }
 
+function wireFile(file: PreparedCatalogFile) {
+  return { path: file.path, content: file.bytes.toString("base64"), encoding: "base64" as const, is_executable: file.executable };
+}
+
 export function createTeamChanges(deps: TeamChangesDeps) {
   const platform = deps.platform ?? process.platform;
   const now = deps.now ?? Date.now;
@@ -117,11 +127,14 @@ export function createTeamChanges(deps: TeamChangesDeps) {
     return record;
   }
 
+  // The cache is bound to the account: another key, or a signed-out session, never reads a package an earlier account fetched.
+  const baseKey = (s: Session, teamId: string, name: string, version: number) =>
+    `${createHash("sha256").update(s.key).digest("hex")}\0${teamId}\0${name}\0${version}`;
+
   /** The files of one version of a plugin. `null` when the catalog has no such version to compare with. */
   async function basePackage(s: Session, teamId: string, name: string, version: number): Promise<TreeMap | null> {
     if (version <= 0) return null;
-    // The cache is bound to the account: another key, or a signed-out session, never reads a package an earlier account fetched.
-    const key = `${createHash("sha256").update(s.key).digest("hex")}\0${teamId}\0${name}\0${version}`;
+    const key = baseKey(s, teamId, name, version);
     const cached = baseCache.get(key);
     if (cached) return cached;
     let tree: TreeMap | null;
@@ -162,6 +175,15 @@ export function createTeamChanges(deps: TeamChangesDeps) {
     const files = verifyTeamPackage(live, pack);
     if (!files) throw new Refused("bad_response");
     return files;
+  }
+
+  /** The files of the live version, proved by its hash: a send names its changes against them. */
+  async function sendBase(s: Session, live: TeamCatalogItemSummary): Promise<TreeMap> {
+    // A look at the changes may hold this version already.
+    const held = baseCache.get(baseKey(s, live.team_id, live.name, live.version));
+    if (held && hashTeamCatalogFiles([...held].map(([path, file]) => ({ ...file, path }))) === live.content_hash.toLowerCase()) return held;
+    // The live package, not the history: a server that keeps no version history takes requests too.
+    return treeOfFiles(await liveFiles(s, live));
   }
 
   /** The copy on this machine, read for an operation that may replace the folder: it must be what the member looked at. */
@@ -333,25 +355,33 @@ export function createTeamChanges(deps: TeamChangesDeps) {
         if (!live) throw new Refused("not_installed");
         // A newer version is on the server: the member compares and merges first, never sends over it.
         if (live.version !== record.version) throw new Refused("server_moved", undefined, live.version);
-        const files = local.files.map((file) => ({
-          path: file.path,
-          content: file.bytes.toString("base64"),
-          encoding: "base64" as const,
-          is_executable: file.executable,
-        }));
-        const text = note.trim();
-        const sent = await deps.api.submitTeamCatalogRequest(s.origin, s.instanceId, s.key, {
-          teamId,
-          name,
-          files,
-          baseVersion: record.version,
-          ...(text ? { note: text } : {}),
+        const base = await sendBase(s, live);
+        const changed = local.files.filter((file) => {
+          const old = base.get(file.path);
+          return !old || old.executable !== file.executable || !old.bytes.equals(file.bytes);
         });
+        const kept = new Set(local.files.map((file) => file.path));
+        const text = note.trim();
+        const request = { teamId, name, baseVersion: record.version, ...(text ? { note: text } : {}) };
+        const sent = await deps.api
+          .submitTeamCatalogChanges(s.origin, s.instanceId, s.key, {
+            ...request,
+            contentHash: local.hash,
+            files: changed.map(wireFile),
+            // Includes the base paths that the read of the copy leaves out: else the built package has another hash.
+            deleted: [...base.keys()].filter((path) => !kept.has(path)),
+          })
+          .catch((error: unknown) => {
+            if (!(error instanceof CatalogRequestRefused && error.reason === "server_outdated")) throw error;
+            // A server without the changes action. Only here is the list complete: this route reads `files` as the whole plugin.
+            return deps.api.submitTeamCatalogRequest(s.origin, s.instanceId, s.key, { ...request, files: local.files.map(wireFile) });
+          });
         return { state: "ok", requestId: sent.requestId, baseVersion: record.version, fileCount: sent.fileCount };
       } catch (error) {
         return {
           state: "error",
-          code: codeOf(error),
+          // Only a send says that it took too long: the words of that code tell the member to send again.
+          code: error instanceof InventoryApiError && error.detail === "timeout" ? "timed_out" : codeOf(error),
           ...(error instanceof Refused && error.paths ? { paths: error.paths } : {}),
           ...(error instanceof Refused && error.serverVersion !== undefined ? { serverVersion: error.serverVersion } : {}),
         };

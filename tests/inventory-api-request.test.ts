@@ -108,6 +108,54 @@ describe("submitTeamCatalogRequest", () => {
   });
 });
 
+describe("submitTeamCatalogChanges", () => {
+  const CHANGES = {
+    teamId: "team-a",
+    name: "pack",
+    baseVersion: 3,
+    contentHash: "c".repeat(64),
+    files: [{ path: "plugin.json", content: "e30=", encoding: "base64" as const, is_executable: false }],
+    deleted: ["skills/a/SKILL.md"],
+  };
+  const body = {
+    user_key: SECRET,
+    team_id: "team-a",
+    kind: "plugin",
+    name: "pack",
+    base_version: 3,
+    content_hash: "c".repeat(64),
+    files: CHANGES.files,
+    deleted: CHANGES.deleted,
+  };
+
+  it("posts only the changes, with the note when there is one, and returns the request id", async () => {
+    const { api: client, calls } = api(reply({ code: 0, data: { request: summary(), replaced_request_ids: [] } }));
+    expect(await client.submitTeamCatalogChanges(ORIGIN, "inst-1", SECRET, CHANGES)).toEqual({ requestId: ID, fileCount: 2 });
+    await client.submitTeamCatalogChanges(ORIGIN, "inst-1", SECRET, { ...CHANGES, note: "why" });
+    expect(calls[0]!.url).toBe(`${ORIGIN}/api/v1/skill/team-catalog/request/submit-changes`);
+    expect(calls[0]!.body).toEqual(body);
+    expect(calls[1]!.body).toEqual({ ...body, note: "why" });
+  });
+
+  it("fails on a success body without a request", async () => {
+    const error = await api(reply({ code: 0, data: {} })).api.submitTeamCatalogChanges(ORIGIN, "inst-1", SECRET, CHANGES).catch((e: unknown) => e);
+    expect((error as InventoryApiError).kind).toBe("bad_response");
+  });
+
+  it("marks the end of its route timer as a timeout, and a stop of the plugin as a plain network failure", async () => {
+    const hang = (async (_url: string, init: RequestInit) =>
+      new Promise((_, reject) => {
+        if (init.signal!.aborted) reject(new Error("aborted"));
+        else init.signal!.addEventListener("abort", () => reject(new Error("aborted")));
+      })) as unknown as typeof fetch;
+    const stop = new AbortController();
+    const slow = createInventoryApi({ fetch: hang, signal: stop.signal, timeoutMs: 20 });
+    await expect(slow.submitTeamCatalogChanges(ORIGIN, "inst-1", SECRET, CHANGES)).rejects.toMatchObject({ kind: "network", detail: "timeout" });
+    stop.abort();
+    await expect(slow.submitTeamCatalogChanges(ORIGIN, "inst-1", SECRET, CHANGES)).rejects.toMatchObject({ kind: "network", detail: undefined });
+  });
+});
+
 describe("listTeamCatalogRequests", () => {
   it("asks for the most requests Core allows and returns both lists, leaving a malformed row out", async () => {
     const { api: client, calls } = api(

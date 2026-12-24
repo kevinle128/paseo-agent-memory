@@ -568,7 +568,8 @@
     "unresolved": "A conflict has no answer yet. Settle every conflict, then accept.",
     "not_a_plugin": "The merged files are not a plugin any more: the plugin manifest is missing or broken.",
     "merge_failed": "The files could not be merged. Nothing was changed.",
-    "too_large": "The merged files are too big to send as a change request: a file, the whole plugin or the file count is over the limit. Make them smaller, then merge again."
+    "too_large": "The merged files are too big to send as a change request: a file, the whole plugin or the file count is over the limit. Make them smaller, then merge again.",
+    "timed_out": "Sending took too long and stopped. Nothing changed for the team. Send again: if the first request arrived after all, the new one replaces it."
   },
   "review": {
     "title": "{{plugin}} · change request from {{by}}",

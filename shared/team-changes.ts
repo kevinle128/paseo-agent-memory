@@ -88,6 +88,7 @@ export const TeamChangeErrorCode = z.enum([
   "not_a_plugin",
   "merge_failed",
   "too_large",
+  "timed_out",
 ]);
 export type TeamChangeErrorCode = z.infer<typeof TeamChangeErrorCode>;
 

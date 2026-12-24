@@ -156,6 +156,15 @@ describe("locale files", () => {
     expect(english.get("publishErrors.request_limit")).toContain("10");
   });
 
+  it("say in both languages that a send which took too long changed nothing", () => {
+    expect(english.get("changeErrors.timed_out")).toBe(
+      "Sending took too long and stopped. Nothing changed for the team. Send again: if the first request arrived after all, the new one replaces it.",
+    );
+    expect(vietnamese.get("changeErrors.timed_out")).toBe(
+      "Gửi mất quá lâu nên đã dừng. Team chưa có gì thay đổi. Hãy gửi lại: nếu rốt cuộc yêu cầu đầu tiên vẫn đến nơi, yêu cầu mới sẽ thay thế nó.",
+    );
+  });
+
   it("are accepted by the plugin translation runtime", async () => {
     // The client entry may need react-native; skip only this assertion when it cannot load in Node.
     let define: typeof import("@getpaseo/plugin/client").defineTranslations;

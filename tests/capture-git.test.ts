@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { gzipSync } from "node:zlib";
@@ -249,7 +249,7 @@ describe("git snapshot of a pane", () => {
     const first = await p.turn();
     expect(first!.checkpoint!.repos).toHaveLength(1);
     expect(first!.checkpoint!.repos[0]).toMatchObject({ path: ".", head: git(ws, "rev-parse", "HEAD"), anchor: git(ws, "rev-parse", "HEAD"), patch: "" });
-    expect(first!.changes).toEqual({ repos: [{ path: ".", diff: "", untracked: [] }] });
+    expect(first!.changes).toEqual({ tree_hash_version: 2, repos: [{ path: ".", diff: "", untracked: [] }] });
     expect(await p.turn()).toBeUndefined();
     write(join(ws, "readme"), "changed\n");
     const second = await p.turn();
@@ -597,6 +597,71 @@ describe("git snapshot of a pane", () => {
 });
 
 describe("git spool", () => {
+  it("the workspace hash is the listing of the index that `git add -A` would make, whatever the state of the files", async () => {
+    const { ws } = repoWithOrigin({ "a.txt": "a\n", "b/c.txt": "c\n", "b.txt": "b\n", "gone.txt": "g\n", "tool.sh": "#!/bin/sh\n", "to-link": "x\n", "crlf.txt": "one\n", ".gitattributes": "crlf.txt text eol=crlf\n", ".gitignore": "*.local\n" });
+    const treeHashNow = async () => (await capture().c.take({ cwd: ws, task: "t", pane: "p", prev: undefined })).git!.tree_hash!;
+    /** The same definition the slow way: every file staged in an index of its own. */
+    const reference = () => {
+      const index = fresh("index");
+      const run = (...args: string[]) => execFileSync("git", ["-C", ws, ...args], { env: { ...process.env, GIT_INDEX_FILE: index } });
+      run("read-tree", "HEAD");
+      run("add", "-A");
+      const lines = run("ls-files", "-s", "-z").toString("latin1").split("\0").filter(Boolean);
+      const listing = createHash("sha256");
+      for (const line of lines) {
+        const [meta, path] = [line.slice(0, line.indexOf("\t")), line.slice(line.indexOf("\t") + 1)];
+        const [mode, oid] = meta.split(" ");
+        listing.update(Buffer.from(`${path}\0${mode === "120000" ? "l" : mode === "100755" ? "x" : "f"}:${oid}\n`, "latin1"));
+      }
+      return createHash("sha256").update(`.\0${listing.digest("hex")}\n`).digest("hex");
+    };
+    expect(await treeHashNow()).toBe(reference());
+    write(join(ws, "a.txt"), "edited\n");
+    write(join(ws, "crlf.txt"), "one\r\ntwo\r\n");
+    rmSync(join(ws, "gone.txt"));
+    chmodSync(join(ws, "tool.sh"), 0o755);
+    rmSync(join(ws, "to-link"));
+    symlinkSync("a.txt", join(ws, "to-link"));
+    // A file replaced by a folder, names that sort around the tracked ones, and names git has to quote.
+    rmSync(join(ws, "b.txt"));
+    write(join(ws, "b.txt/inner"), "i\n");
+    for (const name of ["0-first", "zz-last", "b-", "b0", "né ü.txt", 'quo"te', "back\\slash", "line\nbreak", " lead", '"quoted"']) write(join(ws, name), `${name}\n`);
+    write(join(ws, "skip.local"), "ignored\n");
+    expect(await treeHashNow()).toBe(reference());
+    git(ws, "add", "a.txt", "0-first");
+    git(ws, "add", "-N", "zz-last");
+    write(join(ws, "a.txt"), "edited again\n");
+    expect(await treeHashNow()).toBe(reference());
+  });
+
+  it("the workspace hash of a fixed workspace is the one the replay tool of Agent-Memory computes", async () => {
+    const ws = fresh("golden");
+    git(root, "init", "-q", ws);
+    write(join(ws, "a.txt"), "hello\n");
+    write(join(ws, ".gitignore"), "ignored/\n");
+    git(ws, "add", "-A");
+    git(ws, "commit", "-qm", "i");
+    write(join(ws, "bin/run.sh"), "#!/bin/sh\necho hi\n");
+    chmodSync(join(ws, "bin/run.sh"), 0o755);
+    symlinkSync("a.txt", join(ws, "link"));
+    write(join(ws, "dir with space/é.txt"), "x");
+    write(join(ws, "empty"), "");
+    write(join(ws, "ignored/z"), "z");
+    write(join(ws, "a.txt"), "edited\n");
+    expect((await capture().c.take({ cwd: ws, task: "t", pane: "p", prev: undefined })).git!.tree_hash).toBe("f6d1ab86030b4f6d5080db8869eba25b0cdaf56a7dfba5a6feab147f8d47761b");
+  });
+
+  it("an unchanged tracked file is not read for the workspace hash", async () => {
+    const { ws } = repoWithOrigin({ "a.txt": "a\n", "sealed.bin": "sealed\n" });
+    // Git reads a file again when it is as new as the index, so this one is made older; a mode change moves only its ctime.
+    git(ws, "config", "core.trustctime", "false");
+    utimesSync(join(ws, "sealed.bin"), 1_700_000_000, 1_700_000_000);
+    git(ws, "status");
+    chmodSync(join(ws, "sealed.bin"), 0o200);
+    write(join(ws, "a.txt"), "edited\n");
+    expect((await capture().c.take({ cwd: ws, task: "t", pane: "p", prev: undefined })).git!.tree_hash).toMatch(/^[0-9a-f]{64}$/);
+  });
+
   it("a value is cut into chunks that rebuild it, each chunk fits one capture message, and a small value goes inline", async () => {
     const spool = createGitSpool(fresh("spool"));
     const bytes = randomBytes(CHUNK_BYTES * 3 + 123);

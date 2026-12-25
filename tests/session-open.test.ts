@@ -33,6 +33,15 @@ describe("toolOfProvider", () => {
     expect(toolOfProvider("antigravity")).toBe("agy");
     expect(toolOfProvider("opencode")).toBeNull();
   });
+
+  it("maps an SLP seat to the tool of its family", () => {
+    for (const role of ["supervisor", "lead", "peer"]) {
+      expect(toolOfProvider(`slp-claude-${role}`)).toBe("claude");
+      expect(toolOfProvider(`slp-codex-${role}`)).toBe("codex");
+      expect(toolOfProvider(`slp-antigravity-${role}`)).toBe("agy");
+    }
+    expect(toolOfProvider("slp-opencode-peer")).toBeNull();
+  });
 });
 
 describe("session open", () => {

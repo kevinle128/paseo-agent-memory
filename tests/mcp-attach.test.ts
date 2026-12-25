@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { createMcpAttachHook, mcpServersFor, type McpAttachInput } from "../server/mcp-attach";
-import { MCP_PROVIDERS, MCP_SERVER_NAME } from "../shared/constants";
+import { MCP_SERVER_NAME } from "../shared/constants";
 import { mcpEnabled } from "../shared/view";
 
 const NOW = Date.UTC(2026, 10, 24, 3, 0, 0);
@@ -21,7 +21,18 @@ const input = (extra: Partial<McpAttachInput> = {}): McpAttachInput => ({
 });
 
 describe("mcpServersFor", () => {
-  it.each(MCP_PROVIDERS)("gives %s exactly the agent-memory entry", (provider) => {
+  it.each([
+    "claude",
+    "codex",
+    "omp",
+    "opencode",
+    "cursor",
+    "slp-claude-supervisor",
+    "slp-claude-lead",
+    "slp-codex-peer",
+    "slp-cursor-peer",
+    "a-provider-added-later",
+  ])("gives %s exactly the agent-memory entry", (provider) => {
     expect(mcpServersFor(input({ provider }))).toEqual({
       [MCP_SERVER_NAME]: {
         type: "http",
@@ -31,7 +42,7 @@ describe("mcpServersFor", () => {
     });
   });
 
-  it.each(["opencode", "copilot", "pi", "agy", "gemini", "unknown-provider", ""])(
+  it.each(["pi", "slp-pi-peer", "antigravity", "slp-antigravity-peer"])(
     "gives %s nothing",
     (provider) => {
       expect(mcpServersFor(input({ provider }))).toBeUndefined();
@@ -96,15 +107,21 @@ describe("agent open hook", () => {
     expect(result?.cwd).toBe("/work");
   });
 
+  it.each(["slp-claude-lead", "opencode"])("adds the entry when a %s agent opens", async (provider) => {
+    const { hook } = hookWith();
+    const result = await hook({ request: { ...baseRequest, provider } });
+    expect(Object.keys(result?.mcpServers ?? {}).sort()).toEqual(["agent-memory", "saved"]);
+  });
+
   it("does not change the request it was given", async () => {
     const { hook } = hookWith();
     await hook({ request: baseRequest });
     expect(Object.keys(baseRequest.mcpServers)).toEqual(["saved"]);
   });
 
-  it("returns undefined for a provider outside the list", async () => {
+  it("returns undefined for a provider that cannot take the entry", async () => {
     const { hook } = hookWith();
-    expect(await hook({ request: { ...baseRequest, provider: "opencode" } })).toBeUndefined();
+    expect(await hook({ request: { ...baseRequest, provider: "slp-pi-peer" } })).toBeUndefined();
   });
 
   it("returns undefined when the switch is off", async () => {

@@ -13,6 +13,7 @@ import { writeAtomic } from "./harness-files";
 import { gitForWindowsRoots } from "./harness-paths";
 import { taskkillExe } from "./hooks-installer";
 import type { Tool } from "./login-store";
+import { toolOfProvider } from "./session-open";
 import { launchdPlist, systemdUnit } from "./watchdog";
 
 /**
@@ -83,7 +84,6 @@ const TOOL_CHECK_MS = 45_000;
 const RECOVER_WAIT_MS = 8000;
 /** One health call never holds a check longer than this, whatever the listener does. */
 const HEALTH_CALL_MS = 5000;
-const PROVIDER_TOOL: Record<string, Tool> = { claude: "claude", codex: "codex", antigravity: "agy" };
 
 /**
  * What names one recorder on the machine: the launchd label, the systemd unit, the Scheduled Task and the port. There is one
@@ -545,7 +545,7 @@ interface EnvHookDeps {
 /** The agent open hook: a session of a tool that passed the check gets the proxy and the trust variables. */
 export function createRecorderEnvHook(deps: EnvHookDeps) {
   return async <Request extends { provider: string; env: Record<string, string> }>({ request }: { request: Request }): Promise<Request | undefined> => {
-    const tool = PROVIDER_TOOL[request.provider];
+    const tool = toolOfProvider(request.provider);
     if (!tool || !deps.status()[tool]?.proxied) return undefined;
     // A proxy the user set for this launch is their choice.
     if (request.env.HTTPS_PROXY || request.env.https_proxy) return undefined;

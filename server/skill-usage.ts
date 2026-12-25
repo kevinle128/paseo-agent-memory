@@ -1,3 +1,4 @@
+import { providerFamily } from "../shared/provider-family";
 import { createHash } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
@@ -35,13 +36,10 @@ const SOURCE_RANK: Record<InventorySource, number> = {
   third_party_plugin: 2,
 };
 
+const HARNESS_OF_FAMILY: Record<string, InventoryHarnessId> = { antigravity: "agy", claude: "claude", codex: "codex", cursor: "cursor", omp: "omp" };
+
 export function inventoryHarnessForProvider(provider: string): InventoryHarnessId | null {
-  if (provider === "antigravity" || provider.startsWith("slp-antigravity-")) return "agy";
-  if (provider === "claude" || provider.startsWith("slp-claude-")) return "claude";
-  if (provider === "codex" || provider.startsWith("slp-codex-")) return "codex";
-  if (provider === "cursor" || provider.startsWith("slp-cursor-")) return "cursor";
-  if (provider === "omp") return "omp";
-  return null;
+  return HARNESS_OF_FAMILY[providerFamily(provider)] ?? null;
 }
 
 function isSkillRead(detail: ToolEntry["detail"]): detail is { type: "read"; filePath: string } {

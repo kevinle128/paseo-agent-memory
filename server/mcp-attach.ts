@@ -1,5 +1,6 @@
 import { credentialMatchesOrigin } from "../shared/view";
-import { MCP_PROVIDERS, MCP_SERVER_NAME } from "../shared/constants";
+import { MCP_EXCLUDED_FAMILIES, MCP_SERVER_NAME } from "../shared/constants";
+import { providerFamily } from "../shared/provider-family";
 import { mcpHeaders, mcpUrl } from "../shared/mcp-entry";
 import type { CredentialFile } from "./store";
 
@@ -18,12 +19,13 @@ export interface McpAttachInput {
   nowMs: number;
 }
 
-const providers: readonly string[] = MCP_PROVIDERS;
+const excluded: readonly string[] = MCP_EXCLUDED_FAMILIES;
+const takesMcp = (provider: string): boolean => !excluded.includes(providerFamily(provider));
 
 /** The MCP entry for one agent, or `undefined` when this agent must not get one. */
 export function mcpServersFor(input: McpAttachInput): Record<string, McpHttpServer> | undefined {
   const { provider, credential, enabled, nowMs, settingsOrigin } = input;
-  if (!enabled || !providers.includes(provider) || !credential) return undefined;
+  if (!enabled || !takesMcp(provider) || !credential) return undefined;
   if (!credentialMatchesOrigin(settingsOrigin, credential.origin)) return undefined;
   const expires = Date.parse(credential.expiresAt);
   if (!Number.isFinite(expires) || expires <= nowMs) return undefined;
@@ -64,7 +66,7 @@ export function createMcpAttachHook(deps: McpAttachDeps) {
   }): Promise<Request | undefined> => {
     try {
       const enabled = await deps.readEnabled();
-      if (!enabled || !providers.includes(request.provider)) return undefined;
+      if (!enabled || !takesMcp(request.provider)) return undefined;
       const map = mcpServersFor({
         provider: request.provider,
         credential: await deps.readCredential(),

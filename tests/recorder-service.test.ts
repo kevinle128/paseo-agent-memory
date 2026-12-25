@@ -284,6 +284,7 @@ describe("environment for the tools", () => {
       (await hook({ request: { provider, agentId: "11111111-2222", env: vars, mcpServers: {} } })) as { env: Record<string, string> } | undefined;
     const all = { NODE_EXTRA_CA_CERTS: p.ca, CODEX_CA_CERTIFICATE: p.ca, SSL_CERT_FILE: p.bundle };
     expect((await open("claude"))?.env).toEqual({ HTTPS_PROXY: "http://11111111-2222:x@127.0.0.1:18463", ...all });
+    expect((await open("slp-claude-lead"))?.env).toEqual((await open("claude"))?.env);
     expect((await open("antigravity"))?.env).toEqual({ HTTPS_PROXY: "http://11111111-2222:x@127.0.0.1:18463", ...all });
     expect(await open("codex")).toBeUndefined();
     expect(await open("opencode")).toBeUndefined();

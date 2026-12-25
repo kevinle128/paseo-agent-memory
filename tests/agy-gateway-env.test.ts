@@ -274,8 +274,14 @@ describe("combined open handler", () => {
     expect(result?.mcpServers).toEqual(request.mcpServers);
   });
 
+  it("gives an SLP Antigravity seat the same env", async () => {
+    const result = await (await combined())({ request: { ...request, provider: "slp-antigravity-peer" } });
+    expect(result?.env[AGY_GATEWAY_ENV]).toBe(`${PROXY}/antigravity/default/${KEY}`);
+    expect(result?.mcpServers).toEqual(request.mcpServers);
+  });
+
   it("changes nothing for a provider that neither step serves", async () => {
-    expect(await (await combined())({ request: { ...request, provider: "opencode" } })).toBeUndefined();
+    expect(await (await combined())({ request: { ...request, provider: "pi" } })).toBeUndefined();
   });
 
   it("keeps the result of the first step when the second changes nothing", async () => {

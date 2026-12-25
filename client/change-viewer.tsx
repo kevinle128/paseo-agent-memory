@@ -64,13 +64,15 @@ export interface ChangeViewerProps {
   changes: ChangeSet;
   /** Shows the files of one skill only. */
   filterSkill?: string | null;
+  /** The files are those of one skill folder, so there is no summary line and no group heading. */
+  flat?: boolean;
   /** The text of the label each file carries when it has a `side`: who changed it. */
   sideLabels?: Readonly<Record<"mine" | "server" | "both", string>>;
   styles: ReturnType<typeof useStyles>;
 }
 
 /** The change viewer: the files grouped by skill folder on the left, the lines of the selected file on the right. */
-export function ChangeViewer({ changes, filterSkill, sideLabels, styles }: ChangeViewerProps) {
+export function ChangeViewer({ changes, filterSkill, flat, sideLabels, styles }: ChangeViewerProps) {
   const { t } = useTranslation(messages);
   const [selected, setSelected] = useState(0);
   const model = buildViewerModel(changes, filterSkill);
@@ -80,10 +82,12 @@ export function ChangeViewer({ changes, filterSkill, sideLabels, styles }: Chang
 
   return (
     <View testID="change-viewer" style={{ gap: 8 }}>
-      <Text style={styles.muted}>
-        {t("changes.summary", { files: header.files, skills: header.skills, added: header.added, removed: header.removed })}
-        {header.baseVersion !== null ? ` · ${t("changes.comparedWith", { version: header.baseVersion })}` : ""}
-      </Text>
+      {flat ? null : (
+        <Text style={styles.muted}>
+          {t("changes.summary", { files: header.files, skills: header.skills, added: header.added, removed: header.removed })}
+          {header.baseVersion !== null ? ` · ${t("changes.comparedWith", { version: header.baseVersion })}` : ""}
+        </Text>
+      )}
       {model.ordered.length === 0 ? (
         <Text style={styles.muted}>{t("changes.empty")}</Text>
       ) : (
@@ -91,7 +95,7 @@ export function ChangeViewer({ changes, filterSkill, sideLabels, styles }: Chang
           <ScrollView style={{ width: 260, maxHeight: 330 }}>
             {model.groups.map((group) => (
               <View key={group.skill ?? "plugin"}>
-                <Text style={styles.muted}>{group.skill === null ? t("changes.pluginFiles") : `skills/${group.skill}/`}</Text>
+                {flat ? null : <Text style={styles.muted}>{group.skill === null ? t("changes.pluginFiles") : `skills/${group.skill}/`}</Text>}
                 {group.files.map((row) => {
                   const rowIndex = index++;
                   const on = current === row;

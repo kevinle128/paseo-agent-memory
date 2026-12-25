@@ -29,6 +29,7 @@ import {
   statusRpc,
   skillCopiesRpc,
   skillsSyncedAllowRpc,
+  skillsSyncedCompareRpc,
   skillsSyncedListRpc,
   skillsSyncedPeopleRpc,
   skillsSyncedStopRpc,
@@ -757,7 +758,7 @@ export default function contribute(server: PluginServerContext) {
     return skillCopies.markSeen();
   });
 
-  const skillSynced = createSkillSynced({ store, readSettings, api });
+  const skillSynced = createSkillSynced({ store, readSettings, api, paths, dataDir: dir, findGit: () => findCliBinary("git", process.env, paths) });
   server.handle(skillsSyncedPeopleRpc, async () => {
     await ready();
     return skillSynced.people();
@@ -773,6 +774,10 @@ export default function contribute(server: PluginServerContext) {
   server.handle(skillsSyncedAllowRpc, async (input) => {
     await ready();
     return skillSynced.allow(input);
+  });
+  server.handle(skillsSyncedCompareRpc, async (input) => {
+    await ready();
+    return skillSynced.compare(input);
   });
 
   // Catch-up on start and on a schedule: a failed batch is sent again, and a cursor behind the queue moves on.

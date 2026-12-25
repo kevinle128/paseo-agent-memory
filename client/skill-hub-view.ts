@@ -28,7 +28,7 @@ import {
   type SkillHubSnapshot,
 } from "../shared/skill-hub";
 import type { TeamHistoryVersion } from "../shared/team-changes";
-import type { LocalMark, SyncedFolder, SyncedItem, SyncedList, SyncedPeople } from "../shared/skill-synced";
+import { namesakes, type LocalMark, type SyncedFolder, type SyncedItem, type SyncedList, type SyncedPeople } from "../shared/skill-synced";
 
 export { SKILL_HUB_SCREEN_ID };
 /** The tab bar. The tab `manage` has no address of its own: each of its parts is a screen tab. */
@@ -842,15 +842,18 @@ export type InboxEntry =
   /** A team plugin whose removed skills stay here because of the member's edits. */
   | { kind: "removal_held"; key: string; plugin: string; skills: string[] }
   /** An admin removed the server copy of a skill of the person. */
-  | ({ kind: "sync_stopped" } & RemovedCopyCard);
+  | ({ kind: "sync_stopped" } & RemovedCopyCard)
+  /** Two different skills of the person have one name. */
+  | ({ kind: "same_name" } & SameNameCard);
 
 /**
- * "Needs action" holds the removed server copies, the held removals of the last sync and the arrivals that wait for a
- * choice; "All" adds what only informs. The first two are the state now, so they come first; the rest is newest first.
+ * "Needs action" holds the cards of the synced copies (removed by an admin, two skills of one name), the held removals of
+ * the last sync and the arrivals that wait for a choice; "All" adds what only informs. The first two are the state now,
+ * so they come first; the rest is newest first.
  */
-export function inboxMessages(filter: InboxFilter, state: SkillCopiesState | undefined, sync?: HubSyncReport, removed: readonly RemovedCopyCard[] = []): InboxEntry[] {
+export function inboxMessages(filter: InboxFilter, state: SkillCopiesState | undefined, sync?: HubSyncReport, synced: readonly SyncedCard[] = []): InboxEntry[] {
   const held: InboxEntry[] = [
-    ...removed.map((card) => ({ kind: "sync_stopped" as const, ...card })),
+    ...synced.map((card) => ("pair" in card ? { kind: "same_name" as const, ...card } : { kind: "sync_stopped" as const, ...card })),
     ...(sync?.issues ?? []).flatMap((issue) =>
       issue.removedSkills ? [{ kind: "removal_held" as const, key: `removal_held:${issue.teamId}:${issue.name}`, plugin: issue.name, skills: issue.removedSkills }] : [],
     ),
@@ -1000,6 +1003,8 @@ export interface SyncedRow {
   server: { kind: "version"; n: number; at: number | null } | { kind: "none" } | { kind: "removed" };
   state: SyncedState;
   action: "stop" | "allow" | null;
+  /** What the owner can compare from this row; null for a state with nothing to compare. */
+  pair: ComparePair | null;
 }
 
 const machineOf = (folder: SyncedFolder, machineId: string): SyncedMachine => ({
@@ -1015,20 +1020,127 @@ const machineOrder = (label: MachineLabel) => (left: SyncedMachine, right: Synce
   Number(right.own) - Number(left.own) || label(left).localeCompare(label(right)) || left.id.localeCompare(right.id);
 
 function namesakeOf(item: SyncedItem, items: readonly SyncedItem[], machineId: string, label: MachineLabel): Namesake | null {
-  if (item.skill_id === null || item.name === null) return null;
-  const hashes = new Set(item.folders.flatMap((folder) => folder.folder_hashes));
-  const other = items.find(
-    (row) =>
-      row.skill_id !== null &&
-      row.skill_id !== item.skill_id &&
-      row.name === item.name &&
-      // Without a folder there is no machine to name.
-      row.folders.length > 0 &&
-      !row.folders.some((folder) => folder.folder_hashes.some((hash) => hashes.has(hash))),
-  );
+  const other = namesakes(item, items)[0];
   if (!other) return null;
   const machines = other.folders.map((folder) => machineOf(folder, machineId)).sort(machineOrder(label));
-  return { name: item.name, machine: machines[0]! };
+  return { name: item.name!, machine: machines[0]! };
+}
+
+/** One side of a compare: a version of a synced copy, and the machine and tool that have it. */
+export interface CompareSide {
+  skillId: string;
+  version: number;
+  machine: SyncedMachine;
+  harness: string;
+  /** When this version was synced; null when no folder tells. */
+  at: number | null;
+  /** When version 1 of the copy was made; only for two skills of one name. */
+  firstAt: number | null;
+}
+
+/** What the user renames: the folder of the copy that was sent later. */
+export interface RenameSteps {
+  machine: SyncedMachine;
+  harness: string;
+  name: string;
+  newName: string;
+  from: string;
+  to: string;
+  /** The real folder of this machine, the default folder of another machine, or a folder inside a project. */
+  place: "this" | "default" | "project";
+}
+
+export type ComparePair =
+  | {
+      kind: "names";
+      name: string;
+      left: CompareSide;
+      /** The later copy when `laterKnown`. */
+      right: CompareSide;
+      laterKnown: boolean;
+      suggested: string | null;
+      /** Null when the later copy is not known, or when its folder cannot be named. */
+      rename: RenameSteps | null;
+    }
+  /** Two versions of one copy that two machines changed, the lower version on the left. */
+  | { kind: "diverged"; name: string; left: CompareSide; right: CompareSide };
+
+const PROJECT_SKILLS: Readonly<Record<string, string>> = { claude_project: ".claude/skills", codex_project: ".agents/skills", cursor_project: ".cursor/skills" };
+
+/** The name of a machine, else the first characters of its id. */
+export const shortMachineName = (machine: SyncedMachine) => machine.name ?? machine.id.slice(0, 6);
+
+const byMachineName = machineOrder((machine) => machine.name ?? machine.id);
+
+/** The head of a copy, on the first machine that still has a folder of it. */
+function copySide(item: SyncedItem, machineId: string): { side: CompareSide; folder: SyncedFolder } | null {
+  const [first] = item.folders
+    .filter((folder) => folder.present)
+    .map((folder) => ({ folder, machine: machineOf(folder, machineId) }))
+    .sort((left, right) => byMachineName(left.machine, right.machine));
+  if (!first || item.skill_id === null || item.version === null) return null;
+  const at = item.folders.find((folder) => folder.synced_version === item.version)?.synced_at_ms ?? null;
+  const side = { skillId: item.skill_id, version: item.version, machine: first.machine, harness: first.folder.harness, at, firstAt: item.first_at_ms ?? null };
+  return { side, folder: first.folder };
+}
+
+/** A machine name as a part of a skill name, which holds only a to z, digits and hyphens: accents go, letters stay. */
+const nameSlug = (machine: string) => machine.toLowerCase().normalize("NFD").replaceAll("đ", "d").replace(/[^a-z0-9]/g, "");
+
+function renameSteps(name: string, newName: string, folder: SyncedFolder, machine: SyncedMachine): RenameSteps | null {
+  const directory = folderName(folder.relative_path);
+  const project = PROJECT_SKILLS[folder.root_kind];
+  const from = project ? `${project}/${directory}` : folder.skill_dir;
+  if (!directory || !from) return null;
+  const place = project ? "project" : machine.own ? "this" : "default";
+  return { machine, harness: folder.harness, name, newName, from, to: `${from.slice(0, -directory.length)}${newName}`, place };
+}
+
+/** Two different skills of one name. */
+function namesPair(one: SyncedItem, two: SyncedItem, machineId: string): ComparePair | null {
+  const first = copySide(one, machineId);
+  const second = copySide(two, machineId);
+  if (!first || !second) return null;
+  const laterKnown = first.side.firstAt !== null && second.side.firstAt !== null && first.side.firstAt !== second.side.firstAt;
+  const [earlier, later] = [first, second].sort((left, right) =>
+    laterKnown
+      ? left.side.firstAt! - right.side.firstAt!
+      : byMachineName(left.side.machine, right.side.machine) || left.side.skillId.localeCompare(right.side.skillId),
+  ) as [typeof first, typeof second];
+  const name = one.name!;
+  const suggested = laterKnown ? `${name}-${nameSlug(later.side.machine.name ?? "") || "2"}` : null;
+  const rename = suggested === null ? null : renameSteps(name, suggested, later.folder, later.side.machine);
+  return { kind: "names", name, left: earlier.side, right: later.side, laterKnown, suggested, rename };
+}
+
+/** Both folders went on from one content in different ways. */
+function divergedFrom(folder: SyncedFolder, other: SyncedFolder): boolean {
+  const last = folder.folder_hashes.at(-1);
+  const theirs = other.folder_hashes.at(-1);
+  return (
+    last !== undefined &&
+    theirs !== undefined &&
+    !folder.folder_hashes.includes(theirs) &&
+    !other.folder_hashes.includes(last) &&
+    folder.folder_hashes.some((hash) => other.folder_hashes.includes(hash))
+  );
+}
+
+/** The versions of one folder and of the folder that went another way. */
+function divergedPair(item: SyncedItem, folder: SyncedFolder, machineId: string): ComparePair | null {
+  const other = item.folders.find((row) => row !== folder && row.synced_version !== null && divergedFrom(folder, row));
+  const name = item.name ?? folderName(folder.relative_path);
+  if (!other || folder.synced_version === null || item.skill_id === null || name === null) return null;
+  const side = (row: SyncedFolder): CompareSide => ({
+    skillId: item.skill_id!,
+    version: row.synced_version!,
+    machine: machineOf(row, machineId),
+    harness: row.harness,
+    at: row.synced_at_ms ?? null,
+    firstAt: null,
+  });
+  const [left, right] = [side(folder), side(other)].sort((a, b) => a.version - b.version) as [CompareSide, CompareSide];
+  return { kind: "diverged", name, left, right };
 }
 
 /** The first state that holds for a folder, in the order of the checks. */
@@ -1046,16 +1158,7 @@ function folderState(item: SyncedItem, folder: SyncedFolder, toSync: boolean, na
     if (item.version !== null && folder.synced_version < item.version && others.some((other) => other.folder_hashes.includes(last))) {
       return { kind: "old", n: folder.synced_version };
     }
-    const diverged = others.some((other) => {
-      const theirs = other.folder_hashes.at(-1);
-      return (
-        theirs !== undefined &&
-        !mine.includes(theirs) &&
-        !other.folder_hashes.includes(last) &&
-        mine.some((hash) => other.folder_hashes.includes(hash))
-      );
-    });
-    if (diverged) return { kind: "diverged" };
+    if (others.some((other) => divergedFrom(folder, other))) return { kind: "diverged" };
   }
   return { kind: toSync ? "waiting" : "same" };
 }
@@ -1074,12 +1177,15 @@ export function syncedRows(
     const base = { skillId: item.skill_id, action };
     if (item.folders.length === 0) {
       const server = item.stopped ? { kind: "removed" as const } : item.version !== null ? { kind: "version" as const, n: item.version, at: null } : { kind: "none" as const };
-      return [{ ...base, key: item.skill_id ?? "", name: item.name, machine: null, harness: null, server, state: { kind: item.stopped ? "stopped" : "gone" } }];
+      return [{ ...base, key: item.skill_id ?? "", name: item.name, machine: null, harness: null, server, state: { kind: item.stopped ? "stopped" : "gone" }, pair: null }];
     }
     return item.folders.map((folder) => {
       const machine = machineOf(folder, view.machineId);
       const toSync =
         machine.own && view.toSync.some((mark) => mark.harness === folder.harness && mark.rootKind === folder.root_kind && mark.relativePath === folder.relative_path);
+      const state = folderState(item, folder, toSync, namesake);
+      const pair =
+        state.kind === "sameName" ? namesPair(item, namesakes(item, items)[0]!, view.machineId) : state.kind === "diverged" ? divergedPair(item, folder, view.machineId) : null;
       return {
         ...base,
         key: [item.skill_id, folder.machine_id, folder.harness, folder.root_kind, folder.relative_path].join(":"),
@@ -1091,7 +1197,8 @@ export function syncedRows(
           : folder.synced_version === null
             ? { kind: "none" as const }
             : { kind: "version" as const, n: folder.synced_version, at: folder.synced_at_ms ?? null },
-        state: folderState(item, folder, toSync, namesake),
+        state,
+        pair,
       };
     });
   });
@@ -1120,11 +1227,34 @@ export interface RemovedCopyCard {
   name: string | null;
 }
 
+export interface SameNameCard {
+  key: string;
+  name: string;
+  teamId: string;
+  pair: Extract<ComparePair, { kind: "names" }>;
+}
+
+export type SyncedCard = RemovedCopyCard | SameNameCard;
+
+/** One card for each two copies of the team that are different skills of one name. */
+function sameNameCards(teamId: string, items: readonly SyncedItem[], machineId: string): SameNameCard[] {
+  return items.flatMap((item) => {
+    if (!item.folders.some((folder) => folder.present)) return [];
+    return namesakes(item, items).flatMap((other) => {
+      // Each pair is met from both sides; one side makes the card.
+      if (item.skill_id! > other.skill_id!) return [];
+      const pair = namesPair(item, other, machineId);
+      return pair?.kind === "names" ? [{ key: `same_name:${teamId}:${item.skill_id}:${other.skill_id}`, name: pair.name, teamId, pair }] : [];
+    });
+  });
+}
+
 /**
- * The cards of the person's own removed copies: one for each removed copy and team. A folder of this machine that the
- * server stopped and that the list does not hold at all gets one card for each folder name.
+ * The cards of the person's own synced copies. A removed copy gets one card for each team, and a folder of this machine
+ * that the server stopped and that the list does not hold at all gets one for each folder name. Two copies that are
+ * different skills of one name get one card for each pair and team.
  */
-export function syncedInboxCards(list: SyncedList | undefined): RemovedCopyCard[] {
+export function syncedInboxCards(list: SyncedList | undefined): SyncedCard[] {
   if (list?.state !== "connected") return [];
   const cards = list.teams.flatMap((team) =>
     (team.items ?? []).flatMap((item) =>
@@ -1145,5 +1275,9 @@ export function syncedInboxCards(list: SyncedList | undefined): RemovedCopyCard[
         ),
     );
   const local = new Set(list.stopped.filter((mark) => !listed(mark)).flatMap((mark) => folderName(mark.relativePath) ?? []));
-  return [...cards, ...[...local].map((name) => ({ key: `sync_stopped:local:${name}`, name }))];
+  return [
+    ...cards,
+    ...[...local].map((name) => ({ key: `sync_stopped:local:${name}`, name })),
+    ...list.teams.flatMap((team) => sameNameCards(team.teamId, team.items ?? [], list.machineId)),
+  ];
 }

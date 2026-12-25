@@ -1057,3 +1057,139 @@ describe("the inbox cards of removed copies", () => {
     }
   });
 });
+
+describe("two different skills of one name, and the pair that a compare shows", () => {
+  const folder = (over: Partial<SyncedFolder> = {}): SyncedFolder => ({
+    machine_id: "mbp", machine_name: "MBP-02", harness: "claude", root_kind: "claude_user", relative_path: "deploy-notes/SKILL.md",
+    folder_hashes: ["a1"], synced_version: 2, present: true, reason: null, synced_at_ms: 20,
+    skill_dir: "~/.claude/skills/deploy-notes", ...over,
+  });
+  const win = (over: Partial<SyncedFolder> = {}) =>
+    folder({
+      machine_id: "this-install", machine_name: "WIN-07", harness: "codex", root_kind: "codex_user",
+      folder_hashes: ["b1"], synced_version: 1, synced_at_ms: 90, skill_dir: "~/.codex/skills/deploy-notes", ...over,
+    });
+  const mbp: SyncedItem = { skill_id: "skl-a", name: "deploy-notes", version: 2, stopped: null, first_at_ms: 100, folders: [folder()] };
+  const other: SyncedItem = { skill_id: "skl-b", name: "deploy-notes", version: 1, stopped: null, first_at_ms: 900, folders: [win()] };
+  const listOf = (items: SyncedItem[]): SyncedList => ({
+    state: "connected", machineId: "this-install", toSync: [], stopped: [], teams: [{ teamId: "T1", name: "Một", isAdmin: false, items }],
+  });
+  const cards = (items: SyncedItem[]) => syncedInboxCards(listOf(items)).flatMap((card) => ("pair" in card ? [card] : []));
+  const rows = (items: SyncedItem[]) => syncedRows(items, { machineId: "this-install", isAdmin: false, toSync: [], label: (machine) => machine.name ?? machine.id });
+
+  it("gives one card for the pair, with the copy that was sent first on the left and the later one to rename", () => {
+    // The order of the server list does not decide which copy is the later one.
+    for (const items of [[mbp, other], [other, mbp]]) {
+      const [card, ...rest] = cards(items);
+      expect(rest).toEqual([]);
+      expect(card).toMatchObject({
+        teamId: "T1",
+        pair: {
+          kind: "names",
+          name: "deploy-notes",
+          laterKnown: true,
+          left: { skillId: "skl-a", version: 2, at: 20, firstAt: 100, harness: "claude", machine: { name: "MBP-02", own: false } },
+          right: { skillId: "skl-b", version: 1, at: 90, firstAt: 900, harness: "codex", machine: { name: "WIN-07", own: true } },
+          suggested: "deploy-notes-win07",
+          rename: {
+            harness: "codex", name: "deploy-notes", newName: "deploy-notes-win07",
+            from: "~/.codex/skills/deploy-notes", to: "~/.codex/skills/deploy-notes-win07", place: "this",
+          },
+        },
+      });
+    }
+  });
+
+  it.each([
+    // A skill name holds only a to z, digits and hyphens, so an accent is dropped and not the letter.
+    ["MBP 02 (của An)", "deploy-notes-mbp02cuaan"],
+    ["Đức-PC", "deploy-notes-ducpc"],
+    ["机器", "deploy-notes-2"],
+    [null, "deploy-notes-2"],
+    ["—", "deploy-notes-2"],
+  ])("suggests a name from the machine %s", (machine_name, suggested) => {
+    const [card] = cards([mbp, { ...other, folders: [win({ machine_name })] }]);
+    expect(card!.pair).toMatchObject({ suggested, rename: { newName: suggested } });
+  });
+
+  it.each([
+    ["one time is missing", { first_at_ms: undefined }],
+    ["both times are the same", { first_at_ms: 100 }],
+  ])("marks no later copy when %s", (_name, over) => {
+    const [card] = cards([mbp, { ...other, ...over }]);
+    expect(card!.pair).toMatchObject({ laterKnown: false, suggested: null, rename: null });
+  });
+
+  it.each([
+    ["another machine", { machine_id: "win" }, { place: "default", from: "~/.codex/skills/deploy-notes", to: "~/.codex/skills/deploy-notes-win07" }],
+    ["a Windows folder of this machine", { skill_dir: "~\\.codex\\skills\\deploy-notes" }, { place: "this", to: "~\\.codex\\skills\\deploy-notes-win07" }],
+    ["a Claude project", { harness: "claude", root_kind: "claude_project", relative_path: "ws-1/deploy-notes/SKILL.md", skill_dir: undefined }, { place: "project", from: ".claude/skills/deploy-notes", to: ".claude/skills/deploy-notes-win07" }],
+    ["a Codex project", { root_kind: "codex_project", relative_path: "ws-1/deploy-notes/SKILL.md", skill_dir: undefined }, { place: "project", from: ".agents/skills/deploy-notes" }],
+    ["a Cursor project", { harness: "cursor", root_kind: "cursor_project", relative_path: "ws-1/deploy-notes/SKILL.md", skill_dir: undefined }, { place: "project", from: ".cursor/skills/deploy-notes" }],
+  ])("gives the rename folder of %s", (_name, over, rename) => {
+    const [card] = cards([mbp, { ...other, folders: [win(over)] }]);
+    expect(card!.pair).toMatchObject({ rename });
+  });
+
+  it("has no rename steps for a folder that a plugin owns", () => {
+    const [card] = cards([mbp, { ...other, folders: [win({ root_kind: "codex_third_party", skill_dir: undefined })] }]);
+    expect(card!.pair).toMatchObject({ suggested: "deploy-notes-win07", rename: null });
+  });
+
+  it("gives one card for each pair of three copies, and none for copies that share a content", () => {
+    const third: SyncedItem = { ...mbp, skill_id: "skl-c", first_at_ms: 500, folders: [folder({ machine_id: "lab", machine_name: "LAB-01", folder_hashes: ["c1"] })] };
+    expect(cards([mbp, other, third]).map((card) => card.key).sort()).toEqual([
+      "same_name:T1:skl-a:skl-b",
+      "same_name:T1:skl-a:skl-c",
+      "same_name:T1:skl-b:skl-c",
+    ]);
+    expect(cards([mbp, { ...other, folders: [win({ folder_hashes: ["a1", "b1"] })] }])).toEqual([]);
+  });
+
+  it("takes the card away, and shows the remaining row as matching, when the other copy is on no machine", () => {
+    const gone = { ...other, folders: [win({ present: false })] };
+    const renamed: SyncedItem = { ...other, skill_id: "skl-new", name: "deploy-notes-win07", folders: [win({ folder_hashes: ["c1"], relative_path: "deploy-notes-win07/SKILL.md" })] };
+    expect(cards([mbp, gone, renamed])).toEqual([]);
+    expect(rows([mbp, gone, renamed]).map((row) => [row.name, row.state.kind])).toEqual([
+      ["deploy-notes", "gone"],
+      ["deploy-notes-win07", "same"],
+      ["deploy-notes", "same"],
+    ]);
+    // A copy with one folder that is still there is a namesake.
+    expect(cards([mbp, { ...other, folders: [win({ present: false }), win({ machine_id: "win" })] }])).toHaveLength(1);
+  });
+
+  it("does not take a copy that an admin removed as a skill of the same name, also with its folder still there", () => {
+    const removed: SyncedItem = { ...other, stopped: { by: "u-admin", at_ms: 1 } };
+    for (const items of [[mbp, removed], [removed, mbp]]) {
+      expect(cards(items)).toEqual([]);
+      expect(rows(items).map((row) => [row.state.kind, row.pair])).toEqual([["stopped", null], ["same", null]]);
+    }
+  });
+
+  it("gives each row of the pair the same compare, and no compare to a row of another state", () => {
+    const marked = rows([mbp, other, { ...mbp, skill_id: "skl-x", name: "release-notes", folders: [folder({ folder_hashes: ["x1"] })] }]);
+    expect(marked.map((row) => [row.name, row.pair?.left.skillId, row.pair?.right.skillId])).toEqual([
+      ["deploy-notes", "skl-a", "skl-b"],
+      ["deploy-notes", "skl-a", "skl-b"],
+      ["release-notes", undefined, undefined],
+    ]);
+  });
+
+  it("compares the two versions of one copy that two machines changed, the lower version on the left", () => {
+    const item: SyncedItem = {
+      skill_id: "skl-r", name: "release-notes", version: 4, stopped: null,
+      folders: [win({ folder_hashes: ["h0", "h2"], synced_version: 4 }), folder({ folder_hashes: ["h0", "h1"], synced_version: 3 })],
+    };
+    const marked = rows([item]);
+    expect(marked.map((row) => row.state.kind)).toEqual(["diverged", "diverged"]);
+    for (const row of marked) {
+      expect(row.pair).toMatchObject({
+        kind: "diverged",
+        name: "release-notes",
+        left: { skillId: "skl-r", version: 3, at: 20, machine: { name: "MBP-02" } },
+        right: { skillId: "skl-r", version: 4, at: 90, machine: { name: "WIN-07", own: true } },
+      });
+    }
+  });
+});

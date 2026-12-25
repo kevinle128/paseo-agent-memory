@@ -27,6 +27,7 @@ import {
 import { CopySkillDialog } from "./copy-skill-dialog";
 import { SkillInbox } from "./skill-inbox";
 import { useSkillCopies } from "./skill-notices";
+import { SyncedDialog, type SyncedDialogTarget } from "./synced-dialog";
 import { SyncedPersonSelect, SyncedSkillsSection } from "./synced-skills-section";
 import { TeamSkillsSection } from "./team-skills-section";
 import { messages } from "./messages";
@@ -319,6 +320,8 @@ export function SkillHubScreen({
   const [copyTarget, setCopyTarget] = useState<string | null>(null);
   // The person whose synced skills are shown. Null: the person who is signed in.
   const [syncedPerson, setSyncedPerson] = useState<string | null>(null);
+  // The compare or rename steps that are open; `fromInbox` brings the Inbox back when they close.
+  const [syncedDialog, setSyncedDialog] = useState<(SyncedDialogTarget & { fromInbox: boolean; session: string }) | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [score, setScore] = useState<ScoreView | "average" | null>(null);
   // The key of the card whose detail is open. A plugin skill's key is `<plugin>:<skill>`.
@@ -380,6 +383,7 @@ export function SkillHubScreen({
     setHistoryTarget(null);
     setDiscardFailed({});
     setPullFailedKey((current) => (current === sessionKey ? current : null));
+    setSyncedDialog((current) => (current?.session === sessionKey ? current : null));
     setChangeFailed({});
     setActFailed({});
     setRejecting(null);
@@ -1322,6 +1326,7 @@ export function SkillHubScreen({
             failed={peopleFailed || (chosenSynced.isError && !chosenSynced.data)}
             styles={styles}
             onChanged={() => queryClient.invalidateQueries({ queryKey: [...hubKey, "synced"] })}
+            onCompare={(teamId, pair) => setSyncedDialog({ view: "compare", teamId, pair, fromInbox: false, session: sessionKey })}
           />
         ) : null}
       </View>
@@ -1530,9 +1535,27 @@ export function SkillHubScreen({
             })}
           </View>
           {inbox.length === 0 ? <Text style={styles.muted}>{t("hub.inboxEmpty")}</Text> : null}
-          <SkillInbox entries={inbox} styles={styles} onChoose={onChooseCopy} />
+          <SkillInbox
+            entries={inbox}
+            styles={styles}
+            onChoose={onChooseCopy}
+            onSameName={(view, card) => {
+              setInboxOpen(false);
+              setSyncedDialog({ view, teamId: card.teamId, pair: card.pair, fromInbox: true, session: sessionKey });
+            }}
+          />
         </Modal.Content>
       </Modal>
+      <SyncedDialog
+        // Keyed by the session that opened it, so another account never sees it.
+        target={syncedDialog?.session === sessionKey ? syncedDialog : null}
+        styles={styles}
+        onView={(view) => setSyncedDialog((current) => current && { ...current, view })}
+        onClose={() => {
+          if (syncedDialog?.fromInbox) setInboxOpen(true);
+          setSyncedDialog(null);
+        }}
+      />
       <CopySkillDialog
         skill={copyRow}
         copies={copyState?.copies ?? []}

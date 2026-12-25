@@ -1,5 +1,6 @@
 /** What the screens of the used-skill sync read and change. Core field names are kept on the items. */
 import { z } from "zod";
+import { ChangeSet } from "./team-changes";
 
 /** Why a folder could not be sent, as Core names it. */
 const SyncedReasonCode = z.enum(["not_found", "too_large", "too_many_files", "secret_found", "unreadable", "not_a_skill", "case_collision"]);
@@ -18,6 +19,8 @@ export const SyncedFolder = z.object({
   // An older server sends neither.
   machine_name: z.string().nullish(),
   synced_at_ms: z.number().nullish(),
+  /** Set by the plugin on a same-name pair of the own list, for a user root: the real folder of this machine, else the default one. */
+  skill_dir: z.string().optional(),
 });
 export type SyncedFolder = z.infer<typeof SyncedFolder>;
 
@@ -28,8 +31,28 @@ export const SyncedItem = z.object({
   version: z.number().nullable(),
   stopped: z.object({ by: z.string(), at_ms: z.number() }).nullable(),
   folders: z.array(SyncedFolder),
+  /** Set by the plugin on the two copies of a same-name pair of the own list: when version 1 was made. */
+  first_at_ms: z.number().optional(),
 });
 export type SyncedItem = z.infer<typeof SyncedItem>;
+
+/**
+ * The other copies that are a different skill of the same name: they share no content with `item` and are still active.
+ * An active copy is one that an admin did not remove; another copy also needs a folder that is still on a machine.
+ */
+export function namesakes(item: SyncedItem, items: readonly SyncedItem[]): SyncedItem[] {
+  if (item.skill_id === null || item.name === null || item.stopped) return [];
+  const hashes = new Set(item.folders.flatMap((folder) => folder.folder_hashes));
+  return items.filter(
+    (other) =>
+      other.skill_id !== null &&
+      other.skill_id !== item.skill_id &&
+      other.name === item.name &&
+      !other.stopped &&
+      other.folders.some((folder) => folder.present) &&
+      !other.folders.some((folder) => folder.folder_hashes.some((hash) => hashes.has(hash))),
+  );
+}
 
 const Person = z.object({ userId: z.string(), username: z.string() });
 
@@ -90,3 +113,15 @@ export type SyncedActionRefusal = z.infer<typeof SyncedActionRefusal>;
 
 export const SyncedAction = z.discriminatedUnion("ok", [z.object({ ok: z.literal(true) }), z.object({ ok: z.literal(false), reason: SyncedActionRefusal })]);
 export type SyncedAction = z.infer<typeof SyncedAction>;
+
+const CopyVersion = z.object({ skillId: z.string().min(1).max(64), version: z.number().int().positive() });
+/** Two versions of synced copies of the person who is signed in; one copy twice, or two copies. */
+export const SyncedCompareInput = z.object({ teamId: z.string().min(1).max(128), left: CopyVersion, right: CopyVersion });
+export type SyncedCompareInput = z.infer<typeof SyncedCompareInput>;
+
+export const SyncedCompare = z.discriminatedUnion("state", [
+  /** From `left` to `right`. */
+  z.object({ state: z.literal("ok"), changes: ChangeSet }),
+  z.object({ state: z.literal("error"), code: z.enum(["git_missing", "diff_failed", "not_owner", "read_failed"]) }),
+]);
+export type SyncedCompare = z.infer<typeof SyncedCompare>;

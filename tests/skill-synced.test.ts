@@ -7,7 +7,7 @@ import { createInventoryApi } from "../server/inventory-api";
 import { createSkillSynced } from "../server/skill-synced";
 import { createStore, type CredentialFile, type SkillSyncFile } from "../server/store";
 import { canonicalOrigin } from "../shared/base-url";
-import { SyncedList, SyncedPeople, SyncedAction, SyncedActionInput } from "../shared/skill-synced";
+import { SyncedList, SyncedPeople, SyncedAction, SyncedActionInput, SyncedCompare, SyncedCompareInput } from "../shared/skill-synced";
 
 const ORIGIN = "https://panel.example";
 const KEY = "fake-synced-key";
@@ -48,7 +48,17 @@ const ROUTES: Record<string, string> = {
   "/api/v1/skill/sync/list": "sync/list",
   "/api/v1/skill/sync/stop": "sync/stop",
   "/api/v1/skill/sync/allow": "sync/allow",
+  "/api/v1/skill/get": "get",
+  "/api/v1/skill/versions": "versions",
+  "/api/v1/skill/files/read": "files/read",
 };
+
+/** One version of a synced copy as Core keeps it: SKILL.md is the content, and the manifest lists only the other files. */
+interface VersionFixture {
+  content: string;
+  files?: Record<string, string | Buffer>;
+  createdAt?: number;
+}
 
 /** A Panel that answers with the documented shapes of the Core routes. */
 function fakePanel() {
@@ -67,6 +77,9 @@ function fakePanel() {
     /** Keyed by `<team>:<owner>`. */
     items: {} as Record<string, unknown[]>,
     override: {} as Record<string, (body: Record<string, unknown>) => Reply>,
+    /** Copies by skill id, each with its versions. A copy in `closed` answers as Core answers a copy that the key may not read. */
+    copies: {} as Record<string, Record<number, VersionFixture>>,
+    closed: new Set<string>(),
     routes: () => calls.map((call) => call.route),
     bodies: (route: string) => calls.filter((call) => call.route === route).map((call) => call.body),
     fetch: (async (url: string | URL | Request, init?: RequestInit) => {
@@ -88,12 +101,44 @@ function fakePanel() {
         if (route === "sync/list") return ok({ items: panel.items[`${body.team_id}:${body.owner_user_id}`] ?? [] });
         if (route === "sync/stop") return ok({});
         if (route === "sync/allow") return ok({ folders: 1 });
+        if (route === "get" || route === "versions" || route === "files/read") return core(route, body);
         return { status: 404, json: { code: 404, message: "not found" } };
       };
       const reply = answer();
       return new Response(JSON.stringify(reply.json), { status: reply.status, headers: { "content-type": "application/json" } });
     }) as typeof fetch,
   };
+  /** The read routes of a skill with the shapes of Core `94f2e21`. */
+  function core(route: string, body: Record<string, unknown>): Reply {
+    const skillId = String(body.skill_id);
+    const versions = panel.closed.has(skillId) ? undefined : panel.copies[skillId];
+    const missing = refusal(404, 40_401);
+    if (!versions) return missing;
+    const numbers = Object.keys(versions).map(Number).sort((left, right) => right - left);
+    const summary = (version: number) => ({ skill_id: skillId, name: "deploy-notes", version, created_at_ms: versions[version]!.createdAt ?? version });
+    if (route === "versions") {
+      // Newest first, 50 rows by default: version 1 is on the last page.
+      const page = (body.pagination ?? {}) as { limit?: number; offset?: number };
+      const offset = page.offset ?? 0;
+      return ok({ items: numbers.slice(offset, offset + (page.limit ?? 50)).map(summary), total: numbers.length });
+    }
+    const version = (body.version as number | undefined) ?? numbers[0]!;
+    const row = versions[version];
+    if (!row) return missing;
+    const files = Object.entries(row.files ?? {}).map(([path, value]) => ({ path, bytes: Buffer.from(value) }));
+    if (route === "get") {
+      const manifest = files.map((file) => ({ path: file.path, size_bytes: file.bytes.length, mime_type: "text/plain", is_executable: false }));
+      return ok({
+        ...summary(version),
+        ...(body.include_content === false ? {} : { content: row.content }),
+        ...(body.include_manifest === false ? {} : { manifest }),
+      });
+    }
+    const file = files.find((item) => item.path === body.path);
+    if (!file) return missing;
+    const encoding = body.encoding === "base64" ? "base64" : "utf-8";
+    return ok({ path: file.path, content: file.bytes.toString(encoding), encoding, size_bytes: file.bytes.length, mime_type: "text/plain", version });
+  }
   return panel;
 }
 
@@ -133,9 +178,16 @@ afterEach(async () => {
   await rm(dir, { recursive: true, force: true });
 });
 
-function service() {
+function service(over: { git?: string | null; codexHome?: string } = {}) {
   const api = createInventoryApi({ signal: new AbortController().signal, fetch: panel.fetch });
-  return createSkillSynced({ store, api, readSettings: async () => ({ origin: ORIGIN, deviceName: "laptop", instanceId: "inst-1" }) });
+  return createSkillSynced({
+    store,
+    api,
+    readSettings: async () => ({ origin: ORIGIN, deviceName: "laptop", instanceId: "inst-1" }),
+    findGit: async () => (over.git === undefined ? "git" : over.git),
+    dataDir: dir,
+    paths: { home: join(dir, "home"), shell: "", ...(over.codexHome ? { codexHome: over.codexHome } : {}) },
+  });
 }
 
 const people = async () => SyncedPeople.parse(await service().people());
@@ -380,5 +432,229 @@ describe("nothing of the server text or the key leaves the server side", () => {
     const result = await connected("u-an");
     expect(JSON.stringify(result)).not.toContain(KEY);
     expect(result.teams[0]!.items?.map((row) => row.skill_id)).toEqual(["skl-2"]);
+  });
+});
+
+const SKILL_MD = (command: string) => `---\nname: deploy-notes\n---\n1. Run ${command}\n`;
+const CONTENT = "release-line-only-in-the-files";
+
+/** Two copies of one name with no shared content, both of the person who is signed in. */
+function twoCopies() {
+  panel.items["T1:u-an"] = [
+    item({ skill_id: "skl-a", folders: [folder({ machine_id: "machine-mbp", folder_hashes: ["a1"] })] }),
+    item({ skill_id: "skl-b", version: 1, folders: [folder({ machine_id: "machine-win", harness: "codex", root_kind: "codex_user", folder_hashes: ["b1"], synced_version: 1 })] }),
+  ];
+  panel.copies["skl-a"] = {
+    1: { content: SKILL_MD("make old"), createdAt: 100 },
+    2: { content: SKILL_MD(`build ${CONTENT}`), files: { "scripts/push.sh": `docker push ${CONTENT}\n`, "examples/run.sh": "./push.sh\n", "same.txt": "same\n" }, createdAt: 200 },
+  };
+  panel.copies["skl-b"] = {
+    1: { content: SKILL_MD("make release"), files: { "scripts/push.sh": "podman push\n", "notes/windows.md": "Use PowerShell 7.\n", "same.txt": "same\n" }, createdAt: 900 },
+  };
+}
+
+const compare = async (input: unknown, over: Parameters<typeof service>[0] = {}) =>
+  SyncedCompare.parse(await service(over).compare(SyncedCompareInput.parse(input)));
+const PAIR = { teamId: "T1", left: { skillId: "skl-a", version: 2 }, right: { skillId: "skl-b", version: 1 } };
+const contentReads = () => panel.calls.filter((call) => ["get", "versions", "files/read"].includes(call.route));
+const changed = (result: ReturnType<typeof SyncedCompare.parse>) => {
+  if (result.state !== "ok") throw new Error(result.code);
+  return result.changes.files.map((file) => [file.status, file.path]);
+};
+
+describe("the compare of two synced versions", () => {
+  it("reads both heads of two copies: SKILL.md from the version content, every other file as base64", async () => {
+    twoCopies();
+    const result = await compare(PAIR);
+    expect(changed(result)).toEqual([
+      ["M", "SKILL.md"],
+      ["D", "examples/run.sh"],
+      ["A", "notes/windows.md"],
+      ["M", "scripts/push.sh"],
+    ]);
+    if (result.state !== "ok") throw new Error(result.code);
+    const lines = result.changes.files[0]!.hunks.flatMap((hunk) => hunk.lines);
+    expect(lines).toContainEqual(expect.objectContaining({ kind: "del", text: `1. Run build ${CONTENT}` }));
+    expect(lines).toContainEqual(expect.objectContaining({ kind: "add", text: "1. Run make release" }));
+    // Copy files are not plugin files, so no file belongs to a skill folder of a plugin.
+    expect(result.changes.files.map((file) => file.skill)).toEqual([null, null, null, null]);
+    expect(panel.bodies("get")).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ team_id: "T1", skill_id: "skl-a", version: 2 }),
+        expect.objectContaining({ team_id: "T1", skill_id: "skl-b", version: 1 }),
+      ]),
+    );
+    const files = panel.bodies("files/read");
+    expect(files.map((body) => `${body.skill_id}:${body.version}:${body.path}:${body.encoding}`).sort()).toEqual([
+      "skl-a:2:examples/run.sh:base64",
+      "skl-a:2:same.txt:base64",
+      "skl-a:2:scripts/push.sh:base64",
+      "skl-b:1:notes/windows.md:base64",
+      "skl-b:1:same.txt:base64",
+      "skl-b:1:scripts/push.sh:base64",
+    ]);
+  });
+
+  it("reads one copy at two versions", async () => {
+    twoCopies();
+    const result = await compare({ teamId: "T1", left: { skillId: "skl-a", version: 1 }, right: { skillId: "skl-a", version: 2 } });
+    expect(changed(result)).toEqual([
+      ["M", "SKILL.md"],
+      ["A", "examples/run.sh"],
+      ["A", "same.txt"],
+      ["A", "scripts/push.sh"],
+    ]);
+  });
+
+  it.each([
+    ["a copy of another person", { teamId: "T1", left: { skillId: "skl-a", version: 2 }, right: { skillId: "skl-binh", version: 1 } }],
+    ["a team where the caller has no copy", { ...PAIR, teamId: "T2" }],
+  ])("refuses %s and reads nothing of any copy", async (_name, input) => {
+    twoCopies();
+    // Core would let the admin of T1 read a copy of another owner, so the plugin has to refuse by itself.
+    panel.items["T1:u-binh"] = [item({ skill_id: "skl-binh" })];
+    panel.copies["skl-binh"] = { 1: { content: SKILL_MD(CONTENT) } };
+    expect(await compare(input)).toEqual({ state: "error", code: "not_owner" });
+    expect(contentReads()).toEqual([]);
+    expect(panel.bodies("sync/list").every((body) => body.owner_user_id === "u-an")).toBe(true);
+  });
+
+  it("says that git is missing", async () => {
+    twoCopies();
+    expect(await compare(PAIR, { git: null })).toEqual({ state: "error", code: "git_missing" });
+  });
+
+  it("says that the diff failed when git does not run", async () => {
+    twoCopies();
+    expect(await compare(PAIR, { git: process.execPath })).toEqual({ state: "error", code: "diff_failed" });
+  });
+
+  it.each([
+    ["a closed copy", () => panel.closed.add("skl-b")],
+    ["a removed version", () => delete panel.copies["skl-b"]![1]],
+    ["an outage of a file read", () => (panel.override["files/read"] = () => refusal(500, 50_001))],
+    ["a refusal with HTTP 200", () => (panel.override.get = () => refusal(200, 40_401))],
+    ["a version with no content", () => (panel.override.get = () => ok({ manifest: [] }))],
+    ["a list that cannot be read", () => (panel.override["sync/list"] = () => refusal(502, 50_001))],
+  ])("gives the read failure for %s", async (_name, break_) => {
+    twoCopies();
+    break_();
+    expect(await compare(PAIR)).toEqual({ state: "error", code: "read_failed" });
+  });
+
+  it("reads nothing when the person is signed out", async () => {
+    await store.deleteCredential();
+    expect(await compare(PAIR)).toEqual({ state: "error", code: "read_failed" });
+    expect(panel.calls).toEqual([]);
+  });
+
+  it("logs no key, file content or server text, on success, refusal and outage", async () => {
+    twoCopies();
+    const results = [await compare(PAIR), await compare(PAIR, { git: null }), await compare(PAIR, { git: process.execPath })];
+    for (const reply of [refusal(200, 40_401), refusal(500, 50_001)]) {
+      for (const route of ["files/read", "get", "sync/list"]) {
+        panel.override[route] = () => reply;
+        results.push(await compare(PAIR));
+      }
+      panel.override = {};
+    }
+    results.push(await compare({ ...PAIR, teamId: "T2" }));
+    const log = logs.join("\n");
+    for (const text of [KEY, MARKER, CONTENT, "make release"]) expect(log).not.toContain(text);
+    const refused = JSON.stringify(results.slice(1));
+    for (const text of [KEY, MARKER, CONTENT, "make release"]) expect(refused).not.toContain(text);
+  });
+
+  it("gives no content that holds the login key", async () => {
+    twoCopies();
+    panel.copies["skl-b"]![1]!.content = SKILL_MD(`echo ${KEY}`);
+    expect(await compare(PAIR)).toEqual({ state: "error", code: "read_failed" });
+  });
+});
+
+describe("the fields that the plugin adds to the own list", () => {
+  const items = async (over: Parameters<typeof service>[0] = {}, owner = "u-an") => {
+    const result = SyncedList.parse(await service(over).list({ ownerUserId: owner }));
+    if (result.state !== "connected") throw new Error(result.state);
+    return result.teams[0]!.items!;
+  };
+
+  it("adds the time of version 1 to both copies of one name, with one versions read for each", async () => {
+    twoCopies();
+    // Version 1 is past the first page of the server.
+    for (let version = 3; version <= 60; version += 1) panel.copies["skl-a"]![version] = { content: "x", createdAt: version };
+    panel.items["T1:u-an"]!.push(item({ skill_id: "skl-other", name: "other-notes" }));
+    expect((await items()).map((row) => row.first_at_ms)).toEqual([100, 900, undefined]);
+    expect(panel.bodies("versions").map((body) => [body.team_id, body.skill_id])).toEqual([["T1", "skl-a"], ["T1", "skl-b"]]);
+    expect(panel.routes()).not.toContain("get");
+    expect(panel.routes()).not.toContain("files/read");
+  });
+
+  it("leaves the time out when the versions cannot be read, and keeps the list", async () => {
+    twoCopies();
+    panel.closed.add("skl-b");
+    const rows = await items();
+    expect(rows.map((row) => row.first_at_ms)).toEqual([100, undefined]);
+    expect(rows).toHaveLength(2);
+  });
+
+  it("adds nothing and reads no versions when an admin removed one of the two copies", async () => {
+    twoCopies();
+    panel.items["T1:u-an"]![1] = item({ skill_id: "skl-b", stopped: { by: "u-admin", at_ms: 1 }, folders: [folder({ folder_hashes: ["b1"] })] });
+    expect((await items()).map((row) => [row.first_at_ms, row.folders[0]!.skill_dir])).toEqual([[undefined, undefined], [undefined, undefined]]);
+    expect(panel.routes()).not.toContain("versions");
+  });
+
+  it("reads no versions when one of the two copies is on no machine", async () => {
+    twoCopies();
+    panel.items["T1:u-an"]![1] = item({ skill_id: "skl-b", folders: [folder({ folder_hashes: ["b1"], present: false })] });
+    await items();
+    expect(panel.routes()).not.toContain("versions");
+  });
+
+  const folders = () => [
+    folder({ machine_id: installId, harness: "codex", root_kind: "codex_user" }),
+    folder({ machine_id: "machine-win", harness: "codex", root_kind: "codex_user" }),
+    folder({ machine_id: installId }),
+    folder({ machine_id: installId, harness: "codex", root_kind: "codex_project", relative_path: "ws-0123/deploy-notes/SKILL.md" }),
+    folder({ machine_id: installId, root_kind: "claude_plugin", relative_path: "p/skills/deploy-notes/SKILL.md" }),
+    folder({ machine_id: installId, harness: "codex", root_kind: "codex_third_party", relative_path: "p/skills/deploy-notes/SKILL.md" }),
+  ];
+
+  /** A second skill of the same name, so that the first one is half of a pair. */
+  const namesake = () => item({ skill_id: "skl-2", folders: [folder({ folder_hashes: ["z9"] })] });
+
+  it("gives the folder of a user skill: the real one of this machine, the default one of another machine", async () => {
+    panel.items["T1:u-an"] = [item({ folders: folders() }), namesake()];
+    expect((await items())[0]!.folders.map((row) => row.skill_dir)).toEqual([
+      join("~", ".codex", "skills", "deploy-notes"),
+      "~/.codex/skills/deploy-notes",
+      join("~", ".claude", "skills", "deploy-notes"),
+      undefined,
+      undefined,
+      undefined,
+    ]);
+  });
+
+  it("gives no folder for a skill that is not half of a pair", async () => {
+    panel.items["T1:u-an"] = [item({ folders: folders() })];
+    expect((await items())[0]!.folders.map((row) => row.skill_dir)).toEqual(Array(6).fill(undefined));
+  });
+
+  it("does not give the folder override of this machine to another machine", async () => {
+    panel.items["T1:u-an"] = [item({ folders: folders().slice(0, 2) }), namesake()];
+    const codexHome = join(dir, "elsewhere", "codex");
+    expect((await items({ codexHome }))[0]!.folders.map((row) => row.skill_dir)).toEqual([
+      join(codexHome, "skills", "deploy-notes"),
+      "~/.codex/skills/deploy-notes",
+    ]);
+  });
+
+  it("adds nothing to the list of another person", async () => {
+    twoCopies();
+    panel.items["T1:u-binh"] = panel.items["T1:u-an"]!;
+    const rows = await items({}, "u-binh");
+    expect(rows.map((row) => [row.first_at_ms, row.folders[0]!.skill_dir])).toEqual([[undefined, undefined], [undefined, undefined]]);
+    expect(panel.routes()).not.toContain("versions");
   });
 });

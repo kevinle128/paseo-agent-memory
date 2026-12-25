@@ -5,9 +5,10 @@ import { Icon, Modal, ScrollView, SettingsSelect } from "@getpaseo/plugin/client
 import { InventoryHarnessId } from "../shared/inventory";
 import { skillsSyncedAllowRpc, skillsSyncedStopRpc } from "../shared/rpc";
 import type { SyncedList, SyncedPeople } from "../shared/skill-synced";
+import { useMachineInSentence } from "./machine-in-sentence";
 import { messages } from "./messages";
 import type { useStyles } from "./skill-hub-screen";
-import { personOptions, shortDate, syncedRows, type SyncedMachine, type SyncedRow } from "./skill-hub-view";
+import { personOptions, shortDate, syncedRows, type ComparePair, type SyncedMachine, type SyncedRow } from "./skill-hub-view";
 
 type Styles = ReturnType<typeof useStyles>;
 
@@ -44,7 +45,7 @@ export function SyncedPersonSelect({
 
 type Failure = "synced.stopFailed" | "synced.allowFailed" | "synced.notAdmin";
 
-/** One table for each team: one row for each skill and machine, with the admin buttons. */
+/** One table for each team: one row for each skill and machine, with the admin buttons and the owner's compare button. */
 export function SyncedSkillsSection({
   person,
   own,
@@ -52,6 +53,7 @@ export function SyncedSkillsSection({
   failed,
   styles,
   onChanged,
+  onCompare,
 }: {
   person: string;
   /** The person is the one who is signed in. */
@@ -62,8 +64,10 @@ export function SyncedSkillsSection({
   styles: Styles;
   /** A copy was changed on the server, so the list is read again. */
   onChanged: () => Promise<unknown>;
+  onCompare: (teamId: string, pair: ComparePair) => void;
 }) {
   const { t } = useTranslation(messages);
+  const inSentence = useMachineInSentence();
   const stop = useRpc(skillsSyncedStopRpc);
   const allow = useRpc(skillsSyncedAllowRpc);
   // Copies whose action runs. The ref holds a second press that comes before the next draw.
@@ -117,7 +121,11 @@ export function SyncedSkillsSection({
       if (state.code === "secret_found" && state.path !== null) return t("synced.reason.secret_found_path", { path: state.path });
       return t(`synced.reason.${state.code}`);
     }
-    if (state.kind === "sameName") return t("synced.state.sameName", { name: state.name, machine: machineLabel(state.machine) });
+    if (state.kind === "sameName") {
+      // The row names this machine as its column does.
+      const other = state.machine.own ? t("synced.thisMachineInline") : inSentence(state.machine);
+      return t("synced.state.sameName", { name: state.name, machine: other });
+    }
     if (state.kind === "old") {
       // Only a row of a folder gets this state, so it has a machine.
       // The sentence names a machine as "Máy <name>"; the other two labels already say "Máy".
@@ -142,6 +150,8 @@ export function SyncedSkillsSection({
         });
         const failure = failures[team.teamId];
         const title = t("synced.title", { person });
+        // Only the owner compares, so an admin who reads another person gets no button for it.
+        const actions = team.isAdmin || (own && rows.some((row) => row.pair !== null));
         return (
           <View key={team.teamId} style={styles.panel}>
             <Text style={styles.sectionTitle}>{list.teams.length > 1 ? `${title} · ${team.name}` : title}</Text>
@@ -157,7 +167,7 @@ export function SyncedSkillsSection({
                     <Text style={[styles.label, COLUMN.machine]}>{t("synced.machine")}</Text>
                     <Text style={[styles.label, COLUMN.server]}>{t("synced.server")}</Text>
                     <Text style={[styles.label, COLUMN.local]}>{t("synced.local")}</Text>
-                    {team.isAdmin ? <View style={COLUMN.action} /> : null}
+                    {actions ? <View style={COLUMN.action} /> : null}
                   </View>
                   {rows.length === 0 ? <Text style={[styles.muted, { padding: 12 }]}>{t("synced.empty")}</Text> : null}
                   {rows.map((row) => (
@@ -168,8 +178,19 @@ export function SyncedSkillsSection({
                       </Text>
                       <Text style={[styles.text, COLUMN.server]}>{serverText(row.server)}</Text>
                       <Text style={[tone(row), COLUMN.local]}>{stateText(row)}</Text>
-                      {team.isAdmin ? (
-                        <View style={COLUMN.action}>
+                      {actions ? (
+                        <View style={[COLUMN.action, { gap: 6 }]}>
+                          {own && row.pair ? (
+                            <Pressable
+                              testID={`synced-compare:${team.teamId}:${row.key}`}
+                              accessibilityRole="button"
+                              accessibilityLabel={t("synced.compare.button")}
+                              onPress={() => onCompare(team.teamId, row.pair!)}
+                              style={styles.ghost}
+                            >
+                              <Text style={styles.text}>{t("synced.compare.button")}</Text>
+                            </Pressable>
+                          ) : null}
                           {row.action && row.skillId !== null ? (
                             <Pressable
                               testID={`synced-${row.action}:${team.teamId}:${row.skillId}`}

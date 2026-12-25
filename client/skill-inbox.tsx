@@ -1,10 +1,11 @@
-import { useState } from "react";
+import { Fragment, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { useTranslation } from "@getpaseo/plugin/client";
 import type { CopyChoice } from "../shared/skill-copies";
+import { useMachineInSentence } from "./machine-in-sentence";
 import { messages } from "./messages";
 import type { useStyles } from "./skill-hub-screen";
-import { copyReasonKey, type InboxEntry } from "./skill-hub-view";
+import { copyReasonKey, type InboxEntry, type SameNameCard } from "./skill-hub-view";
 import { NoticeCard, type NoticeTone } from "./skill-notice-card";
 
 export interface SkillInboxProps {
@@ -12,11 +13,17 @@ export interface SkillInboxProps {
   styles: ReturnType<typeof useStyles>;
   /** The user's answer; false when it did not work. */
   onChoose: (copyId: string, choice: CopyChoice) => Promise<boolean>;
+  /** Opens the compare or the rename steps of two skills of one name. */
+  onSameName?: (view: "compare" | "rename", card: SameNameCard) => void;
 }
 
-/** The notices of the Inbox: a removed server copy, a held removal of team skills, or a skill copy to choose, arrived, waiting, failed or taken from you. */
-export function SkillInbox({ entries, styles, onChoose }: SkillInboxProps) {
+/**
+ * The notices of the Inbox: a removed server copy, two skills of one name, a held removal of team skills, or a skill
+ * copy to choose, arrived, waiting, failed or taken from you.
+ */
+export function SkillInbox({ entries, styles, onChoose, onSameName }: SkillInboxProps) {
   const { t } = useTranslation(messages);
+  const inSentence = useMachineInSentence();
   const [busy, setBusy] = useState<string | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
 
@@ -38,7 +45,38 @@ export function SkillInbox({ entries, styles, onChoose }: SkillInboxProps) {
       <Text style={primary ? styles.primaryText : styles.text}>{label}</Text>
     </Pressable>
   );
-  const lines = (entry: InboxEntry): { tone: NoticeTone; heading: string; name: string; note: string } => {
+  const sameName = (card: SameNameCard) => {
+    const { name, left, right, suggested, rename } = card.pair;
+    const earlier = inSentence(left.machine, { word: true });
+    const later = inSentence(right.machine, { word: true });
+    const body = [
+      // The first words of the card.
+      t("synced.card.body", { left: earlier.charAt(0).toUpperCase() + earlier.slice(1), right: later, name }),
+      ...(suggested ? [t("synced.card.suggest", { machine: later, suggested })] : []),
+      t("synced.card.noAuto"),
+    ].join(" ");
+    const open = (view: "compare" | "rename", label: string) => (
+      <Pressable testID={`inbox-${view}:${card.key}`} accessibilityRole="button" accessibilityLabel={label} onPress={() => onSameName?.(view, card)} style={styles.ghost}>
+        <Text style={styles.text}>{label}</Text>
+      </Pressable>
+    );
+    return (
+      <Fragment key={card.key}>
+        <NoticeCard testID="inbox-same_name" tone="warn" heading={t("synced.card.tag")} name={t("synced.card.title", { name })} styles={styles}>
+          <Text style={styles.text}>{body}</Text>
+          <Text style={styles.muted}>{t("synced.card.until")}</Text>
+          <View style={styles.row}>
+            {open("compare", t("synced.compare.button"))}
+            {rename ? open("rename", t("synced.rename.button")) : null}
+          </View>
+        </NoticeCard>
+        <View style={styles.panel}>
+          <Text style={styles.muted}>{t("synced.card.goes", { name })}</Text>
+        </View>
+      </Fragment>
+    );
+  };
+  const lines = (entry: Exclude<InboxEntry, { kind: "same_name" }>): { tone: NoticeTone; heading: string; name: string; note: string } => {
     if (entry.kind === "sync_stopped") {
       return { tone: "bad", heading: t("synced.inboxTag"), name: entry.name ?? t("synced.deletedName"), note: t("synced.inboxBody") };
     }
@@ -66,6 +104,7 @@ export function SkillInbox({ entries, styles, onChoose }: SkillInboxProps) {
   return (
     <View style={{ gap: 12 }}>
       {entries.map((entry) => {
+        if (entry.kind === "same_name") return sameName(entry);
         const { tone, heading, name, note } = lines(entry);
         return (
           <NoticeCard key={entry.key} testID={`inbox-${entry.kind}`} tone={tone} heading={heading} name={name} styles={styles}>

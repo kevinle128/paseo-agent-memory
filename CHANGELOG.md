@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.19.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.18.1...v0.19.0) (2026-12-25)
+
+
+### Features
+
+* sync the skills that a person uses and show them in the Skill Hub ([#104](https://github.com/kevinle128/paseo-agent-memory/issues/104)) ([f8d5341](https://github.com/kevinle128/paseo-agent-memory/commit/f8d53415f7ce1f6acc1db24fa59040ea14f1aa93))
+
 ## [0.18.1](https://github.com/kevinle128/paseo-agent-memory/compare/v0.18.0...v0.18.1) (2026-12-25)
 
 

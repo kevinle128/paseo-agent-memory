@@ -100,7 +100,11 @@ async function bytesOf(c: { chunk(ref: { sha256: string; size: number; total: nu
 }
 
 const apply = (dir: string, patch: Buffer) => {
-  if (patch.length > 0) execFileSync("git", ["-C", dir, "apply", "--binary", "-"], { input: patch });
+  if (patch.length === 0) return;
+  // From a file: on macOS `execFileSync` with `input` sometimes never closes the pipe, and git waits for ever.
+  const file = fresh("patch");
+  writeFileSync(file, patch);
+  execFileSync("git", ["-C", dir, "apply", "--binary", file], { stdio: "pipe" });
 };
 
 /**
@@ -649,6 +653,33 @@ describe("git spool", () => {
     write(join(ws, "ignored/z"), "z");
     write(join(ws, "a.txt"), "edited\n");
     expect((await capture().c.take({ cwd: ws, task: "t", pane: "p", prev: undefined })).git!.tree_hash).toBe("f6d1ab86030b4f6d5080db8869eba25b0cdaf56a7dfba5a6feab147f8d47761b");
+  });
+
+  it("each repo is scanned once, and an untracked file is hashed again only after it changed", async () => {
+    const { ws } = repoWithOrigin();
+    write(join(ws, "note.txt"), "note\n");
+    const { c } = capture();
+    const trace = fresh("trace");
+    const traced = async (prev?: PaneGit) => {
+      rmSync(trace, { force: true });
+      process.env.GIT_TRACE = trace;
+      try {
+        const out = await c.take({ cwd: ws, task: "t", pane: "p", prev });
+        return { out, log: readFileSync(trace, "utf8") };
+      } finally {
+        delete process.env.GIT_TRACE;
+      }
+    };
+    const count = (log: string, command: string) => log.split("\n").filter((l) => l.includes(`built-in: git ${command}`)).length;
+    const first = await traced();
+    expect([count(first.log, "status"), count(first.log, "hash-object")]).toEqual([1, 1]);
+    write(join(ws, "readme"), "edited\n");
+    git(ws, "add", "readme");
+    const second = await traced(first.out.next);
+    expect([count(second.log, "status"), count(second.log, "hash-object")]).toEqual([1, 0]);
+    expect(second.out.git!.tree_hash).not.toBe(first.out.git!.tree_hash);
+    write(join(ws, "note.txt"), "a longer note\n");
+    expect(count((await traced(second.out.next)).log, "hash-object")).toBe(1);
   });
 
   it("an unchanged tracked file is not read for the workspace hash", async () => {

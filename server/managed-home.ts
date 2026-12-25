@@ -211,9 +211,11 @@ export function agyProcessEnv(
 
 /** An npm shim names the script it runs as `"%dp0%\path\to\script.js"`, next to the node it runs it with. */
 const SHIM_SCRIPT = /"%(?:~dp0|dp0%)\\([^"%\r\n]+\.(?:c|m)?js)"/i;
+/** A shim of a native program runs it on a line of its own, `"%dp0%\path\to\program.exe" %*`: a `REM` or `echo` of it runs nothing. */
+const SHIM_PROGRAM = /(?:^|\n)[ \t]*"%(?:~dp0|dp0%)\\([^"%\r\n]+\.exe)"[ \t]+%\*[ \t]*\r?(?=\n|$)/i;
 
-/** The node program and the script a `.cmd` shim wraps, or null when the shim is not of that shape or they are not there. */
-function shimTarget(shim: string, nodeDirs: readonly string[]): { node: string; script: string } | null {
+/** What a `.cmd` shim runs (node with its script, or a native program), or null when its shape is unknown or a file is not there. */
+function shimTarget(shim: string, nodeDirs: readonly string[]): { file: string; args: string[] } | null {
   let text: string;
   try {
     if (statSync(shim).size > 64_000) return null;
@@ -221,19 +223,24 @@ function shimTarget(shim: string, nodeDirs: readonly string[]): { node: string; 
   } catch {
     return null;
   }
-  const found = SHIM_SCRIPT.exec(text);
-  if (!found?.[1]) return null;
   const dir = dirname(shim);
-  const script = join(dir, ...found[1].split(/[\\/]/));
+  const inShimDir = (relative: string) => join(dir, ...relative.split(/[\\/]/));
+  const found = SHIM_SCRIPT.exec(text)?.[1];
+  if (!found) {
+    const program = SHIM_PROGRAM.exec(text)?.[1];
+    return program && existsSync(inShimDir(program)) ? { file: inShimDir(program), args: [] } : null;
+  }
+  const script = inShimDir(found);
   if (!existsSync(script)) return null;
   const node = [dir, ...nodeDirs].map((folder) => join(folder, "node.exe")).find((candidate) => existsSync(candidate));
-  return node ? { node, script } : null;
+  return node ? { file: node, args: [script] } : null;
 }
 
 /**
  * A program is spawned directly with its arguments as an array, never through a shell: a shell string would
  * interpret `&`, `|` and `%`. A `.cmd` or `.bat` file cannot be spawned that way (Node refuses it), so a npm shim is
- * replaced by the node script it wraps. A shim of another shape yields null: the command does not run.
+ * replaced by what it runs: the node script it wraps, or the native program. A shim of another shape yields null: the
+ * command does not run.
  */
 export function agySpawnPlan(
   binary: string,
@@ -244,7 +251,7 @@ export function agySpawnPlan(
   if ([binary, ...argv].some((part) => /[\0\r\n]/.test(part))) return null;
   if (platform === "win32" && /\.(cmd|bat)$/i.test(binary)) {
     const wrapped = shimTarget(binary, nodeDirs);
-    return wrapped ? { file: wrapped.node, args: [wrapped.script, ...argv], shell: false } : null;
+    return wrapped ? { file: wrapped.file, args: [...wrapped.args, ...argv], shell: false } : null;
   }
   return { file: binary, args: [...argv], shell: false };
 }

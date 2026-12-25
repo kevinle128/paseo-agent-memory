@@ -204,6 +204,40 @@ describe("windows binary search", () => {
     await writeFile(odd, "@echo off\r\ncalc.exe\r\n");
     expect(agySpawnPlan(odd, ["x"], "win32", [other])).toBeNull();
   });
+
+  it("runs nothing for a shim line that only names a native program", async () => {
+    const bin = join(home, "npm");
+    await mkdir(bin, { recursive: true });
+    await writeFile(join(bin, "tool.exe"), "");
+    const shim = join(bin, "tool.cmd");
+    for (const line of ['REM "%dp0%\\tool.exe" %*', 'echo "%dp0%\\tool.exe" %*']) {
+      await writeFile(shim, `@ECHO off\r\n${line}\r\n`);
+      expect(agySpawnPlan(shim, ["x"], "win32"), line).toBeNull();
+    }
+  });
+
+  it("runs the native program an npm shim wraps, directly and with the arguments as an array", async () => {
+    const bin = join(home, "npm");
+    const exe = join(bin, "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe");
+    await mkdir(join(exe, ".."), { recursive: true });
+    await writeFile(exe, "");
+    const shim = join(bin, "claude.cmd");
+    await writeFile(
+      shim,
+      '@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe"   %*\r\n',
+    );
+    const argv = ["plugin", "list", "a & calc"];
+    expect(agySpawnPlan(shim, argv, "win32")).toEqual({ file: exe, args: argv, shell: false });
+    await rm(exe);
+    expect(agySpawnPlan(shim, argv, "win32")).toBeNull();
+    // node.exe in an IF EXIST line is not the program of the shim.
+    await mkdir(join(bin, "node_modules", "tool", "bin"), { recursive: true });
+    await writeFile(join(bin, "node_modules", "tool", "bin", "tool"), "");
+    await writeFile(join(bin, "node.exe"), "");
+    const script = join(bin, "tool.cmd");
+    await writeFile(script, '@ECHO off\r\nIF EXIST "%dp0%\\node.exe" (\r\n  SET "_prog=%dp0%\\node.exe"\r\n)\r\n"%_prog%"  "%dp0%\\node_modules\\tool\\bin\\tool" %*\r\n');
+    expect(agySpawnPlan(script, argv, "win32")).toBeNull();
+  });
 });
 
 describe("git lookup on Windows", () => {

@@ -62,7 +62,8 @@ interface Section {
   header: string | null;
   lines: string[];
 }
-const HEADER = /^\s*(\[\[?)\s*([^\]]+?)\s*\]\]?\s*(#.*)?$/;
+/** A table header line. A quoted key may hold `]` (a path can), and the line may end with a comment and a `\r`. */
+const HEADER = /^\s*(\[\[?)\s*((?:"(?:\\.|[^"\\])*"|'[^']*'|[^\]"'])+?)\s*\]\]?\s*(#.*)?\s*$/;
 export const headerName = (section: Section) => (section.header ? (HEADER.exec(section.header)?.[2] ?? "") : "");
 
 export function splitSections(text: string): Section[] {
@@ -75,7 +76,18 @@ export function splitSections(text: string): Section[] {
 }
 const joinSections = (sections: Section[]) => sections.flatMap((s) => (s.header === null ? s.lines : [s.header, ...s.lines])).join("\n");
 
-export const unescapeToml = (value: string) => value.replace(/\\(["\\])/g, "$1");
+/** One escape of a TOML basic string. Read from left to right, so `\\n` is a backslash and an `n`. */
+const ESCAPE = /\\(x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|[\s\S])/g;
+const SHORT_ESCAPES: Record<string, string> = { b: "\b", t: "\t", n: "\n", f: "\f", r: "\r", e: "\x1b", '"': '"', "\\": "\\" };
+/** The character an escape stands for, or null when TOML does not allow it. */
+function escaped(body: string): string | null {
+  if (body.length === 1) return SHORT_ESCAPES[body] ?? null;
+  const code = parseInt(body.slice(1), 16);
+  return code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) ? null : String.fromCodePoint(code);
+}
+/** The text of a basic string's body. An escape that TOML does not allow stays as written. */
+export const unescapeToml = (value: string) => value.replace(ESCAPE, (all, body: string) => escaped(body) ?? all);
+const isBasicBody = (value: string) => [...value.matchAll(ESCAPE)].every((match) => escaped(match[1]!) !== null);
 const escapeToml = (value: string) => value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
 function commandOf(section: Section): string | null {
   for (const line of section.lines) {
@@ -86,6 +98,33 @@ function commandOf(section: Section): string | null {
 }
 const isBlank = (line: string) => line.trim() === "";
 
+/** A bare, basic or literal TOML key. */
+const KEY = `(?:([A-Za-z0-9_-]+)|"((?:[^"\\\\]|\\\\.)*)"|'([^']*)')`;
+const DOTTED_PART = new RegExp(`\\s*${KEY}\\s*(\\.|$)`, "y");
+const ASSIGNMENT = new RegExp(`^\\s*${KEY}\\s*=\\s*(.*?)\\s*$`);
+/** The name a `KEY` match spells, or null for a basic string that TOML does not allow. */
+function keyText([, bare, basic, literal]: RegExpExecArray): string | null {
+  if (basic === undefined) return bare ?? literal!;
+  return isBasicBody(basic) ? unescapeToml(basic) : null;
+}
+
+/** The decoded key of a `[hooks.state.<key>]` table, whatever its quote form, or null for any other section. */
+function stateKey(section: Section): string | null {
+  if (!section.header || section.header.trimStart().startsWith("[[")) return null;
+  const name = headerName(section);
+  const parts: string[] = [];
+  for (let at = 0, dot = "."; dot === "."; at = DOTTED_PART.lastIndex) {
+    DOTTED_PART.lastIndex = at;
+    const match = DOTTED_PART.exec(name);
+    const part = match && keyText(match);
+    if (!match || part === null) return null;
+    parts.push(part);
+    dot = match[4]!;
+  }
+  return parts.length === 3 && parts[0] === "hooks" && parts[1] === "state" ? parts[2]! : null;
+}
+const tableHeader = (key: string) => `[hooks.state."${escapeToml(key)}"]`;
+
 interface Stripped {
   text: string;
   /** Hook entries of ours that were in config.toml. */
@@ -94,8 +133,8 @@ interface Stripped {
 
 /** Where a hook moved: its new group and hook index, or null when it is gone. Keyed by `<event>:<group>:<hook>`. */
 type Moves = Map<string, [number, number] | null>;
-/** The key of a trust table: `<path of the file>:<event>:<group>:<hook>`, in a basic or a literal TOML string. */
-const STATE_KEY = /^hooks\.state\.(["'])(.*):(session_start|user_prompt_submit):(\d+):(\d+)\1$/;
+/** The key of a trust table: `<path of the file>:<event>:<group>:<hook>`. */
+const STATE_KEY = /^(.*):(session_start|user_prompt_submit):(\d+):(\d+)$/;
 
 /** One form for a path in a trust key and a path on disk: forward slashes, and no case on a Windows drive path. */
 const samePath = (a: string, b: string) => {
@@ -114,21 +153,25 @@ const samePath = (a: string, b: string) => {
 function followHooks(sections: Section[], source: string, moves: Moves, drop: Set<Section>): boolean {
   let rekeyed = false;
   for (const section of sections) {
-    const match = STATE_KEY.exec(headerName(section));
-    if (!match) continue;
-    const path = match[1] === '"' ? unescapeToml(match[2]!) : match[2]!;
-    if (!samePath(path, source)) continue;
-    const old = `:${match[3]}:${match[4]}:${match[5]}`;
+    const match = STATE_KEY.exec(stateKey(section) ?? "");
+    if (!match || !samePath(match[1]!, source)) continue;
+    const old = `:${match[2]}:${match[3]}:${match[4]}`;
     const to = moves.get(old.slice(1));
     if (to === undefined) continue;
     if (to === null) {
       drop.add(section);
       continue;
     }
+    if (`${to[0]}:${to[1]}` === `${match[3]}:${match[4]}`) continue;
     const header = section.header!;
     const at = header.lastIndexOf(old);
-    if (`${to[0]}:${to[1]}` === `${match[4]}:${match[5]}`) continue;
-    section.header = `${header.slice(0, at)}:${match[3]}:${to[0]}:${to[1]}${header.slice(at + old.length)}`;
+    const moved = `:${match[2]}:${to[0]}:${to[1]}`;
+    if (at >= 0) section.header = `${header.slice(0, at)}${moved}${header.slice(at + old.length)}`;
+    else {
+      // The header spells this part with escapes: it is written again, with its comment and line end.
+      const comment = HEADER.exec(header)![3]?.trimEnd();
+      section.header = `${tableHeader(`${match[1]}${moved}`)}${comment ? ` ${comment}` : ""}${header.endsWith("\r") ? "\r" : ""}`;
+    }
     rekeyed = true;
   }
   return rekeyed;
@@ -195,16 +238,82 @@ export function stripConfig(text: string, command: string, source: string): Stri
   return { text: out.join("\n"), found };
 }
 
-/** Sets `trusted_hash` of the state table for `key`; the table is added at the end when there is none. */
+/**
+ * Sets `trusted_hash` of the state table for `key`, in whatever form its header spells the key: one key is one table. The
+ * table is added at the end only when there is none. The line ends of the file are kept.
+ */
 function setTrust(text: string, key: string, hash: string): string {
-  const header = `[hooks.state."${escapeToml(key)}"]`;
   const sections = splitSections(text);
-  const own = sections.find((s) => s.header !== null && s.header.trim() === header);
-  if (!own) return `${text.replace(/\n*$/, "\n")}\n${header}\ntrusted_hash = "${hash}"\n`;
+  const own = sections.find((section) => stateKey(section) === key);
+  const trust = `trusted_hash = "${hash}"`;
+  if (!own) {
+    const eol = text.includes("\r\n") ? "\r\n" : "\n";
+    return `${text.replace(/[\r\n]*$/, eol)}${eol}${tableHeader(key)}${eol}${trust}${eol}`;
+  }
   const at = own.lines.findIndex((line) => /^\s*trusted_hash\s*=/.test(line));
-  if (at >= 0) own.lines[at] = `trusted_hash = "${hash}"`;
-  else own.lines.unshift(`trusted_hash = "${hash}"`);
+  const cr = (at >= 0 ? own.lines[at]! : own.header!).endsWith("\r") ? "\r" : "";
+  if (at >= 0) own.lines[at] = `${trust}${cr}`;
+  else own.lines.unshift(`${trust}${cr}`);
   return joinSections(sections);
+}
+
+/** Whether a value ends on its own line: no multi-line string, and no array or table left open. */
+function isOneLineValue(value: string): boolean {
+  if (value.includes('"""') || value.includes("'''")) return false;
+  const bare = value.replace(/"(?:\\.|[^"\\])*"|'[^']*'/g, "0").replace(/#.*/, "");
+  let depth = 0;
+  for (const char of bare) depth += char === "[" || char === "{" ? 1 : char === "]" || char === "}" ? -1 : 0;
+  return depth === 0 && bare.trim() !== "" && !/["']/.test(bare);
+}
+
+/** What a body line sets: a name, nothing (blank or comment), or null when the line cannot be read safely. */
+function assignedName(line: string): string | undefined | null {
+  if (isBlank(line) || line.trimStart().startsWith("#")) return undefined;
+  const match = ASSIGNMENT.exec(line);
+  return match && isOneLineValue(match[4]!) ? keyText(match) : null;
+}
+
+/**
+ * Codex refuses a config.toml that defines a table twice, so the tables of one of `our` keys become one. The first stays as
+ * it is; the lines of each later one are added to it, and a value it already has stays only as a comment. A key with a
+ * line that cannot be read safely is left as it is.
+ */
+function mergeTrustTables(text: string, ours: (key: string) => boolean): string {
+  const sections = splitSections(text);
+  const tables = new Map<string, Section[]>();
+  for (const section of sections) {
+    const key = stateKey(section);
+    if (key !== null && ours(key)) tables.set(key, [...(tables.get(key) ?? []), section]);
+  }
+  const drop = new Set<Section>();
+  // In a CRLF file each line that moves ends in `\r`, also a comment from a header and the last line of the file.
+  const moved = text.includes("\r\n") ? (line: string) => line.replace(/\r?$/, "\r") : (line: string) => line;
+  for (const same of tables.values()) {
+    const [kept, ...later] = same as [Section, ...Section[]];
+    if (later.length === 0 || same.some((table) => table.lines.some((line) => assignedName(line) === null))) continue;
+    let end = kept.lines.length;
+    while (end > 0 && isBlank(kept.lines[end - 1]!)) end--;
+    const body = kept.lines.slice(0, end);
+    const names = new Set(body.map(assignedName));
+    for (const table of later) {
+      const comment = HEADER.exec(table.header!)![3]?.trimEnd();
+      if (comment) body.push(moved(comment));
+      // The blank lines after a removed table are its spacing, not content: they go with it.
+      let last = table.lines.length;
+      while (last > 0 && isBlank(table.lines[last - 1]!)) last--;
+      for (const line of table.lines.slice(0, last)) {
+        const name = assignedName(line);
+        body.push(moved(typeof name === "string" && names.has(name) ? `# ${line}` : line));
+        names.add(name);
+      }
+      drop.add(table);
+    }
+    kept.lines = [...body, ...kept.lines.slice(end)];
+  }
+  if (drop.size === 0) return text;
+  // The file ends as it did: a removed last table leaves no blank line and no half line end behind.
+  const fileEnd = /[\r\n]*$/;
+  return joinSections(sections.filter((section) => !drop.has(section))).replace(fileEnd, "") + fileEnd.exec(text)![0];
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -227,6 +336,16 @@ function parseHooksJson(raw: string | null): HooksJson | null {
 }
 const hasOurs = (groups: NonNullable<HooksJson["hooks"]>[string], command: string) =>
   groups.some((group) => Array.isArray(group?.hooks) && group.hooks.some((hook) => hook?.command === command));
+
+/** Where our hooks are in hooks.json, each as `<event>:<group>:<hook>`. */
+const ourPlaces = (json: HooksJson, command: string) =>
+  new Set(
+    EVENTS.flatMap((event) =>
+      (json.hooks?.[event.name] ?? []).flatMap((group, g) =>
+        (Array.isArray(group?.hooks) ? group.hooks : []).flatMap((hook, h) => (hook?.command === command ? [`${event.snake}:${g}:${h}`] : [])),
+      ),
+    ),
+  );
 
 /** Adds our two groups at the end of their event arrays, so the indexes (and trust keys) of the user's hooks stay. */
 function addOurs(json: HooksJson, command: string): number {
@@ -261,6 +380,11 @@ export interface MigrateOptions {
   now: number;
 }
 
+/**
+ * Moves the hooks out of config.toml into hooks.json and writes their trust. First it joins the doubled trust tables of our
+ * hooks, which make Codex refuse the whole file. A failed move puts both files back, config.toml with the tables still
+ * joined: the backup holds the original.
+ */
 export async function migrateCodexHooks(options: MigrateOptions): Promise<MigrateOutcome> {
   const { home, codexDir, command, list, now } = options;
   const configFile = join(codexDir, "config.toml");
@@ -270,15 +394,21 @@ export async function migrateCodexHooks(options: MigrateOptions): Promise<Migrat
   const json = parseHooksJson(hooksBefore);
   if (!json) return "failed";
 
-  const stripped = stripConfig(configBefore ?? "", command, configFile);
+  const places = ourPlaces(json, command);
+  const repaired = mergeTrustTables(configBefore ?? "", (key) => {
+    const match = STATE_KEY.exec(key);
+    return match !== null && samePath(match[1]!, hooksFile) && places.has(`${match[2]}:${match[3]}:${match[4]}`);
+  });
+  const stripped = stripConfig(repaired, command, configFile);
   // Nothing of ours in either file: the person never installed the hooks, so none are added.
   if (stripped.found === 0 && !EVENTS.some((event) => hasOurs(json.hooks?.[event.name] ?? [], command))) return "none";
   const added = addOurs(json, command);
-  const trusted = EVENTS.every((event) => new RegExp(`\\[hooks\\.state\\."[^"]*hooks\\.json:${event.snake}:\\d+:\\d+"\\]`).test(stripped.text));
+  const keys = splitSections(stripped.text).map((section) => stateKey(section) ?? "");
+  const trusted = EVENTS.every((event) => keys.some((key) => new RegExp(`hooks\\.json:${event.snake}:\\d+:\\d+$`).test(key)));
   if (stripped.text === (configBefore ?? "") && added === 0 && trusted) return "unchanged";
 
   const restore = async () => {
-    for (const [file, before] of [[configFile, configBefore], [hooksFile, hooksBefore]] as const) {
+    for (const [file, before] of [[configFile, configBefore === null ? null : repaired], [hooksFile, hooksBefore]] as const) {
       if (before === null) await rm(file, { force: true });
       else await writeAtomic(file, before);
     }

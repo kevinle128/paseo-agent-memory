@@ -28,7 +28,7 @@ import { ownParentInside } from "./own-parent";
 import { checkSendableTree } from "./publish-local";
 import { hasSecret, publicText } from "./skill-hub";
 import type { ManagedCatalogItem, Store } from "./store";
-import { catalogDest, catalogRoot, hashDiskTree, hashTeamCatalogFiles, installTree, ownedRecord, verifyTeamPackage, type OldTree, type PreparedCatalogFile } from "./team-catalog";
+import { catalogDest, catalogRoot, hashDiskTree, hashTeamCatalogFiles, installTree, ownedRecord, teamCatalogChanges, verifyTeamPackage, type OldTree, type PreparedCatalogFile } from "./team-catalog";
 import { errorFor } from "./team-requests";
 import { readLocalTeamTree } from "./team-local";
 import { applyMerge, classify, hasManifest, MergeFailedError, MergeUnresolvedError, planMerge, summarizePlan } from "./team-merge";
@@ -356,11 +356,8 @@ export function createTeamChanges(deps: TeamChangesDeps) {
         // A newer version is on the server: the member compares and merges first, never sends over it.
         if (live.version !== record.version) throw new Refused("server_moved", undefined, live.version);
         const base = await sendBase(s, live);
-        const changed = local.files.filter((file) => {
-          const old = base.get(file.path);
-          return !old || old.executable !== file.executable || !old.bytes.equals(file.bytes);
-        });
-        const kept = new Set(local.files.map((file) => file.path));
+        // Includes the base paths that the read of the copy leaves out: else the built package has another hash.
+        const { files: changed, deleted } = teamCatalogChanges(base, local.files);
         const text = note.trim();
         const request = { teamId, name, baseVersion: record.version, ...(text ? { note: text } : {}) };
         const sent = await deps.api
@@ -368,8 +365,7 @@ export function createTeamChanges(deps: TeamChangesDeps) {
             ...request,
             contentHash: local.hash,
             files: changed.map(wireFile),
-            // Includes the base paths that the read of the copy leaves out: else the built package has another hash.
-            deleted: [...base.keys()].filter((path) => !kept.has(path)),
+            deleted,
           })
           .catch((error: unknown) => {
             if (!(error instanceof CatalogRequestRefused && error.reason === "server_outdated")) throw error;

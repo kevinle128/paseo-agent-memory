@@ -157,7 +157,7 @@ export interface CatalogRequestInput {
 }
 
 /** A package as the changes against a version the server has. */
-export interface CatalogChangesInput extends Pick<CatalogRequestInput, "teamId" | "name" | "baseVersion" | "note"> {
+export interface CatalogChangesInput extends Pick<CatalogRequestInput, "teamId" | "name" | "description" | "baseVersion" | "note"> {
   /** Catalog hash of the full package the member has: the package the server builds must have the same one. */
   contentHash: string;
   /** Every added or changed file. */
@@ -653,6 +653,7 @@ export function createInventoryApi(opts: InventoryApiOptions) {
           team_id: input.teamId,
           kind: "plugin",
           name: input.name,
+          ...(input.description !== undefined ? { description: input.description } : {}),
           base_version: input.baseVersion,
           ...(input.note ? { note: input.note } : {}),
           content_hash: input.contentHash,

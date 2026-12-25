@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.18.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.17.2...v0.18.0) (2026-12-25)
+
+
+### Features
+
+* send the first upload of a plugin as one zip in parts ([#107](https://github.com/kevinle128/paseo-agent-memory/issues/107)) ([1c65bf2](https://github.com/kevinle128/paseo-agent-memory/commit/1c65bf223bb032f71827449b5e163c633fc6a243))
+
 ## [0.17.2](https://github.com/kevinle128/paseo-agent-memory/compare/v0.17.1...v0.17.2) (2026-12-25)
 
 

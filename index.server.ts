@@ -436,10 +436,6 @@ export default function contribute(server: PluginServerContext) {
   try {
     (server as unknown as { addHook(name: string, handler: unknown): unknown }).addHook(
       "agent.turn.request",
-      credentialSessionReload.beforeTurn,
-    );
-    (server as unknown as { addHook(name: string, handler: unknown): unknown }).addHook(
-      "agent.turn.request",
       createTurnContextHook(injection),
     );
     hasTurnRecall = true;

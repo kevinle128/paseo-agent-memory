@@ -1,3 +1,4 @@
+import { providerFamily } from "../shared/provider-family";
 import type { AgentState, AssignOutcome } from "./account-sync";
 import type { LoginBlob, Tool } from "./login-store";
 
@@ -6,7 +7,7 @@ const TOOL_OF_PROVIDER: Record<string, Tool> = { claude: "claude", codex: "codex
 /** A login whose access token ends within this time is renewed before a session starts, so it does not end at the first turn. */
 export const RENEW_MARGIN_MS = 5 * 60_000;
 
-export const toolOfProvider = (provider: string): Tool | null => TOOL_OF_PROVIDER[provider] ?? null;
+export const toolOfProvider = (provider: string): Tool | null => TOOL_OF_PROVIDER[providerFamily(provider)] ?? null;
 
 export interface SessionOpenDeps {
   sync: {

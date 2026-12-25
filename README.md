@@ -128,15 +128,16 @@ Nothing is sent for a pane without a Plane link, for a background agent, or whil
 ## The agent-memory MCP
 
 The Panel serves a read-only MCP server at `<panel>/api/v1/mcp`. While you are logged in, the plugin
-adds it to every Claude Code, Codex and omp agent that Paseo opens, under the name `agent-memory`.
+adds it to every agent that Paseo opens, except Pi and Antigravity (below), under the name `agent-memory`.
 It lets the agent ask who you are in Agent-Memory, how Agent-Memory works, and questions about the
 wikis and code graphs of your teams. It shows nothing that the Panel hides from you.
 
-- **Providers.** `claude`, `codex` and `omp` get the entry from the plugin each time an agent opens.
-  Other Paseo providers get no entry, except Antigravity (below).
+- **Providers.** Every provider gets the entry from the plugin each time an agent opens. An SLP seat
+  (`slp-<family>-<role>`) counts as the harness of its family, here and in the recorder, the recall and the accounts. `pi` and its seats get none: Paseo refuses to open a Pi agent that has an MCP entry when
+  that Pi has no MCP support. Antigravity gets it in another way (below).
 - **Antigravity.** The Paseo `antigravity` provider ignores MCP servers that a plugin injects when an
-  agent opens, and `agy` takes MCP servers only from its own config files. So the plugin does not list
-  `antigravity` in the open hook. Instead, when it sets up `agy` for a new key, it writes the `agent-memory`
+  agent opens, and `agy` takes MCP servers only from its own config files. So the open hook skips
+  `antigravity`. Instead, when it sets up `agy` for a new key, it writes the `agent-memory`
   server (`serverUrl` plus the two headers, the layout of `agy mcp add --header ... agent-memory <url>`)
   into `~/.gemini/config/mcp_config.json`, after a backup, and keeps every other entry and key.
   - This entry applies to every `agy` launch, also outside Paseo, like the Claude Code and Codex entries.
@@ -155,11 +156,12 @@ wikis and code graphs of your teams. It shows nothing that the Panel hides from 
   and a Reset action restores the default.
 - **No entry without a valid login.** When you are logged out, the key has expired, or the saved
   address no longer matches the address you logged in to (the screen shows "server changed"), agents
-  open without the MCP. The hook reads local files only, so an agent still opens when the Panel is down.
+  open without the MCP. The hook reads local files only, so a Panel that is down does not stop the hook.
+  The harness itself connects to the Panel; OpenCode reports an error when an MCP server does not answer.
 - **Key.** The plugin sends the key as the `x-tdai-user-key` header. Paseo keeps the entry in memory
   for the launch and does not save it in the agent record. The Claude SDK passes the MCP config inline
   to the Claude process, so the key is visible in that process's arguments on your own machine while
-  the agent runs. omp never receives it.
+  the agent runs. omp never receives it. Every other harness that gets the entry holds the key too.
 - **Name.** Do not save your own MCP server named `agent-memory` in an agent. The names would collide
   and the agent would not open.
 

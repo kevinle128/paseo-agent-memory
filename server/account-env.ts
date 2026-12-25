@@ -1,5 +1,6 @@
 import { access, readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { providerFamily } from "../shared/provider-family";
 import { backupFile, writeAtomic } from "./harness-files";
 import type { Tool } from "./login-store";
 
@@ -33,7 +34,7 @@ export const CODEX_REFRESH_URL_VAR = "CODEX_REFRESH_TOKEN_URL_OVERRIDE";
  */
 export function createCodexRefreshHook(deps: { url(): Promise<string | null> }) {
   return async <Request extends OpenRequest & { provider: string }>({ request }: { request: Request }): Promise<Request | undefined> => {
-    if (request.provider !== "codex") return undefined;
+    if (providerFamily(request.provider) !== "codex") return undefined;
     const url = await deps.url();
     return url ? { ...request, env: { ...request.env, [CODEX_REFRESH_URL_VAR]: url } } : undefined;
   };

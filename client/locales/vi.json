@@ -69,7 +69,7 @@
   "removalTitle": "Một số cấu hình chưa được gỡ",
   "removalLead": "Bạn đã đăng xuất, nhưng các công cụ sau vẫn còn cấu hình Agent-Memory:",
   "mcpSwitch": "Bật MCP agent-memory",
-  "mcpOn": "Các agent Claude Code, Codex và omp mở trong Paseo được gắn MCP agent-memory. Thay đổi có hiệu lực khi một agent được mở. Antigravity nhận MCP từ tệp cấu hình riêng của nó khi khóa được cấp, và công tắc này không đổi điều đó.",
+  "mcpOn": "Mọi agent mở trong Paseo đều được gắn MCP agent-memory, trừ Pi. Thay đổi có hiệu lực khi một agent được mở. Antigravity nhận MCP từ tệp cấu hình riêng của nó khi khóa được cấp, và công tắc này không đổi điều đó.",
   "mcpOff": "MCP agent-memory đang tắt.",
   "localSkillsTitle": "Skill trên máy",
   "localSkillsEmpty": "Không thấy thư mục skill nào trên máy này.",

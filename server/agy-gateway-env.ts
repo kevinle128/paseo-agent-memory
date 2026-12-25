@@ -1,5 +1,6 @@
 import { agyGatewayUrl, checkAgyUrl, keyDigest } from "./harness-files";
 import { agyUrlFile } from "./harness-paths";
+import { providerFamily } from "../shared/provider-family";
 import { credentialMatchesOrigin } from "../shared/view";
 import type { CredentialFile, HarnessFile } from "./store";
 
@@ -23,7 +24,7 @@ export interface AgyGatewayInput {
  */
 export function agyGatewayUrlFor(input: AgyGatewayInput): string | undefined {
   const { provider, credential, harness, settingsOrigin, nowMs } = input;
-  if (provider !== AGY_PROVIDER || !credential || !harness) return undefined;
+  if (providerFamily(provider) !== AGY_PROVIDER || !credential || !harness) return undefined;
   if (!credentialMatchesOrigin(settingsOrigin, credential.origin)) return undefined;
   const expires = Date.parse(credential.expiresAt);
   if (!Number.isFinite(expires) || expires <= nowMs) return undefined;
@@ -63,7 +64,7 @@ export function createAgyGatewayEnvHook(deps: AgyGatewayDeps) {
   }: {
     request: Request;
   }): Promise<Request | undefined> => {
-    if (request.provider !== AGY_PROVIDER) return undefined;
+    if (providerFamily(request.provider) !== AGY_PROVIDER) return undefined;
     // `request.env` holds only what the user set for this launch, not the daemon environment, so a value
     // here is an explicit choice (for example a URL without memory) and wins over the plugin.
     if (request.env[AGY_GATEWAY_ENV]) return undefined;

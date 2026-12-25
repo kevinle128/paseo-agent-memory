@@ -55,7 +55,8 @@ describe("createCodexRefreshHook", () => {
 
   it("points a Codex session's token refresh at the endpoint", async () => {
     const hook = createCodexRefreshHook({ url: async () => "http://127.0.0.1:5/codex/token/s" });
-    expect((await hook({ request: request("codex") }))?.env).toEqual({ A: "1", [CODEX_REFRESH_URL_VAR]: "http://127.0.0.1:5/codex/token/s" });
+    for (const provider of ["codex", "slp-codex-peer"])
+      expect((await hook({ request: request(provider) }))?.env).toEqual({ A: "1", [CODEX_REFRESH_URL_VAR]: "http://127.0.0.1:5/codex/token/s" });
   });
 
   it("leaves another provider alone, and a Codex session when there is no endpoint to point at", async () => {

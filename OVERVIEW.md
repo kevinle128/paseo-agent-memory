@@ -95,6 +95,6 @@ While you are logged in, the plugin keeps each tool (Claude Code, Codex, Antigra
 
 `AGENT_MEMORY_CORE_URL` replaces the Core address (default: the address of the login). `PAM_TOKEN_ENDPOINTS` (JSON, tool to URL) replaces a provider token endpoint; it is for tests that must not touch a real account.
 
-While an agent is open, the plugin sends the device key to the Panel MCP server as the `x-tdai-user-key` header. Claude, Codex, and omp receive that entry from the `agent.open.before` hook. Antigravity reads it from its own config file. The account screen has a switch, "Turn on the agent-memory MCP". It stays on until you turn it off, and a change applies the next time an agent opens.
+While an agent is open, the plugin sends the device key to the Panel MCP server as the `x-tdai-user-key` header. Every agent except Pi and Antigravity receives that entry from the `agent.open.before` hook. Antigravity reads it from its own config file. The account screen has a switch, "Turn on the agent-memory MCP". It stays on until you turn it off, and a change applies the next time an agent opens.
 
 The hook reads local files only. When you are logged out, the key has expired, or the saved address no longer matches the login, agents open without the MCP entry.

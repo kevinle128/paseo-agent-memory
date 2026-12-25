@@ -69,7 +69,7 @@
   "removalTitle": "Some setup was not removed",
   "removalLead": "You logged out, but these tools still hold Agent-Memory settings:",
   "mcpSwitch": "Turn on the agent-memory MCP",
-  "mcpOn": "Claude Code, Codex and omp agents opened in Paseo get the agent-memory MCP. A change applies when an agent opens. Antigravity gets it from its own config file when the key is issued, and this switch does not change that.",
+  "mcpOn": "Every agent opened in Paseo gets the agent-memory MCP, except Pi. A change applies when an agent opens. Antigravity gets it from its own config file when the key is issued, and this switch does not change that.",
   "mcpOff": "The agent-memory MCP is off.",
   "localSkillsTitle": "Local skills",
   "localSkillsEmpty": "No skill folders were found on this machine.",

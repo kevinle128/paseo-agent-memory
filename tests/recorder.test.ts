@@ -1,5 +1,7 @@
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { networkInterfaces } from "node:os";
 import { join } from "node:path";
 import { brotliCompressSync, gunzipSync, gzipSync } from "node:zlib";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
@@ -709,6 +711,46 @@ describe("recording", () => {
     // Needs lsof (macOS, most Linux); where it is missing the pid stays null and the test has nothing to compare.
     if (req.pid !== null) expect(req.pid).toBe(process.pid);
   });
+
+  const hasPidLookup = process.platform === "win32" || ["/usr/sbin/lsof", "/usr/bin/lsof"].some((file) => existsSync(file));
+
+  const hasIpv6Loopback = Object.values(networkInterfaces()).some((list) => list?.some((a) => a.address === "::1"));
+
+  it.skipIf(!hasPidLookup || !hasIpv6Loopback)("names the client, not another process that uses the same port number on another address", async () => {
+    const { rec, dir } = await boot({}, false);
+    const peer = join(__dirname, "support", "port-peer.mjs");
+    const peers = [0, 1].map(() => spawn(process.execPath, [peer], { stdio: ["ignore", "ignore", "inherit", "ipc"] }));
+    const ask = <T>(child: (typeof peers)[number], message: Record<string, unknown>) =>
+      new Promise<T>((resolve, reject) => {
+        const died = (code: number | null) => reject(new Error(`peer exited ${code}`));
+        child.once("exit", died);
+        child.once("message", (answer) => {
+          child.off("exit", died);
+          resolve(answer as T);
+        });
+        child.send(message);
+      });
+    try {
+      // lsof lists processes by pid. The other process takes the lower pid, so it comes before the client in the list.
+      const [other, client] = [...peers].sort((a, b) => a.pid! - b.pid!);
+      // The client takes its port first: on ::1 that number is almost always free for the other process.
+      const { port } = await ask<{ port: number }>(client!, { step: "connect", recorderPort: rec.port });
+      await ask(other!, { step: "hold", port });
+      const request = { step: "request", caFile: join(dir, "ca", "ca.pem"), bytes: claudeRequest("tokA").toString("base64") };
+      const { openedMs } = await ask<{ openedMs: number }>(client!, request);
+      const row = readQueueFiles(dir).find((r) => r.kind === "req")!;
+      // The recorder gives no name when the lookup takes 400 ms, and the tunnel then takes that long to open.
+      if (row.pid === null) expect(openedMs).toBeGreaterThanOrEqual(400);
+      else expect(row.pid).toBe(client!.pid);
+    } finally {
+      for (const child of peers) {
+        if (child.exitCode !== null || child.signalCode !== null) continue;
+        const gone = new Promise((r) => child.once("exit", r));
+        child.kill("SIGKILL");
+        await gone;
+      }
+    }
+  });
 });
 
 describe("kill and restart", () => {
@@ -979,10 +1021,17 @@ describe("Codex after the plugin applied an account", () => {
   it("passes routing discovery through unchanged during a move and still moves the model calls", async () => {
     serve();
     const { rec, ca, bridge } = await boot();
-    bridge.reply = (b) => (b.state === "exhausted" ? toB : { ok: true });
+    let servedReported = () => {};
+    const served = new Promise<void>((resolve) => (servedReported = resolve));
+    bridge.reply = (b) => {
+      if (b.state === "ok") servedReported();
+      return b.state === "exhausted" ? toB : { ok: true };
+    };
     const sock = await connectVia(rec.port, "chatgpt.com", ca);
     expect(statusOf(await rawExchange(sock, model("cdxA", "acct-a-chatgpt")))).toBe(200);
     expect(lastWire()).toContain("Bearer cdxB");
+    // The recorder reports the served reply after the client has it, so wait for that call before the count.
+    await served;
     const mark = stub.requests.length;
     const calls = bridge.calls.length;
     const reply = await rawExchange(sock, discovery("cdxA", "acct-a-chatgpt"));

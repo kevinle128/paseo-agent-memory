@@ -63,9 +63,9 @@ interface Section {
   lines: string[];
 }
 const HEADER = /^\s*(\[\[?)\s*([^\]]+?)\s*\]\]?\s*(#.*)?$/;
-const headerName = (section: Section) => (section.header ? (HEADER.exec(section.header)?.[2] ?? "") : "");
+export const headerName = (section: Section) => (section.header ? (HEADER.exec(section.header)?.[2] ?? "") : "");
 
-function splitSections(text: string): Section[] {
+export function splitSections(text: string): Section[] {
   const sections: Section[] = [{ header: null, lines: [] }];
   for (const line of text.split("\n")) {
     if (HEADER.test(line)) sections.push({ header: line, lines: [] });
@@ -75,7 +75,7 @@ function splitSections(text: string): Section[] {
 }
 const joinSections = (sections: Section[]) => sections.flatMap((s) => (s.header === null ? s.lines : [s.header, ...s.lines])).join("\n");
 
-const unescapeToml = (value: string) => value.replace(/\\(["\\])/g, "$1");
+export const unescapeToml = (value: string) => value.replace(/\\(["\\])/g, "$1");
 const escapeToml = (value: string) => value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
 function commandOf(section: Section): string | null {
   for (const line of section.lines) {

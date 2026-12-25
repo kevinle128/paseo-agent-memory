@@ -15,6 +15,7 @@ import {
   loginKeyRpc,
   loginRpc,
   pluginsDetectedRpc,
+  codexSourceRepairRpc,
   pluginsInstalledRpc,
   pollRpc,
   skillHubRpc,
@@ -81,7 +82,7 @@ import { buildSyncReport, createSkillHub } from "./server/skill-hub";
 import type { HubSyncReport } from "./shared/skill-hub";
 import { createSkillPublish } from "./server/skill-publish";
 import { detectPlugins } from "./server/detected-plugins";
-import { detectCodexPlugins } from "./server/provider-marketplace";
+import { detectCodexPlugins, type CodexProblems } from "./server/provider-marketplace";
 import { scanLocatedSkills } from "./server/skill-scanner";
 import { createPluginChange } from "./server/plugin-change";
 import { createStore } from "./server/store";
@@ -610,9 +611,10 @@ export default function contribute(server: PluginServerContext) {
     const workspaces = (await workspaceDirs(context.paseo)) ?? [];
     return { plugins: await describePlugins(paths, await listClaudePlugins({ paths, workspaces })) };
   });
-  const codexPlugins = async (marketplace?: string) => {
+  const codexPlugins = async (marketplace?: string, report?: (problems: CodexProblems) => void) => {
     const run = await managedHome.codexRunner();
-    return run ? detectCodexPlugins(run, paths.home, marketplace) : [];
+    // Without the command there is nothing to report: a member who does not use Codex has no broken source.
+    return run ? detectCodexPlugins(run, paths.home, marketplace, codexDir(paths), report) : [];
   };
   // Asked only when the upload form opens: it runs the Codex command.
   server.handle(pluginsDetectedRpc, async (_input, context) => {
@@ -620,9 +622,13 @@ export default function contribute(server: PluginServerContext) {
     return detectPlugins({
       paths,
       claudePlugins: async () => listClaudePlugins({ paths, workspaces: (await workspaceDirs(context.paseo)) ?? [] }),
-      codexPlugins,
+      codexPlugins: (report) => codexPlugins(undefined, report),
       readManaged: () => store.readManaged(),
     });
+  });
+  server.handle(codexSourceRepairRpc, async (input) => {
+    await ready();
+    return managedHome.repairCodexSource(input.action, input.name);
   });
   // The folder is read on this machine only. The workspaces are read per call, like the inventory scan.
   const publisher = (context: PluginHandlerContext) =>

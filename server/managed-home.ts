@@ -24,7 +24,8 @@ import {
   type Paths,
 } from "./harness-paths";
 import { ownParentInside } from "./own-parent";
-import { createClaudeAdapter, createCodexAdapter, type ProviderRun, type ProviderTool } from "./provider-marketplace";
+import type { CodexRepair, CodexRepairResult } from "../shared/plugins";
+import { createClaudeAdapter, createCodexAdapter, repairCodexSource, type ProviderRun, type ProviderTool } from "./provider-marketplace";
 import { isStrictlyInside, loadLocalCatalog, type LocalSkill } from "./local-tree";
 import { installedTreeMatches } from "./team-catalog";
 import type { ManagedFile, Store } from "./store";
@@ -35,6 +36,8 @@ import type { WorkQueue } from "./work-queue";
 const AGY_TIMEOUT_MS = 60_000;
 /** A plugin list is small. Output past this is not one. */
 const MAX_STDOUT_BYTES = 4_000_000;
+/** The cause of a failed command is at the start of its stderr. Later output is dropped. */
+const MAX_STDERR_BYTES = 64_000;
 
 export interface AgyRun {
   argv: ["plugin", "install", string] | ["plugin", "uninstall", string];
@@ -142,9 +145,12 @@ const EMPTY_MANAGED: ManagedFile = {
 };
 
 class ManagedCommandError extends Error {
-  constructor(readonly code: "timeout" | "aborted" | "exit" | "spawn") {
+  /** `stderr` is what the command wrote there, for a caller that reads the cause. */
+  constructor(readonly code: "timeout" | "aborted" | "exit" | "spawn", stderr?: string) {
     super(code);
     this.name = "ManagedCommandError";
+    // Not enumerable: the text can name a path or an address, and printing the error must not print it.
+    if (stderr !== undefined) Object.defineProperty(this, "stderr", { value: stderr });
   }
 }
 
@@ -257,7 +263,7 @@ function signalChild(child: ChildProcess, signalName: NodeJS.Signals, platform: 
   }
 }
 
-/** Runs a tool CLI with the minimal environment. Resolves with stdout, which is kept only when `capture` is set. */
+/** Runs a tool CLI with the minimal environment. Resolves with stdout, which is kept only when `capture` is set. A failed exit carries stderr only when `keepStderr` is set. */
 function spawnCli(
   binary: string,
   argv: readonly string[],
@@ -269,6 +275,7 @@ function spawnCli(
   systemDirs?: readonly string[],
   extraEnv: NodeJS.ProcessEnv = {},
   capture = false,
+  keepStderr = false,
 ): Promise<string> {
   if (signal.aborted) return Promise.reject(new ManagedCommandError("aborted"));
   const plan = agySpawnPlan(binary, argv, platform, searchDirs(env, paths, { platform, ...(systemDirs !== undefined ? { systemDirs } : {}) }));
@@ -277,7 +284,7 @@ function spawnCli(
     const child = spawn(plan.file, plan.args, {
       env: { ...agyProcessEnv(env, paths, platform, systemDirs), ...extraEnv },
       shell: false,
-      stdio: ["ignore", capture ? "pipe" : "ignore", "ignore"],
+      stdio: ["ignore", capture ? "pipe" : "ignore", keepStderr ? "pipe" : "ignore"],
       windowsHide: true,
       detached: platform !== "win32",
     });
@@ -286,6 +293,8 @@ function spawnCli(
     let killTimer: ReturnType<typeof setTimeout> | undefined;
     const chunks: Buffer[] = [];
     let size = 0;
+    const errors: Buffer[] = [];
+    let errorSize = 0;
     const finish = (error?: ManagedCommandError) => {
       if (settled) return;
       settled = true;
@@ -312,10 +321,15 @@ function spawnCli(
         signalChild(child, "SIGTERM", platform);
       } else chunks.push(chunk);
     });
+    // Read to the end, so that a command that writes much is not blocked.
+    child.stderr?.on("data", (chunk: Buffer) => {
+      if (errorSize < MAX_STDERR_BYTES) errors.push(chunk);
+      errorSize += chunk.length;
+    });
     child.on("error", () => finish(failure ?? new ManagedCommandError("spawn")));
     child.on("close", (code) => {
       if (failure) finish(failure);
-      else finish(code === 0 ? undefined : new ManagedCommandError("exit"));
+      else finish(code === 0 ? undefined : new ManagedCommandError("exit", keepStderr ? Buffer.concat(errors).toString("utf8") : undefined));
     });
   });
 }
@@ -482,7 +496,22 @@ export function createManagedHome(deps: ManagedHomeDeps) {
     if (!binary) return null;
     // Codex reads its home from this variable, so the child must see the folder this plugin writes to.
     const extra = tool === "codex" ? { CODEX_HOME: codexDir(deps.paths) } : {};
-    return (argv) => spawnCli(binary, argv, env, deps.paths, signal, timeoutMs, platform, deps.systemDirs, extra, true);
+    return (argv) => spawnCli(binary, argv, env, deps.paths, signal, timeoutMs, platform, deps.systemDirs, extra, true, tool === "codex");
+  }
+
+  /** True when the folder in which the tool's own commands write plugin state is not reached through a link. */
+  function stateGuard(tool: ProviderTool): Promise<boolean> {
+    return ownParentInside(join(tool === "claude" ? claudeDir(deps.paths) : codexDir(deps.paths), "plugins", "probe"), undefined, true, deps.paths);
+  }
+
+  /** The repair of a broken Codex source that the member confirmed. It takes the queue: a sync writes there too. */
+  function repairSource(action: CodexRepair, name: string): Promise<CodexRepairResult> {
+    return enqueue(async () => {
+      const run = await providerRunner("codex");
+      if (!run || !(await stateGuard("codex"))) return { ok: false, code: "failed" };
+      const { paths } = deps;
+      return repairCodexSource(run, { codexHome: codexDir(paths), home: paths.home, root: providerMarketplaceDir(paths, "codex") }, action, name);
+    });
   }
 
   async function adapterFor(tool: ManagedTargetId): Promise<ToolAdapter> {
@@ -502,13 +531,8 @@ export function createManagedHome(deps: ManagedHomeDeps) {
       });
     }
     const root = providerMarketplaceDir(paths, tool);
-    // The folders the tool's own commands write plugin state in.
-    const stateDirs = [join(tool === "claude" ? claudeDir(paths) : codexDir(paths), "plugins")];
     const marketplace = {
-      stateGuard: async () => {
-        for (const dir of stateDirs) if (!(await ownParentInside(join(dir, "probe"), undefined, true, paths))) return false;
-        return true;
-      },
+      stateGuard: () => stateGuard(tool),
       run: await providerRunner(tool),
       root,
       guard: (target: string) => ownParentInside(target, root, true, paths),
@@ -519,7 +543,7 @@ export function createManagedHome(deps: ManagedHomeDeps) {
           ...marketplace,
           stateFiles: ["settings.json", join("plugins", "installed_plugins.json"), join("plugins", "known_marketplaces.json")].map((name) => join(claudeDir(paths), name)),
         })
-      : createCodexAdapter({ ...marketplace, stateFiles: [codexConfigFile(paths)] });
+      : createCodexAdapter({ ...marketplace, codexHome: codexDir(paths), home: paths.home, stateFiles: [codexConfigFile(paths)] });
   }
 
   async function reconcileOnce(options: { force?: boolean } = {}): Promise<ManagedReport> {
@@ -696,6 +720,7 @@ export function createManagedHome(deps: ManagedHomeDeps) {
     reconcile: (options?: { force?: boolean }) => enqueue(() => reconcileOnce(options)),
     /** The `codex` command as a pass runs it, for reads outside a pass. Null when it was not found. */
     codexRunner: () => providerRunner("codex"),
+    repairCodexSource: repairSource,
   };
 }
 

@@ -2,8 +2,10 @@ import { randomBytes } from "node:crypto";
 import { lstat, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
-import type { PluginBlock, PluginSource } from "../shared/plugins";
+import type { CodexRepair, CodexRepairResult, CodexSourceProblem, CodexUnavailable, PluginBlock, PluginSource } from "../shared/plugins";
 import { gitSource } from "./claude-plugins";
+import { codexUnavailableFrom, describeCodexSource, repairFailure, type BrokenCodexSource, type ConfiguredCodexSource } from "./codex-source-problems";
+import { headerName, splitSections, unescapeToml } from "./codex-hooks";
 import { MARKETPLACE_NAME } from "./harness-paths";
 import { CODEX_MANIFEST, hashTree, installedVersion, isStrictlyInside, readVersions } from "./local-tree";
 import { replaceWithCopy } from "./replace-folder";
@@ -43,7 +45,8 @@ interface Installed {
 
 const ClaudeMarketplace = z.object({ name: z.string(), path: z.string().optional() });
 const ClaudePlugin = z.object({ id: z.string(), scope: z.string(), enabled: z.boolean(), version: z.string().optional() });
-const CodexMarketplace = z.object({ name: z.string(), root: z.string().optional() });
+// `marketplaceSource` is read only to tell the kind of a source that cannot be listed.
+const CodexMarketplace = z.object({ name: z.string(), root: z.string().optional(), marketplaceSource: z.unknown().optional() });
 const CodexPlugin = z.object({
   pluginId: z.string(),
   name: z.string(),
@@ -179,7 +182,7 @@ function splitId(id: string): { name: string; marketplace: string } {
 }
 
 /** The marketplace is registered with the tool once. A registration that points elsewhere is replaced. */
-async function register(input: Pick<MarketplaceInput, "tool" | "root">, run: ProviderRun): Promise<void> {
+async function register(input: Pick<MarketplaceInput, "tool" | "root">, run: ProviderRun, folders: CodexFolders): Promise<void> {
   const { tool, root } = input;
   if (tool === "claude") {
     const listed = rows(ClaudeMarketplace, JSON.parse(await run(["plugin", "marketplace", "list", "--json"])));
@@ -188,7 +191,7 @@ async function register(input: Pick<MarketplaceInput, "tool" | "root">, run: Pro
     if (!(await isSameDirectory(ours?.path, root))) await run(["plugin", "marketplace", "add", "--json", root]);
     return;
   }
-  const listed = await codexMarketplaces(run);
+  const { listed } = await teamMarketplaces(run, folders);
   const ours = listed.find((entry) => entry.name === MARKETPLACE_NAME);
   if (ours && (await isSameDirectory(ours.root, root))) return;
   // Codex refuses to add a name that is registered from another folder.
@@ -196,19 +199,142 @@ async function register(input: Pick<MarketplaceInput, "tool" | "root">, run: Pro
   await run(["plugin", "marketplace", "add", "--json", root]);
 }
 
-async function codexMarketplaces(run: ProviderRun): Promise<z.infer<typeof CodexMarketplace>[]> {
-  return rows(CodexMarketplace, field(JSON.parse(await run(["plugin", "marketplace", "list", "--json"])), "marketplaces"));
+interface CodexSources {
+  listed: z.infer<typeof CodexMarketplace>[];
+  /** Empty when Codex listed the marketplaces itself. */
+  broken: BrokenCodexSource[];
+  /** What `marketplace list` failed with, when `listed` comes from config.toml. */
+  failure?: unknown;
+}
+
+/** `marketplace list` says "failed to load marketplace(s)" and `plugin list` "... configured marketplace snapshot(s)". */
+const BROKEN_HEAD = /failed to load (?:configured )?marketplace/;
+const BROKEN_LINE = /^- `(.*?)` at (.*?): (.*)$/;
+/** The table of one marketplace: one key after `marketplaces.`, bare or in quotes. A longer key is a sub-table. */
+const MARKETPLACE_TABLE = /^marketplaces\s*\.\s*(?:([A-Za-z0-9_-]+)|"((?:[^"\\]|\\.)*)"|'([^']*)')$/;
+const TOML_STRING = /^(?:"((?:[^"\\]|\\.)*)"|'([^']*)')\s*(?:#.*)?$/;
+const PLUGIN_TABLE = /^plugins\s*\.\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)')$/;
+
+function brokenSources(failure: unknown): BrokenCodexSource[] {
+  const stderr = field(failure, "stderr");
+  if (typeof stderr !== "string" || !BROKEN_HEAD.test(stderr)) return [];
+  return stderr.split("\n").flatMap((line) => {
+    const match = BROKEN_LINE.exec(line.trimEnd());
+    return match ? [{ name: match[1]!, path: match[2]!, reason: match[3]! }] : [];
+  });
+}
+
+/** The `[marketplaces.*]` tables of config.toml. Only `source_type` and `source` are read. */
+function configuredSources(text: string): Map<string, ConfiguredCodexSource> {
+  const found = new Map<string, ConfiguredCodexSource>();
+  for (const section of splitSections(text)) {
+    const key = MARKETPLACE_TABLE.exec(headerName(section));
+    if (!key) continue;
+    const name = key[1] ?? (key[2] !== undefined ? unescapeToml(key[2]) : key[3]!);
+    const values = new Map<string, string>();
+    let unreadable = false;
+    for (const line of section.lines) {
+      const assigned = /^\s*(source_type|source)\s*=\s*(.*?)\s*$/.exec(line);
+      // The first value counts: the lines under a header that is not recognized follow those of this table.
+      if (!assigned || values.has(assigned[1]!)) continue;
+      const quoted = TOML_STRING.exec(assigned[2]!);
+      if (!quoted) {
+        unreadable = true;
+        break;
+      }
+      values.set(assigned[1]!, quoted[1] !== undefined ? unescapeToml(quoted[1]) : quoted[2]!);
+    }
+    found.set(name, { type: values.get("source_type"), source: values.get("source"), unreadable });
+  }
+  return found;
+}
+
+/** The marketplaces of config.toml without the ones in `skip`. Empty when one of the others cannot be read. */
+function configuredMarketplaces(tables: ReadonlyMap<string, ConfiguredCodexSource>, codexHome: string, skip: ReadonlySet<string>): z.infer<typeof CodexMarketplace>[] {
+  const found: z.infer<typeof CodexMarketplace>[] = [];
+  for (const [name, { type, source, unreadable }] of tables) {
+    if (skip.has(name)) continue;
+    if (unreadable) return [];
+    // Codex keeps its own clone of a git marketplace here.
+    const root = type === "git" ? join(codexHome, ".tmp", "marketplaces", name) : type === "local" ? source : undefined;
+    if (root !== undefined) found.push({ name, root });
+  }
+  return found;
+}
+
+/** The names of the plugins installed from `marketplace`: only the names of the `[plugins.*]` tables are read. */
+function installedNames(text: string, marketplace: string): string[] {
+  return splitSections(text)
+    .flatMap((section) => {
+      const key = PLUGIN_TABLE.exec(headerName(section));
+      if (!key) return [];
+      const id = splitId(key[1] !== undefined ? unescapeToml(key[1]) : key[2]!);
+      return id.marketplace === marketplace ? [id.name] : [];
+    })
+    .sort();
+}
+
+/** config.toml as text, empty when it cannot be read. The read error and the text stay out of the log. */
+const readConfig = (codexHome: string) => readFile(join(codexHome, "config.toml"), "utf8").catch(() => "");
+
+/**
+ * The marketplace file of the home folder. Codex lists it, with the home folder as its root, and config.toml has no
+ * table for it. Null when it is missing, cannot be read or names none, or when Codex reports it as broken.
+ */
+async function homeMarketplace(home: string, broken: readonly BrokenCodexSource[]): Promise<z.infer<typeof CodexMarketplace> | null> {
+  const file = join(home, ".agents", "plugins", "marketplace.json");
+  try {
+    const name = field(JSON.parse(await readFile(file, "utf8")), "name");
+    // Codex can report the file by its path as given, or with links resolved.
+    const paths = [file, await realpath(file)];
+    if (typeof name !== "string" || broken.some((source) => source.name === name || paths.includes(source.path))) return null;
+    return { name, root: home };
+  } catch {
+    // The text of the file and the error stay out of the log: both can quote it.
+    return null;
+  }
+}
+
+/** Where marketplaces are read from when the command cannot list them. */
+interface CodexFolders {
+  codexHome?: string;
+  /** The home folder of the person. */
+  home?: string;
 }
 
 /**
- * What `codex plugin list` gives as installed, for the named marketplaces or for every configured one. A list that
- * fails throws. Only for a caller that passes `onSkipped`, a marketplace other than ours that cannot be listed is left
- * out, and `onSkipped` says so.
+ * The configured marketplaces. One that Codex cannot load makes `marketplace list` fail for all of them. The others
+ * are then read from config.toml in `codexHome` and from the marketplace file in `home`, and there can be none.
+ * A failure that names no broken marketplace is thrown.
  */
-async function codexInstalled(run: ProviderRun, marketplaces?: readonly string[], onSkipped?: () => void): Promise<z.infer<typeof CodexPlugin>[]> {
+async function codexMarketplaces(run: ProviderRun, { codexHome, home }: CodexFolders): Promise<CodexSources> {
+  try {
+    return { listed: rows(CodexMarketplace, field(JSON.parse(await run(["plugin", "marketplace", "list", "--json"])), "marketplaces")), broken: [] };
+  } catch (failure) {
+    const broken = brokenSources(failure);
+    if (!codexHome || broken.length === 0) throw failure;
+    const configured = configuredMarketplaces(configuredSources(await readConfig(codexHome)), codexHome, new Set(broken.map((source) => source.name)));
+    const own = home ? await homeMarketplace(home, broken) : null;
+    // A name is asked once: two rows of one marketplace would list each plugin twice.
+    const listed = own && !configured.some((row) => row.name === own.name) ? [own, ...configured] : configured;
+    return { listed, broken, failure };
+  }
+}
+
+/** The marketplaces for the team sync, which does not act on a list that it could not read: one without our own. */
+async function teamMarketplaces(run: ProviderRun, folders: CodexFolders): Promise<CodexSources> {
+  const sources = await codexMarketplaces(run, folders);
+  if (sources.broken.length > 0 && !sources.listed.some((row) => row.name === MARKETPLACE_NAME)) throw sources.failure;
+  return sources;
+}
+
+/**
+ * What `codex plugin list` gives as installed for the named marketplaces. A list that fails throws. For a caller
+ * that passes `onFailed`, the marketplace is left out instead, unless `onFailed` throws.
+ */
+async function codexInstalled(run: ProviderRun, names: readonly string[], onFailed?: (marketplace: string, error: unknown) => void): Promise<z.infer<typeof CodexPlugin>[]> {
   // An unfiltered `codex plugin list` also asks OpenAI for its remote marketplace and can wait without end.
   // Each configured marketplace is listed from disk, so a plugin of the remote marketplace is not seen.
-  const names = marketplaces ?? (await codexMarketplaces(run)).map((row) => row.name);
   const installed: unknown[] = [];
   for (const name of names) {
     try {
@@ -216,10 +342,8 @@ async function codexInstalled(run: ProviderRun, marketplaces?: readonly string[]
       if (!Array.isArray(listed)) throw new Error("not a list");
       installed.push(...listed);
     } catch (error) {
-      // Only our own list is needed to keep the team copy current. The name and the error stay out of the log.
-      if (name === MARKETPLACE_NAME || !onSkipped) throw error;
-      onSkipped();
-      console.error("codex plugin list of another marketplace failed");
+      if (!onFailed) throw error;
+      onFailed(name, error);
     }
   }
   return rows(CodexPlugin, installed);
@@ -288,15 +412,106 @@ async function codexFolder(source: unknown, installedVersionText: string, market
     : { blocked: { reason: "version_differs", marketplaceVersion: found, installedVersion: installedVersionText } };
 }
 
+/** A name that can be an argument of a command: it cannot be read as an option or as a path. */
+const SAFE_NAME = /^[A-Za-z0-9_][A-Za-z0-9._-]*$/;
+
+/** The home folder as given and with its links resolved: Codex can name a path in either form. */
+const homeForms = async (home: string): Promise<string[]> => [home, await realOrResolved(home)];
+
+/** The line of `name` in what `plugin list` failed with. Codex names the marketplace file of the home folder by its path. */
+function failureOf(name: string, root: string | undefined, error: unknown, homes: readonly string[]): BrokenCodexSource {
+  const files = root !== undefined && homes.includes(root) ? homes.map((home) => join(home, ".agents", "plugins", "marketplace.json")) : [];
+  const line = brokenSources(error).find((source) => source.name === name || files.includes(source.path));
+  return { name, path: line?.path ?? "", reason: line?.reason ?? "" };
+}
+
 /**
- * The installed Codex plugins with their source and folder. With `marketplace`, only that one is asked: a
- * preview and a publish resolve a row again and take the folder from the new answer.
+ * A source as the list of Codex gives it, for a list that worked: no file is read then. A configured marketplace is
+ * listed with the type of its address, and the marketplace file of the home folder with that folder as its root.
  */
-export async function detectCodexPlugins(run: ProviderRun, home: string, marketplace?: string): Promise<CodexDetected[]> {
+function fromList(source: BrokenCodexSource, row: CodexSources["listed"][number] | undefined, homes: readonly string[]) {
+  const type = field(row?.marketplaceSource, "sourceType");
+  const root = row?.root;
+  const configured = root !== undefined && (type === "local" || type === "git") ? { type, source: root, unreadable: false } : undefined;
+  const isHomeSource = row !== undefined && row.marketplaceSource === undefined && root !== undefined && homes.includes(root);
+  // When the list does not say what the source is, the reason is shown as unknown.
+  const known = configured !== undefined || isHomeSource || source.name === MARKETPLACE_NAME;
+  // The place is the one that the failure names; without one, the folder that the list gave.
+  return { source: { name: source.name, path: source.path || (root ?? ""), reason: known ? source.reason : "" }, configured, isHomeSource, plugins: [], copy: root };
+}
+
+/**
+ * The broken sources as the upload form shows them. config.toml is read for their kind and installed plugins only
+ * when `marketplace list` failed.
+ */
+async function describeSources(failed: readonly BrokenCodexSource[], { listed, failure }: CodexSources, { codexHome, home }: Required<CodexFolders>): Promise<CodexSourceProblem[]> {
+  const homes = await homeForms(home);
+  const text = failure === undefined ? null : await readConfig(codexHome);
+  const tables = configuredSources(text ?? "");
+  return failed.map((source) => {
+    const row = listed.find((entry) => entry.name === source.name);
+    const facts =
+      text === null
+        ? fromList(source, row, homes)
+        : {
+            source,
+            configured: tables.get(source.name),
+            // A marketplace whose root is the home folder, and that config.toml does not name, is the home file.
+            isHomeSource: !tables.has(source.name) && row?.root !== undefined && homes.includes(row.root),
+            plugins: installedNames(text, source.name),
+          };
+    const problem = describeCodexSource(facts.source, { ...facts, homes, codexHome });
+    // A repair takes the name as an argument, so nothing is offered for a name that cannot be one.
+    if (problem.actions.length === 0 || SAFE_NAME.test(source.name)) return problem;
+    const { folder: _folder, plugins: _plugins, ...shown } = problem;
+    return { ...shown, actions: [] };
+  });
+}
+
+/** What could not be listed, for the upload form. */
+export interface CodexProblems {
+  sources: CodexSourceProblem[];
+  unavailable?: CodexUnavailable;
+}
+
+/**
+ * The installed Codex plugins with their source and folder. A marketplace that cannot be listed is left out, so
+ * that it does not hide the others, and is given to `report`. With `marketplace`, only that one is asked and its
+ * failure throws: a preview and a publish resolve a row again and take the folder from the new answer.
+ */
+export async function detectCodexPlugins(run: ProviderRun, home: string, marketplace?: string, codexHome?: string, report?: (problems: CodexProblems) => void): Promise<CodexDetected[]> {
   const out: CodexDetected[] = [];
-  const listed = await codexMarketplaces(run);
+  const settings = codexHome ?? join(home, ".codex");
+  let sources: CodexSources;
+  try {
+    sources = await codexMarketplaces(run, { codexHome, home });
+  } catch (error) {
+    report?.({ sources: [], unavailable: codexUnavailableFrom(error, settings, await homeForms(home)) });
+    throw error;
+  }
+  const { listed, broken } = sources;
   const roots = new Map(listed.map((row) => [row.name, row.root]));
-  for (const row of await codexInstalled(run, marketplace === undefined ? listed.map((entry) => entry.name) : [marketplace])) {
+  const failed = new Map(broken.map((source) => [source.name, source]));
+  // The name and the error stay out of the log.
+  const leaveOut = () => console.error("codex plugin list of a marketplace failed");
+  const homes = await homeForms(home);
+  const skip = (name: string, error: unknown) => {
+    leaveOut();
+    failed.set(name, failureOf(name, roots.get(name), error, homes));
+  };
+  if (marketplace === undefined && broken.length > 0) leaveOut();
+  const installed =
+    marketplace === undefined
+      ? await codexInstalled(run, listed.map((entry) => entry.name), skip)
+      : await codexInstalled(run, [marketplace]);
+  if (report && failed.size > 0) {
+    const none = listed.every((row) => failed.has(row.name));
+    report({
+      sources: await describeSources([...failed.values()], sources, { codexHome: settings, home }),
+      ...(none ? { unavailable: { reason: "sources" as const } } : {}),
+    });
+  }
+  for (const row of installed) {
     const base = { name: row.name, marketplace: row.marketplaceName, version: row.version ?? "" };
     // A plugin of the Agent-Memory marketplace came from the team.
     if (row.marketplaceName === MARKETPLACE_NAME) out.push({ ...base, source: { kind: "team" } });
@@ -305,15 +520,79 @@ export async function detectCodexPlugins(run: ProviderRun, home: string, marketp
   return out;
 }
 
+/** Whether Codex has our marketplace. config.toml is read only when `marketplace list` failed. */
+async function teamRegistered({ listed, failure }: CodexSources, codexHome: string): Promise<boolean> {
+  if (failure === undefined) return listed.some((row) => row.name === MARKETPLACE_NAME);
+  return configuredSources(await readConfig(codexHome)).has(MARKETPLACE_NAME);
+}
+
+/**
+ * Runs the repair of one broken source. The list is read again first: the command runs only when the form would
+ * offer this action for the source now. The team source can also be added when it is not registered at all.
+ */
+export async function repairCodexSource(run: ProviderRun, folders: Required<CodexFolders> & { root: string }, action: CodexRepair, name: string): Promise<CodexRepairResult> {
+  const refused = { ok: false, code: "refused" } as const;
+  if (!SAFE_NAME.test(name)) return refused;
+  // Set when a command was started: a failure before that changed nothing.
+  let started = false;
+  // Set while our marketplace is not registered.
+  let absent = false;
+  try {
+    const sources = await codexMarketplaces(run, folders);
+    absent = action === "register" && name === MARKETPLACE_NAME && !(await teamRegistered(sources, folders.codexHome));
+    if (!absent) {
+      let source = sources.broken.find((entry) => entry.name === name);
+      const row = sources.listed.find((entry) => entry.name === name);
+      if (!source && row) {
+        const homes = await homeForms(folders.home);
+        await codexInstalled(run, [name], (_, error) => {
+          source = failureOf(name, row.root, error, homes);
+        });
+      }
+      if (!source || !(await describeSources([source], sources, folders))[0]!.actions.includes(action)) return refused;
+    }
+    started = true;
+    if (action !== "register") await run(["plugin", "marketplace", action, "--json", name]);
+    else {
+      // The two commands of `register`, which cannot be called here: it lists first, and the team source is broken.
+      if (!absent) await run(["plugin", "marketplace", "remove", "--json", name]);
+      absent = true;
+      await run(["plugin", "marketplace", "add", "--json", folders.root]);
+    }
+    return { ok: true };
+  } catch (error) {
+    // The name and the error stay out of the log.
+    console.error("codex marketplace repair failed");
+    if (started && action === "register") {
+      // The list is read again. When it cannot be, what the commands did says whether the source is still there.
+      const registered = await codexMarketplaces(run, folders).then((again) => teamRegistered(again, folders.codexHome), () => !absent);
+      if (!registered) return { ok: false, code: "unregistered" };
+    }
+    return { ok: false, code: action === "upgrade" ? repairFailure(error) : "failed" };
+  }
+}
+
 /** `incomplete`: a marketplace other than ours could not be listed, so a plugin of it may be missing from `rows`. */
-async function listInstalled(tool: ProviderTool, run: ProviderRun): Promise<{ rows: Installed[]; incomplete: boolean }> {
+async function listInstalled(tool: ProviderTool, run: ProviderRun, folders: CodexFolders): Promise<{ rows: Installed[]; incomplete: boolean }> {
   if (tool === "claude") {
     const out = JSON.parse(await run(["plugin", "list", "--json"])) as unknown;
     const listed = rows(ClaudePlugin, out).map((row) => ({ id: row.id, ...splitId(row.id), enabled: row.enabled, scope: row.scope, ...(row.version ? { version: row.version } : {}) }));
     return { rows: listed, incomplete: false };
   }
   let incomplete = false;
-  const found = (await codexInstalled(run, undefined, () => (incomplete = true))).map((row) => ({
+  // The name and the error stay out of the log.
+  const leftOut = () => {
+    incomplete = true;
+    console.error("codex plugin list of another marketplace failed");
+  };
+  const { listed, broken } = await teamMarketplaces(run, folders);
+  if (broken.length > 0) leftOut();
+  const skipOther = (marketplace: string, error: unknown) => {
+    // Only our own list is needed to keep the team copy current.
+    if (marketplace === MARKETPLACE_NAME) throw error;
+    leftOut();
+  };
+  const found = (await codexInstalled(run, listed.map((entry) => entry.name), skipOther)).map((row) => ({
     id: row.pluginId,
     name: row.name,
     marketplace: row.marketplaceName,
@@ -327,6 +606,10 @@ async function listInstalled(tool: ProviderTool, run: ProviderRun): Promise<{ ro
 export interface MarketplaceAdapterDeps {
   /** Null when the command was not found. */
   run: ProviderRun | null;
+  /** Codex only: its home folder. config.toml is read there when the command cannot list the marketplaces. */
+  codexHome?: string;
+  /** Codex only: the home folder of the person, whose marketplace file is read in the same case. */
+  home?: string;
   root: string;
   guard: (target: string) => Promise<boolean>;
   platform: NodeJS.Platform;
@@ -369,12 +652,12 @@ function createMarketplaceAdapter(tool: ProviderTool, deps: MarketplaceAdapterDe
       // The commands below write the tool's own folders: they do not run when those lie behind a link.
       if (!(await deps.stateGuard())) throw new Error("tool folder is reached through a link");
       await writeMarketplace({ tool, root: deps.root, eligible: wanted, guard: deps.guard, platform: deps.platform });
-      await register({ tool, root: deps.root }, run);
+      await register({ tool, root: deps.root }, run, deps);
       return "ready";
     },
     async list() {
       const out: ToolCopy[] = [];
-      const listed = await listInstalled(tool, need());
+      const listed = await listInstalled(tool, need(), deps);
       incomplete = listed.incomplete;
       for (const row of listed.rows) {
         if (row.scope !== "user") continue; // A copy in another scope is not the user-scope install, so the install is made.

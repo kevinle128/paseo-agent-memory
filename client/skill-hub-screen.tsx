@@ -172,6 +172,10 @@ export function useStyles(theme: Theme, compact: boolean) {
       // The warning color at low opacity behind the text of the same color.
       warning: { paddingHorizontal: 12, paddingVertical: 9, borderRadius: 8, backgroundColor: `${theme.colors.statusWarning}26` },
       warnNote: { color: theme.colors.statusWarning },
+      // The result of an action that failed, and the button of an action that removes something.
+      alert: { paddingHorizontal: 12, paddingVertical: 9, borderRadius: 8, backgroundColor: `${theme.colors.statusDanger}26` },
+      danger: { ...button, backgroundColor: theme.colors.statusDanger },
+      dangerText: { color: theme.colors.accentForeground, fontWeight: "600" },
       list: {
         borderWidth: 1,
         borderColor: theme.colors.border,

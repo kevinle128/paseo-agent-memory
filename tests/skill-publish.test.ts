@@ -1082,6 +1082,35 @@ describe("a plugin of Codex, Cursor or Antigravity", () => {
     expect(await svc.publish(input(codexSource, FILES, "warp"))).toEqual({ state: "requested", fileCount: 2 });
   });
 
+  it("previews and publishes a plugin while the list of another marketplace fails", async () => {
+    const run = async (argv: string[]) => {
+      if (argv[1] === "marketplace") return JSON.stringify({ marketplaces: [{ name: "broken-market", root }, { name: "warp-market", root: codexDir }] });
+      if (argv[argv.indexOf("-m") + 1] === "broken-market") throw new Error("refused");
+      return JSON.stringify({ installed: [{ pluginId: "warp@warp-market", name: "warp", marketplaceName: "warp-market", version: "1.0.0", enabled: true, source: { source: "local", path: codexDir } }] });
+    };
+    const { svc } = setup({ codexPlugins: (marketplace) => detectCodexPlugins(run, "/no-such-home", marketplace) });
+
+    expect((await svc.preview({ kind: "plugin", source: codexSource })).state).toBe("ok");
+    expect(await svc.publish(input(codexSource, FILES, "warp"))).toEqual({ state: "requested", fileCount: 2 });
+    // A plugin of the marketplace that cannot be listed is a failure, not a plugin that is gone.
+    expect(await svc.preview({ kind: "plugin", source: { codexMarketplace: "broken-market", codexPlugin: "warp" } })).toEqual({ state: "error", code: "bad_response" });
+  });
+
+  it("previews and publishes a plugin while Codex refuses to list the marketplaces", async () => {
+    const codexHome = join(root, "codex-home");
+    await writeFile(join(codexHome, "config.toml"), `[marketplaces.warp-market]\nsource_type = "local"\nsource = "${codexDir}"\n`);
+    const run = async (argv: string[]) => {
+      if (argv[1] === "marketplace") {
+        throw Object.assign(new Error("codex failed"), { stderr: "Error: failed to load marketplace(s):\n- `broken-market` at /srv/broken: marketplace root does not contain a supported manifest\n" });
+      }
+      return JSON.stringify({ installed: [{ pluginId: "warp@warp-market", name: "warp", marketplaceName: "warp-market", version: "1.0.0", enabled: true, source: { source: "local", path: codexDir } }] });
+    };
+    const { svc } = setup({ codexPlugins: (marketplace) => detectCodexPlugins(run, "/no-such-home", marketplace, codexHome) });
+
+    expect((await svc.preview({ kind: "plugin", source: codexSource })).state).toBe("ok");
+    expect(await svc.publish(input(codexSource, FILES, "warp"))).toEqual({ state: "requested", fileCount: 2 });
+  });
+
   it.each([
     ["the home folder", "person", undefined],
     ["a folder above the home folder", ".", undefined],

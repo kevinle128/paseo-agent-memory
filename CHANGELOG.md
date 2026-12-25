@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.17.2](https://github.com/kevinle128/paseo-agent-memory/compare/v0.17.1...v0.17.2) (2026-12-25)
+
+
+### Bug Fixes
+
+* serve every harness and run the memory recall again ([#105](https://github.com/kevinle128/paseo-agent-memory/issues/105)) ([ee624d1](https://github.com/kevinle128/paseo-agent-memory/commit/ee624d10e986773847b9d82ca6504d5ada23ea71))
+
 ## [0.17.1](https://github.com/kevinle128/paseo-agent-memory/compare/v0.17.0...v0.17.1) (2026-12-25)
 
 

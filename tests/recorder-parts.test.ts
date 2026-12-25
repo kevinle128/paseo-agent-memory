@@ -8,7 +8,7 @@ import { tmp } from "./support/recorder-harness";
 import { classifyHttp, classifyWsFrame, resetFrom, usageSignal } from "../recorder/quota.mjs";
 import { openQueue, readQueue } from "../server/recorder-queue.mjs";
 // @ts-expect-error plain ESM without types
-import { pidFromNetstat } from "../recorder/netstat.mjs";
+import { pidFromLsof, pidFromNetstat } from "../recorder/netstat.mjs";
 // @ts-expect-error plain ESM without types
 import { WsDecoder } from "../recorder/ws.mjs";
 // @ts-expect-error plain ESM without types
@@ -323,5 +323,34 @@ describe("calling process on Windows (netstat)", () => {
     expect(pidFromNetstat(out, 51300, 18463, 4321)).toBeNull();
     expect(pidFromNetstat(out, 60000, 18463, 4321)).toBeNull();
     expect(pidFromNetstat("", 51234, 18463, 4321)).toBeNull();
+  });
+});
+
+describe("calling process on macOS and Linux (lsof -Fpn)", () => {
+  /** `p<pid>` starts a process; each `f<fd>` and `n<local>-><remote>` pair below it is one connection. */
+  const lsof = (...processes: [number, ...string[]][]) => processes.map(([pid, ...names]) => [`p${pid}`, ...names.flatMap((name, i) => [`f${i + 10}`, `n${name}`])].join("\n")).join("\n") + "\n";
+  const recorder: [number, ...string[]] = [4321, "127.0.0.1:18463->127.0.0.1:51234"];
+  const client: [number, ...string[]] = [7788, "127.0.0.1:51234->127.0.0.1:18463"];
+
+  it("finds the process of the client's own connection, also when another process with the same port number is listed first", () => {
+    const other: [number, ...string[]] = [2071, "[::1]:51234->[::1]:40000", "10.0.0.5:51234->10.0.0.9:443"];
+    expect(pidFromLsof(lsof(other, recorder, client), 51234, 18463, 4321)).toBe(7788);
+    expect(pidFromLsof(lsof([7788, "127.0.0.1:50000->127.0.0.1:9229", client[1]!]), 51234, 18463, 4321)).toBe(7788);
+  });
+
+  it("answers nothing when the port number is on the remote side, or the other end is not the recorder", () => {
+    const toPort: [number, ...string[]] = [2071, "127.0.0.1:60001->127.0.0.1:51234", "127.0.0.1:51234->127.0.0.1:60001"];
+    expect(pidFromLsof(lsof(toPort, recorder), 51234, 18463, 4321)).toBeNull();
+    expect(pidFromLsof(lsof([2071, "127.0.0.1:51234->127.0.0.1:184630"], [2072, "127.0.0.1:151234->127.0.0.1:18463"]), 51234, 18463, 4321)).toBeNull();
+  });
+
+  it("answers nothing for the recorder's own connection", () => {
+    expect(pidFromLsof(lsof(recorder), 51234, 18463, 4321)).toBeNull();
+    expect(pidFromLsof(lsof([4321, client[1]!]), 51234, 18463, 4321)).toBeNull();
+  });
+
+  it("answers nothing when there is no name line", () => {
+    expect(pidFromLsof("", 51234, 18463, 4321)).toBeNull();
+    expect(pidFromLsof("p7788\nf12\np4321\nf16\n", 51234, 18463, 4321)).toBeNull();
   });
 });

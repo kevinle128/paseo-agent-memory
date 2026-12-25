@@ -11,7 +11,7 @@ import net from "node:net";
 import { join } from "node:path";
 import tls from "node:tls";
 import { HttpParser, parseHeaders } from "./http-parser.mjs";
-import { pidFromNetstat } from "./netstat.mjs";
+import { pidFromLsof, pidFromNetstat } from "./netstat.mjs";
 import { createPki } from "./pki.mjs";
 import { classifyHttp, classifyWsFrame, usageSignal } from "./quota.mjs";
 import { openQueue } from "../server/recorder-queue.mjs";
@@ -331,11 +331,10 @@ function pidOfPort(port, which = 0) {
       });
     }
     if (which >= LSOF.length) return resolve(null);
-    execFile(LSOF[which], ["-nP", `-iTCP:${port}`, "-sTCP:ESTABLISHED", "-Fp"], { timeout: 1500 }, (error, stdout) => {
+    execFile(LSOF[which], ["-nP", `-iTCP:${port}`, "-sTCP:ESTABLISHED", "-Fpn"], { timeout: 1500 }, (error, stdout) => {
       if (error?.code === "ENOENT") return resolve(pidOfPort(port, which + 1));
       if (error && !stdout) return resolve(null);
-      const pids = [...String(stdout).matchAll(/^p(\d+)$/gm)].map((m) => Number(m[1])).filter((p) => p !== process.pid);
-      resolve(pids[0] ?? null);
+      resolve(pidFromLsof(stdout, port, server.address()?.port, process.pid));
     });
   });
 }

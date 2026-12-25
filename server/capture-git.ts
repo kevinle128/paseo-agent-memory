@@ -38,7 +38,11 @@ export interface GitManifest {
     /** Paths of the submodules that are initialised on this machine (their folder holds a `.git`), sorted; empty when none. */
     initialized: string[];
   };
-  changes?: { repos: { path: string; diff: GitBlob; untracked: GitUntracked[] }[] };
+  changes?: {
+    /** How `tree_hash` of the mark was computed. Absent in a manifest of an older plugin, which hashed the bytes of every file. */
+    tree_hash_version?: typeof TREE_HASH_VERSION;
+    repos: { path: string; diff: GitBlob; untracked: GitUntracked[] }[];
+  };
 }
 
 /** What a turn mark carries: the manifest by reference and the workspace hash, so the mark is small however large the workspace is. */
@@ -90,6 +94,8 @@ export const CHUNK_BYTES = 48 * 1024;
  */
 const INLINE_BYTES = 4096;
 const INLINE_BUDGET = Number.POSITIVE_INFINITY;
+/** Version 2 is built from the object ids of git; the replay tool of Agent-Memory holds the same definition. */
+export const TREE_HASH_VERSION = 2;
 const GIT_TIMEOUT_MS = 120_000;
 const FILE_BATCH = 32;
 const REFS_SUFFIX = ".refs";
@@ -336,41 +342,90 @@ export function createGitCapture(deps: { dir: string; now(): number }) {
     return { sha, size: Number(st.size), mode: Number(st.mode) };
   }
 
-  /** The files of a repo that a workspace holds: tracked files that exist and untracked files that are not ignored. A folder (a nested repo) is no file. */
-  async function filesOf(repo: Repo): Promise<{ name: string; full: string }[]> {
-    const names = new Set((await gitText(repo.dir, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"])).split("\0").filter(Boolean));
-    return [...names].map((name) => ({ name, full: join(repo.dir, name) }));
+  /**
+   * What git holds for each file of a repo: the index as it is, except for the files that differ from it and the untracked ones, which
+   * are hashed from disk. So only changed files are read, and the index goes through as a stream: a repo can hold hundreds of
+   * thousands of files. The listing is `path\0kind:oid\n` in path order, with kind `f` (file), `x` (exec bit) or `l` (symlink), and
+   * the object id that `git add` would give the file. A folder (a nested repo, a submodule) is no file.
+   */
+  async function listingHash(dir: string, untracked: string[]): Promise<string> {
+    const changed = (await gitText(dir, ["diff-files", "--name-only", "-z", "--ignore-submodules=all"])).split("\0").filter(Boolean);
+    const names = [...new Set([...changed, ...untracked])];
+    const algorithm = (await gitText(dir, ["rev-parse", "--show-object-format"])).trim();
+    // Without a usable exec bit on disk (Windows) git takes the one of the index.
+    const execOnDisk = (await gitText(dir, ["config", "--bool", "core.fileMode"], { ok: true })).trim() !== "false";
+    /** The line of each file that is not taken from the index; null for one that is gone. */
+    const own = new Map<string, { kind?: string; oid: string } | null>();
+    const files: string[] = [];
+    for (let i = 0; i < names.length; i += FILE_BATCH) {
+      await Promise.all(
+        names.slice(i, i + FILE_BATCH).map(async (name) => {
+          const full = join(dir, name);
+          const st = await lstat(full).catch(() => null);
+          if (st?.isSymbolicLink()) {
+            const target = Buffer.from(await readlink(full));
+            own.set(name, { kind: "l", oid: createHash(algorithm).update(`blob ${target.length}\0`).update(target).digest("hex") });
+          } else if (st?.isFile()) {
+            own.set(name, { kind: execOnDisk ? (st.mode & 0o100 ? "x" : "f") : undefined, oid: "" });
+            files.push(name);
+          } else own.set(name, null);
+        }),
+      );
+    }
+    if (files.length > 0) {
+      // One path per line; git reads a path in quotes with escapes, which is the only way to give it a line break.
+      const quoted = files.map((f) => (/["\\\n]/.test(f) ? `"${f.replace(/["\\]/g, "\\$&").replaceAll("\n", "\\n")}"` : f));
+      const oids = (await gitText(dir, ["hash-object", "--stdin-paths"], { input: `${quoted.join("\n")}\n` })).trim().split("\n");
+      if (oids.length !== files.length) throw new GitSnapshotError("git hash-object did not answer for every file");
+      files.forEach((f, i) => (own.get(f)!.oid = oids[i]!));
+    }
+    const sorted = [...own].map(([name, what]) => ({ path: Buffer.from(name), what })).sort((x, y) => Buffer.compare(x.path, y.path));
+
+    const hash = createHash("sha256");
+    const add = (path: Buffer, kind: string, oid: string) => void hash.update(path).update(`\0${kind}:${oid}\n`);
+    let next = 0;
+    const addOwn = () => {
+      const { path, what } = sorted[next++]!;
+      if (what) add(path, what.kind ?? "f", what.oid);
+    };
+    // `<mode> <oid> <stage>\t<path>\0`, sorted by the bytes of the path. An unmerged path has several entries, all of them changed.
+    const entry = (line: Buffer) => {
+      const tab = line.indexOf(9);
+      const path = line.subarray(tab + 1);
+      const [mode, oid] = line.toString("latin1", 0, tab).split(" ") as [string, string];
+      const kind = mode === "120000" ? "l" : mode === "100755" ? "x" : "f";
+      while (next < sorted.length && Buffer.compare(sorted[next]!.path, path) < 0) addOwn();
+      const same = next < sorted.length && sorted[next]!.path.equals(path);
+      if (same && sorted[next]!.what) sorted[next]!.what!.kind ??= kind;
+      if (!same && mode !== "160000") add(path, kind, oid);
+    };
+    await runGit(dir, ["ls-files", "-s", "-z"], async (out) => {
+      let rest: Buffer = Buffer.alloc(0);
+      for await (const c of out) {
+        const data = rest.length > 0 ? Buffer.concat([rest, c]) : c;
+        let from = 0;
+        for (let end = data.indexOf(0); end !== -1; end = data.indexOf(0, from)) {
+          entry(data.subarray(from, end));
+          from = end + 1;
+        }
+        rest = data.subarray(from);
+      }
+    });
+    while (next < sorted.length) addOwn();
+    return hash.digest("hex");
   }
 
   /**
-   * Hash of the tracked workspace: the top repo and every submodule, each file as path, kind (`f` file, `x` executable, `l` symlink)
-   * and sha256 of its bytes (the target for a link), sorted by the UTF-8 bytes of the path. No `.git`, no ignored files, and a
-   * folder that holds a nested repo is skipped. A replay computes the same hash from its folder.
+   * Hash of the workspace (`TREE_HASH_VERSION`): sha256 over `repo\0<hash of its listing>\n` for the top repo (`.`) and every
+   * initialised submodule, sorted by the UTF-8 bytes of the repo path. A replay computes the same hash from its folder.
    */
-  async function treeHash(top: Repo, subs: Record<string, string>): Promise<string> {
-    const repos: Repo[] = [top];
-    for (const path of Object.keys(subs)) {
-      const dir = join(top.dir, path);
-      if (await stat(join(dir, ".git")).then(() => true, () => false)) repos.push({ path, dir });
-    }
-    const entries = new Map<string, string>();
-    for (const repo of repos) {
-      const files = await filesOf(repo);
-      for (let i = 0; i < files.length; i += FILE_BATCH) {
-        await Promise.all(
-          files.slice(i, i + FILE_BATCH).map(async ({ name, full }) => {
-            const st = await lstat(full).catch(() => null);
-            if (!st) return;
-            const rel = repo.path === "." ? name : `${repo.path}/${name}`;
-            if (st.isSymbolicLink()) entries.set(rel, `l:${sha256Of(await readlink(full))}`);
-            else if (st.isFile()) entries.set(rel, `${st.mode & 0o100 ? "x" : "f"}:${(await fileSha(full)).sha}`);
-          }),
-        );
-      }
-    }
+  async function treeHash(top: Repo, initialized: string[], untracked: Map<string, string[]>): Promise<string> {
     const hash = createHash("sha256");
-    const sorted = [...entries].map(([rel, what]) => [Buffer.from(rel), what] as const).sort((a, b) => Buffer.compare(a[0], b[0]));
-    for (const [rel, what] of sorted) hash.update(Buffer.concat([rel, Buffer.from(`\0${what}\n`)]));
+    const paths = [".", ...initialized].map((p) => Buffer.from(p)).sort(Buffer.compare);
+    for (const path of paths) {
+      const name = path.toString();
+      hash.update(path).update(`\0${await listingHash(join(top.dir, name), untracked.get(name) ?? [])}\n`);
+    }
     return hash.digest("hex");
   }
 
@@ -406,14 +461,17 @@ export function createGitCapture(deps: { dir: string; now(): number }) {
    * again); `store` copies it to the spool, and is called only when the changes are to be sent.
    */
   async function changesOf(repos: Repo[], others: Repo[], heads: Record<string, string>, budget: { left: number }) {
-    const value: NonNullable<GitManifest["changes"]> = { repos: [] };
+    const value: NonNullable<GitManifest["changes"]> = { tree_hash_version: TREE_HASH_VERSION, repos: [] };
+    /** The untracked names of every repo, by path; the workspace hash uses them too, so the folders are walked once. */
+    const names = new Map<string, string[]>();
     const later: (() => Promise<void>)[] = [];
     const keys: unknown[] = [];
     for (const repo of [...repos, ...others]) {
       const diff = await patchBlob(repo, [heads[repo.path]!], budget);
       const untracked: GitUntracked[] = [];
-      const names = (await gitText(repo.dir, ["ls-files", "--others", "--exclude-standard", "-z"])).split("\0").filter(Boolean);
-      for (const name of names) {
+      const found = (await gitText(repo.dir, ["ls-files", "--others", "--exclude-standard", "-z"])).split("\0").filter(Boolean);
+      names.set(repo.path, found);
+      for (const name of found) {
         const full = join(repo.dir, name);
         const st = await lstat(full).catch(() => null);
         if (!st) continue;
@@ -444,7 +502,7 @@ export function createGitCapture(deps: { dir: string; now(): number }) {
     const store = async () => {
       for (let i = 0; i < later.length; i += FILE_BATCH) await Promise.all(later.slice(i, i + FILE_BATCH).map((f) => f()));
     };
-    return { value, digest: sha256Of(JSON.stringify(keys)), store };
+    return { value, digest: sha256Of(JSON.stringify(keys)), names, store };
   }
 
   return {
@@ -491,7 +549,7 @@ export function createGitCapture(deps: { dir: string; now(): number }) {
       if (!moved && changes.digest === prev!.changes) return {};
       await changes.store();
       const top = repos[0]!;
-      const tree_hash = await treeHash(top, subs);
+      const tree_hash = await treeHash(top, initialized, changes.names);
       const manifest: GitManifest = { ...(checkpoint ? { checkpoint } : {}), changes: changes.value };
       const ref = await spool.putBytes(Buffer.from(JSON.stringify(manifest)));
       await spool.nameRefs(ref.sha256, innerRefs(manifest));

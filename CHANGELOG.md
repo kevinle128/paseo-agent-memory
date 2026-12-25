@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.17.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.16.0...v0.17.0) (2026-12-25)
+
+
+### Features
+
+* send only the added skill when a skill joins a team plugin ([#100](https://github.com/kevinle128/paseo-agent-memory/issues/100)) ([e937eb9](https://github.com/kevinle128/paseo-agent-memory/commit/e937eb9790e8a7562a41050d20c57bce4bd4e6a3))
+
 ## [0.16.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.15.0...v0.16.0) (2026-12-25)
 
 

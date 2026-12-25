@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.16.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.15.0...v0.16.0) (2026-12-25)
+
+
+### Features
+
+* keep the good Codex plugin sources when one is broken and repair it from the upload list ([#98](https://github.com/kevinle128/paseo-agent-memory/issues/98)) ([5b6b473](https://github.com/kevinle128/paseo-agent-memory/commit/5b6b473e6c0b251b0cf7740a6b2160907e5f35ce))
+
 ## [0.15.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.14.0...v0.15.0) (2026-12-24)
 
 

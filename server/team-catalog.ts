@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, type Hash } from "node:crypto";
 import { chmod, lstat, mkdir, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join, relative, sep } from "node:path";
 import { skillOfPath } from "../shared/team-changes";
@@ -78,18 +78,21 @@ export interface TeamCatalogDeps {
   platform?: NodeJS.Platform;
 }
 
+/** Adds one file to the team catalog hash. The caller adds the files in code-unit order of their paths. */
+export function addCatalogFile(hash: Hash, file: PreparedCatalogFile): void {
+  hash.update(file.path, "utf8");
+  hash.update("\0", "utf8");
+  hash.update(file.executable ? "1" : "0", "utf8");
+  hash.update("\0", "utf8");
+  hash.update(file.bytes);
+  hash.update("\0", "utf8");
+}
+
 /** Byte-for-byte team catalog hash. Paths are already in code-unit order. */
 export function hashTeamCatalogFiles(files: readonly PreparedCatalogFile[]): string {
   const ordered = [...files].sort((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0));
   const hash = createHash("sha256");
-  for (const file of ordered) {
-    hash.update(file.path, "utf8");
-    hash.update("\0", "utf8");
-    hash.update(file.executable ? "1" : "0", "utf8");
-    hash.update("\0", "utf8");
-    hash.update(file.bytes);
-    hash.update("\0", "utf8");
-  }
+  for (const file of ordered) addCatalogFile(hash, file);
   return hash.digest("hex");
 }
 

@@ -52,6 +52,7 @@ import { createInventoryApi } from "./server/inventory-api";
 import { createInventorySync } from "./server/inventory-sync";
 import { localSkillNameError } from "./shared/inventory";
 import { createSkillUsageHook } from "./server/skill-usage";
+import { createSkillSync } from "./server/skill-sync";
 import { createTeamCatalogSync } from "./server/team-catalog";
 import { createTaskSessionReporter } from "./server/task-session";
 import { createTeamAgentTool, createTeamToolHook } from "./server/team-agent-tool";
@@ -225,6 +226,15 @@ export default function contribute(server: PluginServerContext) {
   });
   // The opt-in change and the sync that acts on it share one slot, so no other pass sees one without the other.
   const changePlugin = createPluginChange({ enqueue, teamCatalog, sync: ({ force }) => syncPass({ force }), store });
+  // Sends the skills that the person uses. The reports and the task sessions below feed it.
+  const skillSync = createSkillSync({
+    store,
+    readSettings,
+    api,
+    paths,
+    env: process.env,
+    signal: lifetime.signal,
+  });
   const inventory = createInventorySync({
     store,
     readSettings,
@@ -233,6 +243,7 @@ export default function contribute(server: PluginServerContext) {
     env: process.env,
     beforeScan: () => publishLocal().then(() => undefined),
     whenSignedOut: () => managedHome.reconcile().then(() => undefined),
+    afterReport: (workspaces) => skillSync.afterReport(workspaces),
   });
   // The Codex hooks live in hooks.json only; the proxy installer writes them into config.toml, so this runs after it.
   const codexCommand = codexHookCommand(paths.home);
@@ -465,6 +476,7 @@ export default function contribute(server: PluginServerContext) {
     api,
     readSettingsOrigin: async () => toMachineSettings(await settings.read()).origin,
     git: gitIdentity,
+    onBound: (sessionId, scope, teamId) => skillSync.noteBinding(sessionId, scope, teamId),
     now: Date.now,
     log: (message) => console.error(message),
   });
@@ -507,6 +519,7 @@ export default function contribute(server: PluginServerContext) {
       store,
       readSettings,
       api,
+      sync: skillSync,
       paths,
       env: process.env,
       now: Date.now,

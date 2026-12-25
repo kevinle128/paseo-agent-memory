@@ -210,13 +210,17 @@ const MANAGED_NAME = "managed.json";
 const AGENT_STATE_NAME = "device-agent.json";
 const TASK_SESSIONS_NAME = "task-sessions.json";
 const SKILL_COPIES_NAME = "skill-copies.json";
+const SKILL_SYNC_NAME = "skill-sync.json";
+
+/** The server and account that something was reported to. */
+const AccountScope = z.object({ origin: z.string(), userId: z.string() });
 
 /**
  * One Plane-linked pane as the task-session reporter tracks it. It holds no secret: the Paseo agent id is the key of the
  * file, and `scope` says which server and account the pane was reported to. Times are epoch milliseconds.
  */
 const TaskSessionRecord = z.object({
-  scope: z.object({ origin: z.string(), userId: z.string() }),
+  scope: AccountScope,
   taskId: z.string().min(1),
   planeHost: z.string().min(1),
   workspaceSlug: z.string().min(1),
@@ -245,6 +249,30 @@ const TaskSessionsFile = z.object({
   sessions: z.record(z.string(), TaskSessionRecord),
 });
 export type TaskSessionsFile = z.infer<typeof TaskSessionsFile>;
+
+/**
+ * What the sync of used skills keeps, per account: the teams that each pane was bound to with the time, and per folder
+ * and team whether the folder still has to be sent, which content the server refused, and which reason was reported
+ * for a folder that cannot be sent. No file content.
+ */
+const SkillSyncFile = z.object({
+  version: z.literal(1),
+  sessions: z.record(z.string(), z.array(z.object({ scope: AccountScope, teamId: z.string(), at: z.number() }))),
+  folders: z.array(
+    z.object({
+      scope: AccountScope,
+      machineId: z.string(),
+      harness: z.string(),
+      rootKind: z.string(),
+      relativePath: z.string(),
+      teamId: z.string(),
+      toSync: z.boolean(),
+      refusedHash: z.string().nullable(),
+      reported: z.object({ reason: z.string(), path: z.string().nullable() }).nullable(),
+    }),
+  ),
+});
+export type SkillSyncFile = z.infer<typeof SkillSyncFile>;
 
 /**
  * What this machine keeps about skill copies: what it installed (so a crash or a second plugin process never
@@ -341,6 +369,8 @@ export function createStore(dir: string) {
     deletePending: () => rm(join(dir, PENDING_NAME), { force: true }),
     readSkillCopies: () => readValidated(SKILL_COPIES_NAME, SkillCopiesFile),
     writeSkillCopies: (file: SkillCopiesFile) => writePrivate(SKILL_COPIES_NAME, file),
+    readSkillSync: () => readValidated(SKILL_SYNC_NAME, SkillSyncFile),
+    writeSkillSync: (file: SkillSyncFile) => writePrivate(SKILL_SYNC_NAME, file),
     readTaskSessions: () => readValidated(TASK_SESSIONS_NAME, TaskSessionsFile),
     writeTaskSessions: (file: TaskSessionsFile) => writePrivate(TASK_SESSIONS_NAME, file),
     readHarness: () => readValidated(HARNESS_NAME, HarnessFile),

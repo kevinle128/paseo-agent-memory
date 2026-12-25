@@ -103,7 +103,7 @@ async function fixture() {
     thirdPartyRoots: [{ dir: third, harness: "claude" }],
     now: () => Date.parse("2026-06-01T00:00:00.000Z"),
   });
-  return { home, workspace, installId, store, sync, settings };
+  return { home, workspace, installId, store, sync, settings, paths };
 }
 
 function queueExchange(items: LocalInventoryRow[]): void {
@@ -563,3 +563,27 @@ describe("inventory sync", () => {
   });
 });
 
+
+describe("after the report", () => {
+  it("tells the listener the workspaces that the sent report covered, and only when the report was sent", async () => {
+    const { paths, store, workspace } = await fixture();
+    const installId = await store.loadOrCreateInstallId();
+    await store.writeCredential(credential(installId, "2099-01-01T00:00:00.000Z"));
+    const reported: (readonly string[])[] = [];
+    const sync = createInventorySync({
+      store,
+      readSettings: async () => ({ origin: panel.origin, deviceName: "laptop", instanceId: "inst-1" }),
+      api: createInventoryApi({ signal: lifetime.signal }),
+      paths,
+      env: { PATH: "" },
+      systemDirs: [],
+      afterReport: (workspaces) => void reported.push(workspaces),
+    });
+    panel.queue("inventory-replace", { status: 500, body: { code: 50000 } }, { body: { code: 0 } });
+    panel.queue("inventory-list", { body: { code: 0, data: { items: [] } } });
+    await sync.rescan([workspace]);
+    expect(reported).toEqual([]);
+    await sync.rescan([workspace]);
+    expect(reported).toEqual([[workspace]]);
+  });
+});

@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.21.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.20.0...v0.21.0) (2026-12-25)
+
+
+### Features
+
+* compare synced skill versions and help rename two skills of one name ([#118](https://github.com/kevinle128/paseo-agent-memory/issues/118)) ([5070c53](https://github.com/kevinle128/paseo-agent-memory/commit/5070c531d7e5ae2818ff3408a390507728a7d57d))
+
+
+### Bug Fixes
+
+* scan each repo once per snapshot and hash an untracked file only after it changed ([#116](https://github.com/kevinle128/paseo-agent-memory/issues/116)) ([42ae52f](https://github.com/kevinle128/paseo-agent-memory/commit/42ae52fc46c9fb294e02d5d3d13b66014dba4d5a))
+
 ## [0.20.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.19.0...v0.20.0) (2026-12-25)
 
 

@@ -58,7 +58,7 @@ import {
   type TeamCard,
   updateNotice,
 } from "./skill-hub-view";
-import { TEAM_REQUEST_REASON_MAX, type HubBranchCode, type HubRequest, type HubTab, type TeamRequestErrorCode } from "../shared/skill-hub";
+import { TEAM_REQUEST_REASON_MAX, type HubBranchCode, type HubCommandFailure, type HubRequest, type HubSyncTarget, type HubTab, type TeamRequestErrorCode } from "../shared/skill-hub";
 import type { InventoryHarnessId } from "../shared/inventory";
 import type { TeamChangeErrorCode, TeamChangesInput } from "../shared/team-changes";
 import type { AccountStatus } from "../shared/status";
@@ -214,6 +214,23 @@ const isNote = (issue: TeamCard["issues"][number]) => issue.code === "replaced_l
 /** The issues that need action. */
 function problems(item: Pick<TeamCard, "issues">): TeamCard["issues"] {
   return item.issues.filter((issue) => !isNote(issue));
+}
+
+type CauseKey =
+  | `hub.issue.${"claude" | "codex"}_plugin_command_failed_${"spawn" | "timeout"}`
+  | `hub.issue.codex_plugin_command_failed_${"settings" | "settings_line"}`;
+
+/** The text of a failed claude or codex command that names why it failed. */
+function causeText(
+  t: (key: CauseKey, vars?: Record<string, string | number>) => string,
+  cause: HubCommandFailure,
+  targetId: HubSyncTarget | undefined,
+): string {
+  if (cause.reason === "settings") {
+    const { file, line } = cause;
+    return line === undefined ? t("hub.issue.codex_plugin_command_failed_settings", { file }) : t("hub.issue.codex_plugin_command_failed_settings_line", { file, line });
+  }
+  return t(`hub.issue.${targetId === "codex" ? "codex" : "claude"}_plugin_command_failed_${cause.reason}`);
 }
 
 function branchLabel(
@@ -1360,6 +1377,10 @@ export function SkillHubScreen({
                   <Text key={issue.code} style={styles.muted}>
                     {t(`hub.issue.${issue.code}`, { skills: issue.removedSkills.join(", "), plugin: item.name })}
                   </Text>
+                ) : issue.cause ? (
+                  <Text key={issue.code} style={styles.error}>
+                    {causeText(t, issue.cause, issue.targetId)}
+                  </Text>
                 ) : null,
               )}
             </Pressable>
@@ -1621,7 +1642,9 @@ export function SkillHubScreen({
                   {issue.targetId ? `${harnessLabel(issue.targetId)}: ` : ""}
                   {issue.removedSkills
                     ? t(`hub.issue.${issue.code}`, { skills: issue.removedSkills.join(", "), plugin: selectedTeam.name })
-                    : t(`hub.issue.${issue.code}`)}
+                    : issue.cause
+                      ? causeText(t, issue.cause, issue.targetId)
+                      : t(`hub.issue.${issue.code}`)}
                 </Text>
               ))}
               {teamFailure(selectedTeam)}

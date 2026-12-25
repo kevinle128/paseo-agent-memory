@@ -101,6 +101,15 @@ export const HubSyncIssueCode = z.enum([
 ]);
 export type HubSyncIssueCode = z.infer<typeof HubSyncIssueCode>;
 
+/** Why a claude or codex command failed, for the causes that the card can name. */
+export const HubCommandFailure = z.discriminatedUnion("reason", [
+  z.object({ reason: z.literal("spawn") }).strict(),
+  z.object({ reason: z.literal("timeout") }).strict(),
+  /** Codex cannot read its settings file. `file` is the file name, without a folder. */
+  z.object({ reason: z.literal("settings"), file: z.string(), line: z.number().optional() }).strict(),
+]);
+export type HubCommandFailure = z.infer<typeof HubCommandFailure>;
+
 export const HubSyncIssue = z
   .object({
     kind: z.enum(["skill", "plugin"]),
@@ -110,6 +119,8 @@ export const HubSyncIssue = z
     targetId: HubSyncTarget.optional(),
     /** With `removal_held`: the skills the newer version removes, sorted. */
     removedSkills: z.array(z.string()).optional(),
+    /** With `claude_plugin_command_failed` or `codex_plugin_command_failed`: left out when the cause is not one of these. */
+    cause: HubCommandFailure.optional(),
   })
   .strict();
 export type HubSyncIssue = z.infer<typeof HubSyncIssue>;

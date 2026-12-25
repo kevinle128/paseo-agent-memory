@@ -27,6 +27,7 @@ import {
 import { CopySkillDialog } from "./copy-skill-dialog";
 import { SkillInbox } from "./skill-inbox";
 import { useSkillCopies } from "./skill-notices";
+import { SyncedPersonSelect, SyncedSkillsSection } from "./synced-skills-section";
 import { TeamSkillsSection } from "./team-skills-section";
 import { messages } from "./messages";
 import { PublishDialog, formatBytes } from "./publish-dialog";
@@ -45,6 +46,7 @@ import {
   inboxMessages,
   isOpenCopy,
   startingInboxFilter,
+  syncedInboxCards,
   teamSkillRows,
   skillHistory,
   skillHubLocation,
@@ -60,7 +62,7 @@ import { TEAM_REQUEST_REASON_MAX, type HubBranchCode, type HubRequest, type HubT
 import type { InventoryHarnessId } from "../shared/inventory";
 import type { TeamChangeErrorCode, TeamChangesInput } from "../shared/team-changes";
 import type { AccountStatus } from "../shared/status";
-import { inventoryListRpc, inventoryRescanRpc, pluginsInstalledRpc, skillHubRpc, statusRpc, teamInstallRpc, teamChangesRpc, teamDiscardRpc, teamPullRpc, teamRequestRpc, teamUninstallRpc, type TeamChangeResult, skillCopiesRpc, skillCopiesSeenRpc, skillCopyResolveRpc, skillCopyRpc, teamSkillsRpc } from "../shared/rpc";
+import { inventoryListRpc, inventoryRescanRpc, pluginsInstalledRpc, skillHubRpc, statusRpc, teamInstallRpc, teamChangesRpc, teamDiscardRpc, teamPullRpc, teamRequestRpc, teamUninstallRpc, type TeamChangeResult, skillCopiesRpc, skillCopiesSeenRpc, skillCopyResolveRpc, skillCopyRpc, teamSkillsRpc, skillsSyncedListRpc, skillsSyncedPeopleRpc } from "../shared/rpc";
 import type { CopyChoice, SkillCopiesState } from "../shared/skill-copies";
 import { mcp } from "../shared/settings";
 import { mcpEnabled } from "../shared/view";
@@ -285,6 +287,8 @@ export function SkillHubScreen({
   const requestCopy = useRpc(skillCopyRpc);
   const resolveCopy = useRpc(skillCopyResolveRpc);
   const markCopiesSeen = useRpc(skillCopiesSeenRpc);
+  const readSyncedPeople = useRpc(skillsSyncedPeopleRpc);
+  const readSyncedList = useRpc(skillsSyncedListRpc);
   const mcpState = useSettings(mcp);
   const [scope, setScope] = useState<ScopeFilter>("mine");
   const [periodDays, setPeriodDays] = useState<PeriodDays>(30);
@@ -296,6 +300,8 @@ export function SkillHubScreen({
   // Null until the user picks a filter: the Inbox then opens on what needs a choice.
   const [inboxFilter, setInboxFilter] = useState<InboxFilter | null>(null);
   const [copyTarget, setCopyTarget] = useState<string | null>(null);
+  // The person whose synced skills are shown. Null: the person who is signed in.
+  const [syncedPerson, setSyncedPerson] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [score, setScore] = useState<ScoreView | "average" | null>(null);
   // The key of the card whose detail is open. A plugin skill's key is `<plugin>:<skill>`.
@@ -349,6 +355,7 @@ export function SkillHubScreen({
     setPublishOpen(false);
     setPublishSkill(null);
     setPublishPlugin(null);
+    setSyncedPerson(null);
     setChangeTarget(null);
     setCompareTarget(null);
     setMergeTarget(null);
@@ -506,8 +513,29 @@ export function SkillHubScreen({
   const history = skillHistory(hubData, selected, now, periodDays);
   const selectedGroup = selected?.plugin ? (model.installed.all.find((group) => group.name === selected.plugin) ?? null) : null;
   const selectedTeam = model.team.find((item) => item.itemId === teamId) ?? null;
+  // The synced skills are read for the Skill part and for the cards of the Inbox. The keys are under the hub key, so
+  // Rescan and a change of account read them again.
+  const syncedWanted = isConnected && (model.tab === "skills" || inboxOpen);
+  const peopleQuery = useQuery({ queryKey: [...hubKey, "synced", "people"], queryFn: () => readSyncedPeople({}), enabled: syncedWanted });
+  const people = peopleQuery.data?.state === "connected" ? peopleQuery.data : undefined;
+  const self = peopleQuery.data && peopleQuery.data.state !== "signed_out" ? peopleQuery.data.self : undefined;
+  const selfId = self?.userId;
+  const ownSynced = useQuery({
+    queryKey: [...hubKey, "synced", "list", selfId],
+    queryFn: () => readSyncedList({ ownerUserId: selfId! }),
+    enabled: syncedWanted && selfId !== undefined,
+  });
+  // A person who can no longer be chosen falls back to the person who is signed in.
+  const chosenPerson = people?.teams.some((team) => team.members.some((member) => member.userId === syncedPerson)) ? syncedPerson! : selfId;
+  const chosenSynced = useQuery({
+    queryKey: [...hubKey, "synced", "list", chosenPerson],
+    queryFn: () => readSyncedList({ ownerUserId: chosenPerson! }),
+    enabled: syncedWanted && chosenPerson !== undefined,
+  });
+  const chosenName = people?.teams.flatMap((team) => team.members).find((member) => member.userId === chosenPerson)?.username ?? self?.username;
+  const peopleFailed = peopleQuery.data?.state === "failed" || (peopleQuery.isError && !peopleQuery.data);
   const shownFilter = inboxFilter ?? startingInboxFilter(copyState);
-  const inbox = inboxMessages(shownFilter, copyState, hubData?.state === "connected" ? hubData.sync : undefined);
+  const inbox = inboxMessages(shownFilter, copyState, hubData?.state === "connected" ? hubData.sync : undefined, syncedInboxCards(ownSynced.data));
   const reviewRequest = isConnected ? (model.requests.review.find((row) => row.requestId === reviewId) ?? null) : null;
   const reviewCatalogVersion =
     reviewRequest && hubData?.state === "connected"
@@ -1086,6 +1114,10 @@ export function SkillHubScreen({
   } else if (model.tab === "skills") {
     body = (
       <View style={{ gap: 12 }}>
+        {people && chosenPerson !== undefined ? <SyncedPersonSelect people={people} value={chosenPerson} styles={styles} onChange={setSyncedPerson} /> : null}
+        {/* The cards below are the skills of this machine, so they are not shown as those of another person. */}
+        {chosenPerson !== selfId ? null : (
+        <>
         <Text style={styles.lead}>{t("hub.myLead")}</Text>
         <View style={styles.row}>
           <TextInput value={skillQuery} onChangeText={(value) => { setSkillQuery(value); setSkillLimit(SKILL_PAGE); setPluginLimit(PLUGIN_PAGE); }} placeholder={t("hub.searchSkills")} style={styles.input} />
@@ -1261,6 +1293,19 @@ export function SkillHubScreen({
             <Text style={styles.text}>{t("hub.pluginsTitle")}</Text>
             <Text style={styles.muted}>{t("hub.pluginsEmpty")}</Text>
           </View>
+        ) : null}
+        </>
+        )}
+        {isConnected ? (
+          <SyncedSkillsSection
+            key={`synced:${sessionKey}:${chosenPerson}`}
+            person={chosenName ?? ""}
+            own={chosenPerson === selfId}
+            list={peopleQuery.data?.state === "signed_out" ? peopleQuery.data : chosenSynced.data}
+            failed={peopleFailed || (chosenSynced.isError && !chosenSynced.data)}
+            styles={styles}
+            onChanged={() => queryClient.invalidateQueries({ queryKey: [...hubKey, "synced"] })}
+          />
         ) : null}
       </View>
     );

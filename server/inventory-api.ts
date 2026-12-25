@@ -9,6 +9,7 @@ import {
   type LocalInventoryRow,
 } from "../shared/inventory";
 import { SkillCopyRow, TeamSkill } from "../shared/skill-copies";
+import { SyncedItem, type SyncedAction, type SyncedActionRefusal } from "../shared/skill-synced";
 import { SYNC_SEND_TIMEOUT_MS, SyncAnswer } from "../shared/skill-sync";
 import { buildReplacePayload, type ScannedSkill } from "./skill-scanner";
 
@@ -431,6 +432,23 @@ function rowOf(data: unknown): SkillCopyRow {
   return parsed.data;
 }
 
+const TeamMemberPage = z.object({
+  items: z.array(z.object({ user_id: z.string().min(1), username: z.string(), role: z.string() }).loose()),
+});
+/** The largest page Core gives. A shorter page is the last one. */
+const MEMBER_PAGE = 100;
+
+/** Core's stable `data.error_code` of an admin action on a synced copy. */
+const SYNC_ACTION_ERRORS: Record<string, SyncedActionRefusal> = {
+  SKILL_SYNC_ADMIN_REQUIRED: "not_admin",
+  SKILL_SYNC_SHARED_COPY: "shared_copy",
+  SKILL_SYNC_NOT_FOUND: "not_found",
+  SKILL_SYNC_NOT_A_COPY: "not_a_copy",
+};
+
+/** What a success of an admin action on a synced copy holds. */
+const SYNC_ACTION_DATA = { "sync/stop": z.object({}), "sync/allow": z.object({ folders: z.number() }) };
+
 /** A row this build cannot read is left out, so one newer field value does not stop the others. */
 function rowsOf<T>(data: unknown, schema: z.ZodType<T>): T[] {
   const page = z.object({ items: z.array(z.unknown()) }).safeParse(data);
@@ -594,7 +612,66 @@ export function createInventoryApi(opts: InventoryApiOptions) {
     return Envelope.parse(answer.json).data;
   }
 
+  /** The `data` of a sync route, or the `error_code` of its refusal. The body decides, never the status. It never throws. */
+  async function syncCall(route: string, origin: string, instanceId: string, key: string, body: Record<string, unknown>): Promise<{ data: unknown } | { errorCode: unknown }> {
+    let answer;
+    try {
+      answer = await send(route, `${origin}/api/v1/skill/${route}`, instanceId, key, { user_key: key, ...body });
+    } catch {
+      return { errorCode: undefined };
+    }
+    const envelope = Envelope.safeParse(answer.json);
+    if (answer.status === 200 && envelope.success && envelope.data.code === 0) return { data: envelope.data.data };
+    const data = (envelope.success ? envelope.data.data : undefined) as { error_code?: unknown } | null | undefined;
+    console.error(`${route} failed (${typeof data?.error_code === "string" ? "refused" : kindFor(answer.status, answer.json)})`);
+    return { errorCode: data?.error_code };
+  }
+
+  async function syncAction(route: "sync/stop" | "sync/allow", origin: string, instanceId: string, key: string, teamId: string, skillId: string): Promise<SyncedAction> {
+    const result = await syncCall(route, origin, instanceId, key, { team_id: teamId, skill_id: skillId });
+    if (!("data" in result)) return { ok: false, reason: SYNC_ACTION_ERRORS[String(result.errorCode)] ?? "failed" };
+    if (SYNC_ACTION_DATA[route].safeParse(result.data).success) return { ok: true };
+    console.error(`${route} failed (bad_response)`);
+    return { ok: false, reason: "failed" };
+  }
+
   return {
+    stopSkillSync: (origin: string, instanceId: string, key: string, teamId: string, skillId: string) => syncAction("sync/stop", origin, instanceId, key, teamId, skillId),
+    allowSkillSync: (origin: string, instanceId: string, key: string, teamId: string, skillId: string) => syncAction("sync/allow", origin, instanceId, key, teamId, skillId),
+
+    /** The synced copies of one person in one team. An item that this build cannot read is left out. */
+    async listSyncedSkills(
+      origin: string,
+      instanceId: string,
+      key: string,
+      teamId: string,
+      ownerUserId: string,
+    ): Promise<{ items: SyncedItem[] } | { error: "refused" | "unavailable" }> {
+      const result = await syncCall("sync/list", origin, instanceId, key, { team_id: teamId, owner_user_id: ownerUserId });
+      if (!("data" in result)) return { error: result.errorCode === "SKILL_SYNC_READ_REFUSED" ? "refused" : "unavailable" };
+      try {
+        return { items: rowsOf(result.data, SyncedItem) };
+      } catch {
+        console.error("sync/list failed (bad_response)");
+        return { error: "unavailable" };
+      }
+    },
+
+    /** Every active member of a team, or null when they cannot be read. */
+    async listTeamMembers(origin: string, instanceId: string, key: string, teamId: string): Promise<{ userId: string; username: string; role: string }[] | null> {
+      const members: { userId: string; username: string; role: string }[] = [];
+      for (;;) {
+        const { result, data } = await metaRequest("team-member/list", origin, instanceId, key, { team_id: teamId, limit: MEMBER_PAGE, offset: members.length });
+        const page = result.ok ? TeamMemberPage.safeParse(data) : undefined;
+        if (!page?.success) {
+          console.error(`team-member/list failed (${result.ok ? "bad_response" : result.kind})`);
+          return null;
+        }
+        members.push(...page.data.items.map((row) => ({ userId: row.user_id, username: row.username, role: row.role })));
+        if (page.data.items.length < MEMBER_PAGE) return members;
+      }
+    },
+
     async listTeamSkills(origin: string, instanceId: string, key: string): Promise<TeamSkill[]> {
       const data = await copyCall("team-skills/list", origin, instanceId, key, {});
       return rowsOf(data, TeamSkill);

@@ -483,3 +483,65 @@ describe("what the log holds", () => {
     for (const hidden of ["content-marker-9f3a", token, "server-detail-text", "BODY_TOO_LARGE", "fake-sync-key", h.home]) expect(all).not.toContain(hidden);
   });
 });
+
+describe("a folder that the server stopped", () => {
+  const stopped = async () => (await h.store.readSkillSync())?.folders.map((folder) => [folder.relativePath, folder.stopped === true]).filter(([, on]) => on).map(([path]) => path) ?? [];
+
+  it.each(["have", "need"] as const)("is marked when a use answers stopped, and cleared when a later use answers %s", async (later) => {
+    const dir = await h.skill("alpha", { "a.md": "a" });
+    const before = await h.snapshot(dir);
+    h.answers.of = () => "stopped";
+    await h.use(dir);
+    expect(await stopped()).toEqual(["alpha/SKILL.md"]);
+    expect(h.sends()).toEqual([]);
+    expect(await h.snapshot(dir)).toEqual(before);
+    h.answers.of = () => later;
+    await h.use(dir);
+    expect(await stopped()).toEqual([]);
+  });
+
+  it("is marked when a send answers stopped", async () => {
+    h.panel.queue("sync-send", { body: ok({ answer: "stopped", skill_id: "skl-2" }) });
+    await h.use(await h.skill("beta"));
+    expect(await stopped()).toEqual(["beta/SKILL.md"]);
+  });
+
+  it("is cleared when a later send answers have, also with no answer to the use", async () => {
+    h.answers.of = () => "stopped";
+    const dir = await h.skill("beta");
+    await h.use(dir);
+    // The use record fails, so the folder waits with no answer and keeps its mark until the send.
+    h.panel.queue("usage-record", refusal(50_001));
+    await h.use(dir);
+    expect(await stopped()).toEqual(["beta/SKILL.md"]);
+    await h.report();
+    expect(h.sends()).toHaveLength(1);
+    expect(await stopped()).toEqual([]);
+  });
+
+  it("is also marked for a folder that cannot be sent", async () => {
+    h.panel.queue("sync-send", refusal(50_001));
+    h.answers.of = () => "stopped";
+    await h.use(await h.skill("alpha", { "data.bin": Buffer.alloc(5_000_001, "a") }));
+    expect(await stopped()).toEqual(["alpha/SKILL.md"]);
+  });
+
+  it("stays marked over a restart and is not sent by a report", async () => {
+    h.answers.of = () => "stopped";
+    await h.use(await h.skill("alpha"));
+    h.restart();
+    await h.report();
+    expect(await stopped()).toEqual(["alpha/SKILL.md"]);
+    expect(h.sends()).toEqual([]);
+  });
+
+  it("is absent from a record file of an earlier version, which still reads", async () => {
+    await h.store.writeSkillSync({
+      version: 1,
+      sessions: {},
+      folders: [{ scope: { origin: canonicalOrigin(h.panel.origin), userId: SCOPE_USER }, machineId: "m", harness: "claude", rootKind: "claude_user", relativePath: "old/SKILL.md", teamId: "T1", toSync: true, refusedHash: null, reported: null }],
+    });
+    expect((await h.store.readSkillSync())?.folders).toHaveLength(1);
+    expect(await stopped()).toEqual([]);
+  });
+});

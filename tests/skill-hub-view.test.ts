@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { LocalInventoryRow } from "../shared/inventory";
 import type { InstalledPlugin } from "../shared/plugins";
 import type { HubRequest, HubUsageEvent, SkillHubSnapshot } from "../shared/skill-hub";
+import type { SyncedFolder, SyncedItem, SyncedList } from "../shared/skill-synced";
 import en from "../client/locales/en.json";
 import {
   HUB_PARTS,
@@ -22,6 +23,10 @@ import {
   historySkills,
   reviewBase,
   updateNotice,
+  personOptions,
+  shortDate,
+  syncedInboxCards,
+  syncedRows,
 } from "../client/skill-hub-view";
 
 const HASH = "a".repeat(64);
@@ -815,5 +820,240 @@ describe("team update notice, review base and history rows", () => {
     expect(historyRows(versions, "a").map((item) => item.version)).toEqual([1]);
     expect(historyRows(versions, "b").map((item) => item.version)).toEqual([3, 1]);
     expect(versions.map(historyKind)).toEqual(["files", "baseline", "first"]);
+  });
+});
+
+describe("the rows of the synced skills", () => {
+  const folder = (over: Partial<SyncedFolder> = {}): SyncedFolder => ({
+    machine_id: "aaaaaa-1111",
+    harness: "claude",
+    root_kind: "claude_user",
+    relative_path: "deploy-notes/SKILL.md",
+    folder_hashes: ["h1"],
+    synced_version: 2,
+    present: true,
+    reason: null,
+    ...over,
+  });
+  const item = (over: Partial<SyncedItem> = {}): SyncedItem => ({ skill_id: "skl-1", name: "deploy-notes", version: 2, stopped: null, folders: [folder()], ...over });
+  const stopped = { by: "u-admin", at_ms: 1 };
+  const rowsOf = (items: SyncedItem[], over: Partial<Parameters<typeof syncedRows>[1]> = {}) => syncedRows(items, {
+      machineId: "this-install",
+      isAdmin: false,
+      toSync: [],
+      label: (machine) => (machine.own ? "Máy này" : (machine.name ?? `Máy ${machine.id.slice(0, 6)}`)),
+      ...over,
+    });
+  const states = (items: SyncedItem[], over?: Partial<Parameters<typeof syncedRows>[1]>) => rowsOf(items, over).map((row) => row.state);
+
+  it("is stopped for every row of a copy that an admin removed, also with a reason", () => {
+    const rows = rowsOf([item({ name: null, version: null, stopped, folders: [folder({ reason: { code: "too_large", path: null }, present: false })] })]);
+    expect(rows.map((row) => [row.state, row.server])).toEqual([[{ kind: "stopped" }, { kind: "removed" }]]);
+  });
+
+  it("is gone for a folder that is not on the machine, also with a reason, and for a copy with no folder", () => {
+    expect(states([item({ folders: [folder({ present: false, reason: { code: "too_large", path: null } })] })])).toEqual([{ kind: "gone" }]);
+    const [row] = rowsOf([item({ folders: [] })]);
+    expect(row).toMatchObject({ name: "deploy-notes", machine: null, harness: null, state: { kind: "gone" }, server: { kind: "version", n: 2, at: null } });
+  });
+
+  it.each([
+    ["secret_found", "examples/run.sh"],
+    ["too_large", null],
+    ["too_many_files", null],
+    ["secret_found", null],
+    ["unreadable", null],
+    ["not_found", null],
+    ["not_a_skill", null],
+    ["case_collision", null],
+  ] as const)("shows the reason %s", (code, path) => {
+    expect(states([item({ folders: [folder({ reason: { code, path } })] })])).toEqual([{ kind: "reason", code, path }]);
+  });
+
+  it("waits when there is no copy, and no version is on the server", () => {
+    const [row] = rowsOf([item({ skill_id: null, name: null, version: null, folders: [folder({ synced_version: null, folder_hashes: [] })] })]);
+    expect(row).toMatchObject({ name: "deploy-notes", state: { kind: "waiting" }, server: { kind: "none" } });
+  });
+
+  it("waits, and does not claim a match, for a folder of a copy with no synced version", () => {
+    expect(states([item({ folders: [folder({ synced_version: null })] })])).toEqual([{ kind: "waiting" }]);
+  });
+
+  it("matches the folder when its synced version is the newest one", () => {
+    const [row] = rowsOf([item()]);
+    expect(row).toMatchObject({ state: { kind: "same" }, server: { kind: "version", n: 2 }, machine: { id: "aaaaaa-1111", name: null, own: false } });
+  });
+
+  it("waits instead of matching for a folder of this machine that still has to be sent", () => {
+    const mine = item({ folders: [folder({ machine_id: "this-install" })] });
+    const marks = [{ teamId: "T1", harness: "claude", rootKind: "claude_user", relativePath: "deploy-notes/SKILL.md" }];
+    expect(states([mine], { toSync: marks })).toEqual([{ kind: "waiting" }]);
+    expect(states([item()], { toSync: marks })).toEqual([{ kind: "same" }]);
+  });
+
+  it("says that a machine uses an old version when its content is an earlier one of another folder", () => {
+    const old = folder({ machine_id: "old-machine", folder_hashes: ["h1"], synced_version: 1 });
+    const fresh = folder({ machine_id: "new-machine", folder_hashes: ["h1", "h2"], synced_version: 2 });
+    const rows = rowsOf([item({ folders: [old, fresh] })]);
+    expect(Object.fromEntries(rows.map((row) => [row.machine!.id, row.state]))).toEqual({
+      "old-machine": { kind: "old", n: 1 },
+      "new-machine": { kind: "same" },
+    });
+  });
+
+  it("says that the skill changed differently when two folders went on from one version", () => {
+    const left = folder({ machine_id: "left", folder_hashes: ["h0", "h1"], synced_version: 2 });
+    const right = folder({ machine_id: "right", folder_hashes: ["h0", "h2"], synced_version: 3 });
+    expect(states([item({ version: 3, folders: [left, right] })])).toEqual([{ kind: "diverged" }, { kind: "diverged" }]);
+  });
+
+  const nameTest = (other: Partial<SyncedItem>, mine: string[] = ["a1"]) =>
+    rowsOf([
+      item({ folders: [folder({ machine_id: "left", machine_name: "MBP-02", folder_hashes: mine })] }),
+      item({ skill_id: "skl-2", folders: [folder({ machine_id: "right", machine_name: "WIN-07", folder_hashes: ["b1"] })], ...other }),
+    ]).map((row) => row.state);
+
+  it("marks both rows of two copies of one name that share no content, each with the machine of the other", () => {
+    expect(nameTest({})).toEqual([
+      { kind: "sameName", name: "deploy-notes", machine: { id: "right", name: "WIN-07", own: false } },
+      { kind: "sameName", name: "deploy-notes", machine: { id: "left", name: "MBP-02", own: false } },
+    ]);
+  });
+
+  it("does not mark two copies of one name that share an earlier content", () => {
+    expect(nameTest({ folders: [folder({ machine_id: "right", folder_hashes: ["h0", "h2"] })] }, ["h0", "h1"])).toEqual([{ kind: "same" }, { kind: "same" }]);
+  });
+
+  it("does not mark copies of different names, a waiting folder, or a copy whose other has no folder to name", () => {
+    expect(nameTest({ name: "other-notes" })).toEqual([{ kind: "same" }, { kind: "same" }]);
+    expect(nameTest({ skill_id: null, name: null, version: null })).toEqual([{ kind: "same" }, { kind: "waiting" }]);
+    expect(nameTest({ folders: [] }).filter((state) => state.kind === "sameName")).toEqual([]);
+  });
+
+  it("puts a reason before the name mark", () => {
+    const states = nameTest({ folders: [folder({ machine_id: "right", folder_hashes: ["b1"], reason: { code: "too_large", path: null } })] });
+    expect(states.map((state) => state.kind).sort()).toEqual(["reason", "sameName"]);
+  });
+
+  it("takes the name from the folder, also for a plugin layout, and has no name without a folder", () => {
+    const named = (relative_path: string) => rowsOf([item({ name: null, folders: [folder({ relative_path })] })])[0]!.name;
+    expect(named("old-notes/SKILL.md")).toBe("old-notes");
+    expect(named("ws-0123/.claude/old-notes/SKILL.md")).toBe("old-notes");
+    expect(rowsOf([item({ skill_id: "skl-9", name: null, version: null, stopped, folders: [] })])[0]).toMatchObject({ name: null, machine: null, state: { kind: "stopped" } });
+  });
+
+  it("has no delete button on a copy that a marketplace plugin folder feeds, because the server keeps it", () => {
+    const plugin = (root_kind: string) => folder({ root_kind, relative_path: "p/skills/pdf/SKILL.md" });
+    expect(rowsOf([item({ folders: [plugin("claude_plugin"), folder()] })], { isAdmin: true }).map((row) => row.action)).toEqual([null, null]);
+    expect(rowsOf([item({ folders: [plugin("codex_third_party"), folder()] })], { isAdmin: true }).map((row) => row.action)).toEqual(["stop", "stop"]);
+  });
+
+  it("orders the other machines by the label that is shown, also for a machine with no name", () => {
+    const at = (machine_id: string, name: string, machine_name?: string) => item({ skill_id: name, name, folders: [folder({ machine_id, ...(machine_name ? { machine_name } : {}) })] });
+    const rows = rowsOf([at("a2", "third", "WIN-07"), at("z9zzzz", "second"), at("a1", "first", "LAB-01")]);
+    expect(rows.map((row) => row.name)).toEqual(["first", "second", "third"]);
+  });
+
+  it("keeps the rows of two machines with one name apart", () => {
+    const at = (machine_id: string, name: string) => item({ skill_id: `${machine_id}-${name}`, name, folders: [folder({ machine_id, machine_name: "MBP-02" })] });
+    expect(rowsOf([at("m2", "alpha"), at("m1", "beta"), at("m2", "gamma"), at("m1", "delta")]).map((row) => row.name)).toEqual(["beta", "delta", "alpha", "gamma"]);
+  });
+
+  it("orders by machine, this one first, then by skill name, with rows of no machine last", () => {
+    const at = (machine_id: string, name: string, machine_name?: string) => item({ skill_id: `${machine_id}-${name}`, name, folders: [folder({ machine_id, ...(machine_name ? { machine_name } : {}) })] });
+    const rows = rowsOf([item({ name: "a-gone", skill_id: "x", folders: [] }), at("m2", "zeta", "WIN-07"), at("m1", "beta", "MBP-02"), at("m1", "alpha", "MBP-02"), at("this-install", "omega")]);
+    expect(rows.map((row) => row.name)).toEqual(["omega", "alpha", "beta", "zeta", "a-gone"]);
+  });
+
+  it("gives the admin one button for each state of the copy, and a member none", () => {
+    const items = [
+      item({ skill_id: "live" }),
+      item({ skill_id: "off", name: null, version: null, stopped }),
+      item({ skill_id: null, name: null, version: null }),
+    ];
+    expect(rowsOf(items, { isAdmin: true }).map((row) => row.action).sort()).toEqual(["allow", "stop", null].sort());
+    expect(rowsOf(items).map((row) => row.action)).toEqual([null, null, null]);
+  });
+
+  it("carries the version time and writes it as day and month", () => {
+    const [row] = rowsOf([item({ folders: [folder({ synced_at_ms: 5 })] })]);
+    expect(row!.server).toEqual({ kind: "version", n: 2, at: 5 });
+    expect(shortDate(new Date(2026, 11, 12, 10).getTime())).toBe("12/12");
+    expect(shortDate(new Date(2026, 2, 5, 10).getTime())).toBe("05/03");
+  });
+});
+
+describe("the people of the person select", () => {
+  const people = {
+    state: "connected" as const,
+    self: { userId: "u-an", username: "An" },
+    teams: [
+      { teamId: "T1", name: "Một", isAdmin: true, members: [{ userId: "u-an", username: "An" }, { userId: "u-binh", username: "Bình" }] },
+      { teamId: "T2", name: "Hai", isAdmin: true, members: [{ userId: "u-binh", username: "Bình" }, { userId: "u-chi", username: "Chi" }] },
+      { teamId: "T3", name: "Ba", isAdmin: false, members: [] },
+    ],
+  };
+
+  it("puts the person first, then each member of the admin teams once", () => {
+    expect(personOptions(people)).toEqual({
+      isAdmin: true,
+      options: [{ value: "u-an", label: "An" }, { value: "u-binh", label: "Bình" }, { value: "u-chi", label: "Chi" }],
+    });
+  });
+
+  it("holds only the person when the person is admin of no team", () => {
+    expect(personOptions({ ...people, teams: [people.teams[2]!] })).toEqual({ isAdmin: false, options: [{ value: "u-an", label: "An" }] });
+  });
+});
+
+describe("the inbox cards of removed copies", () => {
+  const here = (teamId: string, relativePath: string) => ({ teamId, harness: "claude", rootKind: "claude_user", relativePath });
+  const folder = (relative_path: string, machine_id = "this-install"): SyncedFolder => ({
+    machine_id, harness: "claude", root_kind: "claude_user", relative_path, folder_hashes: ["h1"], synced_version: 1, present: true, reason: null,
+  });
+  const removed = (skill_id: string, folders: SyncedFolder[]): SyncedItem => ({ skill_id, name: null, version: null, stopped: { by: "u-admin", at_ms: 1 }, folders });
+  const list = (over: Partial<Extract<SyncedList, { state: "connected" }>> = {}): SyncedList => ({
+    state: "connected", machineId: "this-install", teams: [], toSync: [], stopped: [], ...over,
+  });
+  const team = (teamId: string, items: SyncedItem[]) => ({ teamId, name: teamId, isAdmin: false, items });
+  const names = (value: SyncedList) => syncedInboxCards(value).map((card) => card.name);
+
+  it("gives one card for one removed copy, also with several folders and a local mark", () => {
+    const value = list({
+      teams: [team("T1", [removed("skl-1", [folder("old-notes/SKILL.md"), folder("old-notes/SKILL.md", "other")])])],
+      stopped: [here("T1", "old-notes/SKILL.md")],
+    });
+    expect(names(value)).toEqual(["old-notes"]);
+  });
+
+  it("gives one card for each team of a removed copy", () => {
+    const value = list({ teams: [team("T1", [removed("a", [folder("old-notes/SKILL.md")])]), team("T2", [removed("b", [folder("old-notes/SKILL.md")])])] });
+    expect(names(value)).toEqual(["old-notes", "old-notes"]);
+    expect(new Set(syncedInboxCards(value).map((card) => card.key)).size).toBe(2);
+  });
+
+  it("gives a card for a local mark with no copy on the server, one for each folder name", () => {
+    const value = list({ stopped: [here("T1", "old-notes/SKILL.md"), { ...here("T1", "old-notes/SKILL.md"), harness: "codex" }, here("T1", "other/SKILL.md")] });
+    expect(names(value)).toEqual(["old-notes", "other"]);
+  });
+
+  it("gives no card for a copy that is not removed, also when a local mark is left", () => {
+    const live: SyncedItem = { skill_id: "skl-1", name: "old-notes", version: 1, stopped: null, folders: [folder("old-notes/SKILL.md")] };
+    const waiting: SyncedItem = { skill_id: null, name: null, version: null, stopped: null, folders: [folder("again/SKILL.md")] };
+    expect(names(list({ teams: [team("T1", [live, waiting])], stopped: [here("T1", "old-notes/SKILL.md"), here("T1", "again/SKILL.md")] }))).toEqual([]);
+  });
+
+  it("keeps a removed copy with no name and no folder, and gives nothing when there is no list", () => {
+    expect(names(list({ teams: [team("T1", [removed("skl-1", [])])] }))).toEqual([null]);
+    expect(syncedInboxCards(undefined)).toEqual([]);
+    expect(syncedInboxCards({ state: "signed_out" })).toEqual([]);
+  });
+
+  it("shows the cards in both filters, also before the copy state is read", () => {
+    const cards = syncedInboxCards(list({ stopped: [here("T1", "old-notes/SKILL.md")] }));
+    for (const filter of ["action", "all"] as const) {
+      expect(inboxMessages(filter, undefined, undefined, cards).map((entry) => entry.kind)).toEqual(["sync_stopped"]);
+      expect(inboxMessages(filter, { copies: [], given: [] } as unknown as Parameters<typeof inboxMessages>[1], undefined, cards)).toHaveLength(1);
+    }
   });
 });

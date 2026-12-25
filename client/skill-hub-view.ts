@@ -27,6 +27,7 @@ import {
   type SkillHubSnapshot,
 } from "../shared/skill-hub";
 import type { TeamHistoryVersion } from "../shared/team-changes";
+import type { LocalMark, SyncedFolder, SyncedItem, SyncedList, SyncedPeople } from "../shared/skill-synced";
 
 export { SKILL_HUB_SCREEN_ID };
 /** The tab bar. The tab `manage` has no address of its own: each of its parts is a screen tab. */
@@ -836,18 +837,23 @@ export type InboxEntry =
   | { kind: "choice" | "arrived" | "waiting" | "failed"; key: string; at: number; copy: CopyView }
   | { kind: "given"; key: string; at: number; given: SkillCopiesState["given"][number] }
   /** A team plugin whose removed skills stay here because of the member's edits. */
-  | { kind: "removal_held"; key: string; plugin: string; skills: string[] };
+  | { kind: "removal_held"; key: string; plugin: string; skills: string[] }
+  /** An admin removed the server copy of a skill of the person. */
+  | ({ kind: "sync_stopped" } & RemovedCopyCard);
 
 /**
- * "Needs action" holds the held removals of the last sync and the arrivals that wait for a choice; "All" adds what
- * only informs. The held removals are the state now, so they come first; the rest is newest first.
+ * "Needs action" holds the removed server copies, the held removals of the last sync and the arrivals that wait for a
+ * choice; "All" adds what only informs. The first two are the state now, so they come first; the rest is newest first.
  */
-export function inboxMessages(filter: InboxFilter, state: SkillCopiesState | undefined, sync?: HubSyncReport): InboxEntry[] {
-  const held: InboxEntry[] = (sync?.issues ?? []).flatMap((issue) =>
-    issue.removedSkills ? [{ kind: "removal_held" as const, key: `removal_held:${issue.teamId}:${issue.name}`, plugin: issue.name, skills: issue.removedSkills }] : [],
-  );
+export function inboxMessages(filter: InboxFilter, state: SkillCopiesState | undefined, sync?: HubSyncReport, removed: readonly RemovedCopyCard[] = []): InboxEntry[] {
+  const held: InboxEntry[] = [
+    ...removed.map((card) => ({ kind: "sync_stopped" as const, ...card })),
+    ...(sync?.issues ?? []).flatMap((issue) =>
+      issue.removedSkills ? [{ kind: "removal_held" as const, key: `removal_held:${issue.teamId}:${issue.name}`, plugin: issue.name, skills: issue.removedSkills }] : [],
+    ),
+  ];
   if (!state) return held;
-  const entries: Exclude<InboxEntry, { kind: "removal_held" }>[] = [];
+  const entries: Extract<InboxEntry, { at: number }>[] = [];
   for (const copy of state.copies) {
     if (copy.status === "kept_existing" || copy.status === "cancelled") continue;
     const kind = copy.needsChoice ? "choice" : copy.status === "installed" ? "arrived" : copy.status === "failed" ? "failed" : "waiting";
@@ -960,4 +966,181 @@ export function skillHistory(
       ...(event.outcome ? { outcome: event.outcome } : {}),
       ...(event.usedAtMs !== undefined ? { usedAtMs: event.usedAtMs } : {}),
     }));
+}
+
+/** The folder of a skill: the part of its path before `SKILL.md`. */
+function folderName(relativePath: string): string | null {
+  const parts = relativePath.split("/").filter(Boolean);
+  if (parts.at(-1) === "SKILL.md") parts.pop();
+  return parts.at(-1) ?? null;
+}
+
+export type SyncedMachine = { id: string; name: string | null; own: boolean };
+
+/** Another copy of the same name that shares no content with a copy, and the machine that feeds it. */
+type Namesake = { name: string; machine: SyncedMachine };
+
+export type SyncedState =
+  | { kind: "stopped" | "gone" | "waiting" | "diverged" | "same" }
+  | { kind: "reason"; code: NonNullable<SyncedFolder["reason"]>["code"]; path: string | null }
+  | ({ kind: "sameName" } & Namesake)
+  | { kind: "old"; n: number };
+
+/** One skill on one machine, or a copy that no folder feeds. */
+export interface SyncedRow {
+  key: string;
+  skillId: string | null;
+  /** Null: a removed copy with no folder, so no name is left. */
+  name: string | null;
+  machine: SyncedMachine | null;
+  harness: string | null;
+  server: { kind: "version"; n: number; at: number | null } | { kind: "none" } | { kind: "removed" };
+  state: SyncedState;
+  action: "stop" | "allow" | null;
+}
+
+const machineOf = (folder: SyncedFolder, machineId: string): SyncedMachine => ({
+  id: folder.machine_id,
+  name: folder.machine_name || null,
+  own: folder.machine_id === machineId,
+});
+
+type MachineLabel = (machine: SyncedMachine) => string;
+
+/** This machine first, then by the label of the machine; the id keeps two machines of one label apart. */
+const machineOrder = (label: MachineLabel) => (left: SyncedMachine, right: SyncedMachine) =>
+  Number(right.own) - Number(left.own) || label(left).localeCompare(label(right)) || left.id.localeCompare(right.id);
+
+function namesakeOf(item: SyncedItem, items: readonly SyncedItem[], machineId: string, label: MachineLabel): Namesake | null {
+  if (item.skill_id === null || item.name === null) return null;
+  const hashes = new Set(item.folders.flatMap((folder) => folder.folder_hashes));
+  const other = items.find(
+    (row) =>
+      row.skill_id !== null &&
+      row.skill_id !== item.skill_id &&
+      row.name === item.name &&
+      // Without a folder there is no machine to name.
+      row.folders.length > 0 &&
+      !row.folders.some((folder) => folder.folder_hashes.some((hash) => hashes.has(hash))),
+  );
+  if (!other) return null;
+  const machines = other.folders.map((folder) => machineOf(folder, machineId)).sort(machineOrder(label));
+  return { name: item.name, machine: machines[0]! };
+}
+
+/** The first state that holds for a folder, in the order of the checks. */
+function folderState(item: SyncedItem, folder: SyncedFolder, toSync: boolean, namesake: Namesake | null): SyncedState {
+  if (item.stopped) return { kind: "stopped" };
+  if (!folder.present) return { kind: "gone" };
+  if (folder.reason) return { kind: "reason", code: folder.reason.code, path: folder.reason.path };
+  if (item.skill_id === null) return { kind: "waiting" };
+  if (namesake) return { kind: "sameName", ...namesake };
+  if (folder.synced_version === null) return { kind: "waiting" };
+  const others = item.folders.filter((other) => other !== folder);
+  const mine = folder.folder_hashes;
+  const last = mine.at(-1);
+  if (last !== undefined) {
+    if (item.version !== null && folder.synced_version < item.version && others.some((other) => other.folder_hashes.includes(last))) {
+      return { kind: "old", n: folder.synced_version };
+    }
+    const diverged = others.some((other) => {
+      const theirs = other.folder_hashes.at(-1);
+      return (
+        theirs !== undefined &&
+        !mine.includes(theirs) &&
+        !other.folder_hashes.includes(last) &&
+        mine.some((hash) => other.folder_hashes.includes(hash))
+      );
+    });
+    if (diverged) return { kind: "diverged" };
+  }
+  return { kind: toSync ? "waiting" : "same" };
+}
+
+/** The rows of one team: one machine after the other with this one first, then by skill name. */
+export function syncedRows(
+  items: readonly SyncedItem[],
+  view: { machineId: string; isAdmin: boolean; toSync: readonly LocalMark[]; label: MachineLabel },
+): SyncedRow[] {
+  const rows = items.flatMap((item): SyncedRow[] => {
+    // A marketplace plugin folder makes the copy shared, and the server does not delete a shared copy.
+    const shared = item.folders.some((folder) => folder.root_kind === "claude_plugin");
+    const action: SyncedRow["action"] =
+      !view.isAdmin || item.skill_id === null ? null : item.stopped ? "allow" : item.version !== null && !shared ? "stop" : null;
+    const namesake = namesakeOf(item, items, view.machineId, view.label);
+    const base = { skillId: item.skill_id, action };
+    if (item.folders.length === 0) {
+      const server = item.stopped ? { kind: "removed" as const } : item.version !== null ? { kind: "version" as const, n: item.version, at: null } : { kind: "none" as const };
+      return [{ ...base, key: item.skill_id ?? "", name: item.name, machine: null, harness: null, server, state: { kind: item.stopped ? "stopped" : "gone" } }];
+    }
+    return item.folders.map((folder) => {
+      const machine = machineOf(folder, view.machineId);
+      const toSync =
+        machine.own && view.toSync.some((mark) => mark.harness === folder.harness && mark.rootKind === folder.root_kind && mark.relativePath === folder.relative_path);
+      return {
+        ...base,
+        key: [item.skill_id, folder.machine_id, folder.harness, folder.root_kind, folder.relative_path].join(":"),
+        name: item.name ?? folderName(folder.relative_path),
+        machine,
+        harness: folder.harness,
+        server: item.stopped
+          ? { kind: "removed" as const }
+          : folder.synced_version === null
+            ? { kind: "none" as const }
+            : { kind: "version" as const, n: folder.synced_version, at: folder.synced_at_ms ?? null },
+        state: folderState(item, folder, toSync, namesake),
+      };
+    });
+  });
+  const byMachine = machineOrder(view.label);
+  const place = (left: SyncedRow, right: SyncedRow) =>
+    left.machine && right.machine ? byMachine(left.machine, right.machine) : Number(!left.machine) - Number(!right.machine);
+  return rows.sort((left, right) => place(left, right) || (left.name ?? "").localeCompare(right.name ?? ""));
+}
+
+/** Day and month, as `18/12`. */
+export function shortDate(atMs: number): string {
+  const date = new Date(atMs);
+  const two = (value: number) => String(value).padStart(2, "0");
+  return `${two(date.getDate())}/${two(date.getMonth() + 1)}`;
+}
+
+/** The person first, then the members of each team where the person is admin, each once. */
+export function personOptions(people: Extract<SyncedPeople, { state: "connected" }>): { isAdmin: boolean; options: { value: string; label: string }[] } {
+  const names = new Map([[people.self.userId, people.self.username]]);
+  for (const team of people.teams) for (const member of team.members) names.set(member.userId, names.get(member.userId) ?? member.username);
+  return { isAdmin: people.teams.some((team) => team.isAdmin), options: [...names].map(([value, label]) => ({ value, label })) };
+}
+
+export interface RemovedCopyCard {
+  key: string;
+  name: string | null;
+}
+
+/**
+ * The cards of the person's own removed copies: one for each removed copy and team. A folder of this machine that the
+ * server stopped and that the list does not hold at all gets one card for each folder name.
+ */
+export function syncedInboxCards(list: SyncedList | undefined): RemovedCopyCard[] {
+  if (list?.state !== "connected") return [];
+  const cards = list.teams.flatMap((team) =>
+    (team.items ?? []).flatMap((item) =>
+      item.stopped && item.skill_id !== null
+        ? [{ key: `sync_stopped:${team.teamId}:${item.skill_id}`, name: item.name ?? (item.folders[0] ? folderName(item.folders[0].relative_path) : null) }]
+        : [],
+    ),
+  );
+  const listed = (mark: LocalMark) =>
+    list.teams.some(
+      (team) =>
+        team.teamId === mark.teamId &&
+        team.items?.some((item) =>
+          item.folders.some(
+            (folder) =>
+              folder.machine_id === list.machineId && folder.harness === mark.harness && folder.root_kind === mark.rootKind && folder.relative_path === mark.relativePath,
+          ),
+        ),
+    );
+  const local = new Set(list.stopped.filter((mark) => !listed(mark)).flatMap((mark) => folderName(mark.relativePath) ?? []));
+  return [...cards, ...[...local].map((name) => ({ key: `sync_stopped:local:${name}`, name }))];
 }

@@ -6,6 +6,7 @@ import type { PluginHookAgent, PluginHookContext } from "@getpaseo/plugin/server
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createInventoryApi } from "../server/inventory-api";
 import { resolvePaths } from "../server/harness-paths";
+import { createSkillSync } from "../server/skill-sync";
 import { createSkillUsageHook } from "../server/skill-usage";
 import { createStore, type CredentialFile } from "../server/store";
 import { startFakePanel, type FakePanel } from "./fake-panel";
@@ -100,6 +101,7 @@ async function fixture(provider = "claude") {
   const hook = createSkillUsageHook({
     store,
     api,
+    sync: createSkillSync({ store, api, paths, signal: lifetime.signal, readSettings: async () => ({ origin: panel.origin, deviceName: "laptop", instanceId: "inst-1" }) }),
     paths,
     env: { PATH: "" },
     systemDirs: [],

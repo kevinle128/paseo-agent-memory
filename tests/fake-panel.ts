@@ -14,7 +14,12 @@ export type FakeRoute =
   | "team-catalog-get"
   | "team-catalog-history-get"
   | "team-catalog-request-list"
-  | "usage-record";
+  | "usage-record"
+  | "session-default"
+  | "task-upsert"
+  | "session-bind"
+  | "session-update"
+  | "sync-send";
 
 const PATHS: Record<string, FakeRoute> = {
   "/api/v1/ext/vtc/device/start": "start",
@@ -30,12 +35,19 @@ const PATHS: Record<string, FakeRoute> = {
   "/api/v1/skill/team-catalog/history/get": "team-catalog-history-get",
   "/api/v1/skill/team-catalog/request/list": "team-catalog-request-list",
   "/api/v1/skill/usage/record": "usage-record",
+  "/api/v1/meta/user-session-default/get": "session-default",
+  "/api/v1/meta/task/upsert": "task-upsert",
+  "/api/v1/meta/session/bind": "session-bind",
+  "/api/v1/meta/session/update": "session-update",
+  "/api/v1/skill/sync/send": "sync-send",
 };
 
 export interface Scripted {
   status?: number;
   /** A function receives the fake origin, for fields that must point back to the Panel. */
   body?: unknown | ((origin: string) => unknown);
+  /** A body that depends on what was sent; it wins over `body`. */
+  answer?: (request: Record<string, unknown>) => unknown;
   headers?: Record<string, string>;
   /** Never answer: used to test timeouts and aborts. */
   hang?: boolean;
@@ -54,6 +66,8 @@ export interface FakePanel {
   requests: RecordedRequest[];
   /** Queue one response for a route; the last one repeats nothing, an empty queue answers 500. */
   queue(route: FakeRoute, ...responses: Scripted[]): void;
+  /** The response of a route whose queue is empty. */
+  always(route: FakeRoute, response: Scripted): void;
   count(route: FakeRoute): number;
   close(): Promise<void>;
 }
@@ -73,7 +87,13 @@ export async function startFakePanel(): Promise<FakePanel> {
     "team-catalog-history-get": [],
     "team-catalog-request-list": [],
     "usage-record": [],
+    "session-default": [],
+    "task-upsert": [],
+    "session-bind": [],
+    "session-update": [],
+    "sync-send": [],
   };
+  const fallbacks = new Map<FakeRoute, Scripted>();
   const requests: RecordedRequest[] = [];
   const sockets = new Set<import("node:net").Socket>();
   let origin = "";
@@ -94,7 +114,7 @@ export async function startFakePanel(): Promise<FakePanel> {
         body = {};
       }
       requests.push({ route, headers: req.headers, body });
-      const scripted = queues[route].shift();
+      const scripted = queues[route].shift() ?? fallbacks.get(route);
       if (!scripted) {
         res.writeHead(500, { "content-type": "application/json" });
         res.end(JSON.stringify({ error: "unscripted" }));
@@ -106,7 +126,7 @@ export async function startFakePanel(): Promise<FakePanel> {
         res.end(scripted.raw);
         return;
       }
-      const payload = typeof scripted.body === "function" ? scripted.body(origin) : scripted.body;
+      const payload = scripted.answer ? scripted.answer(body) : typeof scripted.body === "function" ? scripted.body(origin) : scripted.body;
       res.writeHead(scripted.status ?? 200, {
         "content-type": "application/json",
         ...scripted.headers,
@@ -126,6 +146,9 @@ export async function startFakePanel(): Promise<FakePanel> {
     requests,
     queue(route, ...responses) {
       queues[route].push(...responses);
+    },
+    always(route, response) {
+      fallbacks.set(route, response);
     },
     count: (route) => requests.filter((request) => request.route === route).length,
     close: () =>

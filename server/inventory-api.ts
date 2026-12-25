@@ -1,3 +1,4 @@
+import { setImmediate } from "node:timers/promises";
 import { z } from "zod";
 import { HTTP_TIMEOUT_MS } from "../shared/constants";
 import { PUBLISH_STEP_TIMEOUT_MS, PUBLISH_UPSERT_TIMEOUT_MS } from "../shared/publish";
@@ -8,6 +9,8 @@ import {
   type LocalInventoryRow,
 } from "../shared/inventory";
 import { SkillCopyRow, TeamSkill } from "../shared/skill-copies";
+import { SyncedItem, type SyncedAction, type SyncedActionRefusal } from "../shared/skill-synced";
+import { SYNC_SEND_TIMEOUT_MS, SyncAnswer } from "../shared/skill-sync";
 import { buildReplacePayload, type ScannedSkill } from "./skill-scanner";
 
 /** Fixed text only: a key, header, path, or file body never reaches an error or a log. */
@@ -245,6 +248,9 @@ export const UsageEvent = z.object({
   relative_path: z.string().optional(),
   content_hash: z.string().optional(),
   used_at_ms: z.number().optional(),
+  /** The team of the session, and the hash of the files that a sync of the used folder would send. */
+  team_id: z.string().optional(),
+  folder_hash: z.string().optional(),
 });
 export type UsageEvent = z.infer<typeof UsageEvent>;
 
@@ -281,7 +287,60 @@ export interface SessionUpdateBody {
 
 export type TaskSessionFailure = "auth_failed" | "missing_session" | "missing_task" | "server_outdated" | "refused" | "server_unavailable" | "network";
 /** The outcome of one task-session call. `code` is the stable prefix of the Core message, never the message text. */
-export type TaskSessionResult = { ok: true } | { ok: false; kind: TaskSessionFailure; code?: string };
+/** `teamId`: of a bind or an update, the team of the task that the session is bound to. */
+export type TaskSessionResult = { ok: true; teamId?: string } | { ok: false; kind: TaskSessionFailure; code?: string };
+
+/** One `sync/send`: where the folder is, then either its files or why it cannot be sent. */
+export type SyncSendBody = {
+  team_id: string;
+  machine_id: string;
+  harness: string;
+  root_kind: string;
+  relative_path: string;
+  git_remote?: string;
+  repo_path?: string;
+  marketplace?: string;
+  plugin?: string;
+  skill_path?: string;
+} & (
+  | { folder_hash: string; files: readonly { path: string; content: string; encoding: "utf-8" | "base64"; is_executable: boolean }[] }
+  | { reason: string; reason_path?: string }
+);
+
+/**
+ * `reported`: the server took the reason. `too_large` and `refused`: the server refuses this content. `failed`:
+ * nothing is known, so the folder is tried again.
+ */
+export type SyncSendResult = "have" | "stopped" | "reported" | "too_large" | "refused" | "member_required" | "failed";
+
+/**
+ * The JSON of a send with files, packed one file at a time: a large folder must not hold the plugin process.
+ * A Blob of Blobs copies nothing, and the request still states its length.
+ */
+async function packSend({ files, ...fields }: Extract<SyncSendBody, { files: unknown }> & { user_key: string }): Promise<Blob> {
+  const parts: (string | Blob)[] = [JSON.stringify(fields).slice(0, -1), ',"files":['];
+  for (const [index, file] of files.entries()) {
+    await setImmediate();
+    parts.push(new Blob([index > 0 ? "," : "", JSON.stringify(file)]));
+  }
+  parts.push("]}");
+  return new Blob(parts);
+}
+
+function syncSendResult(status: number, json: unknown, hasFiles: boolean): SyncSendResult {
+  const envelope = Envelope.safeParse(json);
+  const code = envelope.success ? envelope.data.code : undefined;
+  const data = (envelope.success ? envelope.data.data : undefined) as { answer?: unknown; error_code?: unknown } | null | undefined;
+  if (status === 200 && code === 0) {
+    if (!hasFiles) return "reported";
+    return data?.answer === "have" || data?.answer === "stopped" ? data.answer : "failed";
+  }
+  // Every 40001 of this route depends on what was sent, so the same content gets the same answer.
+  if (code === 40_001) return "refused";
+  if (data?.error_code === "SKILL_SYNC_MEMBER_REQUIRED") return "member_required";
+  if (status === 413 || code === 413 || code === 41_301) return "too_large";
+  return "failed";
+}
 
 const MetaEnvelope = z.object({ code: z.number().optional(), message: z.string().optional() }).loose();
 
@@ -373,6 +432,23 @@ function rowOf(data: unknown): SkillCopyRow {
   return parsed.data;
 }
 
+const TeamMemberPage = z.object({
+  items: z.array(z.object({ user_id: z.string().min(1), username: z.string(), role: z.string() }).loose()),
+});
+/** The largest page Core gives. A shorter page is the last one. */
+const MEMBER_PAGE = 100;
+
+/** Core's stable `data.error_code` of an admin action on a synced copy. */
+const SYNC_ACTION_ERRORS: Record<string, SyncedActionRefusal> = {
+  SKILL_SYNC_ADMIN_REQUIRED: "not_admin",
+  SKILL_SYNC_SHARED_COPY: "shared_copy",
+  SKILL_SYNC_NOT_FOUND: "not_found",
+  SKILL_SYNC_NOT_A_COPY: "not_a_copy",
+};
+
+/** What a success of an admin action on a synced copy holds. */
+const SYNC_ACTION_DATA = { "sync/stop": z.object({}), "sync/allow": z.object({ folders: z.number() }) };
+
 /** A row this build cannot read is left out, so one newer field value does not stop the others. */
 function rowsOf<T>(data: unknown, schema: z.ZodType<T>): T[] {
   const page = z.object({ items: z.array(z.unknown()) }).safeParse(data);
@@ -415,7 +491,7 @@ export function createInventoryApi(opts: InventoryApiOptions) {
           "x-tdai-service-id": instanceId,
           "x-tdai-user-key": key,
         },
-        body: JSON.stringify(body),
+        body: body instanceof Blob ? body : JSON.stringify(body),
         signal: controller.signal,
       });
       let json: unknown;
@@ -490,14 +566,27 @@ export function createInventoryApi(opts: InventoryApiOptions) {
     return { requestId: parsed.data.request.request_id, fileCount: parsed.data.request.file_count };
   }
 
-  /** One task-session call. A network failure or a timeout is an outcome, not a throw. */
-  async function metaCall(route: string, origin: string, instanceId: string, key: string, body: unknown): Promise<TaskSessionResult> {
+  /** One meta call. A network failure or a timeout is an outcome, not a throw. `data` is that of the answer. */
+  async function metaRequest(route: string, origin: string, instanceId: string, key: string, body: unknown): Promise<{ result: TaskSessionResult; data?: unknown }> {
     try {
       const { status, json } = await send(route, `${origin}/api/v1/meta/${route}`, instanceId, key, body);
-      return classifyMetaResult(status, json);
+      const envelope = Envelope.safeParse(json);
+      return { result: classifyMetaResult(status, json), data: envelope.success ? envelope.data.data : undefined };
     } catch {
-      return { ok: false, kind: "network" };
+      return { result: { ok: false, kind: "network" } };
     }
+  }
+
+  const metaCall = async (route: string, origin: string, instanceId: string, key: string, body: unknown): Promise<TaskSessionResult> =>
+    (await metaRequest(route, origin, instanceId, key, body)).result;
+
+  const TeamOf = z.object({ team_id: z.string().min(1).max(128) });
+
+  /** A bind or update call: the reply is the session record, which names the team of the session. */
+  async function sessionCall(route: string, origin: string, instanceId: string, key: string, body: unknown): Promise<TaskSessionResult> {
+    const { result, data } = await metaRequest(route, origin, instanceId, key, body);
+    const team = TeamOf.safeParse(data);
+    return result.ok && team.success ? { ok: true, teamId: team.data.team_id } : result;
   }
 
   /** One skill copy call; returns the `data` of a success. */
@@ -523,7 +612,66 @@ export function createInventoryApi(opts: InventoryApiOptions) {
     return Envelope.parse(answer.json).data;
   }
 
+  /** The `data` of a sync route, or the `error_code` of its refusal. The body decides, never the status. It never throws. */
+  async function syncCall(route: string, origin: string, instanceId: string, key: string, body: Record<string, unknown>): Promise<{ data: unknown } | { errorCode: unknown }> {
+    let answer;
+    try {
+      answer = await send(route, `${origin}/api/v1/skill/${route}`, instanceId, key, { user_key: key, ...body });
+    } catch {
+      return { errorCode: undefined };
+    }
+    const envelope = Envelope.safeParse(answer.json);
+    if (answer.status === 200 && envelope.success && envelope.data.code === 0) return { data: envelope.data.data };
+    const data = (envelope.success ? envelope.data.data : undefined) as { error_code?: unknown } | null | undefined;
+    console.error(`${route} failed (${typeof data?.error_code === "string" ? "refused" : kindFor(answer.status, answer.json)})`);
+    return { errorCode: data?.error_code };
+  }
+
+  async function syncAction(route: "sync/stop" | "sync/allow", origin: string, instanceId: string, key: string, teamId: string, skillId: string): Promise<SyncedAction> {
+    const result = await syncCall(route, origin, instanceId, key, { team_id: teamId, skill_id: skillId });
+    if (!("data" in result)) return { ok: false, reason: SYNC_ACTION_ERRORS[String(result.errorCode)] ?? "failed" };
+    if (SYNC_ACTION_DATA[route].safeParse(result.data).success) return { ok: true };
+    console.error(`${route} failed (bad_response)`);
+    return { ok: false, reason: "failed" };
+  }
+
   return {
+    stopSkillSync: (origin: string, instanceId: string, key: string, teamId: string, skillId: string) => syncAction("sync/stop", origin, instanceId, key, teamId, skillId),
+    allowSkillSync: (origin: string, instanceId: string, key: string, teamId: string, skillId: string) => syncAction("sync/allow", origin, instanceId, key, teamId, skillId),
+
+    /** The synced copies of one person in one team. An item that this build cannot read is left out. */
+    async listSyncedSkills(
+      origin: string,
+      instanceId: string,
+      key: string,
+      teamId: string,
+      ownerUserId: string,
+    ): Promise<{ items: SyncedItem[] } | { error: "refused" | "unavailable" }> {
+      const result = await syncCall("sync/list", origin, instanceId, key, { team_id: teamId, owner_user_id: ownerUserId });
+      if (!("data" in result)) return { error: result.errorCode === "SKILL_SYNC_READ_REFUSED" ? "refused" : "unavailable" };
+      try {
+        return { items: rowsOf(result.data, SyncedItem) };
+      } catch {
+        console.error("sync/list failed (bad_response)");
+        return { error: "unavailable" };
+      }
+    },
+
+    /** Every active member of a team, or null when they cannot be read. */
+    async listTeamMembers(origin: string, instanceId: string, key: string, teamId: string): Promise<{ userId: string; username: string; role: string }[] | null> {
+      const members: { userId: string; username: string; role: string }[] = [];
+      for (;;) {
+        const { result, data } = await metaRequest("team-member/list", origin, instanceId, key, { team_id: teamId, limit: MEMBER_PAGE, offset: members.length });
+        const page = result.ok ? TeamMemberPage.safeParse(data) : undefined;
+        if (!page?.success) {
+          console.error(`team-member/list failed (${result.ok ? "bad_response" : result.kind})`);
+          return null;
+        }
+        members.push(...page.data.items.map((row) => ({ userId: row.user_id, username: row.username, role: row.role })));
+        if (page.data.items.length < MEMBER_PAGE) return members;
+      }
+    },
+
     async listTeamSkills(origin: string, instanceId: string, key: string): Promise<TeamSkill[]> {
       const data = await copyCall("team-skills/list", origin, instanceId, key, {});
       return rowsOf(data, TeamSkill);
@@ -904,11 +1052,41 @@ export function createInventoryApi(opts: InventoryApiOptions) {
     /** Creates or updates the Plane task of a pane in Agent-Memory. It never throws: the outcome says what to do next. */
     upsertTask: (origin: string, instanceId: string, key: string, body: TaskUpsertBody) => metaCall(TASK_SESSION_ROUTES.upsert, origin, instanceId, key, body),
     /** Binds a Paseo agent, as a session, to its task. */
-    bindSession: (origin: string, instanceId: string, key: string, body: SessionBindBody) => metaCall(TASK_SESSION_ROUTES.bind, origin, instanceId, key, body),
+    bindSession: (origin: string, instanceId: string, key: string, body: SessionBindBody) => sessionCall(TASK_SESSION_ROUTES.bind, origin, instanceId, key, body),
     /** Sends the full snapshot of the session. */
-    updateSession: (origin: string, instanceId: string, key: string, body: SessionUpdateBody) => metaCall(TASK_SESSION_ROUTES.update, origin, instanceId, key, body),
+    updateSession: (origin: string, instanceId: string, key: string, body: SessionUpdateBody) => sessionCall(TASK_SESSION_ROUTES.update, origin, instanceId, key, body),
 
-    async recordUsage(origin: string, instanceId: string, key: string, events: readonly UsageEvent[]): Promise<void> {
+    /** The team of the person's session default, or null when there is none or it cannot be read. */
+    async sessionDefaultTeam(origin: string, instanceId: string, key: string, userId: string): Promise<string | null> {
+      const { result, data } = await metaRequest("user-session-default/get", origin, instanceId, key, { user_id: userId });
+      if (!result.ok) {
+        console.error(`user-session-default/get failed (${result.kind})`);
+        return null;
+      }
+      const team = TeamOf.safeParse(data);
+      return team.success ? team.data.team_id : null;
+    },
+
+    /** Sends one used folder, or why it cannot be sent. It never throws. */
+    async sendSyncedSkill(origin: string, instanceId: string, key: string, body: SyncSendBody): Promise<SyncSendResult> {
+      let answer;
+      try {
+        const request = { user_key: key, ...body };
+        const packed = "files" in request ? await packSend(request) : request;
+        answer = await send("sync/send", `${origin}/api/v1/skill/sync/send`, instanceId, key, packed, SYNC_SEND_TIMEOUT_MS);
+      } catch {
+        return "failed";
+      }
+      const result = syncSendResult(answer.status, answer.json, "files" in body);
+      if (result !== "have" && result !== "stopped" && result !== "reported") console.error(`sync/send failed (${result})`);
+      return result;
+    },
+
+    /**
+     * Returns one answer for each event that names a team, in event order, or null when the server gave none that
+     * can be read (an older server).
+     */
+    async recordUsage(origin: string, instanceId: string, key: string, events: readonly UsageEvent[]): Promise<SyncAnswer[] | null> {
       const body = { user_key: key, events: events.map((event) => UsageEvent.parse(event)) };
       const { status, json } = await send(
         "usage/record",
@@ -917,7 +1095,10 @@ export function createInventoryApi(opts: InventoryApiOptions) {
         key,
         body,
       );
-      interpret("usage/record", status, json);
+      const { data } = interpret("usage/record", status, json);
+      const answers = (data as { answers?: unknown } | null | undefined)?.answers;
+      if (!Array.isArray(answers) || answers.length !== events.filter((event) => event.team_id !== undefined).length) return null;
+      return answers.map((answer) => SyncAnswer.safeParse(answer).data ?? null);
     },
   };
 }

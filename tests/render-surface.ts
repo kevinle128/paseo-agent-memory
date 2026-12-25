@@ -26,6 +26,8 @@ export interface PressHit {
 export interface SelectHit {
   label?: string;
   value?: string;
+  disabled?: boolean;
+  options: { label: string; value: string }[];
   onValueChange?: (value: string) => void;
 }
 
@@ -226,6 +228,8 @@ export function renderSurface(node: unknown): Surface {
       selects.push({
         label: typeof props.label === "string" ? props.label : undefined,
         value: typeof props.value === "string" ? props.value : undefined,
+        disabled: typeof props.disabled === "boolean" ? props.disabled : undefined,
+        options: Array.isArray(props.options) ? (props.options as { label: string; value: string }[]) : [],
         onValueChange: props.onValueChange as (value: string) => void,
       });
     }

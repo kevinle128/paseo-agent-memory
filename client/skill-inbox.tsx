@@ -14,7 +14,7 @@ export interface SkillInboxProps {
   onChoose: (copyId: string, choice: CopyChoice) => Promise<boolean>;
 }
 
-/** The notices of the Inbox: a held removal of team skills, or a skill copy to choose, arrived, waiting, failed or taken from you. */
+/** The notices of the Inbox: a removed server copy, a held removal of team skills, or a skill copy to choose, arrived, waiting, failed or taken from you. */
 export function SkillInbox({ entries, styles, onChoose }: SkillInboxProps) {
   const { t } = useTranslation(messages);
   const [busy, setBusy] = useState<string | null>(null);
@@ -39,6 +39,9 @@ export function SkillInbox({ entries, styles, onChoose }: SkillInboxProps) {
     </Pressable>
   );
   const lines = (entry: InboxEntry): { tone: NoticeTone; heading: string; name: string; note: string } => {
+    if (entry.kind === "sync_stopped") {
+      return { tone: "bad", heading: t("synced.inboxTag"), name: entry.name ?? t("synced.deletedName"), note: t("synced.inboxBody") };
+    }
     if (entry.kind === "given") {
       return { tone: "info", heading: t("copies.given", { name: entry.given.requesterName }), name: entry.given.name, note: t("copies.givenNote") };
     }

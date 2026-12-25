@@ -81,6 +81,8 @@ export interface TaskSessionDeps {
   api: Pick<InventoryApi, "upsertTask" | "bindSession" | "updateSession">;
   readSettingsOrigin(): Promise<string | null>;
   git?: (cwd: string) => Promise<GitIdentity>;
+  /** A reply of the server names the team of the task that a pane is bound to. */
+  onBound?(sessionId: string, scope: TaskSessionRecord["scope"], teamId: string): Promise<void>;
   now(): number;
   setTimer?: (fn: () => void, ms: number) => () => void;
   log(message: string): void;
@@ -637,6 +639,7 @@ export function createTaskSessionReporter(deps: TaskSessionDeps) {
           if ((await fail(bind, "bind", record.generation)) === "stop") return;
           continue;
         }
+        if (bind.teamId) await deps.onBound?.(agentId, scope, bind.teamId);
         const live = current();
         if (!live) continue;
         live.boundTaskId = taskId;
@@ -663,6 +666,7 @@ export function createTaskSessionReporter(deps: TaskSessionDeps) {
           if ((await fail(result, "update", sent)) === "stop") return;
           continue;
         }
+        if (result.teamId) await deps.onBound?.(agentId, scope, result.teamId);
         const live = current();
         if (!live) continue;
         live.rebinds = 0;

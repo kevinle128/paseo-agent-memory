@@ -14,6 +14,14 @@ const MAX_DEPTH = 8;
 // Skipped entries (dependencies, links) count too, so this sits well above PUBLISH_MAX_FILES.
 const MAX_VISITED = 10_000;
 
+/** The limits that a walk and a read apply. */
+export interface SendLimits {
+  maxFileBytes: number;
+  maxTotalBytes: number;
+  maxFiles: number;
+}
+const PUBLISH_LIMITS: SendLimits = { maxFileBytes: PUBLISH_MAX_FILE_BYTES, maxTotalBytes: PUBLISH_MAX_TOTAL_BYTES, maxFiles: PUBLISH_MAX_FILES };
+
 export type PublishLocalCode = "not_found" | "not_a_folder" | "not_a_skill" | "not_a_plugin" | "too_many_files" | "too_large" | "unreadable" | "case_collision";
 
 /** Fixed text only: a path or a file body never reaches the message. */
@@ -108,7 +116,7 @@ export async function resolveSourceDir(input: string): Promise<string> {
  * Walk one folder and decide, for every entry, whether it can be sent. A symbolic link is never
  * followed. The result is sorted by path; the limits and the kind are checked by the callers.
  */
-export async function walkPublishFiles(rootReal: string): Promise<CollectedFile[]> {
+export async function walkPublishFiles(rootReal: string, limits = PUBLISH_LIMITS): Promise<CollectedFile[]> {
   const out: CollectedFile[] = [];
   let visited = 0;
 
@@ -148,7 +156,7 @@ export async function walkPublishFiles(rootReal: string): Promise<CollectedFile[
         throw new PublishLocalError("unreadable");
       }
       const executable = process.platform !== "win32" && (info.mode & 0o111) !== 0;
-      const reason = skipReasonForFile(entry.name) ?? (info.size > PUBLISH_MAX_FILE_BYTES ? "too_large" : null);
+      const reason = skipReasonForFile(entry.name) ?? (info.size > limits.maxFileBytes ? "too_large" : null);
       out.push({ path: rel, bytes: info.size, executable, ...(reason ? { skipped: reason } : {}) });
     }
   }
@@ -180,20 +188,21 @@ async function hasValidManifest(rootReal: string, sentPaths: ReadonlySet<string>
  * Walk one folder and check it against the limits and against the kind. Throws a PublishLocalError
  * with the first failing rule: file count, total size, then the skill file or plugin manifest.
  */
-export async function collectPublishFiles(rootReal: string, kind: PublishKind): Promise<CollectedFile[]> {
-  return checkCollected(await walkPublishFiles(rootReal), kind, (paths) => hasValidManifest(rootReal, paths));
+export async function collectPublishFiles(rootReal: string, kind: PublishKind, limits = PUBLISH_LIMITS): Promise<CollectedFile[]> {
+  return checkCollected(await walkPublishFiles(rootReal, limits), kind, (paths) => hasValidManifest(rootReal, paths), limits);
 }
 
 async function checkCollected(
   out: CollectedFile[],
   kind: PublishKind,
   hasManifest: (sentPaths: ReadonlySet<string>) => Promise<boolean> | boolean,
+  limits = PUBLISH_LIMITS,
 ): Promise<CollectedFile[]> {
   const sent = out.filter((file) => !file.skipped);
-  if (sent.length > PUBLISH_MAX_FILES) throw new PublishLocalError("too_many_files");
+  if (sent.length > limits.maxFiles) throw new PublishLocalError("too_many_files");
   // Refused before anything is sent or moved: a disk that ignores case would merge such paths on install.
   if (hasCaseCollision(sent.map((file) => file.path))) throw new PublishLocalError("case_collision");
-  if (sent.reduce((sum, file) => sum + file.bytes, 0) > PUBLISH_MAX_TOTAL_BYTES) throw new PublishLocalError("too_large");
+  if (sent.reduce((sum, file) => sum + file.bytes, 0) > limits.maxTotalBytes) throw new PublishLocalError("too_large");
   if (kind === "skill") {
     const skillFile = sent.find((file) => file.path === "SKILL.md");
     if (!skillFile || skillFile.bytes === 0) throw new PublishLocalError("not_a_skill");
@@ -321,7 +330,7 @@ function encode(bytes: Buffer): { content: string; encoding: "utf-8" | "base64" 
  * Read the files that are sent. Every file is checked again right before it is read: it must still
  * be a regular file inside the folder and within the size limit, so a swap after the walk is refused.
  */
-export async function readPublishFiles(rootReal: string, files: readonly CollectedFile[]): Promise<PublishPayloadFile[]> {
+export async function readPublishFiles(rootReal: string, files: readonly CollectedFile[], limits = PUBLISH_LIMITS): Promise<PublishPayloadFile[]> {
   const out: PublishPayloadFile[] = [];
   let totalBytes = 0;
   for (const file of files) {
@@ -337,7 +346,7 @@ export async function readPublishFiles(rootReal: string, files: readonly Collect
     } catch {
       throw new PublishLocalError("unreadable");
     }
-    if (!info.isFile() || info.size > PUBLISH_MAX_FILE_BYTES || !isStrictlyInside(root, real)) {
+    if (!info.isFile() || info.size > limits.maxFileBytes || !isStrictlyInside(root, real)) {
       throw new PublishLocalError("unreadable");
     }
     let bytes: Buffer;
@@ -346,9 +355,9 @@ export async function readPublishFiles(rootReal: string, files: readonly Collect
     } catch {
       throw new PublishLocalError("unreadable");
     }
-    if (bytes.length > PUBLISH_MAX_FILE_BYTES) throw new PublishLocalError("too_large");
+    if (bytes.length > limits.maxFileBytes) throw new PublishLocalError("too_large");
     totalBytes += bytes.length;
-    if (totalBytes > PUBLISH_MAX_TOTAL_BYTES) throw new PublishLocalError("too_large");
+    if (totalBytes > limits.maxTotalBytes) throw new PublishLocalError("too_large");
     const executable = process.platform !== "win32" && (info.mode & 0o111) !== 0;
     out.push({ path: file.path, ...encode(bytes), is_executable: executable });
   }

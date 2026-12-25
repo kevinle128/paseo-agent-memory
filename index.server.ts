@@ -28,6 +28,10 @@ import {
   publishUploadCancelRpc,
   statusRpc,
   skillCopiesRpc,
+  skillsSyncedAllowRpc,
+  skillsSyncedListRpc,
+  skillsSyncedPeopleRpc,
+  skillsSyncedStopRpc,
   skillCopiesSeenRpc,
   skillCopyResolveRpc,
   skillCopyRpc,
@@ -49,6 +53,7 @@ import { mcpEnabled } from "./shared/view";
 import { ensureDataDir, resolveDataDir } from "./server/data-dir";
 import { createDeviceApi } from "./server/device-api";
 import { createInventoryApi } from "./server/inventory-api";
+import { createSkillSynced } from "./server/skill-synced";
 import { createInventorySync } from "./server/inventory-sync";
 import { localSkillNameError } from "./shared/inventory";
 import { createSkillUsageHook } from "./server/skill-usage";
@@ -750,6 +755,24 @@ export default function contribute(server: PluginServerContext) {
   server.handle(skillCopiesSeenRpc, async () => {
     await ready();
     return skillCopies.markSeen();
+  });
+
+  const skillSynced = createSkillSynced({ store, readSettings, api });
+  server.handle(skillsSyncedPeopleRpc, async () => {
+    await ready();
+    return skillSynced.people();
+  });
+  server.handle(skillsSyncedListRpc, async (input) => {
+    await ready();
+    return skillSynced.list(input);
+  });
+  server.handle(skillsSyncedStopRpc, async (input) => {
+    await ready();
+    return skillSynced.stop(input);
+  });
+  server.handle(skillsSyncedAllowRpc, async (input) => {
+    await ready();
+    return skillSynced.allow(input);
   });
 
   // Catch-up on start and on a schedule: a failed batch is sent again, and a cursor behind the queue moves on.

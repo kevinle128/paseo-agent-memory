@@ -79,7 +79,7 @@ export function createSkillSync(deps: SkillSyncDeps) {
       if (deps.signal.aborted) return;
       const file = await read();
       if (change(file) === false) return;
-      file.folders = file.folders.filter((folder) => folder.toSync || folder.refusedHash !== null || folder.reported !== null).slice(-FOLDER_LIMIT);
+      file.folders = file.folders.filter((folder) => folder.toSync || folder.refusedHash !== null || folder.reported !== null || folder.stopped).slice(-FOLDER_LIMIT);
       const sessions = Object.entries(file.sessions);
       if (sessions.length > SESSION_LIMIT) {
         sessions.sort(([, a], [, b]) => (a.at(-1)?.at ?? 0) - (b.at(-1)?.at ?? 0));
@@ -90,7 +90,7 @@ export function createSkillSync(deps: SkillSyncDeps) {
   }
 
   /** Changes the record of one folder and moves it to the end, so a folder that fails does not hold back the others. */
-  function mark(file: SkillSyncFile, key: SyncFolderKey, change: Partial<Pick<FolderRecord, "toSync" | "refusedHash" | "reported">>): void {
+  function mark(file: SkillSyncFile, key: SyncFolderKey, change: Partial<Pick<FolderRecord, "toSync" | "refusedHash" | "reported" | "stopped">>): void {
     const index = file.folders.findIndex((folder) => sameFolder(folder, key));
     const found = index < 0 ? undefined : file.folders.splice(index, 1)[0];
     const { scope, machineId, harness, rootKind, relativePath, teamId } = key;
@@ -118,7 +118,8 @@ export function createSkillSync(deps: SkillSyncDeps) {
       if (refused && "hash" in folder) return mark(file, key, { refusedHash: folder.hash, toSync: newer });
       // The server has answered for this reason, also when it refused it: the same reason is not sent again.
       const reported = (refused || result === "reported") && "reason" in folder ? { reported: { reason: folder.reason, path: folder.reason_path ?? null } } : {};
-      mark(file, key, { toSync: newer, ...reported });
+      const stopped = result === "stopped" || result === "have" ? { stopped: result === "stopped" } : {};
+      mark(file, key, { toSync: newer, ...reported, ...stopped });
     });
   }
 
@@ -222,10 +223,18 @@ export function createSkillSync(deps: SkillSyncDeps) {
 
     /**
      * `send` and `wait` folders have to be sent, `send` ones now; `done` ones do not. `readable` folders can be read,
-     * so an earlier reason for them no longer holds.
+     * so an earlier reason for them no longer holds. `stopped` and `resumed`: the server said that it stopped the
+     * folder, or that it takes it again.
      */
     async afterUse(
-      folders: { send?: readonly SyncFolderKey[]; wait?: readonly SyncFolderKey[]; done?: readonly SyncFolderKey[]; readable?: readonly SyncFolderKey[] },
+      folders: {
+        send?: readonly SyncFolderKey[];
+        wait?: readonly SyncFolderKey[];
+        done?: readonly SyncFolderKey[];
+        readable?: readonly SyncFolderKey[];
+        stopped?: readonly SyncFolderKey[];
+        resumed?: readonly SyncFolderKey[];
+      },
       workspaces: readonly string[],
     ): Promise<void> {
       const send = folders.send ?? [];
@@ -235,6 +244,8 @@ export function createSkillSync(deps: SkillSyncDeps) {
         for (const key of folders.readable ?? []) mark(file, key, { reported: null });
         for (const key of folders.done ?? []) mark(file, key, { toSync: false });
         for (const key of wait) mark(file, key, { toSync: true });
+        for (const key of folders.stopped ?? []) mark(file, key, { stopped: true });
+        for (const key of folders.resumed ?? []) mark(file, key, { stopped: false });
       });
       if (send.length > 0) queue(() => run(send, workspaces, "not_found"));
     },

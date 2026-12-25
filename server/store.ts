@@ -252,8 +252,8 @@ export type TaskSessionsFile = z.infer<typeof TaskSessionsFile>;
 
 /**
  * What the sync of used skills keeps, per account: the teams that each pane was bound to with the time, and per folder
- * and team whether the folder still has to be sent, which content the server refused, and which reason was reported
- * for a folder that cannot be sent. No file content.
+ * and team whether the folder still has to be sent, which content the server refused, which reason was reported
+ * for a folder that cannot be sent, and whether the server stopped it. No file content.
  */
 const SkillSyncFile = z.object({
   version: z.literal(1),
@@ -269,6 +269,8 @@ const SkillSyncFile = z.object({
       toSync: z.boolean(),
       refusedHash: z.string().nullable(),
       reported: z.object({ reason: z.string(), path: z.string().nullable() }).nullable(),
+      /** The server answered `stopped`: an admin removed the copy. Absent in a file of an earlier version. */
+      stopped: z.boolean().optional(),
     }),
   ),
 });

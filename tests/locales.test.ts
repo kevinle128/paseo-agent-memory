@@ -176,3 +176,58 @@ describe("locale files", () => {
     expect(() => define({ resources: { en, vi } })).not.toThrow();
   });
 });
+
+describe("the Vietnamese texts of the synced skills", () => {
+  it("are the approved ones", () => {
+    const texts = Object.fromEntries([...flatten(vi)].filter(([key]) => key.startsWith("synced.")));
+    const notSynced = "Bản mới trên máy chưa đồng bộ: ";
+    expect(texts).toEqual({
+      "synced.person": "Người dùng",
+      "synced.adminHint": "Admin chọn từng người trong team.",
+      "synced.memberHint": "Bạn chỉ xem được skill của chính bạn.",
+      "synced.adminOnly": "Chỉ admin của team chọn được người khác",
+      "synced.title": "Skill riêng đồng bộ từ máy của {{person}}",
+      "synced.intro": "Skill riêng nào được dùng thì tự đồng bộ lên server (cả thư mục). Chỉ chủ skill và admin của team xem được. Mỗi dòng là một skill trên một máy.",
+      "synced.introAdmin": "Admin có thể xoá bản trên server và cho đồng bộ lại. Xoá chỉ xoá bản trên server, không xoá file trên máy.",
+      "synced.skill": "Skill",
+      "synced.machine": "Máy",
+      "synced.server": "Bản trên server",
+      "synced.local": "Bản trên máy",
+      "synced.version": "Bản {{n}}",
+      "synced.versionDate": "Bản {{n}} · {{date}}",
+      "synced.noVersion": "Chưa có",
+      "synced.removed": "Đã xoá",
+      "synced.thisMachine": "Máy này",
+      "synced.machineName": "Máy {{name}}",
+      "synced.deletedName": "Skill đã xoá (không còn tên)",
+      "synced.state.stopped": "Admin đã xoá bản trên server. Không đồng bộ lại. File trên máy vẫn còn",
+      "synced.state.gone": "Không còn trên máy",
+      "synced.state.waiting": "Chờ đồng bộ ở lần dùng sau",
+      "synced.state.old": "{{machine}} đang dùng bản cũ (bản {{n}})",
+      "synced.state.diverged": "Skill này đã sửa khác nhau trên 2 máy",
+      "synced.state.sameName": "Trùng tên: cùng tên với {{name}} trên {{machine}} nhưng khác nội dung, nên là một skill riêng",
+      "synced.state.same": "Trùng với bản trên máy",
+      "synced.reason.secret_found_path": `${notSynced}có thể có bí mật trong {{path}}`,
+      "synced.reason.secret_found": `${notSynced}có thể có bí mật`,
+      "synced.reason.too_large": `${notSynced}quá lớn`,
+      "synced.reason.too_many_files": `${notSynced}quá nhiều file`,
+      "synced.reason.unreadable": `${notSynced}không đọc được file`,
+      "synced.reason.not_found": `${notSynced}không còn thư mục`,
+      "synced.reason.not_a_skill": `${notSynced}không có SKILL.md`,
+      "synced.reason.case_collision": `${notSynced}có 2 file chỉ khác chữ hoa, chữ thường`,
+      "synced.stop": "Xoá bản trên server",
+      "synced.confirm": "Xoá bản trên server của {{name}}? File trên máy không đổi. Bản trên server, lịch sử phiên bản và gợi ý của skill này bị xoá.",
+      "synced.confirmStop": "Xoá",
+      "synced.cancel": "Huỷ",
+      "synced.allow": "Cho đồng bộ lại",
+      "synced.empty": "Chưa có skill riêng nào được đồng bộ.",
+      "synced.loading": "Đang tải…",
+      "synced.readFailed": "Không đọc được danh sách skill đồng bộ. Hãy thử lại.",
+      "synced.stopFailed": "Không xoá được bản trên server. Hãy thử lại.",
+      "synced.allowFailed": "Không cho đồng bộ lại được. Hãy thử lại.",
+      "synced.notAdmin": "Bạn không còn là admin của team này.",
+      "synced.inboxTag": "Admin đã xoá bản trên server",
+      "synced.inboxBody": "Skill này không đồng bộ lên server nữa. File trên máy của bạn vẫn còn. Nếu cần, nhờ admin cho đồng bộ lại.",
+    });
+  });
+});

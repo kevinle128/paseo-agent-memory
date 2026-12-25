@@ -2,11 +2,16 @@ import { createElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { scoreFromCounts } from "../client/skill-hub-view";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
+import vietnamese from "../client/locales/vi.json";
+import { createSkillSynced } from "../server/skill-synced";
 import type { InstalledPlugin } from "../shared/plugins";
 import type { HubRequest, SkillHubSnapshot } from "../shared/skill-hub";
+import type { SyncedFolder, SyncedItem, SyncedList, SyncedPeople } from "../shared/skill-synced";
 import { renderSurface } from "./render-surface";
 
 const modal = vi.hoisted(() => ({ askToClose: () => {} }));
+/** Set by a test that reads the real texts; else a text is its key. */
+const translation = vi.hoisted(() => ({ current: null as null | ((key: string, vars?: Record<string, unknown>) => string) }));
 
 vi.mock("react-native", () => ({
   ActivityIndicator: "ActivityIndicator",
@@ -36,7 +41,7 @@ vi.mock("@getpaseo/plugin/client", () => ({
   defineTranslations: () => ({ message: (key: string) => key, resources: { en: {} } }),
   useTranslation: () => ({
     locale: "en",
-    t: (key: string, vars?: Record<string, unknown>) => (vars ? `${key} ${JSON.stringify(vars)}` : key),
+    t: (key: string, vars?: Record<string, unknown>) => (translation.current ? translation.current(key, vars) : vars ? `${key} ${JSON.stringify(vars)}` : key),
   }),
   useRpc: (rpc: { name: string }) => async (input?: unknown) => rescanHandler(input, rpc.name),
   useSettings: () => ({
@@ -66,6 +71,10 @@ vi.mock("@tanstack/react-query", () => ({
     }
     if (root === "local-inventory" && queryKey[1] === "plugins") {
       return { data: installedData, isError: installedError, isFetching: false };
+    }
+    if (root === "skill-hub" && queryKey[2] === "synced") {
+      const data = queryKey[3] === "people" ? syncedPeople : syncedLists[String(queryKey[4])];
+      return { data, isError: syncedError, isFetching: false, isPending: data === undefined && !syncedError };
     }
     if (root === "skill-hub" && queryKey[1] === "team-skills") return { data: teamSkillsData, isError: false, isFetching: false };
     if (root === "skill-hub" && queryKey[2] === "change-counts") return { data: { "item-1": { files: 7, skills: 4 } }, isError: false, isFetching: false };
@@ -168,6 +177,9 @@ const inventory = {
   ],
 };
 let installedData: { plugins: InstalledPlugin[] } | undefined;
+let syncedPeople: SyncedPeople | undefined;
+let syncedLists: Record<string, SyncedList> = {};
+let syncedError = false;
 let teamSkillsData: { ok: true; supported: true; skills: [] } | undefined;
 let installedError = false;
 let inventoryData: typeof inventory | { state: "connected"; scanning: false; items: []; error: "bad_response" } = inventory;
@@ -2325,5 +2337,434 @@ describe("SkillHubScreen update notice and version history", () => {
     } finally {
       finish();
     }
+  });
+});
+
+describe("the synced skills of a person in the Skill part", () => {
+  const folder = (over: Partial<SyncedFolder> = {}): SyncedFolder => ({
+    machine_id: "this-install",
+    harness: "claude",
+    root_kind: "claude_user",
+    relative_path: "deploy-notes/SKILL.md",
+    folder_hashes: ["h1"],
+    synced_version: 2,
+    present: true,
+    reason: null,
+    ...over,
+  });
+  const item = (over: Partial<SyncedItem> = {}): SyncedItem => ({ skill_id: "skl-1", name: "deploy-notes", version: 2, stopped: null, folders: [folder()], ...over });
+  const stoppedItem = item({
+    skill_id: "skl-old", name: null, version: null, stopped: { by: "u-admin", at_ms: 1 },
+    folders: [folder({ relative_path: "old-notes/SKILL.md" })],
+  });
+  const people = (isAdmin: boolean): SyncedPeople => ({
+    state: "connected",
+    self: { userId: "u-an", username: "An" },
+    teams: [{ teamId: "T1", name: "Một", isAdmin, members: isAdmin ? [{ userId: "u-an", username: "An" }, { userId: "u-binh", username: "Bình" }] : [] }],
+  });
+  const listOf = (teams: { teamId: string; name: string; isAdmin: boolean; items?: SyncedItem[]; error?: "refused" | "unavailable" }[], over: object = {}): SyncedList => ({
+    state: "connected", machineId: "this-install", teams, toSync: [], stopped: [], ...over,
+  });
+  const one = (isAdmin: boolean, items: SyncedItem[]) => listOf([{ teamId: "T1", name: "Một", isAdmin, items }]);
+  const open = (tab = "skills") => renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab } } as unknown as PluginScreenProps));
+  const person = (rendered: ReturnType<typeof open>) => rendered.selects.find((hit) => hit.label === "synced.person")!;
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+  /** One press of an admin button; the delete button is confirmed in its dialog. */
+  const press = (rendered: ReturnType<typeof open>, action: "stop" | "allow") => {
+    rendered.press.find((hit) => hit.testID?.startsWith(`synced-${action}:`))!.onPress?.();
+    if (action === "allow") return;
+    rendered.rerender();
+    rendered.press.find((hit) => hit.testID === "synced-confirm-stop")!.onPress?.();
+  };
+  const useVietnamese = () => {
+    translation.current = (key, vars = {}) => {
+      const text = key.split(".").reduce<unknown>((node, part) => (node as Record<string, unknown> | undefined)?.[part], vietnamese);
+      return typeof text === "string" ? text.replace(/{{(\w+)}}/g, (_match, name: string) => String(vars[name])) : key;
+    };
+  };
+
+  afterEach(() => {
+    syncedPeople = undefined;
+    syncedLists = {};
+    syncedError = false;
+    translation.current = null;
+    rescanHandler = async () => ({ state: "signed_out" });
+  });
+
+  it("gives an admin a select of the members, and the heading and intro name the chosen person", () => {
+    syncedPeople = people(true);
+    syncedLists = { "u-an": one(true, []), "u-binh": one(true, []) };
+    const rendered = open();
+    expect(person(rendered)).toMatchObject({ disabled: false, value: "u-an" });
+    expect(person(rendered).options.map((option) => option.label)).toEqual(["An", "Bình"]);
+    expect(rendered.texts).toContain("synced.adminHint");
+    expect(rendered.texts).toContain('synced.title {"person":"An"}');
+    person(rendered).onValueChange?.("u-binh");
+    rendered.rerender();
+    expect(rendered.texts).toContain('synced.title {"person":"Bình"}');
+    expect(rendered.texts).toContain("synced.intro synced.introAdmin");
+    expect(rendered.texts).toContain("synced.empty");
+  });
+
+  it("gives a member a disabled select with their own name, no admin sentence and no button", () => {
+    syncedPeople = people(false);
+    syncedLists = { "u-an": one(false, [item(), stoppedItem]) };
+    const rendered = open();
+    expect(person(rendered)).toMatchObject({ disabled: true, value: "u-an" });
+    expect(person(rendered).options.map((option) => option.label)).toEqual(["An"]);
+    expect(rendered.texts).toContain("synced.memberHint");
+    expect(rendered.texts).toContain("synced.adminOnly");
+    expect(rendered.texts).toContain("synced.intro");
+    expect(rendered.texts.join("\n")).not.toContain("synced.introAdmin");
+    expect(rendered.press.filter((hit) => hit.testID?.startsWith("synced-stop") || hit.testID?.startsWith("synced-allow"))).toEqual([]);
+  });
+
+  it("draws one row for each machine with its name, version and state", () => {
+    syncedPeople = people(false);
+    syncedLists = {
+      "u-an": one(false, [
+        item({ folders: [folder({ reason: { code: "secret_found", path: "examples/run.sh" } })] }),
+        item({ skill_id: "skl-2", name: "perf-trace", version: 3, folders: [
+          folder({ machine_id: "bbbbbb-2222", harness: "codex", machine_name: "WIN-07", folder_hashes: ["h1"], synced_version: 1, synced_at_ms: new Date(2026, 11, 18, 10).getTime() }),
+          folder({ machine_id: "cccccc-3333", folder_hashes: ["h1", "h2"], synced_version: 3 }),
+        ] }),
+        stoppedItem,
+      ]),
+    };
+    const texts = open().texts;
+    for (const head of ["synced.skill", "synced.machine", "synced.server", "synced.local"]) expect(texts).toContain(head);
+    expect(texts).toContain("synced.thisMachine · hub.harness.claude");
+    expect(texts).toContain("WIN-07 · hub.harness.codex");
+    expect(texts).toContain('synced.machineName {"name":"cccccc"} · hub.harness.claude');
+    expect(texts).toContain('synced.versionDate {"n":1,"date":"18/12"}');
+    expect(texts).toContain('synced.version {"n":3}');
+    expect(texts).toContain("synced.removed");
+    expect(texts).toContain('synced.reason.secret_found_path {"path":"examples/run.sh"}');
+    expect(texts).toContain('synced.state.old {"machine":"synced.machineName {\\"name\\":\\"WIN-07\\"}","n":1}');
+    expect(texts).toContain("synced.state.same");
+    expect(texts).toContain("synced.state.stopped");
+    expect(texts).toContain("old-notes");
+  });
+
+  it("calls this install this machine also when the server has a name for it", () => {
+    useVietnamese();
+    syncedPeople = people(false);
+    syncedLists = {
+      "u-an": one(false, [
+        item({
+          version: 2,
+          folders: [
+            folder({ machine_name: "MBP-02", folder_hashes: ["h1"], synced_version: 1 }),
+            folder({ machine_id: "other", machine_name: "WIN-07", folder_hashes: ["h1", "h2"], synced_version: 2 }),
+          ],
+        }),
+      ]),
+    };
+    const texts = open().texts;
+    expect(texts).toContain("Máy này · Claude Code");
+    expect(texts).toContain("Máy này đang dùng bản cũ (bản 1)");
+    expect(texts.join("\n")).not.toContain("MBP-02");
+  });
+
+  it("says under the select that a team could not be read, and keeps the other teams", () => {
+    useVietnamese();
+    syncedPeople = {
+      state: "connected",
+      self: { userId: "u-an", username: "An" },
+      teams: [{ teamId: "T1", name: "Một", isAdmin: false, members: [], failed: true }],
+    };
+    syncedLists = { "u-an": one(false, [item()]) };
+    const texts = open().texts;
+    expect(texts).toContain("Không đọc được danh sách skill đồng bộ. Hãy thử lại.");
+    expect(texts).toContain("deploy-notes");
+  });
+
+  it("shows the dash and the deleted name for a removed copy with no folder", () => {
+    syncedPeople = people(true);
+    syncedLists = { "u-an": one(true, [item({ skill_id: "gone", name: null, version: null, stopped: { by: "a", at_ms: 1 }, folders: [] })]) };
+    const rendered = open();
+    expect(rendered.texts).toContain("synced.deletedName");
+    expect(rendered.texts).toContain("hub.dash");
+    expect(rendered.press.some((hit) => hit.testID === "synced-allow:T1:gone")).toBe(true);
+  });
+
+  it("names the team in the heading only when there are two or more sections", () => {
+    syncedPeople = people(false);
+    syncedLists = { "u-an": listOf([{ teamId: "T1", name: "Một", isAdmin: false, items: [] }]) };
+    expect(open().texts).toContain('synced.title {"person":"An"}');
+    syncedLists = { "u-an": listOf([{ teamId: "T1", name: "Một", isAdmin: false, items: [] }, { teamId: "T2", name: "Hai", isAdmin: false, items: [] }]) };
+    const texts = open().texts;
+    expect(texts).toContain('synced.title {"person":"An"} · Một');
+    expect(texts).toContain('synced.title {"person":"An"} · Hai');
+  });
+
+  it("says when it loads and when the list cannot be read", () => {
+    syncedPeople = people(false);
+    expect(open().texts).toContain("synced.loading");
+    syncedLists = { "u-an": listOf([{ teamId: "T1", name: "Một", isAdmin: false, error: "unavailable" }]) };
+    expect(open().texts).toContain("synced.readFailed");
+    syncedLists = { "u-an": listOf([{ teamId: "T1", name: "Một", isAdmin: false, error: "refused" }]) };
+    expect(open().texts).toContain("synced.readFailed");
+    expect(open().texts).not.toContain("synced.notAdmin");
+    syncedLists = { "u-an": listOf([], { failed: true }) };
+    expect(open().texts).toContain("synced.readFailed");
+    syncedLists = {};
+    syncedError = true;
+    expect(open().texts).toContain("synced.readFailed");
+  });
+
+  it("asks the server to remove a copy, holds the button while it runs, and reads the list again", async () => {
+    syncedPeople = people(true);
+    syncedLists = { "u-an": one(true, [item()]) };
+    let answer: (value: unknown) => void = () => {};
+    const calls: unknown[] = [];
+    rescanHandler = async (input, name) => {
+      calls.push([name, input]);
+      return new Promise((resolve) => (answer = resolve));
+    };
+    const rendered = open();
+    const button = () => rendered.press.find((hit) => hit.testID === "synced-stop:T1:skl-1")!;
+    expect(button().label).toBe("synced.stop");
+    queryCalls.length = 0;
+    button().onPress?.();
+    rendered.rerender();
+    expect(calls).toEqual([]);
+    const confirm = rendered.press.find((hit) => hit.testID === "synced-confirm-stop")!;
+    confirm.onPress?.();
+    confirm.onPress?.();
+    rendered.rerender();
+    expect(button().disabled).toBe(true);
+    expect(rendered.press.find((hit) => hit.testID === "synced-confirm-stop")).toBeUndefined();
+    button().onPress?.();
+    rendered.rerender();
+    rendered.press.find((hit) => hit.testID === "synced-confirm-stop")?.onPress?.();
+    expect(calls).toEqual([["skills.synced.stop", { teamId: "T1", skillId: "skl-1" }]]);
+    answer({ ok: true });
+    await settle();
+    rendered.rerender();
+    expect(queryCalls).toContain("invalidate:skill-hub");
+    expect(button().disabled).toBe(false);
+  });
+
+  it.each([
+    ["stop", { ok: false, reason: "failed" }, "synced.stopFailed"],
+    ["stop", { ok: false, reason: "shared_copy" }, "synced.stopFailed"],
+    ["allow", { ok: false, reason: "not_found" }, "synced.allowFailed"],
+    ["allow", { ok: false, reason: "not_admin" }, "synced.notAdmin"],
+    ["stop", { ok: false, reason: "not_admin" }, "synced.notAdmin"],
+  ] as const)("says why %s did not work (%o)", async (action, result, text) => {
+    syncedPeople = people(true);
+    syncedLists = { "u-an": one(true, action === "stop" ? [item()] : [stoppedItem]) };
+    rescanHandler = async () => result;
+    const rendered = open();
+    press(rendered, action);
+    await settle();
+    rendered.rerender();
+    expect(rendered.texts).toContain(text);
+  });
+
+  it("shows only its own text when the call itself fails", async () => {
+    syncedPeople = people(true);
+    syncedLists = { "u-an": one(true, [item()]) };
+    rescanHandler = async () => {
+      throw new Error("server-detail-marker");
+    };
+    const rendered = open();
+    press(rendered, "stop");
+    await settle();
+    rendered.rerender();
+    expect(rendered.texts).toContain("synced.stopFailed");
+    expect(rendered.texts.join("\n")).not.toContain("server-detail-marker");
+  });
+
+  it("shows the card of a removed copy in the Inbox of its owner, also from another tab", () => {
+    syncedPeople = people(true);
+    syncedLists = { "u-an": one(true, [stoppedItem]), "u-binh": one(true, []) };
+    const home = open("home");
+    home.press.find((hit) => hit.label === "hub.inbox")?.onPress?.();
+    home.rerender();
+    expect(home.texts).toContain("synced.inboxTag");
+    expect(home.texts).toContain("synced.inboxBody");
+    expect(home.texts).toContain("old-notes");
+    home.press.find((hit) => hit.testID === "inbox-filter-action")?.onPress?.();
+    home.rerender();
+    expect(home.texts).toContain("synced.inboxTag");
+  });
+
+  it("shows the card of a folder that this machine knows is stopped, also when the teams cannot be read", () => {
+    syncedPeople = { state: "failed", self: { userId: "u-an", username: "An" } };
+    syncedLists = { "u-an": listOf([], { failed: true, stopped: [{ teamId: "T1", harness: "claude", rootKind: "claude_user", relativePath: "old-notes/SKILL.md" }] }) };
+    const rendered = open();
+    expect(rendered.texts).toContain("synced.readFailed");
+    rendered.press.find((hit) => hit.label === "hub.inbox")?.onPress?.();
+    rendered.rerender();
+    expect(rendered.texts).toContain("synced.inboxTag");
+    expect(rendered.texts).toContain("old-notes");
+  });
+
+  it("does not put the copies of another person in the Inbox", () => {
+    syncedPeople = people(true);
+    syncedLists = { "u-an": one(true, []), "u-binh": one(true, [stoppedItem]) };
+    const rendered = open();
+    person(rendered).onValueChange?.("u-binh");
+    rendered.rerender();
+    rendered.press.find((hit) => hit.label === "hub.inbox")?.onPress?.();
+    rendered.rerender();
+    expect(rendered.texts).not.toContain("synced.inboxTag");
+  });
+
+  it("hides the cards of this machine while another person is chosen, and shows them again for the person", () => {
+    syncedPeople = people(true);
+    syncedLists = { "u-an": one(true, []), "u-binh": one(true, []) };
+    const rendered = open();
+    const local = () => ({
+      search: rendered.inputs.some((input) => input.placeholder === "hub.searchSkills"),
+      source: rendered.selects.some((hit) => hit.label === "hub.sourceLabel"),
+      card: rendered.press.some((hit) => hit.testID === "hub-skill-row-alpha-skill"),
+      lead: rendered.texts.includes("hub.myLead"),
+      plugins: rendered.texts.includes("hub.pluginsTitle"),
+    });
+    const shown = local();
+    expect(Object.values(shown)).not.toContain(false);
+    person(rendered).onValueChange?.("u-binh");
+    rendered.rerender();
+    expect(Object.values(local())).not.toContain(true);
+    expect(person(rendered).value).toBe("u-binh");
+    expect(rendered.texts).toContain('synced.title {"person":"Bình"}');
+    person(rendered).onValueChange?.("u-an");
+    rendered.rerender();
+    expect(local()).toEqual(shown);
+  });
+
+  it("asks before it deletes a copy, and Huỷ sends nothing", async () => {
+    useVietnamese();
+    syncedPeople = people(true);
+    syncedLists = { "u-an": one(true, [item()]) };
+    const calls: unknown[] = [];
+    rescanHandler = async (input, name) => {
+      calls.push([name, input]);
+      return { ok: true };
+    };
+    const rendered = renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab: "skills" } } as unknown as PluginScreenProps));
+    const ask = () => rendered.press.find((hit) => hit.testID === "synced-stop:T1:skl-1")!.onPress?.();
+    const question = "Xoá bản trên server của deploy-notes? File trên máy không đổi. Bản trên server, lịch sử phiên bản và gợi ý của skill này bị xoá.";
+    ask();
+    rendered.rerender();
+    expect(rendered.texts).toContain(question);
+    const cancel = rendered.press.find((hit) => hit.testID === "synced-confirm-cancel")!;
+    expect(cancel.label).toBe("Huỷ");
+    cancel.onPress?.();
+    rendered.rerender();
+    expect(rendered.texts).not.toContain(question);
+    expect(calls).toEqual([]);
+    ask();
+    rendered.rerender();
+    const confirm = rendered.press.find((hit) => hit.testID === "synced-confirm-stop")!;
+    expect(confirm.label).toBe("Xoá");
+    confirm.onPress?.();
+    await settle();
+    expect(calls).toEqual([["skills.synced.stop", { teamId: "T1", skillId: "skl-1" }]]);
+  });
+
+  it("names a removed copy with no folder and lets an admin allow it again by its skill", async () => {
+    syncedPeople = people(true);
+    syncedLists = { "u-an": one(true, [item({ skill_id: "gone", name: null, version: null, stopped: { by: "a", at_ms: 1 }, folders: [] })]) };
+    const calls: unknown[] = [];
+    rescanHandler = async (input, name) => {
+      calls.push([name, input]);
+      return { ok: true };
+    };
+    const rendered = open();
+    press(rendered, "allow");
+    await settle();
+    expect(calls).toEqual([["skills.synced.allow", { teamId: "T1", skillId: "gone" }]]);
+  });
+
+  it.each([
+    ["while the list loads", undefined, "Đang tải…"],
+    ["after an outage", { teamId: "T1", name: "Một", isAdmin: false, error: "unavailable" as const }, "Không đọc được danh sách skill đồng bộ. Hãy thử lại."],
+    ["after a refused read of the person's own list", { teamId: "T1", name: "Một", isAdmin: false, error: "refused" as const }, "Không đọc được danh sách skill đồng bộ. Hãy thử lại."],
+  ])("writes its own text %s", (_name, team, text) => {
+    useVietnamese();
+    syncedPeople = people(false);
+    syncedLists = team ? { "u-an": listOf([team]) } : {};
+    expect(open().texts).toContain(text);
+  });
+
+  it.each([
+    ["that one team refuses", listOf([{ teamId: "T1", name: "Một", isAdmin: true, error: "refused" }])],
+    ["that no team allows", { state: "refused" } as SyncedList],
+  ])("writes the not-admin text after an admin's read of another person %s", (_name, list) => {
+    useVietnamese();
+    syncedPeople = people(true);
+    syncedLists = { "u-an": one(true, []), "u-binh": list };
+    const rendered = open();
+    rendered.selects.find((hit) => hit.label === "Người dùng")!.onValueChange?.("u-binh");
+    rendered.rerender();
+    expect(rendered.texts).toContain("Bạn không còn là admin của team này.");
+    expect(rendered.texts).not.toContain("Không đọc được danh sách skill đồng bộ. Hãy thử lại.");
+  });
+
+  it.each([
+    ["stop", "failed", "Không xoá được bản trên server. Hãy thử lại."],
+    ["allow", "failed", "Không cho đồng bộ lại được. Hãy thử lại."],
+    ["stop", "not_admin", "Bạn không còn là admin của team này."],
+    ["allow", "not_admin", "Bạn không còn là admin của team này."],
+  ] as const)("writes its own text after %s answers %s", async (action, reason, text) => {
+    useVietnamese();
+    syncedPeople = people(true);
+    syncedLists = { "u-an": one(true, action === "stop" ? [item()] : [stoppedItem]) };
+    rescanHandler = async () => ({ ok: false, reason });
+    const rendered = open();
+    press(rendered, action);
+    await settle();
+    rendered.rerender();
+    expect(rendered.texts).toContain(text);
+  });
+
+  it("writes the two names and the other machine on both rows of two copies of one name", () => {
+    useVietnamese();
+    syncedPeople = people(false);
+    syncedLists = {
+      "u-an": one(false, [
+        item({ folders: [folder({ machine_id: "laptop", machine_name: "MBP-02", folder_hashes: ["a1"] })] }),
+        item({ skill_id: "skl-2", folders: [folder({ machine_id: "other", machine_name: "WIN-07", folder_hashes: ["b1"] })] }),
+      ]),
+    };
+    const texts = open().texts;
+    for (const machine of ["MBP-02", "WIN-07"]) {
+      expect(texts).toContain(`Trùng tên: cùng tên với deploy-notes trên ${machine} nhưng khác nội dung, nên là một skill riêng`);
+    }
+  });
+
+  it("does not show a shared marketplace copy, and lets an admin delete a personal third-party copy", async () => {
+    const plugin = (root_kind: string, name: string) => folder({ root_kind, relative_path: `p/skills/${name}/SKILL.md` });
+    const api = {
+      listTeams: async () => [{ teamId: "T1", name: "Một" }],
+      listTeamMembers: async () => [{ userId: "u-an", username: "An", role: "admin" }],
+      listSyncedSkills: async () => ({
+        items: [
+          item({ skill_id: "skl-pdf", name: "pdf", folders: [plugin("claude_plugin", "pdf")] }),
+          item({ skill_id: "skl-chart", name: "chart", folders: [plugin("codex_third_party", "chart")] }),
+        ],
+      }),
+    };
+    const credential = { origin: "https://panel.example", key: "fake-login-key", expiresAt: "2099-01-01T00:00:00.000Z", account: { userId: "u-an", username: "An" } };
+    const service = createSkillSynced({
+      store: { readCredential: async () => credential, loadOrCreateInstallId: async () => "this-install", readSkillSync: async () => null },
+      readSettings: async () => ({ origin: "https://panel.example", deviceName: "laptop", instanceId: "i" }),
+      api,
+    } as unknown as Parameters<typeof createSkillSynced>[0]);
+    syncedPeople = people(true);
+    syncedLists = { "u-an": await service.list({ ownerUserId: "u-an" }) };
+    const rendered = open();
+    expect(rendered.texts).toContain("chart");
+    expect(rendered.texts).not.toContain("pdf");
+    expect(rendered.press.some((hit) => hit.testID === "synced-stop:T1:skl-chart")).toBe(true);
+  });
+
+  it("does not load without end when the server says that the person is signed out", () => {
+    syncedPeople = { state: "signed_out" };
+    expect(open().texts).not.toContain("synced.loading");
   });
 });

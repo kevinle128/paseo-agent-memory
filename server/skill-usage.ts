@@ -218,13 +218,18 @@ async function report(deps: SkillUsageDeps, origin: string, instanceId: string, 
   // A folder that was used twice in the turn is one folder.
   const send = new Set<SyncFolderKey>();
   const done = new Set<SyncFolderKey>();
+  const stopped = new Set<SyncFolderKey>();
+  const resumed = new Set<SyncFolderKey>();
   uses.forEach(({ located }, index) => {
     const folder = folders.get(located)!;
     const answer = answers[index];
     if (answer === "need" || folder.refused) send.add(folder.key);
     else if (answer === "have" || answer === "stopped") done.add(folder.key);
+    // Kept apart from the lists above: a folder that cannot be sent is in `send` whatever the server answered.
+    if (answer === "stopped") stopped.add(folder.key);
+    else if (answer === "have" || answer === "need") resumed.add(folder.key);
   });
-  await deps.sync.afterUse({ send: [...send], done: [...done], readable }, workspaces);
+  await deps.sync.afterUse({ send: [...send], done: [...done], readable, stopped: [...stopped], resumed: [...resumed] }, workspaces);
 }
 
 function toEvent(machineId: string, skill: ScannedSkill, id: string, usedAt: number): UsageEvent {

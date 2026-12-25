@@ -9,6 +9,7 @@ import type { TaskSessionDeps } from "../server/task-session";
 
 const skillSync = vi.hoisted(() => ({ noteBinding: vi.fn(async () => {}), afterReport: vi.fn(), boundTeam: vi.fn(), afterUse: vi.fn(), idle: vi.fn() }));
 const seen = vi.hoisted(() => ({ inventory: undefined as unknown, tasks: undefined as unknown, usage: undefined as unknown }));
+const handled = vi.hoisted(() => [] as string[]);
 
 vi.mock("../server/skill-sync", () => ({ createSkillSync: () => skillSync }));
 vi.mock("../server/inventory-sync", () => ({
@@ -75,7 +76,7 @@ beforeAll(async () => {
   vi.spyOn(console, "log").mockImplementation(() => {});
   vi.spyOn(console, "error").mockImplementation(() => {});
   const { default: contribute } = await import("../index.server");
-  cleanup = contribute({ registerSettings: () => ({ read: async () => ({ status: "invalid" }) }), addHook: () => () => {}, handle: () => {} } as never) as () => Promise<unknown>;
+  cleanup = contribute({ registerSettings: () => ({ read: async () => ({ status: "invalid" }) }), addHook: () => () => {}, handle: (rpc: { name: string }) => void handled.push(rpc.name) } as never) as () => Promise<unknown>;
 });
 afterAll(async () => {
   await cleanup?.();
@@ -85,6 +86,10 @@ afterAll(async () => {
 });
 
 describe("server wiring of the sync of used skills", () => {
+  it("serves the screens of the synced skills", () => {
+    expect(handled).toEqual(expect.arrayContaining(["skills.synced.people", "skills.synced.list", "skills.synced.stop", "skills.synced.allow"]));
+  });
+
   it("gives the use hook the sync", () => {
     expect((seen.usage as SkillUsageDeps).sync).toBe(skillSync);
   });

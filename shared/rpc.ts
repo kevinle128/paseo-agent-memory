@@ -17,7 +17,7 @@ import {
 } from "./publish";
 import { CopyActionResult, CopyChoice, SkillCopiesState, TeamSkillsResult } from "./skill-copies";
 import { SkillHubSnapshot, TeamRequestAct, TeamRequestResult } from "./skill-hub";
-import { SyncedAction, SyncedActionInput, SyncedList, SyncedListInput, SyncedPeople } from "./skill-synced";
+import { SyncedAction, SyncedActionInput, SyncedCompare, SyncedCompareInput, SyncedList, SyncedListInput, SyncedPeople } from "./skill-synced";
 import { AccountStatus } from "./status";
 import { TeamChangesInput, TeamChangesResult, TeamDiscardInput, TeamDiscardResult, TeamHistoryInput, TeamHistoryResult, TeamMergeAcceptInput, TeamMergeAcceptResult, TeamMergePrepareInput, TeamMergePrepareResult, TeamMergePreviewInput, TeamMergePreviewResult, TeamSendInput, TeamSendResult } from "./team-changes";
 
@@ -194,3 +194,5 @@ export const skillsSyncedListRpc = defineRpc({ name: "skills.synced.list", input
 /** A team admin removes the copy on the server; the files on the machines stay. */
 export const skillsSyncedStopRpc = defineRpc({ name: "skills.synced.stop", input: SyncedActionInput, output: SyncedAction });
 export const skillsSyncedAllowRpc = defineRpc({ name: "skills.synced.allow", input: SyncedActionInput, output: SyncedAction });
+/** The owner reads what differs between two synced versions; nothing is written. */
+export const skillsSyncedCompareRpc = defineRpc({ name: "skills.synced.compare", input: SyncedCompareInput, output: SyncedCompare });

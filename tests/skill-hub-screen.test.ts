@@ -19,7 +19,7 @@ import { HubSyncReport, type HubRequest, type SkillHubSnapshot } from "../shared
 import type { SyncedFolder, SyncedItem, SyncedList, SyncedPeople } from "../shared/skill-synced";
 import { renderSurface } from "./render-surface";
 
-const modal = vi.hoisted(() => ({ askToClose: () => {} }));
+const modal = vi.hoisted(() => ({ askToClose: () => {}, title: undefined as string | undefined }));
 /** Set by a test that reads the real texts; else a text is its key. */
 const translation = vi.hoisted(() => ({ current: null as null | ((key: string, vars?: Record<string, unknown>) => string) }));
 
@@ -33,8 +33,9 @@ vi.mock("react-native", () => ({
 
 vi.mock("@getpaseo/plugin/client/ui", () => ({
   Icon: "Icon",
-  Modal: Object.assign(function Modal(props: { children?: unknown; open?: boolean; onOpenChange?: (next: boolean) => void }) {
+  Modal: Object.assign(function Modal(props: { children?: unknown; open?: boolean; title?: string; onOpenChange?: (next: boolean) => void }) {
     if (props.open) modal.askToClose = () => props.onOpenChange?.(false);
+    if (props.open) modal.title = props.title;
     return props.open ? props.children ?? null : null;
   }, {
     Content: function Content(props: { children?: unknown }) {
@@ -2386,12 +2387,13 @@ describe("the synced skills of a person in the Skill part", () => {
     rendered.rerender();
     rendered.press.find((hit) => hit.testID === "synced-confirm-stop")!.onPress?.();
   };
-  const useVietnamese = () => {
+  const useLanguage = (messages: object) => {
     translation.current = (key, vars = {}) => {
-      const text = key.split(".").reduce<unknown>((node, part) => (node as Record<string, unknown> | undefined)?.[part], vietnamese);
+      const text = key.split(".").reduce<unknown>((node, part) => (node as Record<string, unknown> | undefined)?.[part], messages);
       return typeof text === "string" ? text.replace(/{{(\w+)}}/g, (_match, name: string) => String(vars[name])) : key;
     };
   };
+  const useVietnamese = () => useLanguage(vietnamese);
 
   afterEach(() => {
     syncedPeople = undefined;
@@ -2776,6 +2778,418 @@ describe("the synced skills of a person in the Skill part", () => {
   it("does not load without end when the server says that the person is signed out", () => {
     syncedPeople = { state: "signed_out" };
     expect(open().texts).not.toContain("synced.loading");
+  });
+
+  const december = (day: number) => new Date(2026, 11, day, 10).getTime();
+  /** Two skills of one name: MBP-02 sent its one first, this machine (WIN-07) later. */
+  const twoNames = (win: Partial<SyncedFolder> = {}, firstAt: number | null = december(18)) => [
+    item({
+      skill_id: "skl-a",
+      first_at_ms: december(3),
+      folders: [folder({ machine_id: "mbp", machine_name: "MBP-02", folder_hashes: ["a1"], synced_at_ms: december(12), skill_dir: "~/.claude/skills/deploy-notes" })],
+    }),
+    item({
+      skill_id: "skl-b",
+      version: 1,
+      ...(firstAt === null ? {} : { first_at_ms: firstAt }),
+      folders: [
+        folder({
+          machine_name: "WIN-07", harness: "codex", root_kind: "codex_user", folder_hashes: ["b1"], synced_version: 1, synced_at_ms: december(18),
+          skill_dir: "~/.codex/skills/deploy-notes", ...win,
+        }),
+      ],
+    }),
+  ];
+  const changedOnTwo = item({
+    skill_id: "skl-r",
+    name: "release-notes",
+    version: 4,
+    folders: [
+      folder({ machine_name: "WIN-07", relative_path: "release-notes/SKILL.md", folder_hashes: ["h0", "h2"], synced_version: 4, synced_at_ms: december(22) }),
+      folder({ machine_id: "mbp", machine_name: "MBP-02", relative_path: "release-notes/SKILL.md", folder_hashes: ["h0", "h1"], synced_version: 3, synced_at_ms: december(20) }),
+    ],
+  });
+  const compareButtons = (rendered: ReturnType<typeof open>) => rendered.press.filter((hit) => hit.testID?.startsWith("synced-compare:"));
+  const button = (rendered: ReturnType<typeof open>, label: string) => rendered.press.find((hit) => hit.label === label);
+  const tap = (rendered: ReturnType<typeof open>, label: string) => {
+    button(rendered, label)!.onPress!();
+    rendered.rerender();
+  };
+  const inbox = () => {
+    const home = open("home");
+    tap(home, translation.current!("hub.inbox"));
+    return home;
+  };
+  const changes = {
+    baseVersion: null,
+    files: [
+      {
+        path: "SKILL.md", skill: null, status: "M" as const, added: 1, removed: 1, binary: false,
+        hunks: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines: [{ kind: "del" as const, oldNo: 1, text: "make old" }, { kind: "add" as const, newNo: 1, text: "make release" }] }],
+      },
+      { path: "notes/windows.md", skill: null, status: "A" as const, added: 1, removed: 0, binary: false, hunks: [] },
+    ],
+    totals: { files: 2, skills: 0, added: 2, removed: 1 },
+  };
+  const answerCompare = (result: unknown = { state: "ok", changes }) => {
+    const calls: unknown[] = [];
+    rescanHandler = async (input, name) => {
+      if (name !== "skills.synced.compare") return { state: "signed_out" };
+      calls.push(input);
+      if (result instanceof Error) throw result;
+      return result;
+    };
+    return calls;
+  };
+  const openCompare = async (rendered: ReturnType<typeof open>) => {
+    compareButtons(rendered)[0]!.onPress!();
+    rendered.rerender();
+    await settle();
+    rendered.rerender();
+  };
+
+  it("gives the owner a compare button on each row of two skills of one name and of a skill changed on two machines", () => {
+    useVietnamese();
+    syncedPeople = people(false);
+    syncedLists = { "u-an": one(false, [...twoNames(), changedOnTwo]) };
+    expect(compareButtons(open()).map((hit) => hit.label)).toEqual(Array(4).fill("So sánh 2 bản"));
+  });
+
+  it("gives no compare button to a row of another state", () => {
+    syncedPeople = people(false);
+    syncedLists = { "u-an": one(false, [item(), stoppedItem, item({ skill_id: "skl-9", name: "other", folders: [folder({ present: false })] })]) };
+    expect(compareButtons(open())).toEqual([]);
+  });
+
+  it("keeps the admin button next to the compare button on the admin's own list", () => {
+    syncedPeople = people(true);
+    syncedLists = { "u-an": one(true, twoNames()), "u-binh": one(true, []) };
+    const rendered = open();
+    expect(compareButtons(rendered)).toHaveLength(2);
+    expect(rendered.press.filter((hit) => hit.testID?.startsWith("synced-stop:"))).toHaveLength(2);
+  });
+
+  it("gives an admin the rows of another person, with no compare button and no card", () => {
+    useVietnamese();
+    syncedPeople = people(true);
+    syncedLists = { "u-an": one(true, []), "u-binh": one(true, [...twoNames(), changedOnTwo]) };
+    const rendered = open();
+    rendered.selects.find((hit) => hit.label === "Người dùng")!.onValueChange?.("u-binh");
+    rendered.rerender();
+    expect(rendered.texts).toContain("Skill này đã sửa khác nhau trên 2 máy");
+    expect(compareButtons(rendered)).toEqual([]);
+    tap(rendered, vietnamese.hub.inbox);
+    expect(rendered.texts).not.toContain("Cần bạn xem");
+    expect(button(rendered, "So sánh 2 bản")).toBeUndefined();
+  });
+
+  it("puts one card for two skills of one name in the owner's Inbox", () => {
+    useVietnamese();
+    syncedPeople = people(false);
+    syncedLists = { "u-an": one(false, twoNames()) };
+    const home = inbox();
+    expect(home.texts.filter((text) => text === "Hai skill trùng tên “deploy-notes”")).toHaveLength(1);
+    for (const text of [
+      "Cần bạn xem",
+      "Máy MBP-02 và máy WIN-07 đều có skill tên deploy-notes, nhưng nội dung khác nhau và chưa từng có bản nào giống nhau. Gợi ý: đổi tên skill trên máy WIN-07 (máy gửi lên sau), ví dụ deploy-notes-win07. Hệ thống không tự đổi tên.",
+      "Đến khi bạn đổi tên: cả 2 skill vẫn đồng bộ như 2 skill riêng, có dấu “Trùng tên”. Nếu một máy chỉ giữ bản cũ của cùng skill, hệ thống chỉ báo “máy đang dùng bản cũ”, không gợi ý đổi tên.",
+      "Thẻ này mất đi khi chỉ còn một skill tên deploy-notes trên các máy của bạn.",
+    ])
+      expect(home.texts).toContain(text);
+    expect(button(home, "So sánh 2 bản")).toBeDefined();
+    expect(button(home, "Xem cách đổi tên")).toBeDefined();
+  });
+
+  it("suggests no name and gives no rename steps while the later copy is not known", () => {
+    useVietnamese();
+    syncedPeople = people(false);
+    syncedLists = { "u-an": one(false, twoNames({}, null)) };
+    const home = inbox();
+    // With no send times, this machine is named first.
+    expect(home.texts).toContain(
+      "Máy WIN-07 và máy MBP-02 đều có skill tên deploy-notes, nhưng nội dung khác nhau và chưa từng có bản nào giống nhau. Hệ thống không tự đổi tên.",
+    );
+    expect(home.texts.join("\n")).not.toContain("Gợi ý:");
+    expect(button(home, "Xem cách đổi tên")).toBeUndefined();
+    expect(button(home, "So sánh 2 bản")).toBeDefined();
+  });
+
+  const steps = (from: string) => [
+    "1. Trên máy WIN-07, đóng các phiên Codex đang dùng skill này.",
+    `2. Đổi tên thư mục ${from} thành ${from}-win07.`,
+    "3. Trong file SKILL.md của thư mục đó, đổi dòng name: deploy-notes thành name: deploy-notes-win07.",
+    "4. Mở phiên mới và dùng skill một lần. Skill mới được đồng bộ ở lần dùng đó.",
+  ];
+
+  it("opens the rename steps from the card, with the real folder of this machine and both name lines", () => {
+    useVietnamese();
+    syncedPeople = people(false);
+    syncedLists = { "u-an": one(false, twoNames()) };
+    const home = inbox();
+    tap(home, "Xem cách đổi tên");
+    expect(modal.title).toBe("Cách đổi tên skill deploy-notes trên máy WIN-07");
+    for (const text of [
+      "Bạn tự đổi trên máy. Hệ thống không tự đổi tên.",
+      ...steps("~/.codex/skills/deploy-notes"),
+      "Sau khi đổi tên",
+      "Dòng cũ “deploy-notes · WIN-07” còn trên server, chỉ xem, với “Không còn trên máy”. Skill mới “deploy-notes-win07” là một dòng mới, bắt đầu từ Bản 1.",
+    ])
+      expect(home.texts).toContain(text);
+    expect(home.texts.join("\n")).not.toContain("Đường dẫn mặc định");
+    tap(home, "Quay lại");
+    expect(home.texts).toContain("Cần bạn xem");
+    expect(home.texts).not.toContain("Sau khi đổi tên");
+  });
+
+  it.each([
+    ["another machine", { machine_id: "win" }, "~/.codex/skills/deploy-notes", "Đường dẫn mặc định của Codex trên máy đó."],
+    [
+      "a project",
+      { root_kind: "codex_project", relative_path: "ws-1/deploy-notes/SKILL.md", skill_dir: undefined },
+      ".agents/skills/deploy-notes",
+      "Thư mục .agents/skills/deploy-notes trong dự án trên máy đó.",
+    ],
+  ])("says for %s that the folder is not a real one of this machine", (_name, over, from, line) => {
+    useVietnamese();
+    syncedPeople = people(false);
+    syncedLists = { "u-an": one(false, twoNames(over)) };
+    const home = inbox();
+    tap(home, "Xem cách đổi tên");
+    for (const text of [...steps(from), line]) expect(home.texts).toContain(text);
+  });
+
+  it("compares two skills of one name: the heading, both boxes, the changes, and nothing to change", async () => {
+    useVietnamese();
+    syncedPeople = people(false);
+    syncedLists = { "u-an": one(false, twoNames()) };
+    const calls = answerCompare();
+    const rendered = open();
+    compareButtons(rendered)[0]!.onPress!();
+    rendered.rerender();
+    expect(rendered.texts).toContain("Đang đọc các thay đổi...");
+    await settle();
+    rendered.rerender();
+    expect(calls).toEqual([{ teamId: "T1", left: { skillId: "skl-a", version: 2 }, right: { skillId: "skl-b", version: 1 } }]);
+    expect(modal.title).toBe("So sánh 2 skill trùng tên: deploy-notes");
+    for (const text of [
+      "Hai skill riêng, chưa từng có bản nào giống nhau. Bên trái là bản mới nhất trên server của MBP-02, bên phải của WIN-07.",
+      "deploy-notes trên MBP-02 · Claude Code",
+      "Bản 2 · 12/12",
+      "Gửi lên lần đầu 03/12",
+      "deploy-notes trên WIN-07 · Codex",
+      "Bản 1 · 18/12",
+      "Gửi lên lần đầu 18/12 (gửi lên sau)",
+      "notes/windows.md",
+      "+make release",
+      "A: thêm · D: bỏ · M: khác nhau. File nhị phân hoặc quá lớn chỉ báo “khác nhau”.",
+      "Chỉ xem. Màn này không đổi gì trên server và trên máy.",
+    ])
+      expect(rendered.texts).toContain(text);
+    const all = rendered.texts.join("\n");
+    for (const text of ["Merge", "File của plugin", "0 skill"]) expect(all).not.toContain(text);
+    tap(rendered, "Xem cách đổi tên");
+    expect(rendered.texts).toContain("Sau khi đổi tên");
+    tap(rendered, "So sánh 2 bản");
+    expect(modal.title).toBe("So sánh 2 skill trùng tên: deploy-notes");
+    tap(rendered, "Quay lại");
+    expect(rendered.texts).not.toContain("Chỉ xem. Màn này không đổi gì trên server và trên máy.");
+  });
+
+  it("compares a skill changed on two machines, without the common version", async () => {
+    useVietnamese();
+    syncedPeople = people(false);
+    syncedLists = { "u-an": one(false, [changedOnTwo]) };
+    const calls = answerCompare();
+    const rendered = open();
+    await openCompare(rendered);
+    expect(calls).toEqual([{ teamId: "T1", left: { skillId: "skl-r", version: 3 }, right: { skillId: "skl-r", version: 4 } }]);
+    expect(modal.title).toBe("So sánh 2 bản: release-notes");
+    for (const text of ["Cùng một skill.", "release-notes trên MBP-02", "Bản 3 · 20/12", "release-notes trên máy này (WIN-07)", "Bản 4 · 22/12"]) {
+      expect(rendered.texts).toContain(text);
+    }
+    const all = rendered.texts.join("\n");
+    for (const text of ["Bản chung", "Sửa trên", "Gửi lên lần đầu", "Merge", "Xem cách đổi tên"]) expect(all).not.toContain(text);
+  });
+
+  it("closes the compare when another account signs in, so that no name of the earlier account stays", async () => {
+    useVietnamese();
+    syncedPeople = people(false);
+    syncedLists = { "u-an": one(false, twoNames()) };
+    answerCompare();
+    const rendered = open();
+    await openCompare(rendered);
+    expect(rendered.texts).toContain("Chỉ xem. Màn này không đổi gì trên server và trên máy.");
+    statusData = { ...connectedStatus, account: { username: "chi", email: "chi@example.com" } };
+    try {
+      rendered.rerender();
+      expect(rendered.texts).not.toContain("Chỉ xem. Màn này không đổi gì trên server và trên máy.");
+      rendered.rerender();
+      statusData = connectedStatus;
+      rendered.rerender();
+      // The same account again does not get the closed dialog back.
+      expect(rendered.texts).not.toContain("Chỉ xem. Màn này không đổi gì trên server và trên máy.");
+    } finally {
+      statusData = connectedStatus;
+    }
+  });
+
+  it("writes this machine in lower case inside a sentence, and with a capital where it stands alone", async () => {
+    useVietnamese();
+    syncedPeople = people(false);
+    syncedLists = { "u-an": one(false, twoNames()) };
+    const texts = open().texts;
+    // The row of MBP-02 names the machine of the other copy, which is this one.
+    expect(texts).toContain("Trùng tên: cùng tên với deploy-notes trên máy này nhưng khác nội dung, nên là một skill riêng");
+    expect(texts).toContain("Máy này · Codex");
+    expect(texts.join("\n")).not.toContain("trên Máy này");
+
+    // A machine with no name has no name to add in the box of the compare.
+    syncedLists = {
+      "u-an": one(false, [
+        item({
+          ...changedOnTwo,
+          folders: changedOnTwo.folders.map((row) => (row.machine_id === "this-install" ? { ...row, machine_name: null } : row)),
+        }),
+      ]),
+    };
+    answerCompare();
+    const rendered = open();
+    await openCompare(rendered);
+    expect(rendered.texts).toContain("release-notes trên máy này");
+  });
+
+  /** The same items with no machine name. The other machine gets an id that is easy to see. */
+  const unnamed = (items: SyncedItem[]) =>
+    items.map((row) => ({
+      ...row,
+      folders: row.folders.map((entry) => ({ ...entry, machine_name: null, machine_id: entry.machine_id === "mbp" ? "aaaaaa-1111" : entry.machine_id })),
+    }));
+  const sameNameRow = (machine: string) => `Trùng tên: cùng tên với deploy-notes trên ${machine} nhưng khác nội dung, nên là một skill riêng`;
+
+  it("writes a machine with no name in lower case in a row text, and with a capital in the machine column", () => {
+    useVietnamese();
+    syncedPeople = people(false);
+    syncedLists = { "u-an": one(false, unnamed(twoNames())) };
+    const texts = open().texts;
+    for (const text of [sameNameRow("máy aaaaaa"), sameNameRow("máy này"), "Máy aaaaaa · Claude Code", "Máy này · Codex"]) expect(texts).toContain(text);
+
+    // The old-version text starts with the machine, so it has the capital of a sentence.
+    const old = folder({ machine_id: "cccccc-3333", folder_hashes: ["h1"], synced_version: 1 });
+    syncedLists = { "u-an": one(false, [item({ folders: [old, folder({ folder_hashes: ["h1", "h2"] })] })]) };
+    expect(open().texts).toContain("Máy cccccc đang dùng bản cũ (bản 1)");
+  });
+
+  /** The later copy is on one of four machines: this one or another one, with a name or with none. */
+  it.each([
+    ["this machine with a name", {}, "máy WIN-07", "WIN-07", "win07"],
+    ["this machine with no name", { machine_name: null }, "máy này", "máy này", "2"],
+    ["another machine with a name", { machine_id: "bbbbbb-2222" }, "máy WIN-07", "WIN-07", "win07"],
+    ["another machine with no name", { machine_id: "bbbbbb-2222", machine_name: null }, "máy bbbbbb", "máy bbbbbb", "2"],
+  ])("names %s on the card, in the compare of two skills and in the rename steps", async (_case, over, afterWord, alone, ending) => {
+    useVietnamese();
+    syncedPeople = people(false);
+    syncedLists = { "u-an": one(false, twoNames(over)) };
+    answerCompare();
+    const home = inbox();
+    expect(home.texts).toContain(
+      `Máy MBP-02 và ${afterWord} đều có skill tên deploy-notes, nhưng nội dung khác nhau và chưa từng có bản nào giống nhau. Gợi ý: đổi tên skill trên ${afterWord} (máy gửi lên sau), ví dụ deploy-notes-${ending}. Hệ thống không tự đổi tên.`,
+    );
+    tap(home, "So sánh 2 bản");
+    await settle();
+    home.rerender();
+    for (const text of [
+      `Hai skill riêng, chưa từng có bản nào giống nhau. Bên trái là bản mới nhất trên server của MBP-02, bên phải của ${alone}.`,
+      `deploy-notes trên ${alone} · Codex`,
+    ])
+      expect(home.texts).toContain(text);
+    tap(home, "Xem cách đổi tên");
+    expect(modal.title).toBe(`Cách đổi tên skill deploy-notes trên ${afterWord}`);
+    expect(home.texts).toContain(`1. Trên ${afterWord}, đóng các phiên Codex đang dùng skill này.`);
+    expect(home.texts).toContain(
+      `Dòng cũ “deploy-notes · ${alone}” còn trên server, chỉ xem, với “Không còn trên máy”. Skill mới “deploy-notes-${ending}” là một dòng mới, bắt đầu từ Bản 1.`,
+    );
+  });
+
+  it("starts the card with a capital when its first machine has no name", () => {
+    useVietnamese();
+    syncedPeople = people(false);
+    const start = (over: Partial<SyncedFolder>) => {
+      syncedLists = { "u-an": one(false, twoNames(over, null)) };
+      return inbox().texts.find((text) => text.includes("đều có skill tên"))!.split(" và ")[0];
+    };
+    // With no send times this machine comes first.
+    expect(start({ machine_name: null })).toBe("Máy này");
+    expect(start({})).toBe("Máy WIN-07");
+  });
+
+  it.each([
+    ["this machine with a name", {}, "machine WIN-07", "WIN-07", "win07"],
+    ["this machine with no name", { machine_name: null }, "this machine", "this machine", "2"],
+    ["another machine with a name", { machine_id: "bbbbbb-2222" }, "machine WIN-07", "WIN-07", "win07"],
+    ["another machine with no name", { machine_id: "bbbbbb-2222", machine_name: null }, "machine bbbbbb", "machine bbbbbb", "2"],
+  ])("names %s in English on the card, in the compare of two skills and in the rename steps", async (_case, over, afterWord, alone, ending) => {
+    useLanguage(english);
+    syncedPeople = people(false);
+    syncedLists = { "u-an": one(false, twoNames(over)) };
+    answerCompare();
+    const home = inbox();
+    expect(home.texts).toContain(
+      `Machine MBP-02 and ${afterWord} both have a skill named deploy-notes, but the content differs and they never had a version in common. Suggestion: rename the skill on ${afterWord} (it was sent later), for example to deploy-notes-${ending}. The system renames nothing.`,
+    );
+    tap(home, "Compare the 2 versions");
+    await settle();
+    home.rerender();
+    for (const text of [
+      `Two separate skills that never had a version in common. The left side is the newest version on the server from MBP-02, the right side from ${alone}.`,
+      `deploy-notes on ${alone} · Codex`,
+    ])
+      expect(home.texts).toContain(text);
+    tap(home, "How to rename");
+    expect(modal.title).toBe(`How to rename the skill deploy-notes on ${afterWord}`);
+    expect(home.texts).toContain(`1. On ${afterWord}, close the Codex sessions that use this skill.`);
+    expect(home.texts).toContain(
+      `The old row “deploy-notes · ${alone}” stays on the server, view only, with “No longer on the machine”. The new skill “deploy-notes-${ending}” is a new row that starts at version 1.`,
+    );
+  });
+
+  it("starts the English card with a capital when its first machine has no name", () => {
+    useLanguage(english);
+    syncedPeople = people(false);
+    const start = (over: Partial<SyncedFolder>) => {
+      syncedLists = { "u-an": one(false, twoNames(over, null)) };
+      return inbox().texts.find((text) => text.includes("both have a skill named"))!.split(" and ")[0];
+    };
+    // With no send times this machine comes first.
+    expect(start({ machine_name: null })).toBe("This machine");
+    expect(start({})).toBe("Machine WIN-07");
+  });
+
+  it("writes another machine with no name in lower case in the box of a skill changed on two machines", async () => {
+    useVietnamese();
+    syncedPeople = people(false);
+    syncedLists = { "u-an": one(false, unnamed([changedOnTwo])) };
+    answerCompare();
+    const rendered = open();
+    await openCompare(rendered);
+    expect(rendered.texts).toContain("release-notes trên máy aaaaaa");
+    expect(rendered.texts).toContain("release-notes trên máy này");
+  });
+
+  it.each([
+    [{ state: "error", code: "git_missing" }, vietnamese.changeErrors.git_missing],
+    [{ state: "error", code: "diff_failed" }, vietnamese.changeErrors.diff_failed],
+    [{ state: "error", code: "read_failed" }, "Không đọc được các bản trên server. Hãy thử lại."],
+    [{ state: "error", code: "not_owner" }, "Không đọc được các bản trên server. Hãy thử lại."],
+    [new Error("server-detail-marker"), "Không đọc được các bản trên server. Hãy thử lại."],
+  ])("writes its own text when the compare gives %o", async (result, text) => {
+    useVietnamese();
+    syncedPeople = people(false);
+    syncedLists = { "u-an": one(false, [changedOnTwo]) };
+    answerCompare(result);
+    const rendered = open();
+    await openCompare(rendered);
+    expect(rendered.texts).toContain(text);
+    expect(rendered.texts.join("\n")).not.toContain("server-detail-marker");
   });
 });
 

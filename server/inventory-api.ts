@@ -459,6 +459,11 @@ function rowsOf<T>(data: unknown, schema: z.ZodType<T>): T[] {
   });
 }
 
+/** What the compare reads of a version: SKILL.md, and the paths of the other files. */
+const SyncedVersion = z.object({ content: z.string(), manifest: z.array(z.object({ path: z.string(), is_executable: z.boolean() })) });
+const SyncedFileContent = z.object({ content: z.string(), encoding: z.literal("base64") });
+const SyncedVersions = z.object({ items: z.array(z.object({ version: z.number(), created_at_ms: z.number() })) });
+
 export function createInventoryApi(opts: InventoryApiOptions) {
   const doFetch = opts.fetch ?? fetch;
 
@@ -655,6 +660,53 @@ export function createInventoryApi(opts: InventoryApiOptions) {
         console.error("sync/list failed (bad_response)");
         return { error: "unavailable" };
       }
+    },
+
+    /**
+     * Every file of one version of a synced copy, or null when one cannot be read. Core keeps SKILL.md as the `content`
+     * of the version and lists only the other files in its manifest.
+     */
+    async readSyncedFiles(
+      origin: string,
+      instanceId: string,
+      key: string,
+      teamId: string,
+      skillId: string,
+      version: number,
+    ): Promise<{ path: string; bytes: Buffer; executable: boolean }[] | null> {
+      const copy = { team_id: teamId, skill_id: skillId, version };
+      const got = await syncCall("get", origin, instanceId, key, { ...copy, include_content: true, include_manifest: true });
+      if (!("data" in got)) return null;
+      const head = SyncedVersion.safeParse(got.data);
+      if (!head.success) {
+        console.error("get failed (bad_response)");
+        return null;
+      }
+      const files = [{ path: "SKILL.md", bytes: Buffer.from(head.data.content, "utf8"), executable: false }];
+      for (const { path, is_executable } of head.data.manifest) {
+        const read = await syncCall("files/read", origin, instanceId, key, { ...copy, path, encoding: "base64" });
+        if (!("data" in read)) return null;
+        const file = SyncedFileContent.safeParse(read.data);
+        if (!file.success) {
+          console.error("files/read failed (bad_response)");
+          return null;
+        }
+        files.push({ path, bytes: Buffer.from(file.data.content, "base64"), executable: is_executable });
+      }
+      return files;
+    },
+
+    /** When version 1 of a synced copy was made, or null when the versions cannot be read. */
+    async readSyncedFirstAt(origin: string, instanceId: string, key: string, teamId: string, skillId: string): Promise<number | null> {
+      // Newest first: the largest page that Core gives, so that version 1 is in it.
+      const result = await syncCall("versions", origin, instanceId, key, { team_id: teamId, skill_id: skillId, pagination: { limit: 1000 } });
+      if (!("data" in result)) return null;
+      const page = SyncedVersions.safeParse(result.data);
+      if (!page.success) {
+        console.error("versions failed (bad_response)");
+        return null;
+      }
+      return page.data.items.find((row) => row.version === 1)?.created_at_ms ?? null;
     },
 
     /** Every active member of a team, or null when they cannot be read. */

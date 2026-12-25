@@ -733,7 +733,9 @@
     "noVersion": "None yet",
     "removed": "Deleted",
     "thisMachine": "This machine",
+    "thisMachineInline": "this machine",
     "machineName": "Machine {{name}}",
+    "machineNameInline": "machine {{name}}",
     "deletedName": "Deleted skill (no name left)",
     "state": {
       "stopped": "An admin deleted the copy on the server. It is not synced again. The files on the machine are still there",
@@ -766,6 +768,44 @@
     "allowFailed": "Could not allow the sync again. Try again.",
     "notAdmin": "You are no longer an admin of this team.",
     "inboxTag": "An admin deleted the copy on the server",
-    "inboxBody": "This skill is not synced to the server any more. The files on your machine are still there. If you need it, ask an admin to allow the sync again."
+    "inboxBody": "This skill is not synced to the server any more. The files on your machine are still there. If you need it, ask an admin to allow the sync again.",
+    "compare": {
+      "button": "Compare the 2 versions",
+      "namesTitle": "Compare the 2 skills of one name: {{name}}",
+      "namesIntro": "Two separate skills that never had a version in common. The left side is the newest version on the server from {{left}}, the right side from {{right}}.",
+      "title": "Compare the 2 versions: {{name}}",
+      "intro": "One skill.",
+      "boxTool": "{{name}} on {{machine}} · {{tool}}",
+      "box": "{{name}} on {{machine}}",
+      "thisNamed": "this machine ({{name}})",
+      "firstSent": "First sent {{date}}",
+      "firstSentLater": "First sent {{date}} (sent later)",
+      "legend": "A: added · D: removed · M: different. A binary or too large file only says “different”.",
+      "readOnly": "View only. This screen changes nothing on the server or on a machine.",
+      "back": "Back",
+      "readFailed": "The versions on the server could not be read. Try again."
+    },
+    "rename": {
+      "button": "How to rename",
+      "title": "How to rename the skill {{name}} on {{machine}}",
+      "intro": "You rename it on the machine yourself. The system renames nothing.",
+      "stop": "On {{machine}}, close the {{tool}} sessions that use this skill.",
+      "folder": "Rename the folder {{from}} to {{to}}.",
+      "nameLine": "In the SKILL.md file of that folder, change the line name: {{name}} to name: {{newName}}.",
+      "use": "Open a new session and use the skill once. The new skill is synced at that use.",
+      "defaultPath": "The default path of {{tool}} on that machine.",
+      "projectPath": "The folder {{path}} in the project on that machine.",
+      "afterTitle": "After the rename",
+      "afterBody": "The old row “{{name}} · {{machine}}” stays on the server, view only, with “No longer on the machine”. The new skill “{{newName}}” is a new row that starts at version 1."
+    },
+    "card": {
+      "tag": "Please look",
+      "title": "Two skills named “{{name}}”",
+      "body": "{{left}} and {{right}} both have a skill named {{name}}, but the content differs and they never had a version in common.",
+      "suggest": "Suggestion: rename the skill on {{machine}} (it was sent later), for example to {{suggested}}.",
+      "noAuto": "The system renames nothing.",
+      "until": "Until you rename: both skills stay synced as 2 separate skills, marked as having the same name. If a machine only holds an older version of the same skill, the system only says that the machine uses an old version and suggests no rename.",
+      "goes": "This card goes away when only one skill named {{name}} is left on your machines."
+    }
   }
 }

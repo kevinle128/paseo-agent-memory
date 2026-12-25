@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.17.1](https://github.com/kevinle128/paseo-agent-memory/compare/v0.17.0...v0.17.1) (2026-12-25)
+
+
+### Bug Fixes
+
+* name a native session's process by its own connection to the recorder ([#102](https://github.com/kevinle128/paseo-agent-memory/issues/102)) ([28ed1e5](https://github.com/kevinle128/paseo-agent-memory/commit/28ed1e5116d2c93d9c86049db9ce9ac98347310a))
+
 ## [0.17.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.16.0...v0.17.0) (2026-12-25)
 
 

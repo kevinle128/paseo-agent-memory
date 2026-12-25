@@ -1,11 +1,21 @@
+import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createElement } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { scoreFromCounts } from "../client/skill-hub-view";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
+import english from "../client/locales/en.json";
 import vietnamese from "../client/locales/vi.json";
+import { resolvePaths } from "../server/harness-paths";
+import { createInventoryApi } from "../server/inventory-api";
+import { createManagedHome, type ManagedHomeDeps } from "../server/managed-home";
+import { buildSyncReport, createSkillHub } from "../server/skill-hub";
+import { createStore } from "../server/store";
+import { sealTree } from "./seal-tree";
 import { createSkillSynced } from "../server/skill-synced";
 import type { InstalledPlugin } from "../shared/plugins";
-import type { HubRequest, SkillHubSnapshot } from "../shared/skill-hub";
+import { HubSyncReport, type HubRequest, type SkillHubSnapshot } from "../shared/skill-hub";
 import type { SyncedFolder, SyncedItem, SyncedList, SyncedPeople } from "../shared/skill-synced";
 import { renderSurface } from "./render-surface";
 
@@ -2766,5 +2776,249 @@ describe("the synced skills of a person in the Skill part", () => {
   it("does not load without end when the server says that the person is signed out", () => {
     syncedPeople = { state: "signed_out" };
     expect(open().texts).not.toContain("synced.loading");
+  });
+});
+
+describe("why a plugin command failed, on the team plugin card", () => {
+  const SECRET = "sk-test-0123456789";
+  let root = "";
+
+  beforeEach(() => vi.spyOn(console, "error").mockImplementation(() => {}));
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    translation.current = null;
+    delete (hub as { sync?: unknown }).sync;
+    if (root) await rm(root, { recursive: true, force: true });
+    root = "";
+  });
+
+  /** A team plugin in a new home folder, and one pass of the real reconcile for one tool. */
+  async function machine(tool: "claude" | "codex") {
+    root = await realpath(await mkdtemp(join(tmpdir(), "plugin-failure-")));
+    const home = join(root, "home");
+    const codexHome = join(home, "codex-home");
+    await mkdir(codexHome, { recursive: true });
+    await mkdir(join(root, "store"), { recursive: true });
+    const store = createStore(join(root, "store"));
+    const dir = join(home, ".agent-memory", "plugins", "alpha-plugin");
+    for (const manifest of [".claude-plugin", ".codex-plugin"]) {
+      await mkdir(join(dir, manifest), { recursive: true });
+      await writeFile(join(dir, manifest, "plugin.json"), JSON.stringify({ name: "alpha-plugin", version: "1.0.0" }));
+    }
+    await store.writeManaged({
+      version: 1,
+      symlinks: [],
+      agyPlugins: [],
+      cursorPlugins: [],
+      claudePlugins: [],
+      codexPlugins: [],
+      catalogItems: [{ kind: "plugin", name: "alpha-plugin", teamId: "team-1", itemId: "item-1", version: 2, ...(await sealTree(dir)) }],
+    });
+    const paths = resolvePaths({ SHELL: "/bin/zsh", CODEX_HOME: codexHome }, home);
+    const binary = join(root, "bin", tool);
+    await mkdir(join(root, "bin"), { recursive: true });
+    /** Puts a shell script in the place of the command. */
+    const script = async (...lines: string[]) => {
+      await writeFile(binary, ["#!/bin/sh", ...lines].join("\n"));
+      await chmod(binary, 0o755);
+    };
+    const pass = async (deps: Partial<ManagedHomeDeps> = {}) => {
+      const report = await createManagedHome({
+        store,
+        paths,
+        env: { PATH: join(root, "no-such-bin") },
+        systemDirs: [],
+        detect: async () => [tool],
+        findClaude: async () => binary,
+        findCodex: async () => binary,
+        ...deps,
+      }).reconcile();
+      const sync = buildSyncReport({
+        pulled: { userId: "u-1", listFailed: false, issues: [] } as unknown as Parameters<typeof buildSyncReport>[0]["pulled"],
+        report,
+        owners: new Map([["plugin\0alpha-plugin", "team-1"]]),
+        previous: undefined,
+      });
+      return HubSyncReport.parse(sync);
+    };
+    return { home, codexHome, store, script, pass };
+  }
+
+  /** The texts of the team tab and of the detail of the plugin, in one locale. */
+  function card(sync: HubSyncReport, locale: unknown) {
+    translation.current = (key, vars = {}) => {
+      const text = key.split(".").reduce<unknown>((node, part) => (node as Record<string, unknown> | undefined)?.[part], locale);
+      return typeof text === "string" ? text.replace(/{{(\w+)}}/g, (_match, name: string) => String(vars[name])) : key;
+    };
+    (hub as { sync?: unknown }).sync = sync;
+    const team = renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab: "team" } } as unknown as PluginScreenProps));
+    const grid = [...team.texts];
+    team.press.find((item) => item.label === "alpha-plugin")?.onPress?.();
+    team.rerender();
+    // The dialog draws over the grid, so its texts are the ones that the grid did not have.
+    const detail = [...team.texts];
+    for (const text of grid) detail.splice(detail.indexOf(text), detail.includes(text) ? 1 : 0);
+    return { grid, detail };
+  }
+
+  /** Nothing of the command output or of the folders reaches the report, the card or the log. */
+  function expectClean(sync: HubSyncReport, texts: string[]) {
+    const seen = JSON.stringify([sync, texts, vi.mocked(console.error).mock.calls.map((call) => call.map(String))]);
+    for (const hidden of [root, "codex-home", SECRET, "duplicate key"]) expect(seen).not.toContain(hidden);
+  }
+
+  const settingsError = (codexHome: string, line: boolean) => [
+    "/bin/cat >&2 <<'END'",
+    "Error: failed to load bootstrap configuration",
+    "",
+    "Caused by:",
+    `    0: ${join(codexHome, "config.toml")}${line ? ":136:1" : ":1:1"}: duplicate key ${SECRET}`,
+    ...(line ? ["    1: TOML parse error at line 136, column 1"] : []),
+    "END",
+    "exit 1",
+  ];
+
+  it.each([
+    [true, "config.toml, dòng 136", "config.toml, line 136"],
+    [false, "config.toml", "config.toml"],
+  ])("says that Codex cannot read its settings file, with a line number: %s", async (line, vi_, en_) => {
+    const m = await machine("codex");
+    await m.script(...settingsError(m.codexHome, line));
+    const sync = await m.pass();
+    const viText = `Codex không đọc được file cấu hình (${vi_}), nên không lệnh codex plugin nào chạy được. Sửa file rồi bấm Quét lại.`;
+    const enText = `Codex cannot read its settings file (${en_}), so no codex plugin command can run. Fix the file, then press Rescan.`;
+    for (const [locale, text] of [[vietnamese, viText], [english, enText]] as const) {
+      const shown = card(sync, locale);
+      expect(shown.grid).toContain(text);
+      expect(shown.detail).toContain(text);
+      expectClean(sync, [...shown.grid, ...shown.detail]);
+    }
+  });
+
+  it.each(["claude", "codex"] as const)("says that the %s command could not be started", async (tool) => {
+    const m = await machine(tool);
+    // No file at the path of the command: the process cannot be started.
+    const sync = await m.pass();
+    const app = tool === "claude" ? "Claude Code" : "Codex";
+    const viText = `Không khởi động được lệnh ${tool} nên ${app} chưa có bản mới nhất của plugin này. Bấm Quét lại; nếu vẫn lỗi, chạy ${tool} plugin list trong terminal.`;
+    const enText = `The ${tool} command could not be started, so ${app} does not have the latest version of this plugin. Press Rescan; if it keeps failing, run ${tool} plugin list in a terminal.`;
+    for (const [locale, text] of [[vietnamese, viText], [english, enText]] as const) {
+      const shown = card(sync, locale);
+      expect(shown.grid).toContain(text);
+      expect(shown.detail).toContain(text);
+      expectClean(sync, [...shown.grid, ...shown.detail]);
+    }
+  });
+
+  it.each(["claude", "codex"] as const)("says that the %s command took too long", async (tool) => {
+    const m = await machine(tool);
+    await m.script(`echo '${SECRET}' >&2`, "exec /bin/sleep 30");
+    const sync = await m.pass({ agyTimeoutMs: 200 });
+    const app = tool === "claude" ? "Claude Code" : "Codex";
+    const viText = `Lệnh ${tool} chạy quá lâu nên đã dừng, ${app} chưa có bản mới nhất của plugin này. Bấm Quét lại.`;
+    const enText = `The ${tool} command took too long and was stopped, so ${app} does not have the latest version of this plugin. Press Rescan.`;
+    for (const [locale, text] of [[vietnamese, viText], [english, enText]] as const) {
+      const shown = card(sync, locale);
+      expect(shown.grid).toContain(text);
+      expect(shown.detail).toContain(text);
+      expectClean(sync, [...shown.grid, ...shown.detail]);
+    }
+  });
+
+  it("says why when only the install command fails to finish", async () => {
+    const m = await machine("claude");
+    await m.script('case "$*" in', '  "plugin marketplace list --json"|"plugin list --json") echo "[]" ;;', '  "plugin install"*) exec /bin/sleep 30 ;;', '  *) echo "{}" ;;', "esac");
+    const sync = await m.pass({ agyTimeoutMs: 1_000 });
+    expect(card(sync, english).detail).toContain("The claude command took too long and was stopped, so Claude Code does not have the latest version of this plugin. Press Rescan.");
+  });
+
+  it.each(["claude", "codex"] as const)("keeps the text for every other failure of %s: an exit and an unexpected error", async (tool) => {
+    const m = await machine(tool);
+    await m.script(`echo '${SECRET} duplicate key' >&2`, "exit 1");
+    const unexpected = async () => {
+      throw new Error(SECRET);
+    };
+    const present = (english.hub.issue as Record<string, string>)[`${tool}_plugin_command_failed`];
+    for (const sync of [await m.pass(), await m.pass(tool === "claude" ? { runClaude: unexpected } : { runCodex: unexpected })]) {
+      const shown = card(sync, english);
+      expect(shown.detail).toContain(present);
+      expect(shown.grid.join("\n")).not.toContain("command");
+      expectClean(sync, [...shown.grid, ...shown.detail]);
+    }
+  });
+
+  it("drops the reason once a pass works again", async () => {
+    const m = await machine("claude");
+    const broken = await m.pass();
+    expect(card(broken, english).grid.join("\n")).toContain("could not be started");
+    await m.script('case "$*" in', '  "plugin marketplace list --json"|"plugin list --json") echo "[]" ;;', '  *) echo "{}" ;;', "esac");
+    const fixed = await m.pass();
+    expect(fixed.issues).toEqual([]);
+    const shown = card(fixed, english);
+    expect([...shown.grid, ...shown.detail].join("\n")).not.toContain("could not be started");
+  });
+
+  it.each([
+    ["holds the account secret", `config-${SECRET}.toml`],
+    ["holds a control character", "config\u0007.toml"],
+  ])("keeps the present text when the name of the Codex settings file %s", async (_case, file) => {
+    const m = await machine("codex");
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    await m.script(
+      "/bin/cat >&2 <<'END'",
+      "Error: failed to load bootstrap configuration",
+      "",
+      "Caused by:",
+      `    0: ${join(m.codexHome, file)}:136:1: duplicate key`,
+      "    1: TOML parse error at line 136, column 1",
+      "END",
+      "exit 1",
+    );
+    const report = await m.pass();
+    await m.store.writeCredential({
+      version: 1,
+      origin: "https://panel.example",
+      instanceId: "inst-1",
+      installId: "install-1234",
+      keyId: "key-1234",
+      key: SECRET,
+      expiresAt: "2026-12-01T00:00:00.000Z",
+      account: { userId: "u-1", username: "ada" },
+      teams: [],
+      deviceName: "laptop",
+      savedAt: "2026-01-01T00:00:00.000Z",
+    });
+    const snapshot = await createSkillHub({
+      store: m.store,
+      readSettings: async () => ({ origin: "https://panel.example", deviceName: "laptop", instanceId: "inst-1" }),
+      api: createInventoryApi({
+        fetch: async () => new Response(JSON.stringify({ code: 0, data: { items: [] } }), { headers: { "content-type": "application/json" } }),
+        signal: new AbortController().signal,
+      }),
+      readMcpEnabled: async () => true,
+      detectHarnesses: async () => ["codex"],
+      readSyncReport: () => ({ userId: "u-1", report }),
+      now: () => Date.parse("2026-06-01T00:00:00.000Z"),
+    }).read();
+    if (snapshot.state !== "connected" || !snapshot.sync) throw new Error("expected a sync report");
+    const shown = card(snapshot.sync, english);
+    const texts = [...shown.grid, ...shown.detail];
+    expect(shown.detail).toContain(english.hub.issue.codex_plugin_command_failed);
+    expect(texts.join("\n")).not.toContain("settings file");
+    const seen = JSON.stringify([snapshot, texts, log.mock.calls, vi.mocked(console.error).mock.calls.map((call) => call.map(String))]);
+    expect(seen).not.toContain(SECRET);
+    expect(seen).not.toContain(JSON.stringify(file).slice(1, -1));
+  });
+
+  it("draws the present text for an issue that has no cause", () => {
+    for (const tool of ["claude", "codex"] as const) {
+      const sync = HubSyncReport.parse({
+        listFailed: false,
+        delivered: [],
+        issues: [{ kind: "plugin", name: "alpha-plugin", teamId: "team-1", code: `${tool}_plugin_command_failed`, targetId: tool }],
+      });
+      expect(card(sync, vietnamese).detail).toContain((vietnamese.hub.issue as Record<string, string>)[`${tool}_plugin_command_failed`]);
+    }
   });
 });

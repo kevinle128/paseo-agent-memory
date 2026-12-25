@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { HubCommandFailure } from "../shared/skill-hub";
 import type { ManagedTargetId } from "./harness-paths";
 import type { LocalPlugin } from "./local-tree";
 import type { ManagedToolPlugin } from "./store";
@@ -61,6 +62,8 @@ export interface ToolAdapter {
   remove(copy: ToolCopy): Promise<void>;
   /** Turns a disabled copy on. Left out: the tool has no disabled copies. */
   enable?(copy: ToolCopy): Promise<void>;
+  /** The cause of a failed command, when the card can name it. */
+  causeOf?(error: unknown): HubCommandFailure | undefined;
   /** Where the slot is, for a report. */
   where(slot: string): string;
   /** A cheap measure of the tool's own state, so an unchanged pass can skip its commands. */
@@ -90,6 +93,8 @@ export interface ToolPassResult {
   installed: Set<string>;
   /** Plugin name to what failed. An installed plugin can be in here too, when only its update failed. */
   failed: Map<string, ToolFailure>;
+  /** Plugin name to why its command failed, for the failures that have a known cause. */
+  causes: Map<string, HubCommandFailure>;
   /** Plugin name to the slot that another entry holds. */
   conflicts: Map<string, string>;
   /** Plugins whose same-name copy that Agent-Memory did not install was removed for the team copy. */
@@ -107,6 +112,13 @@ function logStep(tool: string, step: string, error: unknown): void {
   console.error(`tool pass: ${tool} ${step} failed (${String(kind)})`);
 }
 
+/** Records a failed command of one plugin. */
+function commandFailed(adapter: ToolAdapter, result: ToolPassResult, name: string, error: unknown): void {
+  result.failed.set(name, "command_failed");
+  const cause = adapter.causeOf?.(error);
+  if (cause) result.causes.set(name, cause);
+}
+
 /**
  * One pass for one tool: find what the tool holds, remove a same-name copy that Agent-Memory did not install,
  * install or update the team copy, record it, and remove the copy of a plugin that left the catalog.
@@ -115,7 +127,7 @@ function logStep(tool: string, step: string, error: unknown): void {
  */
 export async function syncTool(input: ToolPassInput): Promise<ToolPassResult> {
   const { adapter, plugins, records } = input;
-  const result: ToolPassResult = { records: [], installed: new Set(), failed: new Map(), conflicts: new Map(), replaced: new Set(), unsupported: new Map() };
+  const result: ToolPassResult = { records: [], installed: new Set(), failed: new Map(), causes: new Map(), conflicts: new Map(), replaced: new Set(), unsupported: new Map() };
   const wanted: ToolPlugin[] = [];
   for (const plugin of plugins) {
     if (adapter.supports(plugin)) wanted.push(plugin);
@@ -124,9 +136,10 @@ export async function syncTool(input: ToolPassInput): Promise<ToolPassResult> {
   // A plugin the tool cannot take in full any more stays where it is.
   const keep = new Set([...input.unreadable, ...result.unsupported.keys()]);
 
-  const unreachable = (reason: ToolFailure): ToolPassResult => {
+  const unreachable = (reason: ToolFailure, error?: unknown): ToolPassResult => {
     for (const plugin of wanted) {
-      result.failed.set(plugin.name, reason);
+      if (reason === "command_failed") commandFailed(adapter, result, plugin.name, error);
+      else result.failed.set(plugin.name, reason);
       if (records.some((record) => record.pluginName === plugin.name)) result.installed.add(plugin.name);
     }
     for (const name of keep) if (records.some((record) => record.pluginName === name)) result.installed.add(name);
@@ -151,7 +164,7 @@ async function pass(
   wanted: readonly ToolPlugin[],
   keep: ReadonlySet<string>,
   result: ToolPassResult,
-  unreachable: (reason: ToolFailure) => ToolPassResult,
+  unreachable: (reason: ToolFailure, error?: unknown) => ToolPassResult,
 ): Promise<ToolPassResult> {
   const { adapter, records } = input;
   const asked = (name: string) => records.find((record) => record.pluginName === name);
@@ -179,7 +192,7 @@ async function pass(
   } catch (error) {
     // The card names the tool; the log says which step of it failed, so a pass that fails every time can be traced.
     logStep(adapter.id, "open or list", error);
-    return unreachable("command_failed");
+    return unreachable("command_failed", error);
   }
 
   // The entry of the exact slot comes first: another entry that merely resolves to the same folder is not the slot.
@@ -261,7 +274,7 @@ async function pass(
         logStep(adapter.id, "remove of another install", error);
         removed = false;
         slotBlocked ||= copy === here;
-        result.failed.set(plugin.name, "command_failed");
+        commandFailed(adapter, result, plugin.name, error);
       }
     }
     // The team copy is not put on top of a copy that stays in its own slot, and a first install is not made next to a
@@ -295,7 +308,7 @@ async function pass(
         return true;
       } catch (error) {
         logStep(adapter.id, "enable", error);
-        result.failed.set(plugin.name, "command_failed");
+        commandFailed(adapter, result, plugin.name, error);
         return false;
       }
     };
@@ -309,7 +322,7 @@ async function pass(
       await adapter.install(plugin, slotCopy !== undefined);
     } catch (error) {
       logStep(adapter.id, "install", error);
-      result.failed.set(plugin.name, "command_failed");
+      commandFailed(adapter, result, plugin.name, error);
       stay(slotCopy);
       continue;
     }
@@ -350,7 +363,7 @@ async function pass(
       await adapter.remove(copy);
     } catch (error) {
       logStep(adapter.id, "remove", error);
-      result.failed.set(old.pluginName, "command_failed");
+      commandFailed(adapter, result, old.pluginName, error);
       result.records.push(old);
     }
   }

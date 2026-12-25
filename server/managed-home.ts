@@ -30,6 +30,7 @@ import { isStrictlyInside, loadLocalCatalog, type LocalSkill } from "./local-tre
 import { installedTreeMatches } from "./team-catalog";
 import type { ManagedFile, Store } from "./store";
 import { createAgyAdapter, createCursorAdapter } from "./tool-adapters";
+import type { HubCommandFailure } from "../shared/skill-hub";
 import { syncTool, type ToolAdapter, type ToolFailure, type ToolPassResult, type ToolPlugin } from "./tool-flow";
 import type { WorkQueue } from "./work-queue";
 
@@ -82,6 +83,7 @@ export interface ManagedLimitation {
     | "cursor_plugin_copy_failed";
   targetId: ManagedTargetId;
   name: string;
+  cause?: HubCommandFailure;
 }
 
 /** What one tool did for one plugin of the catalog: `done` (it is installed and on), `unsupported` (the tool cannot take it), or `problem`. */
@@ -632,7 +634,10 @@ export function createManagedHome(deps: ManagedHomeDeps) {
       for (const name of pass.installed) deliver("plugin", name, tool);
       for (const name of pass.replaced) replaced.push({ kind: "plugin", name, targetId: tool });
       for (const [name, slot] of pass.conflicts) conflicts.push({ target: adapter.where(slot), targetId: tool, name, kind: "plugin", item: name });
-      for (const [name, reason] of pass.failed) pushLimitation(limitations, { code: TOOL_LIMITATION[tool][reason], targetId: tool, name });
+      for (const [name, reason] of pass.failed) {
+        const cause = pass.causes.get(name);
+        pushLimitation(limitations, { code: TOOL_LIMITATION[tool][reason], targetId: tool, name, ...(cause ? { cause } : {}) });
+      }
       for (const [name, code] of pass.unsupported) if (code) pushLimitation(limitations, { code, targetId: tool, name });
     }
 

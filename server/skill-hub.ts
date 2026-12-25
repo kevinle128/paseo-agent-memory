@@ -312,6 +312,11 @@ function acceptSync(
       delivered: report.delivered.filter(valid),
       // A skill name comes from a server file path, so it passes the same checks as any name shown here.
       issues: report.issues.filter(valid).flatMap((issue) => {
+        // The file name comes from what a command printed. One that may not be shown takes the whole cause with it.
+        if (issue.cause?.reason === "settings" && !safeLabel(issue.cause.file, secret)) {
+          const { cause: _, ...plain } = issue;
+          return [plain];
+        }
         if (!issue.removedSkills) return [issue];
         const removedSkills = issue.removedSkills.filter((skill) => !localSkillNameError(skill) && !hasSecret(skill, secret));
         return removedSkills.length > 0 ? [{ ...issue, removedSkills }] : [];
@@ -343,7 +348,7 @@ export function buildSyncReport(args: {
   const seen = new Set<string>();
   const issues = [
     ...pulled.issues,
-    ...report.limitations.flatMap((row) => owned({ kind: "plugin" as const, name: row.name, code: row.code, targetId: row.targetId })),
+    ...report.limitations.flatMap((row) => owned({ kind: "plugin" as const, name: row.name, code: row.code, targetId: row.targetId, ...(row.cause ? { cause: row.cause } : {}) })),
     ...report.conflicts.flatMap((row) => owned({ kind: row.kind, name: row.item, code: "tool_folder_taken" as const, targetId: row.targetId })),
     ...report.replaced.flatMap((row) => owned({ kind: row.kind, name: row.name, code: "replaced_local_copy" as const, targetId: row.targetId })),
     ...carried,

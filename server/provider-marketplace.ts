@@ -690,6 +690,18 @@ function createMarketplaceAdapter(tool: ProviderTool, deps: MarketplaceAdapterDe
       if (tool === "claude") await need()(["plugin", "uninstall", "--json", "-s", "user", "--keep-data", copy.slot]);
       else await need()(["plugin", "remove", "--json", copy.slot]);
     },
+    causeOf(error) {
+      if (tool === "codex") {
+        const unavailable = codexUnavailableFrom(error, deps.codexHome ?? "", []);
+        // The file name only: the card shows no folder.
+        if (unavailable.reason === "settings") {
+          const { place, line } = unavailable;
+          return { reason: "settings", file: place.split(/[\\/]/).pop()!, ...(line !== undefined ? { line } : {}) };
+        }
+      }
+      const code = (error as { code?: unknown } | null | undefined)?.code;
+      return code === "spawn" || code === "timeout" ? { reason: code } : undefined;
+    },
     where: (slot) => slot,
     stamp: () => stateStamp(deps.stateFiles),
     // The skills stand in for a plugin the tool cannot install: Claude Code takes the whole folder when it has a manifest.

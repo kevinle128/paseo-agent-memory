@@ -18,6 +18,7 @@ import {
   type HubCatalogItem,
   type HubManagedItem,
   type HubRequest,
+  type HubCommandFailure,
   type HubSyncIssueCode,
   type HubSyncReport,
   type HubSyncTarget,
@@ -274,6 +275,8 @@ export interface TeamIssue {
   removedSkills?: string[];
   code: HubSyncIssueCode | "other_team";
   targetId?: HubSyncTarget;
+  /** With a failed claude or codex command: why it failed. */
+  cause?: HubCommandFailure;
 }
 
 
@@ -549,7 +552,7 @@ function teamIssues(
     const key = `${issue.code}\0${issue.targetId ?? ""}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    issues.push({ code: issue.code, ...(issue.targetId ? { targetId: issue.targetId } : {}), ...(issue.removedSkills ? { removedSkills: issue.removedSkills } : {}) });
+    issues.push({ code: issue.code, ...(issue.targetId ? { targetId: issue.targetId } : {}), ...(issue.removedSkills ? { removedSkills: issue.removedSkills } : {}), ...(issue.cause ? { cause: issue.cause } : {}) });
   }
   if (managed.some((row) => row.kind === item.kind && row.name === item.name && row.teamId !== item.teamId)) {
     issues.push({ code: "other_team" });

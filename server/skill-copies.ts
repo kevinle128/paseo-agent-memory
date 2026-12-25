@@ -36,10 +36,10 @@ const RECORD_LIMIT = 500;
 /** How long to wait before work that failed is tried again, while nothing else starts a run. */
 const RETRY_MS: readonly number[] = [30_000, 60_000, 120_000, 300_000, 600_000];
 
-type SendReason = "not_found" | "too_large" | "too_many_files" | "secret_found" | "unreadable" | "not_a_skill" | "case_collision";
+export type SendReason = "not_found" | "too_large" | "too_many_files" | "secret_found" | "unreadable" | "not_a_skill" | "case_collision";
 type CloseResult = "installed" | "kept_existing" | "cancelled" | "failed";
 
-const SEND_REASONS: Record<PublishLocalCode, SendReason> = {
+export const SEND_REASONS: Record<PublishLocalCode, SendReason> = {
   not_found: "not_found",
   not_a_folder: "not_found",
   not_a_skill: "not_a_skill",

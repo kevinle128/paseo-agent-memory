@@ -50,6 +50,8 @@ export interface InventorySyncDeps {
   beforeScan?: () => Promise<void>;
   /** Local reconcile when startup has no usable session. It must not publish. */
   whenSignedOut?: () => Promise<void>;
+  /** The server took an inventory report of these workspaces. */
+  afterReport?: (workspaces: readonly string[]) => void;
   now?: () => number;
 }
 
@@ -156,6 +158,7 @@ export function createInventorySync(deps: InventorySyncDeps) {
       });
       const omitted = omittedFromReplace(items);
       await deps.api.replace(current.origin, current.instanceId, current.key, current.machineId, items);
+      deps.afterReport?.(workspaces);
       const listed = await deps.api.list(current.origin, current.instanceId, current.key, current.machineId);
       const view: LocalInventoryView = {
         state: "connected",

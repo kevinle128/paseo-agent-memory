@@ -11,7 +11,8 @@ export const SECRET_PATTERNS: readonly { name: string; pattern: RegExp }[] = [
   { name: "ghp", pattern: /(?<![A-Za-z0-9])ghp_[A-Za-z0-9]{36}/ },
   { name: "github-pat", pattern: /(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{60,}/ },
   { name: "glpat", pattern: /(?<![A-Za-z0-9])glpat-[A-Za-z0-9_-]{20,}/ },
-  { name: "slack", pattern: /(?<![A-Za-z0-9])xox[abposr]-(?=[A-Za-z-]*[0-9])[A-Za-z0-9-]{20,}/ },
+  // The look-ahead has a limit: a start after each "-" would else read the whole run again, in quadratic time.
+  { name: "slack", pattern: /(?<![A-Za-z0-9])xox[abposr]-(?=[A-Za-z-]{0,200}[0-9])[A-Za-z0-9-]{20,}/ },
   { name: "aws-access-key", pattern: /(?<![A-Z0-9])AKIA[A-Z0-9]{16}(?![A-Z0-9])/ },
   { name: "google-api-key", pattern: /(?<![A-Za-z0-9_-])AIza[A-Za-z0-9_-]{35}/ },
   { name: "jwt", pattern: /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{16,}/ },

@@ -31,7 +31,6 @@ import type {
   MergeSide,
   TeamChangeErrorCode,
   TeamMergeAcceptInput,
-  TeamMergeAcceptResult,
   TeamMergePrepareInput,
   TeamMergePrepareResult,
   TeamMergePreviewResult,
@@ -41,13 +40,13 @@ const MONO = { fontFamily: "Menlo", fontSize: 12.5 } as const;
 /** A button that cannot be pressed yet must look so. */
 const DISABLED = { opacity: 0.5 } as const;
 
-type Prepared = Extract<TeamMergePrepareResult, { state: "ok" }>;
-type Refusal = { code: TeamChangeErrorCode; paths?: string[] };
-type Loaded = { state: "loading" } | { state: "ok"; prepared: Prepared } | ({ state: "error" } & Refusal);
+type Prepared = Pick<Extract<TeamMergePrepareResult, { state: "ok" }>, "state" | "treeHash" | "serverVersion" | "files" | "changes">;
+export type MergeRefusal = { code: string; paths?: string[] };
+type Loaded = { state: "loading" } | { state: "ok"; prepared: Prepared } | ({ state: "error" } & MergeRefusal);
 /** The result page: the answers it was asked for, and what accepting exactly those would change. */
-type Page = { input: TeamMergeAcceptInput } & ({ state: "loading" } | { state: "ok"; changes: ChangeSet } | ({ state: "error" } & Refusal));
+type Page<R> = { input: TeamMergeAcceptInput } & ({ state: "loading" } | { state: "ok"; result: R } | ({ state: "error" } & MergeRefusal));
 
-const refusalOf = (result: Refusal): Refusal => ({ code: result.code, ...(result.paths ? { paths: result.paths } : {}) });
+const refusalOf = (result: MergeRefusal): MergeRefusal => ({ code: result.code, ...(result.paths ? { paths: result.paths } : {}) });
 
 export interface MergeDialogProps {
   target: { teamId: string; name: string } | null;
@@ -57,13 +56,40 @@ export interface MergeDialogProps {
   onAccepted: () => void;
 }
 
+/** The words and the result page of a merge whose screens differ from the merge of a team plugin. */
+export interface MergeView<R> {
+  /** The button that takes the other side. */
+  takeOther: string;
+  base: string;
+  cancel: string;
+  /** Replaces the two lines of totals above the files. */
+  status: (open: number) => string;
+  pickFirst: string;
+  /** Said once under the buttons, in place of the help under each result. */
+  help: string;
+  conflictTitle: (path: string, line: number) => string;
+  wholeTitle: (file: MergeFile) => string;
+  wholeHelp: string;
+  /** What the file list says of a file. */
+  fileNote: (file: MergeFile, open: number) => string;
+  /** The pane of a file that only one side changed. */
+  autoLine: (path: string) => string;
+  error: (refusal: MergeRefusal) => ReactNode;
+  resultTitle: (result: R) => string;
+  result: (result: R) => ReactNode;
+  accept: string;
+  /** Under the buttons of the result page, while nothing is sent; null when that cannot be said. */
+  resultNote: string | null;
+}
+
 /** What differs from one merge to another: the calls, the title and the names of the two sides. */
-export interface MergeSource {
-  prepare: (input: TeamMergePrepareInput) => Promise<TeamMergePrepareResult>;
-  preview: (input: TeamMergeAcceptInput) => Promise<TeamMergePreviewResult>;
-  accept: (input: TeamMergeAcceptInput) => Promise<TeamMergeAcceptResult>;
+export interface MergeSource<R extends { state: "ok" } = Extract<TeamMergePreviewResult, { state: "ok" }>> {
+  prepare: (input: TeamMergePrepareInput) => Promise<Prepared | ({ state: "error" } & MergeRefusal)>;
+  preview: (input: TeamMergeAcceptInput) => Promise<R | ({ state: "error" } & MergeRefusal)>;
+  accept: (input: TeamMergeAcceptInput) => Promise<{ state: "ok" } | ({ state: "error" } & MergeRefusal)>;
   title: (plugin: string, version: number) => string;
   sideNames: (version: number) => Record<MergeSide, string>;
+  view?: MergeView<R>;
 }
 
 /** The merge of a held copy: my copy into the team's newer version. */
@@ -88,14 +114,25 @@ export function MergeDialog(props: MergeDialogProps) {
  * Git-like merge of two sides of a plugin: every file with the lines the merge changes, the conflicts the member
  * settles, and a result page. Nothing is written before the member accepts that page.
  */
-export function ThreeWayMergeDialog({ target, styles, onClose, onAccepted, prepare, preview, accept, title, sideNames }: MergeDialogProps & MergeSource) {
+export function ThreeWayMergeDialog<R extends { state: "ok" } = Extract<TeamMergePreviewResult, { state: "ok" }>>({
+  target,
+  styles,
+  onClose,
+  onAccepted,
+  prepare,
+  preview,
+  accept,
+  title,
+  sideNames,
+  view,
+}: MergeDialogProps & MergeSource<R>) {
   const { t } = useTranslation(messages);
   const [loaded, setLoaded] = useState<Loaded>({ state: "loading" });
   const [choices, setChoices] = useState<Choices>(() => startChoices([]));
   const [selected, setSelected] = useState<string | null>(null);
-  const [page, setPage] = useState<Page | null>(null);
+  const [page, setPage] = useState<Page<R> | null>(null);
   const [accepting, setAccepting] = useState(false);
-  const [failure, setFailure] = useState<Refusal | null>(null);
+  const [failure, setFailure] = useState<MergeRefusal | null>(null);
   // A late answer for an earlier target must not replace the one on screen.
   const round = useRef(0);
   // The same for a preview: its answer is only good for the choices on screen when it was asked.
@@ -139,7 +176,7 @@ export function ThreeWayMergeDialog({ target, styles, onClose, onAccepted, prepa
     try {
       const result = await preview(input);
       if (asked.current !== mine) return;
-      setPage(result.state === "ok" ? { input, state: "ok", changes: result.changes } : { input, state: "error", ...refusalOf(result) });
+      setPage(result.state === "ok" ? { input, state: "ok", result } : { input, state: "error", ...refusalOf(result) });
     } catch {
       if (asked.current === mine) setPage({ input, state: "error", code: "bad_response" });
     }
@@ -184,12 +221,17 @@ export function ThreeWayMergeDialog({ target, styles, onClose, onAccepted, prepa
       <Text style={on ? styles.primaryText : styles.text}>{label}</Text>
     </Pressable>
   );
-  const errorLine = (refusal: Refusal) => (
-    <Text style={styles.error}>
-      {t(changeErrorKey(refusal.code))}
-      {refusal.paths && refusal.paths.length > 0 ? ` ${refusal.paths.join(", ")}` : ""}
-    </Text>
-  );
+  const errorLine = (refusal: MergeRefusal) =>
+    view ? (
+      view.error(refusal)
+    ) : (
+      <Text style={styles.error}>
+        {t(changeErrorKey(refusal.code as TeamChangeErrorCode))}
+        {refusal.paths && refusal.paths.length > 0 ? ` ${refusal.paths.join(", ")}` : ""}
+      </Text>
+    );
+  const takeOtherLabel = view?.takeOther ?? t("merge.takeServer", { version });
+  const openTotal = prepared ? prepared.files.reduce((sum, file) => sum + openParts(file, choices), 0) : 0;
   const tag = (label: string) => (
     <View style={styles.chip}>
       <Text style={styles.chipText}>{label}</Text>
@@ -220,11 +262,12 @@ export function ThreeWayMergeDialog({ target, styles, onClose, onAccepted, prepa
         onPress={() => setSelected(file.path)}
         style={{ flexDirection: "row", gap: 8, paddingVertical: 4, paddingHorizontal: 8, opacity: on ? 1 : 0.8 }}
       >
-        {mark === null ? null : <Text style={row ? statusStyle[row.status] : on ? styles.text : styles.muted}>{mark}</Text>}
+        {view || mark === null ? null : <Text style={row ? statusStyle[row.status] : on ? styles.text : styles.muted}>{mark}</Text>}
         <Text style={[on ? styles.text : styles.muted, MONO, { flexGrow: 1, flexShrink: 1 }]}>{name}</Text>
-        {openParts(file, choices) > 0 ? <Text style={styles.error}>⚠</Text> : null}
-        {row?.binary ? <Text style={styles.muted}>{t("changes.binary")}</Text> : null}
-        {row && !row.binary ? (
+        {view ? <Text style={openParts(file, choices) > 0 ? styles.error : styles.muted}>{view.fileNote(file, openParts(file, choices))}</Text> : null}
+        {!view && openParts(file, choices) > 0 ? <Text style={styles.error}>⚠</Text> : null}
+        {!view && row?.binary ? <Text style={styles.muted}>{t("changes.binary")}</Text> : null}
+        {!view && row && !row.binary ? (
           <Text>
             <Text style={styles.kickerGood}>{`+${row.added}`}</Text>
             {" "}
@@ -240,11 +283,23 @@ export function ThreeWayMergeDialog({ target, styles, onClose, onAccepted, prepa
       button(`merge-take-${side}:${file.path}`, label, () => setChoices((was) => takeFile(was, file.path, side)), choices.takes[file.path] === side);
     return (
       <View style={{ gap: 8 }}>
-        <Text style={styles.muted}>{t("merge.wholeTitle", { path: file.path })}</Text>
-        {file.binary ? <Text style={styles.muted}>{t("changes.binaryFile")}</Text> : null}
+        {view ? (
+          <>
+            <Text style={styles.text}>
+              {choices.takes[file.path] === undefined ? <Text style={styles.error}>⚠ </Text> : null}
+              {view.wholeTitle(file)}
+            </Text>
+            <Text style={styles.muted}>{view.wholeHelp}</Text>
+          </>
+        ) : (
+          <>
+            <Text style={styles.muted}>{t("merge.wholeTitle", { path: file.path })}</Text>
+            {file.binary ? <Text style={styles.muted}>{t("changes.binaryFile")}</Text> : null}
+          </>
+        )}
         <View style={styles.row}>
           {take("mine", t("merge.takeMine"))}
-          {take("server", t("merge.takeServer", { version }))}
+          {take("server", takeOtherLabel)}
         </View>
       </View>
     );
@@ -267,21 +322,21 @@ export function ThreeWayMergeDialog({ target, styles, onClose, onAccepted, prepa
           <View key={at} style={[styles.panel, { marginVertical: 8 }]}>
             <Text style={styles.muted}>
               {choices.picks[at] === undefined ? <Text style={styles.error}>⚠ </Text> : null}
-              {t("merge.conflictTitle", { path: file.path, line: item.first, index: conflict.index + 1, count: file.conflicts.length })}
+              {view ? view.conflictTitle(file.path, item.first) : t("merge.conflictTitle", { path: file.path, line: item.first, index: conflict.index + 1, count: file.conflicts.length })}
             </Text>
             <View style={{ flexDirection: "row", gap: 8, flexWrap: "wrap" }}>
-              {textBox(t("merge.base"), conflict.base === "" ? <Text style={styles.muted}>{t("merge.baseEmpty")}</Text> : <Text style={[styles.muted, MONO]}>{shown(conflict.base)}</Text>)}
+              {textBox(view?.base ?? t("merge.base"), conflict.base === "" ? <Text style={styles.muted}>{t("merge.baseEmpty")}</Text> : <Text style={[styles.muted, MONO]}>{shown(conflict.base)}</Text>)}
               {textBox(sides.mine, <Text style={[styles.text, MONO]}>{shown(conflict.mine)}</Text>, conflict.mine !== conflict.base)}
               {textBox(sides.server, <Text style={[styles.text, MONO]}>{shown(conflict.server)}</Text>, conflict.server !== conflict.base)}
             </View>
             <View style={styles.row}>
               {take("mine", t("merge.takeMine"), conflict.mine)}
-              {take("server", t("merge.takeServer", { version }), conflict.server)}
+              {take("server", takeOtherLabel, conflict.server)}
               {take("both", t("merge.takeBoth"), takeBoth(conflict.mine, conflict.server))}
             </View>
             <Text style={styles.text}>{t("merge.result")}</Text>
             <TextInput testID={`merge-result:${at}`} multiline value={choices.texts[at] ?? ""} onChangeText={(text) => write(text, "edit")} style={[styles.input, MONO]} />
-            <Text style={styles.label}>{t("merge.resultHelp")}</Text>
+            {view ? null : <Text style={styles.label}>{t("merge.resultHelp")}</Text>}
           </View>
         );
       })}
@@ -294,67 +349,88 @@ export function ThreeWayMergeDialog({ target, styles, onClose, onAccepted, prepa
       {loaded.state === "error" ? errorLine(loaded) : null}
       {prepared && counts ? (
         <>
-          <Text style={styles.muted}>{t("changes.summary", prepared.changes.totals)}</Text>
-          <Text style={styles.muted}>{`${counts.auto === 1 ? t("merge.autoOne") : t("merge.autoMany", { count: counts.auto })} · ${counts.conflict === 1 ? t("merge.needOne") : t("merge.needMany", { count: counts.conflict })}`}</Text>
+          {view ? (
+            <Text style={styles.muted}>{view.status(openTotal)}</Text>
+          ) : (
+            <>
+              <Text style={styles.muted}>{t("changes.summary", prepared.changes.totals)}</Text>
+              <Text style={styles.muted}>{`${counts.auto === 1 ? t("merge.autoOne") : t("merge.autoMany", { count: counts.auto })} · ${counts.conflict === 1 ? t("merge.needOne") : t("merge.needMany", { count: counts.conflict })}`}</Text>
+            </>
+          )}
           <View style={{ flexDirection: "row", gap: 12, flexWrap: "wrap" }}>
             <ScrollView style={{ width: 260, maxHeight: 330 }}>
               {mergeGroups(prepared.files).map((group) => (
                 <View key={group.skill ?? "plugin"}>
-                  <Text style={styles.muted}>{group.skill === null ? t("changes.pluginFiles") : `skills/${group.skill}/`}</Text>
+                  {view ? null : <Text style={styles.muted}>{group.skill === null ? t("changes.pluginFiles") : `skills/${group.skill}/`}</Text>}
                   {group.files.map(({ file, name }) => fileRow(file, name))}
                 </View>
               ))}
             </ScrollView>
             {current ? (
               <ScrollView style={{ flexGrow: 1, flexBasis: 320, maxHeight: 330 }}>
-                <View style={styles.row}>
-                  <Text style={[styles.text, MONO]}>{current.path}</Text>
-                  {/* A settled conflict has no tag: "merged on its own" would not be true for it. */}
-                  {current.state === "auto" ? tag(t("merge.autoTag")) : open > 0 ? tag(t("merge.toChoose", { count: open })) : null}
-                </View>
-                {isWhole(current) ? wholePane(current) : textPane(current, rows.get(current.path))}
+                {view ? null : (
+                  <View style={styles.row}>
+                    <Text style={[styles.text, MONO]}>{current.path}</Text>
+                    {/* A settled conflict has no tag: "merged on its own" would not be true for it. */}
+                    {current.state === "auto" ? tag(t("merge.autoTag")) : open > 0 ? tag(t("merge.toChoose", { count: open })) : null}
+                  </View>
+                )}
+                {view && current.state === "auto" && current.side !== "both" ? (
+                  <Text style={styles.muted}>{view.autoLine(current.path)}</Text>
+                ) : isWhole(current) ? (
+                  wholePane(current)
+                ) : (
+                  textPane(current, rows.get(current.path))
+                )}
               </ScrollView>
             ) : null}
           </View>
         </>
       ) : null}
-      {prepared && !ready ? <Text style={styles.muted}>{t("merge.pickFirst")}</Text> : null}
+      {prepared && !ready ? <Text style={styles.muted}>{view?.pickFirst ?? t("merge.pickFirst")}</Text> : null}
       <View style={[styles.row, { justifyContent: "flex-end" }]}>
-        <Pressable testID="merge-cancel" accessibilityRole="button" accessibilityLabel={t("merge.cancel")} onPress={onClose} style={styles.ghost}>
-          <Text style={styles.text}>{t("merge.cancel")}</Text>
+        <Pressable testID="merge-cancel" accessibilityRole="button" accessibilityLabel={view?.cancel ?? t("merge.cancel")} onPress={onClose} style={styles.ghost}>
+          <Text style={styles.text}>{view?.cancel ?? t("merge.cancel")}</Text>
         </Pressable>
         <Pressable testID="merge-view-result" accessibilityRole="button" accessibilityLabel={t("merge.viewResult")} disabled={!ready} onPress={() => void showResult()} style={[styles.primary, ready ? null : DISABLED]}>
           <Text style={styles.primaryText}>{t("merge.viewResult")}</Text>
         </Pressable>
       </View>
+      {view && prepared ? <Text style={styles.label}>{view.help}</Text> : null}
     </>
   );
 
-  const resultPage = (shownPage: Page) => (
+  const acceptLabel = view?.accept ?? t("merge.accept");
+  const resultPage = (shownPage: Page<R>) => (
     <>
-      <Text style={styles.muted}>{t("merge.notWritten", { side: sides.mine })}</Text>
+      {view ? null : <Text style={styles.muted}>{t("merge.notWritten", { side: sides.mine })}</Text>}
       {shownPage.state === "loading" ? <Text style={styles.muted}>{t("merge.previewing")}</Text> : null}
       {shownPage.state === "error" ? errorLine(shownPage) : null}
-      {shownPage.state === "ok" ? <ChangeViewer changes={shownPage.changes} styles={styles} /> : null}
+      {shownPage.state !== "ok" ? null : view ? view.result(shownPage.result) : <ChangeViewer changes={(shownPage.result as unknown as { changes: ChangeSet }).changes} styles={styles} />}
       {failure ? errorLine(failure) : null}
       <View style={[styles.row, { justifyContent: "flex-end" }]}>
         {button("merge-back", t("merge.back"), goBack, false, accepting)}
         <Pressable
           testID="merge-accept"
           accessibilityRole="button"
-          accessibilityLabel={t("merge.accept")}
+          accessibilityLabel={acceptLabel}
           disabled={shownPage.state !== "ok" || accepting}
           onPress={() => void send()}
           style={[styles.primary, shownPage.state !== "ok" || accepting ? DISABLED : null]}
         >
-          <Text style={styles.primaryText}>{accepting ? t("merge.accepting") : t("merge.accept")}</Text>
+          <Text style={styles.primaryText}>{accepting ? t("merge.accepting") : acceptLabel}</Text>
         </Pressable>
       </View>
+      {view?.resultNote && !accepting ? <Text style={styles.label}>{view.resultNote}</Text> : null}
     </>
   );
 
   return (
-    <Modal open={target !== null} title={target ? title(target.name, version) : ""} onOpenChange={(next) => { if (!next && !accepting) onClose(); }}>
+    <Modal
+      open={target !== null}
+      title={!target ? "" : view && page?.state === "ok" ? view.resultTitle(page.result) : title(target.name, version)}
+      onOpenChange={(next) => { if (!next && !accepting) onClose(); }}
+    >
       <Modal.Content>
         <View style={{ gap: 12 }}>{page ? resultPage(page) : mergeView}</View>
       </Modal.Content>

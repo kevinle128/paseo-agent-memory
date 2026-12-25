@@ -1,39 +1,91 @@
 /**
  * What the screens of the used-skill sync ask for: whose skills the person may read, the synced copies of one person,
- * the compare of two versions of the person's own copies, and the admin actions on a copy. Core enforces the rights; a
- * team where the person is not admin is not even asked. Core lets an admin read a copy, so the compare checks the owner.
+ * the compare, the merge, the pull and the way back of the person's own copies, and the admin actions on a copy. Core
+ * enforces the rights; a team where the person is not admin is not even asked. Core lets an admin read a copy, so
+ * every call on the person's own copies first checks that the copy is on the caller's own list.
  */
-import { mkdir } from "node:fs/promises";
-import { join, posix } from "node:path";
+import { lstat, mkdir, realpath } from "node:fs/promises";
+import { dirname, join, posix } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { canonicalOrigin } from "../shared/base-url";
-import { namesakes, type LocalMark, type SyncedAction, type SyncedCompare, type SyncedCompareInput, type SyncedItem, type SyncedList, type SyncedPeople } from "../shared/skill-synced";
+import { namesakes, type LocalMark, type SyncedAction, type SyncedCompare, type SyncedCompareInput, type SyncedFolder, type SyncedFolderKey, type SyncedItem, type SyncedList, type SyncedPeople } from "../shared/skill-synced";
 import { summarizeChanges } from "../shared/team-changes";
 import { credentialMatchesOrigin } from "../shared/view";
 import type { Paths } from "./harness-paths";
 import type { InventoryApi } from "./inventory-api";
 import type { MachineSettings } from "./login-machine";
+import { ownParentInside } from "./own-parent";
 import { hasSecret, publicText } from "./skill-hub";
-import { CLAUDE_PLUGIN_ROOT_KIND, userSkillDirs } from "./skill-scanner";
+import { CLAUDE_PLUGIN_ROOT_KIND, scanLocatedSkills, skillEntryPaths, userSkillDirs, type LocatedSkill, type ScanArgs } from "./skill-scanner";
+import { baseVersionOf, createSyncedMerge, linesOf, mergesOf } from "./skill-synced-merge";
+import { createSyncedPull } from "./skill-synced-pull";
+import type { SkillSync } from "./skill-sync";
+import { readSyncFolder } from "./skill-sync-read";
 import type { Store } from "./store";
 import { DiffFailedError, diffTrees, GitMissingError, type TreeMap } from "./tree-diff";
+import { createWorkQueue, type WorkQueue } from "./work-queue";
 
 export interface SkillSyncedDeps {
   store: Pick<Store, "readCredential" | "loadOrCreateInstallId" | "readSkillSync">;
   readSettings(): Promise<MachineSettings>;
-  api: Pick<InventoryApi, "listTeams" | "listTeamMembers" | "listSyncedSkills" | "stopSkillSync" | "allowSkillSync" | "readSyncedFiles" | "readSyncedFirstAt">;
+  api: Pick<
+    InventoryApi,
+    "listTeams" | "listTeamMembers" | "listSyncedSkills" | "stopSkillSync" | "allowSkillSync" | "readSyncedFiles" | "readSyncedFirstAt" | "readSyncedVersions" | "mergeSyncedSkill"
+  >;
   findGit(): Promise<string | null>;
   /** Where the diff may keep its temporary folder. */
   dataDir: string;
   paths: Paths;
+  /** The sync of used skills, with all the checks of a send. */
+  sync: Pick<SkillSync, "afterUse" | "idle">;
+  /** Tests shorten the wait for a report. */
+  reportWaitMs?: number;
   now?: () => number;
+  env?: NodeJS.ProcessEnv;
+  systemDirs?: readonly string[];
+  scan?: (args: ScanArgs) => Promise<LocatedSkill[]>;
+  /** Shared with the other writers of skill folders. */
+  enqueue?: WorkQueue;
 }
 
-interface Session {
+export interface Session {
   origin: string;
   instanceId: string;
   key: string;
   userId: string;
   username: string;
+}
+
+/** A copy that the person who is signed in owns, as their own list gives it. */
+export interface OwnCopy {
+  account: Session;
+  item: SyncedItem & { version: number };
+  machineId: string;
+}
+
+/** A skill folder of this machine: its real place, and the hash that a sync would send now; null when it cannot. */
+export interface LocalFolder {
+  /** The folder as the tool reads it; `dir` is where that leads. */
+  entry: string;
+  dir: string;
+  hash(): Promise<string | null>;
+}
+
+/** What the merge and the pull of the own copies use. */
+export interface SyncedContext {
+  deps: SkillSyncedDeps;
+  enqueue: WorkQueue;
+  /** The copy, only when it is on the caller's own list; no other read of it comes before. */
+  owned(teamId: string, skillId: string): Promise<OwnCopy | { code: "not_owner" | "read_failed" }>;
+  marks(account: Session, machineId: string): Promise<{ toSync: LocalMark[] }>;
+  locate(folder: SyncedFolderKey, workspaces: readonly string[]): Promise<LocalFolder | null>;
+  /**
+   * True when the folder is a link or is reached through one. A write there would change another folder, which can
+   * hold someone else's data.
+   */
+  linked(folder: SyncedFolderKey, workspaces: readonly string[], place: LocalFolder | null): Promise<boolean>;
+  /** Sends a folder that a pull or a way back left, through the sync of used skills. It never throws. */
+  report(copy: OwnCopy, teamId: string, folder: SyncedFolderKey, workspaces: readonly string[]): Promise<void>;
 }
 
 interface Team {
@@ -45,6 +97,9 @@ interface Team {
   /** Set when the member list could not be read, so the admin right is not known. */
   failed?: true;
 }
+
+/** The screen gives up on a call after a minute, so an answer does not wait longer than this for a report. */
+const REPORT_WAIT_MS = 20_000;
 
 /**
  * The shared copy of a marketplace plugin skill is not a private skill of the person. Only a folder of a Claude Code
@@ -102,6 +157,26 @@ export function createSkillSynced(deps: SkillSyncedDeps) {
     }
   }
 
+  async function linked(folder: SyncedFolderKey, workspaces: readonly string[], place: LocalFolder | null): Promise<boolean> {
+    // The path by the names, and the one that the scan found, which can be another for a plugin folder.
+    const entries = [...(await skillEntryPaths(deps.paths, workspaces, folder)), ...(place ? [place.entry] : [])];
+    const found = await Promise.all(
+      entries.map(async (entry) => (await lstat(entry).catch(() => null))?.isSymbolicLink() === true || !(await ownParentInside(entry, undefined, true, deps.paths))),
+    );
+    return found.includes(true);
+  }
+
+  async function report({ account, machineId }: OwnCopy, teamId: string, { harness, rootKind, relativePath }: SyncedFolderKey, workspaces: readonly string[]): Promise<void> {
+    const scope = { origin: canonicalOrigin(account.origin), userId: account.userId };
+    try {
+      await deps.sync.afterUse({ send: [{ scope, machineId, harness, rootKind, relativePath, teamId }] }, workspaces);
+      // The answer waits for the send, so that the list that the screen reads next shows it. A slow send goes on.
+      await Promise.race([deps.sync.idle(), delay(deps.reportWaitMs ?? REPORT_WAIT_MS, undefined, { ref: false })]);
+    } catch (error) {
+      console.error(`skill report failed (${error instanceof Error ? error.name : "unknown"})`);
+    }
+  }
+
   async function marks(account: Session, machineId: string): Promise<{ toSync: LocalMark[]; stopped: LocalMark[] }> {
     const scope = { origin: canonicalOrigin(account.origin), userId: account.userId };
     const folders = ((await deps.store.readSkillSync())?.folders ?? []).filter(
@@ -118,6 +193,40 @@ export function createSkillSynced(deps: SkillSyncedDeps) {
     return { items: result.items.filter((item) => !sharedOnly(item) && !hasSecret(JSON.stringify(item), account.key)) };
   }
 
+  async function owned(teamId: string, skillId: string): Promise<OwnCopy | { code: "not_owner" | "read_failed" }> {
+    const account = await session();
+    if (!account) return { code: "read_failed" };
+    const own = await read(account, teamId, account.userId);
+    if ("error" in own) return { code: own.error === "refused" ? "not_owner" : "read_failed" };
+    const item = own.items.find((row) => row.skill_id === skillId);
+    if (!item) return { code: "not_owner" };
+    // A removed copy has no version and nothing to read.
+    if (item.stopped || item.version === null) return { code: "read_failed" };
+    return { account, item: { ...item, version: item.version }, machineId: await deps.store.loadOrCreateInstallId() };
+  }
+
+  function scanSkills(workspaces: readonly string[]): Promise<LocatedSkill[]> {
+    const { scan = scanLocatedSkills, paths, env, systemDirs } = deps;
+    return scan({ paths, workspaces, ...(env ? { env } : {}), ...(systemDirs ? { systemDirs } : {}) });
+  }
+
+  const locate = async (folder: SyncedFolderKey, workspaces: readonly string[]) => placeOf(folder, await scanSkills(workspaces));
+
+  async function placeOf(folder: SyncedFolderKey, located: readonly LocatedSkill[]): Promise<LocalFolder | null> {
+    const found = located.find(({ skill }) => skill.harness === folder.harness && skill.root_kind === folder.rootKind && skill.relative_path === folder.relativePath);
+    if (!found) return null;
+    const dir = await realpath(dirname(found.openedFile)).catch(() => null);
+    if (dir === null) return null;
+    return {
+      entry: dirname(found.openedFile),
+      dir,
+      hash: async () => {
+        const now = await readSyncFolder(found);
+        return "hash" in now ? now.hash : null;
+      },
+    };
+  }
+
   async function people(): Promise<SyncedPeople> {
     const account = await session();
     if (!account) return { state: "signed_out" };
@@ -127,7 +236,7 @@ export function createSkillSynced(deps: SkillSyncedDeps) {
     return { state: "connected", self, teams: all };
   }
 
-  async function list({ ownerUserId }: { ownerUserId: string }): Promise<SyncedList> {
+  async function list({ ownerUserId }: { ownerUserId: string }, workspaces: readonly string[]): Promise<SyncedList> {
     const account = await session();
     if (!account) return { state: "signed_out" };
     const own = ownerUserId === account.userId;
@@ -143,27 +252,76 @@ export function createSkillSynced(deps: SkillSyncedDeps) {
     );
     if (!own) return { state: "connected", machineId, teams: sections, ...local };
     const teamsWithFolders = await Promise.all(
-      sections.map(async (section) => ("items" in section ? { ...section, items: await ownItems(account, section.teamId, section.items, machineId) } : section)),
+      sections.map(async (section) => {
+        if (!("items" in section)) return section;
+        const items = await Promise.all(section.items.map((item) => withHead(account, section.teamId, item)));
+        return { ...section, items: await ownItems(account, section.teamId, await withLinks(items, machineId, workspaces), machineId) };
+      }),
     );
     return { state: "connected", machineId, teams: teamsWithFolders, ...local };
   }
 
-  /** For two copies of one name, the own list also says where their user folders are and when each was first sent. */
+  /**
+   * For a copy with a folder behind its head: when the head was made, for the row of that folder, and the merges that
+   * the head holds, so that the folder is known to be old.
+   */
+  async function withHead(account: Session, teamId: string, item: SyncedItem): Promise<SyncedItem> {
+    const behind = item.folders.flatMap((folder) => (folder.synced_version !== null && item.version !== null && folder.synced_version < item.version ? [folder.synced_version] : []));
+    if (item.stopped || item.skill_id === null || behind.length === 0) return item;
+    const versions = await deps.api.readSyncedVersions(account.origin, account.instanceId, account.key, teamId, item.skill_id, Math.min(...behind));
+    if (!versions) return item;
+    const made = versions.find((row) => row.version === item.version)?.created_at_ms;
+    const merges = mergesOf(versions);
+    return { ...item, ...(made === undefined ? {} : { head_at_ms: made }), ...(merges.length > 0 ? { merges } : {}) };
+  }
+
+  /**
+   * Marks the folders of this machine that are behind their copy and that a pull refuses as a link, so that the screen
+   * offers no pull for them. It is the check of the pull itself.
+   */
+  async function withLinks(items: readonly SyncedItem[], machineId: string, workspaces: readonly string[]): Promise<SyncedItem[]> {
+    let located: Promise<LocatedSkill[]> | undefined;
+    const marked = async (item: SyncedItem, folder: SyncedFolder): Promise<SyncedFolder> => {
+      if (folder.machine_id !== machineId || item.version === null || folder.synced_version === null || folder.synced_version >= item.version) return folder;
+      const key = { harness: folder.harness, rootKind: folder.root_kind, relativePath: folder.relative_path };
+      located ??= scanSkills(workspaces);
+      return (await linked(key, workspaces, await placeOf(key, await located))) ? { ...folder, linked: true } : folder;
+    };
+    return Promise.all(items.map(async (item) => ({ ...item, folders: await Promise.all(item.folders.map((folder) => marked(item, folder))) })));
+  }
+
+  /**
+   * For two copies of one name, the own list also says where their user folders are and when each was first sent. A
+   * folder of this machine that is behind its copy says where it is, for the question before a pull.
+   */
   async function ownItems(account: Session, teamId: string, items: readonly SyncedItem[], machineId: string): Promise<SyncedItem[]> {
     let dirOf: ReturnType<typeof skillDirs> | undefined;
     return Promise.all(
       items.map(async (item) => {
         // A pair is two copies that are each on a machine; a copy that is on none gets no card.
-        if (!item.folders.some((folder) => folder.present) || namesakes(item, items).length === 0) return item;
+        const paired = item.folders.some((folder) => folder.present) && namesakes(item, items).length > 0;
+        const behind = (folder: SyncedFolder) => folder.machine_id === machineId && item.version !== null && folder.synced_version !== null && folder.synced_version < item.version;
+        if (!paired && !item.folders.some(behind)) return item;
         dirOf ??= skillDirs(deps.paths);
         const folders = item.folders.map((folder) => {
+          if (!paired && !behind(folder)) return folder;
           const dir = dirOf!(folder.root_kind, folder.relative_path, folder.machine_id === machineId);
           return dir === undefined ? folder : { ...folder, skill_dir: dir };
         });
+        if (!paired) return { ...item, folders };
         const firstAt = await deps.api.readSyncedFirstAt(account.origin, account.instanceId, account.key, teamId, item.skill_id!);
         return { ...item, folders, ...(firstAt === null ? {} : { first_at_ms: firstAt }) };
       }),
     );
+  }
+
+  /** The last version that both lines of one copy had; null for two copies, or when no version tells. */
+  async function sharedVersion(account: Session, teamId: string, items: readonly SyncedItem[], left: SyncedCompareInput["left"], right: SyncedCompareInput["right"]): Promise<number | null> {
+    const item = left.skillId === right.skillId ? items.find((row) => row.skill_id === left.skillId) : undefined;
+    const lines = item && linesOf(item, left.version, right.version);
+    if (!lines) return null;
+    const versions = await deps.api.readSyncedVersions(account.origin, account.instanceId, account.key, teamId, left.skillId);
+    return versions ? baseVersionOf(lines, versions) : null;
   }
 
   async function compare({ teamId, left, right }: SyncedCompareInput): Promise<SyncedCompare> {
@@ -187,7 +345,9 @@ export function createSkillSynced(deps: SkillSyncedDeps) {
       // These are the files of a copy, not of a plugin, so none belongs to a skill folder.
       const changes = summarizeChanges(files.map((file) => ({ ...file, skill: null })), null);
       // Server text goes to the screen only when it does not hold the login key.
-      return hasSecret(JSON.stringify(changes), account.key) ? failed("read_failed") : { state: "ok", changes };
+      if (hasSecret(JSON.stringify(changes), account.key)) return failed("read_failed");
+      const base = await sharedVersion(account, teamId, own.items, left, right);
+      return { state: "ok", changes, ...(base === null ? {} : { base }) };
     } catch (error) {
       if (error instanceof GitMissingError) return failed("git_missing");
       if (error instanceof DiffFailedError) return failed("diff_failed");
@@ -204,7 +364,11 @@ export function createSkillSynced(deps: SkillSyncedDeps) {
     return deps.api[kind](account.origin, account.instanceId, account.key, teamId, skillId);
   }
 
+  const context: SyncedContext = { deps, enqueue: deps.enqueue ?? createWorkQueue(), owned, marks, locate, linked, report };
+
   return {
+    ...createSyncedMerge(context),
+    ...createSyncedPull(context),
     people,
     list,
     compare,

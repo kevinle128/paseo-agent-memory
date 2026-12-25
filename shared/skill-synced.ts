@@ -1,6 +1,7 @@
 /** What the screens of the used-skill sync read and change. Core field names are kept on the items. */
 import { z } from "zod";
-import { ChangeSet } from "./team-changes";
+import { SYNC_MAX_FILE_BYTES, SYNC_MAX_FILES } from "./skill-sync";
+import { ChangeSet, MergeFile, TeamMergeAcceptInput } from "./team-changes";
 
 /** Why a folder could not be sent, as Core names it. */
 const SyncedReasonCode = z.enum(["not_found", "too_large", "too_many_files", "secret_found", "unreadable", "not_a_skill", "case_collision"]);
@@ -21,8 +22,21 @@ export const SyncedFolder = z.object({
   synced_at_ms: z.number().nullish(),
   /** Set by the plugin on a same-name pair of the own list, for a user root: the real folder of this machine, else the default one. */
   skill_dir: z.string().optional(),
+  /** Set by the plugin on a folder of this machine that is behind its copy and that a pull refuses as a link. */
+  linked: z.boolean().optional(),
 });
 export type SyncedFolder = z.infer<typeof SyncedFolder>;
+
+/** A version of a copy that a merge of two of its versions made. */
+export const SyncedMergeRecord = z.object({ version: z.number(), from: z.tuple([z.number(), z.number()]) });
+export type SyncedMergeRecord = z.infer<typeof SyncedMergeRecord>;
+
+/**
+ * True when a later version than `version` holds it by a merge, at or below `upTo`. A chain of merges starts with a
+ * direct one, so the direct one is enough.
+ */
+export const mergedInto = (merges: readonly SyncedMergeRecord[] | undefined, version: number, upTo = Infinity): boolean =>
+  (merges ?? []).some((merge) => merge.version > version && merge.version <= upTo && merge.from.includes(version));
 
 export const SyncedItem = z.object({
   /** Null for a folder with no copy. */
@@ -33,6 +47,10 @@ export const SyncedItem = z.object({
   folders: z.array(SyncedFolder),
   /** Set by the plugin on the two copies of a same-name pair of the own list: when version 1 was made. */
   first_at_ms: z.number().optional(),
+  /** Set by the plugin on a copy of the own list that has a folder behind its head: when the head was made. */
+  head_at_ms: z.number().optional(),
+  /** Set by the plugin on a copy of the own list that has a folder behind its head: the merges that the head holds. */
+  merges: z.array(SyncedMergeRecord).optional(),
 });
 export type SyncedItem = z.infer<typeof SyncedItem>;
 
@@ -51,6 +69,19 @@ export function namesakes(item: SyncedItem, items: readonly SyncedItem[]): Synce
       !other.stopped &&
       other.folders.some((folder) => folder.present) &&
       !other.folders.some((folder) => folder.folder_hashes.some((hash) => hashes.has(hash))),
+  );
+}
+
+/** Both folders went on from one content in different ways. */
+export function divergedFrom(folder: SyncedFolder, other: SyncedFolder): boolean {
+  const last = folder.folder_hashes.at(-1);
+  const theirs = other.folder_hashes.at(-1);
+  return (
+    last !== undefined &&
+    theirs !== undefined &&
+    !folder.folder_hashes.includes(theirs) &&
+    !other.folder_hashes.includes(last) &&
+    folder.folder_hashes.some((hash) => other.folder_hashes.includes(hash))
   );
 }
 
@@ -120,8 +151,91 @@ export const SyncedCompareInput = z.object({ teamId: z.string().min(1).max(128),
 export type SyncedCompareInput = z.infer<typeof SyncedCompareInput>;
 
 export const SyncedCompare = z.discriminatedUnion("state", [
-  /** From `left` to `right`. */
-  z.object({ state: z.literal("ok"), changes: ChangeSet }),
+  /** From `left` to `right`. `base`: the last version that both lines of one copy had, when it is known. */
+  z.object({ state: z.literal("ok"), changes: ChangeSet, base: z.number().nullish() }),
   z.object({ state: z.literal("error"), code: z.enum(["git_missing", "diff_failed", "not_owner", "read_failed"]) }),
 ]);
 export type SyncedCompare = z.infer<typeof SyncedCompare>;
+
+const TreeHash = z.string().regex(/^[0-9a-f]{64}$/);
+
+/** The two lines of one copy to merge: `mine` is the version of a folder of this machine. */
+export const SyncedMergeInput = z.object({
+  teamId: z.string().min(1).max(128),
+  skillId: z.string().min(1).max(64),
+  mineVersion: z.number().int().positive(),
+  otherVersion: z.number().int().positive(),
+});
+export type SyncedMergeInput = z.infer<typeof SyncedMergeInput>;
+
+/** What the prepare saw, so that the preview and the push work on the same trees. */
+const SyncedMergeSeen = z.object({
+  baseVersion: z.number().int().positive(),
+  expectedHeadVersion: z.number().int().positive(),
+  treeHashes: z.object({ base: TreeHash, mine: TreeHash, other: TreeHash }),
+});
+
+/** The same input for the preview and the push: the push checks again what the preview showed. */
+export const SyncedMergeAnswers = SyncedMergeInput.extend(SyncedMergeSeen.shape).extend({
+  // A file of a synced skill can be larger than a file of a plugin.
+  results: z.array(TeamMergeAcceptInput.shape.results.element.extend({ text: z.string().max(SYNC_MAX_FILE_BYTES * 2) })).max(SYNC_MAX_FILES * 4),
+  takes: TeamMergeAcceptInput.shape.takes,
+});
+export type SyncedMergeAnswers = z.infer<typeof SyncedMergeAnswers>;
+
+const SyncedMergeRefusal = z.object({
+  state: z.literal("error"),
+  /** `unknown`: the push got no answer, and the versions do not show that it arrived. */
+  code: z.enum(["not_owner", "unsynced", "git_missing", "secret", "head_moved", "unresolved", "merge_failed", "read_failed", "unknown"]),
+  paths: z.array(z.string()).optional(),
+});
+export type SyncedMergeRefusal = z.infer<typeof SyncedMergeRefusal>;
+
+export const SyncedMergePrepare = z.discriminatedUnion("state", [
+  /** `changes`: from my tree to the merged tree that the start texts give. */
+  SyncedMergeSeen.extend({ state: z.literal("ok"), files: z.array(MergeFile), changes: ChangeSet }),
+  SyncedMergeRefusal,
+]);
+export type SyncedMergePrepare = z.infer<typeof SyncedMergePrepare>;
+
+export const SyncedMergePreview = z.discriminatedUnion("state", [
+  z.object({
+    state: z.literal("ok"),
+    /** From each side to the merged tree. */
+    changes: z.object({ mine: ChangeSet, other: ChangeSet }),
+    /** The version that a push gives: the head one when the merged files are those of the head. */
+    resultVersion: z.number(),
+    files: z.number(),
+    bytes: z.number(),
+  }),
+  SyncedMergeRefusal,
+]);
+export type SyncedMergePreview = z.infer<typeof SyncedMergePreview>;
+
+export const SyncedMergeAccept = z.discriminatedUnion("state", [z.object({ state: z.literal("ok"), version: z.number() }), SyncedMergeRefusal]);
+export type SyncedMergeAccept = z.infer<typeof SyncedMergeAccept>;
+
+/** One folder of this machine that a copy feeds, named as the list names it. */
+export const SyncedFolderKey = z.object({ harness: z.string().max(64), rootKind: z.string().max(64), relativePath: z.string().max(1024) });
+export type SyncedFolderKey = z.infer<typeof SyncedFolderKey>;
+
+export const SyncedPullInput = SyncedActionInput.extend({ folder: SyncedFolderKey });
+export type SyncedPullInput = z.infer<typeof SyncedPullInput>;
+
+/** `pulledHash`: the folder as the pull left it; the way back checks that it is still so. */
+export const SyncedRestoreInput = SyncedPullInput.extend({ pulledHash: TreeHash });
+export type SyncedRestoreInput = z.infer<typeof SyncedRestoreInput>;
+
+/** `write_failed`: the folder is as it was. `unknown`: it may not be. */
+const PullRefusal = z.enum(["changed", "not_owner", "read_failed", "write_failed", "unknown"]);
+
+export const SyncedPull = z.discriminatedUnion("state", [
+  /** `backup` is relative to the data folder of the plugin. It is absent when nothing was written. */
+  z.object({ state: z.literal("ok"), version: z.number(), backup: z.string().optional(), pulledHash: TreeHash }),
+  /** `n`: the version that the folder had, for a folder that changed. */
+  z.object({ state: z.literal("error"), code: PullRefusal, n: z.number().nullish() }),
+]);
+export type SyncedPull = z.infer<typeof SyncedPull>;
+
+export const SyncedRestore = z.discriminatedUnion("state", [z.object({ state: z.literal("ok") }), z.object({ state: z.literal("error"), code: PullRefusal })]);
+export type SyncedRestore = z.infer<typeof SyncedRestore>;

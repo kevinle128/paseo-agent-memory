@@ -102,10 +102,11 @@ describe("locale files", () => {
     for (const key of ["hub.installPlugin", "hub.installingPlugin", "hub.uninstallPlugin", "hub.uninstallingPlugin", "hub.installFailed", "hub.uninstallFailed"]) {
       expect(english.has(key), key).toBe(true);
     }
-    // The global Pull button and the backups it talked about are gone.
+    // The global Pull button and the backups it talked about are gone. `skill-backups` is the folder that a pull of a
+    // synced skill keeps, and its name is in a text.
     for (const gone of ["hub.pull", "hub.pulling", "publish.personal.moved", "publish.personal.move_failed", "publish.personal.deleted", "publish.personal.delete_failed", "publish.adminNote", "publish.publish", "publish.doneTitle", "publish.afterTitle", "publishErrors.forbidden", "publishErrors.plugin_changed"]) expect(english.has(gone), gone).toBe(false);
-    for (const [key, text] of english) expect(text, key).not.toMatch(/backups|Pull from server/);
-    for (const [key, text] of vietnamese) expect(text, key).not.toMatch(/backups|Kéo từ server/);
+    for (const [key, text] of english) expect(text, key).not.toMatch(/(?<!skill-)backups|Pull from server/);
+    for (const [key, text] of vietnamese) expect(text, key).not.toMatch(/(?<!skill-)backups|Kéo từ server/);
     for (const gone of ["publish.kindLabel", "publish.kindSkill", "publish.publishToTeam"]) expect(english.has(gone), gone).toBe(false);
     expect(english.get("hub.teamLead")).not.toMatch(/skill/i);
     // Members can send requests now, so no text promises them "a later update", and the approvals tab is gone.
@@ -262,6 +263,69 @@ describe("the Vietnamese texts of the synced skills", () => {
       "synced.card.noAuto": "Hệ thống không tự đổi tên.",
       "synced.card.until": "Đến khi bạn đổi tên: cả 2 skill vẫn đồng bộ như 2 skill riêng, có dấu “Trùng tên”. Nếu một máy chỉ giữ bản cũ của cùng skill, hệ thống chỉ báo “máy đang dùng bản cũ”, không gợi ý đổi tên.",
       "synced.card.goes": "Thẻ này mất đi khi chỉ còn một skill tên {{name}} trên các máy của bạn.",
+      "synced.compare.shared": "Bản chung cuối cùng là Bản {{k}}. Cả 2 máy đã sửa sau đó.",
+      "synced.compare.after": "Sửa trên {{machine}} sau Bản {{k}}",
+      "synced.merge.title": "Gộp 2 bản",
+      "synced.merge.intro": "Gộp Bản {{mine}} (máy này) và Bản {{other}} ({{machine}}), dựa trên Bản {{base}} (bản chung). File chỉ đổi ở một máy được lấy luôn. Chỗ cả hai máy cùng sửa: bạn chọn. Bạn xem bản gộp trước khi gửi.",
+      "synced.merge.oneSideOne": "1 file chỉ đổi ở một máy: lấy luôn.",
+      "synced.merge.oneSideMany": "{{count}} file chỉ đổi ở một máy: lấy luôn.",
+      "synced.merge.placesOne": "{{path}}: 1 chỗ cả hai máy cùng sửa: bạn chọn.",
+      "synced.merge.placesMany": "{{path}}: {{count}} chỗ cả hai máy cùng sửa: bạn chọn.",
+      "synced.merge.binary": "{{path}}: file nhị phân, đổi ở cả hai máy: bạn chọn một bản.",
+      "synced.merge.nothingUntil": "Chưa gửi gì lên hub và chưa sửa file nào trên máy cho đến khi bạn bấm.",
+      "synced.merge.button": "Merge 2 bản",
+      "synced.merge.elsewhere": "Mở trên máy {{a}} hoặc {{b}} để gộp",
+      "synced.merge.dialogTitle": "Gộp {{name}}: Bản {{mine}} (máy này) và Bản {{other}} ({{machine}})",
+      "synced.merge.mine": "Của tôi (Bản {{n}} · máy này)",
+      "synced.merge.other": "Bản kia (Bản {{n}} · {{machine}})",
+      "synced.merge.base": "Gốc (Bản {{n}})",
+      "synced.merge.takeOther": "Lấy bản kia",
+      "synced.merge.leftOne": "Còn 1 chỗ cần chọn.",
+      "synced.merge.leftMany": "Còn {{n}} chỗ cần chọn.",
+      "synced.merge.allChosen": "Đã chọn hết.",
+      "synced.merge.nothingSent": "Chưa gửi gì. Chưa sửa file nào trên máy.",
+      "synced.merge.conflict": "{{path}} · dòng {{line}} · cả hai máy cùng sửa → bạn chọn",
+      "synced.merge.wholeBinary": "{{path}}: file nhị phân, đổi ở cả hai máy",
+      "synced.merge.wholeHelp": "Không gộp được từng dòng. Chọn một bản cho cả file.",
+      "synced.merge.chosen": "đã chọn",
+      "synced.merge.auto": "tự gộp",
+      "synced.merge.autoFile": "{{path}}: chỉ đổi ở một máy, lấy luôn.",
+      "synced.merge.pickFirst": "Chọn các chỗ có dấu ⚠ trước.",
+      "synced.merge.help": "Mỗi chỗ ⚠ cần một lần bấm hoặc một lần sửa.",
+      "synced.merge.resultTitle": "Kết quả trước khi gửi: {{name}} Bản {{mine}} + Bản {{other}} → Bản {{result}}",
+      "synced.merge.against": "So với:",
+      "synced.merge.sideMine": "Bản {{n}} (máy này)",
+      "synced.merge.sideOther": "Bản {{n}} ({{machine}})",
+      "synced.merge.noSecret": "Đã kiểm tra: không thấy bí mật",
+      "synced.merge.sizeOne": "1 file · {{size}} KB",
+      "synced.merge.sizeMany": "{{files}} file · {{size}} KB",
+      "synced.merge.pushNote": "Bấm “Đẩy lên hub”: bản gộp thành Bản {{n}} trên server. Bản {{a}} và Bản {{b}} vẫn còn trên server. Chưa file nào trên máy bị sửa: mỗi máy lấy Bản {{n}} khi bạn bấm “Lấy bản mới”.",
+      "synced.merge.push": "Đẩy lên hub",
+      "synced.merge.notSent": "Chưa gửi gì.",
+      "synced.merge.pushed": "Đã đẩy lên hub: {{name}} Bản {{n}}.",
+      "synced.merge.pushedNote": "Bản {{a}} và Bản {{b}} vẫn còn trên server. Chưa file nào trên máy bị sửa.",
+      "synced.merge.compareAgain": "So sánh lại",
+      "synced.merge.unsynced": "Máy này có bản mới của {{name}} chưa đồng bộ. Dùng skill một lần để đồng bộ, rồi gộp. Chưa đổi gì.",
+      "synced.merge.noGit": "Không gộp được: máy này không có git. Chưa gửi gì. Chưa sửa file nào.",
+      "synced.merge.secret": "Bản gộp có thể có bí mật trong {{path}}. Chưa gửi gì lên hub. Hãy sửa rồi gộp lại.",
+      "synced.merge.moved": "Không đẩy lên được: {{name}} trên server đã đổi sau khi bạn so sánh. Chưa gửi gì. Hãy so sánh lại.",
+      "synced.merge.unknown": "Chưa biết bản gộp đã lên hub hay chưa vì mất kết nối khi đang gửi. Chưa sửa file nào trên máy. Hãy so sánh lại.",
+      "synced.merge.readFailed": "Không đọc được các bản trên server. Chưa gửi gì. Chưa sửa file nào. Hãy thử lại.",
+      "synced.pull.button": "Lấy bản mới",
+      "synced.pull.elsewhere": "Lấy trên máy {{machine}}",
+      "synced.pull.title": "Lấy {{name}} Bản {{n}} về máy này?",
+      "synced.pull.replaces": "Thư mục {{path}} được thay bằng Bản {{n}}.",
+      "synced.pull.keeps": "Trước khi thay, thư mục hiện tại (Bản {{n}}) được lưu một bản sao.",
+      "synced.pull.guard": "Nếu thư mục đã đổi sau Bản {{n}}, hệ thống không thay gì và báo cho bạn.",
+      "synced.pull.done": "Máy này đã dùng {{name}} Bản {{n}}.",
+      "synced.pull.kept": "Thư mục cũ (Bản {{n}}) được lưu ở {{path}}. Hệ thống giữ 3 bản sao gần nhất của thư mục này.",
+      "synced.pull.back": "Quay lại bản trước",
+      "synced.pull.backNote": "Quay lại chỉ thay thư mục trên máy này. Bản {{n}} vẫn ở trên server.",
+      "synced.pull.unknown": "Không nhận được trả lời nên chưa biết thư mục trên máy đã được thay hay chưa. Nếu đã thay, bản cũ có trong skill-backups. Hãy mở thư mục của skill để kiểm tra.",
+      "synced.pull.changed": "Không lấy bản mới được: thư mục trên máy đã đổi sau Bản {{n}}. Chưa thay gì trên máy.",
+      "synced.merged.title": "{{name}} có bản mới trên hub",
+      "synced.merged.body": "Bản {{n}} là bản gộp của Bản {{a}} (máy này) và Bản {{b}} ({{machine}}). Máy này còn dùng Bản {{a}}. Bấm “Lấy bản mới” để dùng Bản {{n}}; thư mục hiện tại được lưu bản sao trước.",
+      "synced.merged.changed": "Nếu bạn sửa skill trên máy này sau Bản {{a}}, hệ thống không thay gì và đề nghị “So sánh 2 bản” lại.",
     });
   });
 });

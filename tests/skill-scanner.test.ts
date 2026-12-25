@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { cp, mkdir, mkdtemp, realpath, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdir, mkdtemp, readdir, realpath, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -8,6 +8,7 @@ import { HarnessId, SetupView } from "../shared/harness";
 import { relativeSkillPathError } from "../shared/inventory";
 import { resolvePaths } from "../server/harness-paths";
 import { installDirMatchesPlugin } from "../server/local-tree";
+import { replaceWithCopy } from "../server/replace-folder";
 import { buildReplacePayload, omittedFromReplace, scanLocalSkills, scanLocatedSkills, type ScannedSkill } from "../server/skill-scanner";
 
 const BODY = "SECRET_SKILL_BODY_9f3a";
@@ -34,6 +35,24 @@ afterEach(async () => {
 });
 
 describe("scanLocalSkills", () => {
+  it("does not list the folder that a replace could not remove, and lists other folders whose name starts with a dot", async () => {
+    tmp = await mkdtemp(join(tmpdir(), "skill-scan-"));
+    const home = join(tmp, "home");
+    const skills = join(home, ".claude", "skills");
+    await writeSkill(join(skills, ".hidden-skill"), "hidden-body");
+    await writeSkill(join(skills, ".notes.old"), "notes-body");
+    const own = join(home, ".claude", "skills", "release-notes");
+    await writeSkill(own, "old-body");
+    await chmod(own, 0o500);
+    await writeSkill(join(tmp, "next"), "new-body");
+    await replaceWithCopy(join(tmp, "next"), own);
+    const left = (await readdir(skills)).filter((name) => ![".hidden-skill", ".notes.old", "release-notes"].includes(name));
+    expect(left).toHaveLength(1);
+    await chmod(join(skills, left[0]!), 0o700);
+    const found = await scanLocalSkills({ paths: resolvePaths({ PATH: "" }, home), env: { PATH: "" }, systemDirs: [] });
+    expect(found.map((skill) => skill.name).sort()).toEqual([".hidden-skill", ".notes.old", "release-notes"]);
+  });
+
   it("reports one skill per source and keeps the home path and file body out of the payload", async () => {
     tmp = await mkdtemp(join(tmpdir(), "skill-scan-"));
     const home = join(tmp, "Users", MARKER);

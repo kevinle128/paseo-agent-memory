@@ -8,7 +8,7 @@ import type { SyncedList, SyncedPeople } from "../shared/skill-synced";
 import { useMachineInSentence } from "./machine-in-sentence";
 import { messages } from "./messages";
 import type { useStyles } from "./skill-hub-screen";
-import { personOptions, shortDate, syncedRows, type ComparePair, type SyncedMachine, type SyncedRow } from "./skill-hub-view";
+import { personOptions, shortDate, shortMachineName, syncedRows, type ComparePair, type PullTarget, type SyncedMachine, type SyncedRow } from "./skill-hub-view";
 
 type Styles = ReturnType<typeof useStyles>;
 
@@ -45,7 +45,15 @@ export function SyncedPersonSelect({
 
 type Failure = "synced.stopFailed" | "synced.allowFailed" | "synced.notAdmin";
 
-/** One table for each team: one row for each skill and machine, with the admin buttons and the owner's compare button. */
+/** The version that a push made, and the two that it merged. */
+export interface PushedMerge {
+  teamId: string;
+  name: string;
+  version: number;
+  from: [number, number];
+}
+
+/** One table for each team: one row for each skill and machine, with the admin buttons and the owner's compare and pull. */
 export function SyncedSkillsSection({
   person,
   own,
@@ -54,6 +62,8 @@ export function SyncedSkillsSection({
   styles,
   onChanged,
   onCompare,
+  onPull,
+  pushed,
 }: {
   person: string;
   /** The person is the one who is signed in. */
@@ -65,6 +75,8 @@ export function SyncedSkillsSection({
   /** A copy was changed on the server, so the list is read again. */
   onChanged: () => Promise<unknown>;
   onCompare: (teamId: string, pair: ComparePair) => void;
+  onPull: (teamId: string, target: PullTarget) => void;
+  pushed: PushedMerge | null;
 }) {
   const { t } = useTranslation(messages);
   const inSentence = useMachineInSentence();
@@ -150,10 +162,17 @@ export function SyncedSkillsSection({
         });
         const failure = failures[team.teamId];
         const title = t("synced.title", { person });
-        // Only the owner compares, so an admin who reads another person gets no button for it.
-        const actions = team.isAdmin || (own && rows.some((row) => row.pair !== null));
+        // Only the owner compares and pulls, so an admin who reads another person gets no button for them.
+        const actions = team.isAdmin || (own && rows.some((row) => row.pair !== null || row.state.kind === "old"));
         return (
-          <View key={team.teamId} style={styles.panel}>
+          <View key={team.teamId} style={{ gap: 12 }}>
+          {pushed?.teamId === team.teamId ? (
+            <View style={styles.panel}>
+              <Text style={styles.tagGood}>{t("synced.merge.pushed", { name: pushed.name, n: pushed.version })}</Text>
+              <Text style={styles.muted}>{t("synced.merge.pushedNote", { a: Math.min(...pushed.from), b: Math.max(...pushed.from) })}</Text>
+            </View>
+          ) : null}
+          <View style={styles.panel}>
             <Text style={styles.sectionTitle}>{list.teams.length > 1 ? `${title} · ${team.name}` : title}</Text>
             <Text style={styles.muted}>{team.isAdmin ? `${t("synced.intro")} ${t("synced.introAdmin")}` : t("synced.intro")}</Text>
             {failure ? <Text style={styles.error}>{t(failure)}</Text> : null}
@@ -180,6 +199,20 @@ export function SyncedSkillsSection({
                       <Text style={[tone(row), COLUMN.local]}>{stateText(row)}</Text>
                       {actions ? (
                         <View style={[COLUMN.action, { gap: 6 }]}>
+                          {own && row.pull ? (
+                            <Pressable
+                              testID={`synced-pull:${team.teamId}:${row.key}`}
+                              accessibilityRole="button"
+                              accessibilityLabel={t("synced.pull.button")}
+                              onPress={() => onPull(team.teamId, row.pull!)}
+                              style={styles.primary}
+                            >
+                              <Text style={styles.primaryText}>{t("synced.pull.button")}</Text>
+                            </Pressable>
+                          ) : null}
+                          {own && row.state.kind === "old" && row.machine && !row.machine.own ? (
+                            <Text style={styles.muted}>{t("synced.pull.elsewhere", { machine: shortMachineName(row.machine) })}</Text>
+                          ) : null}
                           {own && row.pair ? (
                             <Pressable
                               testID={`synced-compare:${team.teamId}:${row.key}`}
@@ -213,6 +246,7 @@ export function SyncedSkillsSection({
                 </View>
               </ScrollView>
             )}
+          </View>
           </View>
         );
       })}

@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { LocalInventoryRow } from "../shared/inventory";
 import { createInventoryApi } from "../server/inventory-api";
 import { createInventorySync } from "../server/inventory-sync";
+import { replaceWithCopy } from "../server/replace-folder";
 import { resolvePaths } from "../server/harness-paths";
 import { createStore, type CredentialFile } from "../server/store";
 import { startFakePanel, type FakePanel } from "./fake-panel";
@@ -123,6 +124,24 @@ function userRow(installId: string, name: string, inventoryId: number): LocalInv
 }
 
 describe("inventory sync", () => {
+  it("does not send the folder that a replace could not remove", async () => {
+    const { home, installId, store, sync } = await fixture();
+    await store.writeCredential(credential(installId, "2099-01-01T00:00:00.000Z"));
+    const own = join(home, ".claude", "skills", "release-notes");
+    await writeSkill(own, "old-body");
+    await chmod(own, 0o500);
+    await writeSkill(join(tmp, "next"), "new-body");
+    await replaceWithCopy(join(tmp, "next"), own);
+    const skills = join(home, ".claude", "skills");
+    const left = (await readdir(skills)).find((name) => !["release-notes", "user-skill"].includes(name))!;
+    await chmod(join(skills, left), 0o700);
+    queueExchange([]);
+    await sync.list([]);
+    const sent = panel.requests.find((request) => request.route === "inventory-replace")?.body.items as { name: string }[];
+    expect(sent.map((item) => item.name).filter((name) => name === left)).toEqual([]);
+    expect(sent.map((item) => item.name)).toContain("release-notes");
+  });
+
   it("posts a replace body with three sources and then shows the list rows", async () => {
     const { home, workspace, installId, store, sync } = await fixture();
     await store.writeCredential(credential(installId, "2099-01-01T00:00:00.000Z"));

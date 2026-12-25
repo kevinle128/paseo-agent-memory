@@ -31,7 +31,12 @@ import {
   skillsSyncedAllowRpc,
   skillsSyncedCompareRpc,
   skillsSyncedListRpc,
+  skillsSyncedMergeAcceptRpc,
+  skillsSyncedMergePrepareRpc,
+  skillsSyncedMergePreviewRpc,
   skillsSyncedPeopleRpc,
+  skillsSyncedPullRpc,
+  skillsSyncedRestoreRpc,
   skillsSyncedStopRpc,
   skillCopiesSeenRpc,
   skillCopyResolveRpc,
@@ -751,14 +756,14 @@ export default function contribute(server: PluginServerContext) {
     return skillCopies.markSeen();
   });
 
-  const skillSynced = createSkillSynced({ store, readSettings, api, paths, dataDir: dir, findGit: () => findCliBinary("git", process.env, paths) });
+  const skillSynced = createSkillSynced({ store, readSettings, api, paths, dataDir: dir, enqueue, sync: skillSync, findGit: () => findCliBinary("git", process.env, paths) });
   server.handle(skillsSyncedPeopleRpc, async () => {
     await ready();
     return skillSynced.people();
   });
-  server.handle(skillsSyncedListRpc, async (input) => {
+  server.handle(skillsSyncedListRpc, async (input, context) => {
     await ready();
-    return skillSynced.list(input);
+    return skillSynced.list(input, (await workspaceDirs(context.paseo)) ?? []);
   });
   server.handle(skillsSyncedStopRpc, async (input) => {
     await ready();
@@ -771,6 +776,26 @@ export default function contribute(server: PluginServerContext) {
   server.handle(skillsSyncedCompareRpc, async (input) => {
     await ready();
     return skillSynced.compare(input);
+  });
+  server.handle(skillsSyncedMergePrepareRpc, async (input, context) => {
+    await ready();
+    return skillSynced.mergePrepare(input, (await workspaceDirs(context.paseo)) ?? []);
+  });
+  server.handle(skillsSyncedMergePreviewRpc, async (input) => {
+    await ready();
+    return skillSynced.mergePreview(input);
+  });
+  server.handle(skillsSyncedMergeAcceptRpc, async (input) => {
+    await ready();
+    return skillSynced.mergeAccept(input);
+  });
+  server.handle(skillsSyncedPullRpc, async (input, context) => {
+    await ready();
+    return skillSynced.pull(input, (await workspaceDirs(context.paseo)) ?? []);
+  });
+  server.handle(skillsSyncedRestoreRpc, async (input, context) => {
+    await ready();
+    return skillSynced.restore(input, (await workspaceDirs(context.paseo)) ?? []);
   });
 
   // Catch-up on start and on a schedule: a failed batch is sent again, and a cursor behind the queue moves on.

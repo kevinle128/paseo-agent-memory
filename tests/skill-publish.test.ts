@@ -1,12 +1,16 @@
+import { createHash } from "node:crypto";
 import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, sep } from "node:path";
+import { unzipSync } from "fflate";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { uploadPackage, type UploadRpcs } from "../client/publish-upload";
 import { resolvePaths } from "../server/harness-paths";
 import { CatalogRequestRefused, InventoryApiError, createInventoryApi, type TeamCatalogItemSummary } from "../server/inventory-api";
 import { hashTeamCatalogFiles } from "../server/team-catalog";
 import { sealTree } from "./seal-tree";
-import { createSkillPublish, type SkillPublishDeps } from "../server/skill-publish";
+import { createSkillPublish, createUploadStates, type SkillPublishDeps } from "../server/skill-publish";
+import { publishUploadFinishRpc, publishUploadPartRpc, publishUploadProbeRpc, publishUploadStartRpc } from "../shared/rpc";
 import type { LocatedSkill } from "../server/skill-scanner";
 import type { CredentialFile, ManagedFile } from "../server/store";
 import type { ClaudePlugin } from "../server/claude-plugins";
@@ -92,8 +96,9 @@ function setup(overrides: SetupOverrides = {}) {
     claudePlugins: async () => [atFolder(dir, "cocos-build-ios")],
     now: () => NOW,
     home: () => root,
+    uploads: createUploadStates(),
     ...rest,
-    api: { listTeams, submitTeamCatalogRequest: submit, submitTeamCatalogChanges: changes, listTeamCatalog: async () => [], ...api },
+    api: { putTeamCatalogUploadPart: async () => { throw new CatalogRequestRefused("server_outdated"); }, listTeams, submitTeamCatalogRequest: submit, submitTeamCatalogChanges: changes, listTeamCatalog: async () => [], ...api },
     store: { readCredential: async () => credential(), readManaged: async () => null, ...store },
   };
   return { svc: createSkillPublish(deps), submit, changes, listTeams };
@@ -1461,5 +1466,423 @@ describe("a plugin of Codex, Cursor or Antigravity", () => {
     expect(await svc.preview({ kind: "plugin", source: { path: dir } } as never)).toEqual({ state: "error", code: "bad_response" });
     expect(await svc.publish(input({ path: dir }, ["SKILL.md", "plugin.json"], "cocos-build-ios"))).toEqual({ state: "error", code: "bad_response" });
     expect(submit).not.toHaveBeenCalled();
+  });
+});
+
+describe("the first upload of a plugin, sent as one zip in parts", () => {
+  let installDir = "";
+  let reviewed: string[] = [];
+
+  /** Bytes that do not compress, so the number of parts follows from the size of the package. */
+  function noise(seed: string, length: number): Buffer {
+    const blocks: Buffer[] = [];
+    for (let at = 0; at * 32 < length; at++) blocks.push(createHash("sha256").update(`${seed}:${at}`).digest());
+    return Buffer.concat(blocks).subarray(0, length);
+  }
+
+  /** An invented plugin of `count` files, the manifest and files of `size` bytes: 6 of 180 000 bytes make 6 parts. */
+  async function invent(count = 7, size = 180_000) {
+    installDir = join(root, "cache", "market", "big", "1.0.0");
+    await mkdir(join(installDir, ".claude-plugin"), { recursive: true });
+    await mkdir(join(installDir, "data"), { recursive: true });
+    await writeFile(join(installDir, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "big" }));
+    const names = Array.from({ length: count - 1 }, (_, at) => `data/file-${String(at).padStart(3, "0")}.bin`);
+    for (const name of names) await writeFile(join(installDir, ...name.split("/")), noise(name, size));
+    reviewed = [".claude-plugin/plugin.json", ...names];
+  }
+
+  const input = () => ({
+    kind: "plugin" as const,
+    source: { claudePlugin: "big@market" },
+    name: "big",
+    description: "Invented",
+    teamId: "team-a",
+    reviewedPaths: reviewed,
+    includePaths: reviewed,
+  });
+
+  const reply = (data: unknown) => new Response(JSON.stringify({ code: 0, data }));
+  const failure = (status: number, code: number, data?: unknown) => () =>
+    new Response(JSON.stringify({ code, message: "m", ...(data ? { data } : {}) }), { status });
+  const staged = { request: { request_id: REQUEST_ID, file_count: 7 }, replaced_request_ids: [] };
+
+  interface Call {
+    route: string;
+    raw: string;
+    body: Record<string, any>;
+  }
+  type Answer = (call: Call, signal: AbortSignal) => Response | Promise<Response> | undefined;
+
+  /** A Panel with the part action: it keeps the parts per upload, and joins them on submit as Core does. */
+  function panel(options: { part?: Answer; submit?: Answer; any?: Answer; old?: boolean; timeoutMs?: number; items?: TeamCatalogItemSummary[] } = {}) {
+    const calls: Call[] = [];
+    const parts = new Map<string, Map<number, string>>();
+    const joined: Buffer[] = [];
+    const fetchImpl = async (url: string, init: RequestInit) => {
+      const route = url.slice(url.indexOf("/api/v1/") + "/api/v1/".length);
+      const call = { route, raw: init.body as string, body: JSON.parse(init.body as string) as Record<string, any> };
+      calls.push(call);
+      const forced = await options.any?.(call, init.signal!);
+      if (forced) return forced;
+      if (route === "meta/team/list") return reply({ items: TEAMS.map((team) => ({ team_id: team.teamId, name: team.name })) });
+      if (route === "skill/team-catalog/list") return reply({ items: options.items ?? [] });
+      if (route === "skill/team-catalog/request/upload-part") {
+        if (options.old) return new Response(JSON.stringify({ code: 404, message: "UNKNOWN_SKILL_ACTION" }), { status: 404 });
+        if (call.body.data !== undefined) {
+          const answer = await options.part?.(call, init.signal!);
+          if (answer) return answer;
+          const held = parts.get(`${call.body.team_id}:${call.body.upload_id}`) ?? new Map<number, string>();
+          held.set(call.body.index, call.body.data);
+          parts.set(`${call.body.team_id}:${call.body.upload_id}`, held);
+        }
+        return reply({ have: [...(parts.get(`${call.body.team_id}:${call.body.upload_id}`)?.keys() ?? [])].sort((a, b) => a - b) });
+      }
+      const zipUpload = call.body.zip_upload as { upload_id: string; total: number; size: number; sha256: string } | undefined;
+      const answer = await options.submit?.(call, init.signal!);
+      if (answer) return answer;
+      if (zipUpload) {
+        const held = parts.get(`${call.body.team_id}:${zipUpload.upload_id}`);
+        const text = Array.from({ length: zipUpload.total }, (_, at) => held?.get(at) ?? "").join("");
+        const zip = Buffer.from(text, "base64");
+        if (text.length !== zipUpload.size || createHash("sha256").update(zip).digest("hex") !== zipUpload.sha256) {
+          return failure(502, 40901, { error_code: "TEAM_CATALOG_UPLOAD_PARTS_MISSING", restart: true })();
+        }
+        joined.push(zip);
+      }
+      return reply(staged);
+    };
+    const client = createInventoryApi({
+      signal: new AbortController().signal,
+      ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {}),
+      fetch: fetchImpl as unknown as typeof fetch,
+    });
+    const sentParts = () => calls.filter((call) => call.route.endsWith("upload-part") && call.body.data !== undefined);
+    return {
+      calls,
+      joined,
+      parts,
+      client,
+      sentParts,
+      sent: () => sentParts().map((call) => call.body.index as number),
+      submits: () => calls.filter((call) => call.route.endsWith("request/submit")),
+    };
+  }
+
+  function daemon(server: ReturnType<typeof panel>, extra: SetupOverrides = {}) {
+    return setup({
+      claudePlugins: async () => [{ key: "big@market", name: "big", marketplace: "market", version: "1.0.0", installReal: installDir, scope: "user" }],
+      api: server.client,
+      ...extra,
+    }).svc;
+  }
+
+  /** The hub calls, each through the schema of its RPC, as the plugin host passes them. */
+  function hub(svc: () => ReturnType<typeof daemon>): UploadRpcs {
+    return {
+      start: async (value) => publishUploadStartRpc.output.parse(await svc().upload.start(value)),
+      probe: async (value) => publishUploadProbeRpc.output.parse(await svc().upload.probe(value)),
+      part: async (value) => publishUploadPartRpc.output.parse(await svc().upload.part(value)),
+      finish: async (value) => publishUploadFinishRpc.output.parse(await svc().upload.finish(value)),
+      cancel: async (value) => svc().upload.cancel(value),
+      publish: async (value) => svc().publish(value),
+    };
+  }
+
+  function watch() {
+    const seen: string[] = [];
+    return {
+      seen,
+      signal: new AbortController().signal,
+      onPart: (part: number, total: number) => void seen.push(`${part}/${total}`),
+      onRestart: () => void seen.push("restart"),
+    };
+  }
+
+  const send = (server: ReturnType<typeof panel>, svc = daemon(server), to = watch()) => uploadPackage(hub(() => svc), input(), to);
+
+  it("sends 737 files as parts and one submit that names them, and no file list", async () => {
+    await invent(737, 1400);
+    const server = panel();
+    const trackUpload = vi.fn(async () => undefined);
+    const to = watch();
+    expect(await send(server, daemon(server, { trackUpload }), to)).toEqual({ result: { state: "requested", fileCount: 7 } });
+
+    const submits = server.submits();
+    expect(submits).toHaveLength(1);
+    expect(submits[0]!.body).not.toHaveProperty("files");
+    expect(submits[0]!.body).toMatchObject({ team_id: "team-a", kind: "plugin", name: "big", description: "Invented", base_version: 0 });
+    const zipUpload = submits[0]!.body.zip_upload;
+    const text = server.sentParts().map((call) => call.body.data).join("");
+    const zip = Buffer.from(text, "base64");
+    expect(zipUpload).toEqual({ upload_id: server.sentParts()[0]!.body.upload_id, total: server.sent().length, size: text.length, sha256: createHash("sha256").update(zip).digest("hex") });
+    expect(zipUpload.upload_id).toMatch(/^[0-9a-f]{64}$/);
+    expect(server.sent()).toEqual(Array.from({ length: zipUpload.total }, (_, at) => at));
+    expect(to.seen).toEqual(server.sent().map((at) => `${at + 1}/${zipUpload.total}`));
+    expect(Object.keys(unzipSync(zip)).sort()).toEqual([...reviewed].sort());
+    for (const call of server.sentParts()) {
+      // The server refuses a part over 256 KiB of text.
+      expect(call.body.data.length).toBeLessThanOrEqual(262_144);
+      expect(call.raw.length).toBeLessThanOrEqual(262_144 + 1024);
+      expect(call.body).toMatchObject({ team_id: "team-a", name: "big", total: zipUpload.total, size: zipUpload.size, sha256: zipUpload.sha256 });
+    }
+    // The secret of the sign-in goes as the header only, as on every other call.
+    expect(trackUpload).toHaveBeenCalledWith({ requestId: REQUEST_ID, userId: "u1", teamId: "team-a", name: "big", optIn: true });
+  });
+
+  it("sends a part that failed once a second time", async () => {
+    await invent();
+    let failed = false;
+    const server = panel({ part: (call) => (call.body.index === 2 && !failed ? ((failed = true), failure(502, 50_001)()) : undefined) });
+    expect(await send(server)).toEqual({ result: { state: "requested", fileCount: 7 } });
+    expect(server.sent()).toEqual([0, 1, 2, 2, 3, 4, 5]);
+  });
+
+  it("stops after the third try of one part, and submits nothing", async () => {
+    await invent();
+    const server = panel({ part: (call) => (call.body.index === 2 ? failure(502, 50_001)() : undefined) });
+    expect(await send(server)).toEqual({ stopped: { part: 3, total: 6 }, code: "server_unavailable" });
+    expect(server.sent()).toEqual([0, 1, 2, 2, 2]);
+    expect(server.submits()).toEqual([]);
+  });
+
+  const missing = (indexes: number[]) => failure(502, 40901, { error_code: "TEAM_CATALOG_UPLOAD_PARTS_MISSING", missing: indexes });
+
+  it("sends the parts that the submit names as missing, then the submit once more", async () => {
+    await invent();
+    let asked = 0;
+    const server = panel({ submit: () => (asked++ === 0 ? missing([4])() : undefined) });
+    expect(await send(server)).toEqual({ result: { state: "requested", fileCount: 7 } });
+    expect(server.sent()).toEqual([0, 1, 2, 3, 4, 5, 4]);
+    expect(server.submits()).toHaveLength(2);
+  });
+
+  it("stops when the submit still misses a part after the resend", async () => {
+    await invent();
+    const server = panel({ submit: () => missing([4])() });
+    expect(await send(server)).toEqual({ stopped: { part: 5, total: 6 } });
+    expect(server.submits()).toHaveLength(2);
+  });
+
+  const restart = () => failure(502, 40901, { error_code: "TEAM_CATALOG_UPLOAD_PARTS_MISSING", restart: true })();
+
+  it("starts again from the first part once when the server asks for it", async () => {
+    await invent();
+    let asked = 0;
+    const server = panel({ submit: () => (asked++ === 0 ? (server.parts.clear(), restart()) : undefined) });
+    const to = watch();
+    expect(await send(server, daemon(server), to)).toEqual({ result: { state: "requested", fileCount: 7 } });
+    expect(server.sent()).toEqual([0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5]);
+    expect(to.seen.filter((line) => line === "restart")).toHaveLength(1);
+  });
+
+  it("stops at the second restart", async () => {
+    await invent();
+    const server = panel({ submit: () => (server.parts.clear(), restart()) });
+    expect(await send(server)).toEqual({ stopped: { part: 6, total: 6 } });
+    expect(server.submits()).toHaveLength(2);
+    expect(server.sent()).toHaveLength(12);
+  });
+
+  it("sends only the parts that the server does not hold on a new try of the same package", async () => {
+    await invent();
+    let down = true;
+    const server = panel({ part: (call) => (down && call.body.index === 3 ? failure(502, 50_001)() : undefined) });
+    const svc = daemon(server);
+    expect(await send(server, svc)).toEqual({ stopped: { part: 4, total: 6 }, code: "server_unavailable" });
+    down = false;
+    const before = server.sent().length;
+    expect(await send(server, svc)).toEqual({ result: { state: "requested", fileCount: 7 } });
+    expect(server.sent().slice(before)).toEqual([3, 4, 5]);
+    expect(new Set(server.sentParts().map((call) => call.body.upload_id)).size).toBe(1);
+  });
+
+  it("sends the full package once, with no part, to a server without the part action", async () => {
+    await invent();
+    const server = panel({ old: true });
+    expect(await send(server)).toEqual({ result: { state: "requested", fileCount: 7 } });
+    expect(server.sentParts()).toEqual([]);
+    expect(server.submits()).toHaveLength(1);
+    expect(server.submits()[0]!.body).not.toHaveProperty("zip_upload");
+    expect(server.submits()[0]!.body.files.map((file: { path: string }) => file.path).sort()).toEqual([...reviewed].sort());
+  });
+
+  it("sends a plugin that the team has already in one call, with the version it builds on", async () => {
+    await invent();
+    const item = { item_id: "item-1", team_id: "team-a", kind: "plugin", name: "big", description: "d", version: 4, content_hash: "a".repeat(64), file_count: 1, total_bytes: 1, updated_by: "ann", created_at_ms: 1, updated_at_ms: 2 } as TeamCatalogItemSummary;
+    const server = panel({ items: [item] });
+    const svc = daemon(server);
+    expect(await svc.upload.start(input())).toEqual({ whole: true });
+    expect(await send(server, svc)).toEqual({ result: { state: "requested", fileCount: 7 } });
+    expect(server.calls.filter((call) => call.route.endsWith("upload-part"))).toEqual([]);
+    expect(server.submits()).toHaveLength(1);
+    expect(server.submits()[0]!.body).toMatchObject({ base_version: 4 });
+    expect(server.submits()[0]!.body).not.toHaveProperty("zip_upload");
+  });
+
+  it("shows the error of a probe that is not a missing route, with no fallback", async () => {
+    await invent();
+    const server = panel({ any: (call) => (call.route.endsWith("upload-part") ? failure(502, 50_001)() : undefined) });
+    expect(await send(server)).toEqual({ result: { state: "error", code: "server_unavailable" } });
+    expect(server.submits()).toEqual([]);
+  });
+
+  it.each([
+    ["a server failure", () => failure(502, 50_001)(), "server_unavailable"],
+    ["a refused key", () => failure(401, 401)(), "auth_failed"],
+    ["a network failure", () => Promise.reject(new TypeError("fetch failed")), "network"],
+    ["a timeout", (_call: Call, signal: AbortSignal) => new Promise<Response>((_, fail) => signal.addEventListener("abort", () => fail(new Error("aborted")))), "network"],
+  ] as const)("stops with today's code after %s on a part, and never sends the full package", async (_name, part, code) => {
+    await invent();
+    const server = panel({ part: part as Answer, timeoutMs: 100 });
+    expect(await send(server)).toEqual({ stopped: { part: 1, total: 6 }, code });
+    expect(server.sent()).toEqual([0, 0, 0]);
+    expect(server.submits()).toEqual([]);
+  });
+
+  it("removes an upload that gets no call for 30 minutes, and keeps one that is in use", async () => {
+    await invent();
+    const server = panel();
+    const svc = daemon(server);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const started = publishUploadStartRpc.output.parse(await svc.upload.start(input()));
+      if (!("handle" in started)) throw new Error("no upload");
+      const handle = started.handle;
+      await vi.advanceTimersByTimeAsync(29 * 60_000);
+      expect(await svc.upload.part({ handle, index: 0 })).toEqual({ sent: 0 });
+      await vi.advanceTimersByTimeAsync(29 * 60_000);
+      expect(await svc.upload.part({ handle, index: 1 })).toEqual({ sent: 1 });
+      await vi.advanceTimersByTimeAsync(30 * 60_000);
+      expect(await svc.upload.part({ handle, index: 2 })).toEqual({ state: "error", code: "not_found" });
+      expect(await svc.upload.finish({ handle })).toEqual({ restart: true });
+      expect(await svc.upload.probe({ handle })).toEqual({ state: "error", code: "not_found" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("starts again after a restart of the daemon, and sends only the parts that did not arrive", async () => {
+    await invent();
+    const server = panel();
+    let svc = daemon(server);
+    const to = watch();
+    const rpcs = hub(() => svc);
+    const part = rpcs.part;
+    let restarted = false;
+    rpcs.part = async (value) => {
+      if (value.index === 3 && !restarted) {
+        restarted = true;
+        svc = daemon(server);
+      }
+      return part(value);
+    };
+    expect(await uploadPackage(rpcs, input(), to)).toEqual({ result: { state: "requested", fileCount: 7 } });
+    expect(server.sent()).toEqual([0, 1, 2, 3, 4, 5]);
+    expect(to.seen).toContain("restart");
+  });
+
+  it("keeps two starts of the same files apart, each with its own team and name", async () => {
+    await invent();
+    const server = panel();
+    const svc = daemon(server);
+    const forA = input();
+    const forB = { ...input(), teamId: "team-b", name: "other" };
+    async function startBoth() {
+      const [a, b] = (await Promise.all([svc.upload.start(forA), svc.upload.start(forB)])).map((answer) => publishUploadStartRpc.output.parse(answer));
+      if (!a || !b || !("handle" in a) || !("handle" in b)) throw new Error("no upload");
+      expect(a.handle).not.toBe(b.handle);
+      return [a, b] as const;
+    }
+
+    const [a, b] = await startBoth();
+    for (let index = 0; index < a.total; index++) {
+      expect(await svc.upload.part({ handle: a.handle, index })).toEqual({ sent: index });
+      expect(await svc.upload.part({ handle: b.handle, index })).toEqual({ sent: index });
+    }
+    expect(await svc.upload.finish({ handle: a.handle })).toEqual({ state: "requested", fileCount: 7 });
+    expect(await svc.upload.finish({ handle: b.handle })).toEqual({ state: "requested", fileCount: 7 });
+    expect(server.submits().map((call) => [call.body.team_id, call.body.name])).toEqual([
+      ["team-a", "big"],
+      ["team-b", "other"],
+    ]);
+    // The server still gets one upload id for the same files of one user: the handle stays in the daemon.
+    expect(new Set(server.sentParts().map((call) => call.body.upload_id)).size).toBe(1);
+    expect(server.calls.filter((call) => call.raw.includes(a.handle) || call.raw.includes(b.handle))).toEqual([]);
+
+    const [c, d] = await startBoth();
+    svc.upload.cancel({ handle: c.handle });
+    expect(await svc.upload.part({ handle: c.handle, index: 0 })).toEqual({ state: "error", code: "not_found" });
+    expect(await svc.upload.part({ handle: d.handle, index: 0 })).toEqual({ sent: 0 });
+    expect(server.sentParts().at(-1)!.body).toMatchObject({ team_id: "team-b", name: "other" });
+  });
+
+  it("removes the upload state after the request is stored", async () => {
+    await invent();
+    const server = panel();
+    const svc = daemon(server);
+    const rpcs = hub(() => svc);
+    let handle = "";
+    const probe = rpcs.probe;
+    rpcs.probe = async (value) => probe({ handle: (handle = value.handle) });
+    await uploadPackage(rpcs, input(), watch());
+    expect(await svc.upload.part({ handle, index: 0 })).toEqual({ state: "error", code: "not_found" });
+  });
+
+  it("answers every step before the limit of a hub call, also when each network call takes its full time", async () => {
+    await invent(2, 10);
+    // Each call answers just before its timer: 15 s for metadata and the probe, 50 s for a part and the submit.
+    // Later the server answers nothing, so only the timer of each call ends it.
+    let slow = 0;
+    let silent = false;
+    const server = panel({
+      any: (call, signal) => {
+        const full = call.route.endsWith("request/submit") || call.body.data !== undefined ? 50_000 : 15_000;
+        return new Promise<undefined>((done, fail) => {
+          slow++;
+          const timer = silent ? undefined : setTimeout(() => (slow--, done(undefined)), full - 100);
+          signal.addEventListener("abort", () => (slow--, clearTimeout(timer), fail(new Error("aborted"))));
+        }) as unknown as Promise<Response>;
+      },
+    });
+    const svc = daemon(server);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    /** The time one hub call takes, on the fake clock; file reads run in real time and count as nothing. */
+    async function timed<T>(step: Promise<T>): Promise<{ answer: T; ms: number }> {
+      const from = Date.now();
+      let done = false;
+      const answer = step.finally(() => (done = true));
+      while (!done) {
+        await new Promise((next) => setImmediate(next));
+        if (slow > 0) await vi.advanceTimersByTimeAsync(100);
+      }
+      return { answer: await answer, ms: Date.now() - from };
+    }
+    try {
+      const start = await timed(svc.upload.start(input()));
+      const started = publishUploadStartRpc.output.parse(start.answer);
+      if (!("handle" in started)) throw new Error("no upload");
+      let handle = started.handle;
+      const probe = await timed(svc.upload.probe({ handle }));
+      const part = await timed(svc.upload.part({ handle, index: 0 }));
+      const finish = await timed(svc.upload.finish({ handle }));
+      expect(probe.answer).toEqual({ have: [] });
+      expect(part.answer).toEqual({ sent: 0 });
+      expect(finish.answer).toEqual({ state: "requested", fileCount: 7 });
+      for (const step of [start, probe, part, finish]) expect(step.ms).toBeLessThan(60_000);
+      expect(part.ms).toBeGreaterThan(45_000);
+
+      const again = publishUploadStartRpc.output.parse((await timed(svc.upload.start(input()))).answer);
+      if (!("handle" in again)) throw new Error("no upload");
+      handle = again.handle;
+      silent = true;
+      const lost = [];
+      for (const step of [() => svc.upload.probe({ handle }), () => svc.upload.part({ handle, index: 0 }), () => svc.upload.finish({ handle }), () => svc.upload.start(input())]) {
+        lost.push(await timed<unknown>(step()));
+      }
+      expect(lost.map((step) => step.answer)).toEqual(Array(4).fill({ state: "error", code: "network" }));
+      for (const step of lost) expect(step.ms).toBeLessThan(60_000);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -5,9 +5,20 @@ import { Modal, SettingsSelect, TextInput } from "@getpaseo/plugin/client/ui";
 import { messages } from "./messages";
 import type { useStyles } from "./skill-hub-screen";
 import { CodexRepairConfirm, CodexSourceLines, type AskedRepair, type FailedRepair } from "./codex-sources";
-import { codexSourceRepairRpc, pluginsDetectedRpc, skillPublishPreviewRpc, skillPublishRpc } from "../shared/rpc";
+import { uploadPackage, type UploadOutcome, type UploadStop } from "./publish-upload";
+import {
+  codexSourceRepairRpc,
+  pluginsDetectedRpc,
+  publishUploadCancelRpc,
+  publishUploadFinishRpc,
+  publishUploadPartRpc,
+  publishUploadProbeRpc,
+  publishUploadStartRpc,
+  skillPublishPreviewRpc,
+  skillPublishRpc,
+} from "../shared/rpc";
 import type { CodexSourceProblem, DetectedPlugin, DetectedPlugins, PluginSource } from "../shared/plugins";
-import type { PublishErrorCode, PublishPreview, PublishResult, PublishSkillChange, PublishSource } from "../shared/publish";
+import type { PublishErrorCode, PublishInput, PublishPreview, PublishResult, PublishSkillChange, PublishSource } from "../shared/publish";
 import type { HubBranchCode } from "../shared/skill-hub";
 
 type Ready = Extract<PublishPreview, { state: "ok" }>;
@@ -58,6 +69,15 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, teamPlugins
   const { t } = useTranslation(messages);
   const previewRpc = useRpc(skillPublishPreviewRpc);
   const publishRpc = useRpc(skillPublishRpc);
+  const startRpc = useRpc(publishUploadStartRpc);
+  const probeRpc = useRpc(publishUploadProbeRpc);
+  const partRpc = useRpc(publishUploadPartRpc);
+  const finishRpc = useRpc(publishUploadFinishRpc);
+  const cancelRpc = useRpc(publishUploadCancelRpc);
+  // How far an upload in parts is, or where it stopped.
+  const [upload, setUpload] = useState<({ kind: "part" | "stopped" } & UploadStop) | { kind: "restart" } | null>(null);
+  // Closing the dialog aborts it, which cancels the upload that is under way.
+  const uploading = useRef<AbortController | null>(null);
   const detectRpc = useRpc(pluginsDetectedRpc);
   const [detected, setDetected] = useState<DetectedPlugins | null>(null);
   // The repair of a Codex source that waits for its confirmation, and the one that failed last.
@@ -107,6 +127,7 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, teamPlugins
     const mine = ++round.current;
     replaceRound.current++;
     setError(null);
+    setUpload(null);
     setPhase({ step: "loading", source: nextSource });
     let result: PublishPreview;
     try {
@@ -163,10 +184,13 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, teamPlugins
     setConfirmReplace(false);
     setReplace(null);
     setReplaceLoading(false);
+    setUpload(null);
     setPhase({ step: "source" });
     if (fixed) void runPreview(fixed);
     if (listing) loadList();
     return () => {
+      uploading.current?.abort();
+      uploading.current = null;
       listRound.current++;
       round.current++;
       replaceRound.current++;
@@ -211,33 +235,55 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, teamPlugins
     activePublish.current = mine;
     setBusy(true);
     setError(null);
+    setUpload(null);
     const offered = phase.preview.files.filter((file) => !file.skipped).map((file) => file.path);
-    let result: PublishResult;
+    const input: PublishInput = {
+      kind: "plugin",
+      source: phase.source,
+      name: name.trim(),
+      description: description.trim(),
+      teamId,
+      reviewedPaths: offered,
+      includePaths: offered.filter((path) => !unticked.includes(path)),
+      ...(replace && confirmReplace ? { confirmReplace: replace.token } : {}),
+    };
+    let outcome: UploadOutcome | null;
     try {
-      result = await publishRpc({
-        kind: "plugin",
-        source: phase.source,
-        name: name.trim(),
-        description: description.trim(),
-        teamId,
-        reviewedPaths: offered,
-        includePaths: offered.filter((path) => !unticked.includes(path)),
-        ...(replace && confirmReplace ? { confirmReplace: replace.token } : {}),
-      });
+      if ("teamPlugin" in phase.source) {
+        // A skill that joins a team plugin is never a first upload: it goes in one call.
+        outcome = { result: await publishRpc(input) };
+      } else {
+        const abort = new AbortController();
+        uploading.current = abort;
+        outcome = await uploadPackage(
+          { start: startRpc, probe: probeRpc, part: partRpc, finish: finishRpc, cancel: cancelRpc, publish: publishRpc },
+          input,
+          { signal: abort.signal, onPart: (part, total) => setUpload({ kind: "part", part, total }), onRestart: () => setUpload({ kind: "restart" }) },
+        );
+      }
     } catch {
-      result = { state: "error", code: "bad_response" };
+      outcome = { result: { state: "error", code: "bad_response" } };
     }
     if (activePublish.current === mine) activePublish.current = null;
+    // Closed before a request was stored: there is nothing to show or reload.
+    if (!outcome) return;
     // The request exists even when the dialog was closed meanwhile, so the hub reloads either way: it shows in the team tab, and a new plugin is asked for here.
-    if (result.state === "requested") onPublishedRef.current();
+    if ("result" in outcome && outcome.result.state === "requested") onPublishedRef.current();
     if (mine !== round.current) return;
     setBusy(false);
+    if ("stopped" in outcome) {
+      setUpload({ kind: "stopped", ...outcome.stopped });
+      setError(outcome.code ?? null);
+      return;
+    }
+    const { result } = outcome;
+    setUpload(null);
     if (result.state === "error") {
       setError(result.code);
       return;
     }
     setPhase({ step: "done", result, name: name.trim() });
-  }, [phase, publishRpc, name, description, teamId, unticked, confirmReplace, replace]);
+  }, [phase, publishRpc, startRpc, probeRpc, partRpc, finishRpc, cancelRpc, name, description, teamId, unticked, confirmReplace, replace]);
 
   const toggle = (filePath: string) => {
     if (activePublish.current !== null) return;
@@ -599,6 +645,7 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, teamPlugins
                           replaceRound.current++;
                           setReplaceLoading(false);
                           setError(null);
+                          setUpload(null);
                           setPhase({ step: "source" });
                         }}
                         style={styles.ghost}
@@ -610,6 +657,12 @@ export function PublishDialog({ open, onClose, skillName, pluginKey, teamPlugins
                 </View>
               ) : null}
 
+              {upload?.kind === "restart" ? <Text style={styles.muted}>{t("publish.inParts.restart")}</Text> : null}
+              {upload && upload.kind !== "restart" ? (
+                <Text style={upload.kind === "stopped" ? styles.error : styles.muted}>
+                  {t(`publish.inParts.${upload.kind}`, { part: upload.part, total: upload.total })}
+                </Text>
+              ) : null}
               {error ? <Text style={styles.error}>{t(`publishErrors.${error}`)}</Text> : null}
             </>
           )}

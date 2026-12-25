@@ -3,7 +3,18 @@ import { z } from "zod";
 import { HarnessId } from "./harness";
 import { LocalInventoryView } from "./inventory";
 import { CodexRepairInput, CodexRepairResult, DetectedPlugins, InstalledPlugins } from "./plugins";
-import { PublishInput, PublishPreview, PublishPreviewInput, PublishResult } from "./publish";
+import {
+  PublishInput,
+  PublishPreview,
+  PublishPreviewInput,
+  PublishResult,
+  PublishUploadFinish,
+  PublishUploadPart,
+  PublishUploadPartInput,
+  PublishUploadProbe,
+  PublishUploadRef,
+  PublishUploadStart,
+} from "./publish";
 import { CopyActionResult, CopyChoice, SkillCopiesState, TeamSkillsResult } from "./skill-copies";
 import { SkillHubSnapshot, TeamRequestAct, TeamRequestResult } from "./skill-hub";
 import { AccountStatus } from "./status";
@@ -50,6 +61,12 @@ export const skillPublishRpc = defineRpc({
   input: PublishInput,
   output: PublishResult,
 });
+// A first upload in parts: the hub calls one step at a time, so that each call ends inside the limit of one hub call.
+export const publishUploadStartRpc = defineRpc({ name: "publish.upload.start", input: PublishInput, output: PublishUploadStart });
+export const publishUploadProbeRpc = defineRpc({ name: "publish.upload.probe", input: PublishUploadRef, output: PublishUploadProbe });
+export const publishUploadPartRpc = defineRpc({ name: "publish.upload.part", input: PublishUploadPartInput, output: PublishUploadPart });
+export const publishUploadFinishRpc = defineRpc({ name: "publish.upload.finish", input: PublishUploadRef, output: PublishUploadFinish });
+export const publishUploadCancelRpc = defineRpc({ name: "publish.upload.cancel", input: PublishUploadRef, output: empty });
 export const skillHubRpc = defineRpc({
   name: "skill.hub",
   input: empty,

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   CatalogRequestRefused,
+  CatalogUploadIncomplete,
   InventoryApiError,
   createInventoryApi,
 } from "../server/inventory-api";
@@ -298,5 +299,48 @@ describe("a request or version call", () => {
     await expect(call).rejects.toMatchObject({ kind: "bad_response", detail: "not_found" });
     const garbage = api(reply({ nothing: true }, 200)).api.getTeamCatalogVersion(ORIGIN, "inst-1", SECRET, { teamId: "team-a", name: "pack", version: 9 });
     await expect(garbage).rejects.toMatchObject({ kind: "bad_response", detail: undefined });
+  });
+});
+
+describe("an upload in parts", () => {
+  const PART = { teamId: "team-a", name: "pack", uploadId: "u".repeat(64), index: 1, total: 3, size: 600_000, sha256: "a".repeat(64) };
+  const WIRE = { user_key: SECRET, team_id: "team-a", name: "pack", upload_id: "u".repeat(64), index: 1, total: 3, size: 600_000, sha256: "a".repeat(64) };
+  const ZIP = { teamId: "team-a", name: "pack", baseVersion: 0, zipUpload: { uploadId: "u".repeat(64), total: 3, size: 600_000, sha256: "a".repeat(64) } };
+
+  it("sends one part, and a probe with no data", async () => {
+    const { api: client, calls } = api(reply({ code: 0, data: { have: [0, 1] } }));
+    expect(await client.putTeamCatalogUploadPart(ORIGIN, "inst-1", SECRET, { ...PART, data: "QUJD" })).toEqual({ have: [0, 1] });
+    expect(await client.putTeamCatalogUploadPart(ORIGIN, "inst-1", SECRET, PART)).toEqual({ have: [0, 1] });
+    expect(calls[0]!.url).toBe(`${ORIGIN}/api/v1/skill/team-catalog/request/upload-part`);
+    expect(calls[0]!.body).toEqual({ ...WIRE, data: "QUJD" });
+    expect(calls[1]!.body).toEqual(WIRE);
+  });
+
+  it("submits a reference to the parts instead of the files", async () => {
+    const { api: client, calls } = api(reply({ code: 0, data: { request: summary(), replaced_request_ids: [] } }));
+    await client.submitTeamCatalogRequest(ORIGIN, "inst-1", SECRET, ZIP);
+    expect(calls[0]!.body).toEqual({
+      user_key: SECRET,
+      team_id: "team-a",
+      kind: "plugin",
+      name: "pack",
+      base_version: 0,
+      zip_upload: { upload_id: "u".repeat(64), total: 3, size: 600_000, sha256: "a".repeat(64) },
+    });
+  });
+
+  it.each([
+    [{ missing: [1, 2] }, [1, 2]],
+    [{ restart: true }, null],
+  ])("reports the parts that are missing, or that all of them are (%o)", async (data, indexes) => {
+    const { api: client } = api(reply({ code: 40901, message: "m", data: { error_code: "TEAM_CATALOG_UPLOAD_PARTS_MISSING", ...data } }, 502));
+    const error = await client.submitTeamCatalogRequest(ORIGIN, "inst-1", SECRET, ZIP).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(CatalogUploadIncomplete);
+    expect((error as CatalogUploadIncomplete).missing).toEqual(indexes);
+  });
+
+  it("reports a server without the action as outdated", async () => {
+    const { api: client } = api(reply({ code: 404, message: "UNKNOWN_SKILL_ACTION" }, 404));
+    await expect(client.putTeamCatalogUploadPart(ORIGIN, "inst-1", SECRET, PART)).rejects.toEqual(new CatalogRequestRefused("server_outdated"));
   });
 });

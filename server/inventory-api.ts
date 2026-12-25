@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { HTTP_TIMEOUT_MS } from "../shared/constants";
-import { PUBLISH_UPSERT_TIMEOUT_MS } from "../shared/publish";
+import { PUBLISH_STEP_TIMEOUT_MS, PUBLISH_UPSERT_TIMEOUT_MS } from "../shared/publish";
 import {
   InventoryErrorCode,
   InventoryHarnessId,
@@ -83,6 +83,14 @@ export class CatalogRequestRefused extends Error {
   }
 }
 
+/** The server does not hold every part of an upload. `missing` is null when the upload must start again. */
+export class CatalogUploadIncomplete extends Error {
+  constructor(readonly missing: readonly number[] | null) {
+    super("catalog upload incomplete");
+    this.name = "CatalogUploadIncomplete";
+  }
+}
+
 export interface InventoryApiOptions {
   fetch?: typeof fetch;
   timeoutMs?: number;
@@ -154,6 +162,29 @@ export interface CatalogRequestInput {
   baseVersion: number;
   /** Why the package changed. Shown in the version history. */
   note?: string;
+}
+
+/** A package that was sent as parts of one zip: the request names them instead of the files. */
+export interface CatalogZipRequestInput extends Omit<CatalogRequestInput, "files"> {
+  zipUpload: CatalogZipUpload;
+}
+
+export interface CatalogZipUpload {
+  uploadId: string;
+  /** Number of parts. */
+  total: number;
+  /** Characters of the base64 text of the zip. */
+  size: number;
+  /** Of the zip bytes. */
+  sha256: string;
+}
+
+/** One part of an upload. Without `data` the call only asks which parts the server holds. */
+export interface CatalogUploadPart extends CatalogZipUpload {
+  teamId: string;
+  name: string;
+  index: number;
+  data?: string;
 }
 
 /** A package as the changes against a version the server has. */
@@ -323,6 +354,19 @@ function requestRefusal(status: number, json: unknown): CatalogRequestFailure | 
   return null;
 }
 
+const UploadRefusal = z.object({
+  data: z.object({
+    error_code: z.literal("TEAM_CATALOG_UPLOAD_PARTS_MISSING"),
+    missing: z.array(z.number().int().nonnegative()).min(1).optional(),
+  }),
+});
+
+/** A refusal that names no missing part asks for a new start. */
+function uploadIncomplete(json: unknown): CatalogUploadIncomplete | null {
+  const parsed = UploadRefusal.safeParse(json);
+  return parsed.success ? new CatalogUploadIncomplete(parsed.data.data.missing ?? null) : null;
+}
+
 function rowOf(data: unknown): SkillCopyRow {
   const parsed = SkillCopyRow.safeParse(data);
   if (!parsed.success) throw new SkillCopyApiError("unavailable");
@@ -423,6 +467,11 @@ export function createInventoryApi(opts: InventoryApiOptions) {
       { user_key: key, ...body },
       routeTimeoutMs,
     );
+    const incomplete = uploadIncomplete(json);
+    if (incomplete) {
+      console.error(`${route} failed (upload_incomplete)`);
+      throw incomplete;
+    }
     const refused = requestRefusal(status, json);
     if (refused) {
       console.error(`${route} failed (${refused})`);
@@ -613,8 +662,9 @@ export function createInventoryApi(opts: InventoryApiOptions) {
       origin: string,
       instanceId: string,
       key: string,
-      input: CatalogRequestInput,
+      input: CatalogRequestInput | CatalogZipRequestInput,
     ): Promise<{ requestId: string; fileCount: number }> {
+      const zip = "zipUpload" in input ? input.zipUpload : null;
       const envelope = await requestCall(
         "team-catalog/request/submit",
         origin,
@@ -627,11 +677,43 @@ export function createInventoryApi(opts: InventoryApiOptions) {
           ...(input.description !== undefined ? { description: input.description } : {}),
           base_version: input.baseVersion,
           ...(input.note ? { note: input.note } : {}),
-          files: input.files,
+          ...(zip
+            ? { zip_upload: { upload_id: zip.uploadId, total: zip.total, size: zip.size, sha256: zip.sha256 } }
+            : { files: (input as CatalogRequestInput).files }),
         },
-        PUBLISH_UPSERT_TIMEOUT_MS,
+        // With parts, the body is small and this call is one step of a hub flow.
+        zip ? PUBLISH_STEP_TIMEOUT_MS : PUBLISH_UPSERT_TIMEOUT_MS,
       );
       return stagedRequest("team-catalog/request/submit", envelope.data);
+    },
+
+    /** Stores one part of an upload, or only asks for the parts held. A server without this action answers 404. */
+    async putTeamCatalogUploadPart(origin: string, instanceId: string, key: string, part: CatalogUploadPart): Promise<{ have: number[] }> {
+      const route = "team-catalog/request/upload-part";
+      const envelope = await requestCall(
+        route,
+        origin,
+        instanceId,
+        key,
+        {
+          team_id: part.teamId,
+          name: part.name,
+          upload_id: part.uploadId,
+          index: part.index,
+          total: part.total,
+          size: part.size,
+          sha256: part.sha256,
+          ...(part.data !== undefined ? { data: part.data } : {}),
+        },
+        // A probe is a small call: it keeps the default timer.
+        part.data !== undefined ? PUBLISH_STEP_TIMEOUT_MS : undefined,
+      );
+      const parsed = z.object({ have: z.array(z.number().int().nonnegative()) }).safeParse(envelope.data);
+      if (!parsed.success) {
+        console.error(`${route} failed (bad_response)`);
+        throw new InventoryApiError("bad_response");
+      }
+      return { have: parsed.data.have };
     },
 
     /**

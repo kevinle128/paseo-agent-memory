@@ -527,6 +527,8 @@ describe("SkillHubScreen", () => {
       if (name === "skill.publish-preview") {
         return { state: "ok", folder: "~/p", files: [{ path: "plugin.json", bytes: 2 }], sentBytes: 2, defaultName: "p", teams: [{ teamId: "team-1", name: "t" }] };
       }
+      // The team has this plugin already, so it goes in one call.
+      if (name === "publish.upload.start") return { whole: true };
       if (name === "skill.publish") return { state: "requested", fileCount: 1 };
       return { ok: true };
     };
@@ -542,7 +544,7 @@ describe("SkillHubScreen", () => {
       team.rerender();
       team.press.find((item) => item.testID === "publish-submit")?.onPress?.();
       await new Promise((resolve) => setTimeout(resolve, 0));
-      expect(calls).toEqual(["skill.publish-preview", "skill.publish", "team.pull"]);
+      expect(calls).toEqual(["skill.publish-preview", "publish.upload.start", "skill.publish", "team.pull"]);
       expect(invalidateCalls.length).toBeGreaterThan(0);
     } finally {
       rescanHandler = async () => ({ state: "signed_out" });

@@ -408,6 +408,11 @@
     }
   },
   "publish": {
+    "inParts": {
+      "part": "Phần {{part}} trên {{total}}",
+      "stopped": "Việc tải lên đã dừng ở phần {{part}} trên {{total}}. Chưa có gì được gửi cho team. Hãy tải lên lại: các phần đã đến được giữ trong 24 giờ.",
+      "restart": "Việc tải lên bắt đầu lại."
+    },
     "title": "Tải lên plugin cho team",
     "upload": "Tải lên",
     "lead": "Đăng một thư mục plugin từ máy này. Mọi người trong team sẽ được cài vào máy của họ, nên hãy kiểm tra các file trước.",

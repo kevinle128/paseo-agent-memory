@@ -1,5 +1,5 @@
 import { createElement } from "react";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { PublishInput, PublishPreview, PublishPreviewInput, PublishResult } from "../shared/publish";
 import type { DetectedPlugins } from "../shared/plugins";
 import type { HubBranchCode } from "../shared/skill-hub";
@@ -31,7 +31,9 @@ vi.mock("@getpaseo/plugin/client", () => ({
     t: (key: string, vars?: Record<string, unknown>) => (vars ? `${key} ${JSON.stringify(vars)}` : key),
   }),
   useRpc: (rpc: { name: string }) => (input: unknown) =>
-    rpc.name === "plugins.detected"
+    rpc.name.startsWith("publish.upload.")
+      ? uploadHandler(rpc.name.slice("publish.upload.".length), input as { index?: number })
+      : rpc.name === "plugins.detected"
       ? detectHandler()
       : rpc.name === "skill.publish-preview"
         ? previewHandler(input as PublishPreviewInput)
@@ -42,6 +44,13 @@ import { PublishDialog, formatBytes, type TeamPluginChoice } from "../client/pub
 
 let previewHandler: (input: PublishPreviewInput) => Promise<PublishPreview>;
 let publishHandler: (input: PublishInput) => Promise<PublishResult>;
+/** The hub calls of an upload in parts, by step name. */
+let uploadHandler: (step: string, input: { index?: number }) => Promise<unknown>;
+
+/** A server that takes no parts, so the dialog sends in one call, as `publishHandler` sees it. */
+beforeEach(() => {
+  uploadHandler = async (step) => (step === "start" ? { handle: "upload-1", total: 1 } : step === "probe" ? { outdated: true } : {});
+});
 
 /** One row the form lists: a Claude Code plugin called like the team plugin the preview answers with. */
 const ROW: DetectedPlugins["plugins"][number] = {
@@ -101,7 +110,7 @@ function mount(
 }
 
 const flush = async () => {
-  for (let i = 0; i < 5; i++) await Promise.resolve();
+  for (let i = 0; i < 20; i++) await Promise.resolve();
 };
 
 /** Opens the upload form, waits for its list and chooses the row `testID`. */
@@ -200,6 +209,7 @@ describe("PublishDialog", () => {
     surface.rerender();
     press(surface, "publish-submit");
     press(surface, "publish-submit");
+    await flush();
     expect(publishHandler).toHaveBeenCalledTimes(1);
     release({ state: "requested", fileCount: 2 });
     await flush();
@@ -213,6 +223,7 @@ describe("PublishDialog", () => {
     await flush();
     surface.rerender();
     press(surface, "publish-submit");
+    await flush();
     surface.rerender(element(false));
     release({ state: "requested", fileCount: 2 });
     await flush();
@@ -813,5 +824,130 @@ describe("PublishDialog list of the plugins found on this machine", () => {
     detectHandler = async () => DETECTED;
     expect(surface.texts).toContain("publishErrors.bad_response");
     expect(surface.texts).not.toContain("publish.detecting");
+  });
+});
+
+describe("PublishDialog with a new plugin, sent in parts", () => {
+  /** Every hub call waits until the test answers it, so the test sees which call comes next. */
+  function held() {
+    const calls: string[] = [];
+    let answer: ((value: unknown) => void) | undefined;
+    uploadHandler = (step, input) => {
+      calls.push(input.index === undefined ? step : `${step} ${input.index}`);
+      if (step === "cancel") return Promise.resolve({});
+      return new Promise((resolve) => (answer = resolve));
+    };
+    return {
+      calls,
+      async answer(value: unknown) {
+        answer!(value);
+        await flush();
+      },
+    };
+  }
+
+  async function submit() {
+    previewHandler = vi.fn(async () => READY);
+    publishHandler = vi.fn(async () => ({ state: "requested", fileCount: 2 }) as PublishResult);
+    const hub = held();
+    const mounted = mount();
+    await choose(mounted.surface);
+    press(mounted.surface, "publish-submit");
+    await flush();
+    const shown = () => {
+      mounted.surface.rerender();
+      return mounted.surface.texts.join("\n");
+    };
+    return { ...mounted, hub, shown };
+  }
+
+  it("calls one step at a time, sends only the parts the server does not hold, and shows each part", async () => {
+    const { hub, shown, onPublished } = await submit();
+    expect(hub.calls).toEqual(["start"]);
+    await hub.answer({ handle: "upload-1", total: 3 });
+    expect(hub.calls).toEqual(["start", "probe"]);
+    await hub.answer({ have: [0] });
+    expect(hub.calls).toEqual(["start", "probe", "part 1"]);
+    await hub.answer({ sent: 1 });
+    expect(shown()).toContain('publish.inParts.part {"part":2,"total":3}');
+    expect(hub.calls).toEqual(["start", "probe", "part 1", "part 2"]);
+    await hub.answer({ sent: 2 });
+    expect(shown()).toContain('publish.inParts.part {"part":3,"total":3}');
+    expect(hub.calls).toEqual(["start", "probe", "part 1", "part 2", "finish"]);
+    await hub.answer({ state: "requested", fileCount: 2 });
+    expect(shown()).toContain("publish.requestedTitle");
+    expect(onPublished).toHaveBeenCalledTimes(1);
+    expect(publishHandler).not.toHaveBeenCalled();
+  });
+
+  it("says where the upload stopped and why", async () => {
+    const { hub, shown, onPublished } = await submit();
+    await hub.answer({ handle: "upload-1", total: 3 });
+    await hub.answer({ have: [0] });
+    for (let i = 0; i < 3; i++) await hub.answer({ state: "error", code: "server_unavailable" });
+    expect(shown()).toContain('publish.inParts.stopped {"part":2,"total":3}');
+    expect(shown()).toContain("publishErrors.server_unavailable");
+    expect(hub.calls).toEqual(["start", "probe", "part 1", "part 1", "part 1", "cancel"]);
+    expect(onPublished).not.toHaveBeenCalled();
+  });
+
+  it("says that the upload starts again", async () => {
+    const { hub, shown } = await submit();
+    await hub.answer({ handle: "upload-1", total: 1 });
+    await hub.answer({ have: [] });
+    await hub.answer({ sent: 0 });
+    await hub.answer({ restart: true });
+    expect(shown()).toContain("publish.inParts.restart");
+    expect(hub.calls.at(-1)).toBe("start");
+  });
+
+  it("cancels the upload when it is closed while a part is on its way, and calls nothing more", async () => {
+    const { hub, surface, element, onPublished } = await submit();
+    await hub.answer({ handle: "upload-1", total: 3 });
+    await hub.answer({ have: [] });
+    surface.rerender(element(false));
+    expect(hub.calls).toEqual(["start", "probe", "part 0", "cancel"]);
+    await hub.answer({ sent: 0 });
+    expect(hub.calls).toEqual(["start", "probe", "part 0", "cancel"]);
+    expect(onPublished).not.toHaveBeenCalled();
+    expect(publishHandler).not.toHaveBeenCalled();
+  });
+
+  it("cancels an upload whose start answers after it was closed", async () => {
+    const { hub, surface, element } = await submit();
+    surface.rerender(element(false));
+    await hub.answer({ handle: "upload-1", total: 3 });
+    expect(hub.calls).toEqual(["start", "cancel"]);
+  });
+
+  it("cancels the upload and sends in one call to a server that takes no parts", async () => {
+    const { hub, onPublished } = await submit();
+    await hub.answer({ handle: "upload-1", total: 3 });
+    await hub.answer({ outdated: true });
+    expect(hub.calls).toEqual(["start", "probe", "cancel"]);
+    expect(publishHandler).toHaveBeenCalledTimes(1);
+    expect(onPublished).toHaveBeenCalledTimes(1);
+  });
+
+  it("sends a plugin that the team has already in one call", async () => {
+    const { hub, onPublished } = await submit();
+    await hub.answer({ whole: true });
+    expect(hub.calls).toEqual(["start"]);
+    expect(publishHandler).toHaveBeenCalledTimes(1);
+    expect(onPublished).toHaveBeenCalledTimes(1);
+  });
+
+  it("sends a skill that joins a team plugin in one call, with no upload step", async () => {
+    previewHandler = vi.fn(async () => READY);
+    publishHandler = vi.fn(async () => ({ state: "requested", fileCount: 2 }) as PublishResult);
+    const hub = held();
+    const { surface } = mount({ skillName: "cocos-build-ios", teamPlugins: [{ teamId: "team-a", name: "pack", teamName: "game-studio", description: "d" }] });
+    press(surface, "publish-check");
+    await flush();
+    surface.rerender();
+    press(surface, "publish-submit");
+    await flush();
+    expect(publishHandler).toHaveBeenCalledTimes(1);
+    expect(hub.calls).toEqual([]);
   });
 });

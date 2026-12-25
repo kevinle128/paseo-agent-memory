@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
@@ -23,6 +24,7 @@ async function walk(entry: string) {
   const seen = new Set<string>();
   const outside: string[] = [];
   const importMeta: string[] = [];
+  const packages = new Set<string>();
   const pending = [entry];
   while (pending.length) {
     const file = pending.pop()!;
@@ -41,14 +43,18 @@ async function walk(entry: string) {
     for (const statement of source.statements) {
       if (!(ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement))) continue;
       const specifier = ts.isImportDeclaration(statement) ? statement.moduleSpecifier : statement.moduleSpecifier;
-      if (!specifier || !ts.isStringLiteral(specifier) || !specifier.text.startsWith(".")) continue;
+      if (!specifier || !ts.isStringLiteral(specifier)) continue;
       if (ts.isImportDeclaration(statement) && statement.importClause?.isTypeOnly) continue;
       if (ts.isExportDeclaration(statement) && statement.isTypeOnly) continue;
+      if (!specifier.text.startsWith(".")) {
+        if (!specifier.text.startsWith("node:")) packages.add(specifier.text);
+        continue;
+      }
       const target = resolveImport(file, specifier.text);
       if (target) pending.push(target);
     }
   }
-  return { seen, outside, importMeta };
+  return { seen, outside, importMeta, packages };
 }
 
 describe("the server bundle of the plugin", () => {
@@ -56,6 +62,22 @@ describe("the server bundle of the plugin", () => {
     const { outside, seen } = await walk(join(ROOT, "index.server.ts"));
     expect(seen.size).toBeGreaterThan(20);
     expect(outside).toEqual([]);
+  });
+
+  it("imports no package that a Git install, which has no node_modules, would not have", async () => {
+    const { packages } = await walk(join(ROOT, "index.server.ts"));
+    // The daemon gives these to every plugin.
+    expect([...packages].filter((name) => name !== "zod" && !name.startsWith("@getpaseo/plugin"))).toEqual([]);
+  });
+
+  it("holds the fflate file as the release has it", async () => {
+    const copy = join(ROOT, "server", "third-party", "fflate");
+    const file = await readFile(join(copy, "browser.js"));
+    const note = await readFile(join(copy, "README.md"), "utf8");
+    const manifest = JSON.parse(await readFile(join(ROOT, "package.json"), "utf8")) as { devDependencies: Record<string, string> };
+    expect(note).toContain(`# fflate ${manifest.devDependencies.fflate}\n`);
+    expect(note).toContain(`sha256: \`${createHash("sha256").update(file).digest("hex")}\``);
+    expect(file.equals(await readFile(join(ROOT, "node_modules", "fflate", "esm", "browser.js")))).toBe(true);
   });
 
   it("does not use import.meta, which the daemon's script has not", async () => {

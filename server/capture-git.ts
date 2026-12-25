@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { createReadStream } from "node:fs";
+import { type BigIntStats, createReadStream } from "node:fs";
 import { lstat, mkdir, open, readFile, readdir, readlink, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { isAbsolute, join, relative, sep } from "node:path";
 
@@ -98,12 +98,15 @@ const INLINE_BUDGET = Number.POSITIVE_INFINITY;
 export const TREE_HASH_VERSION = 2;
 const GIT_TIMEOUT_MS = 120_000;
 const FILE_BATCH = 32;
+/** Paths given to one git command as arguments; more would not fit a command line on every system. */
+const PATHS_PER_COMMAND = 200;
 const REFS_SUFFIX = ".refs";
 
 const GIT_ENV = { GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" };
 /** A patch that `git apply` reads on any machine, whatever the user's git configuration says. */
 const PATCH_FLAGS = ["--binary", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/"];
 
+const signatureOf = (st: BigIntStats) => `${st.size}:${st.mtimeNs}:${st.ctimeNs}:${st.ino}`;
 const sha256Of = (text: string | Buffer) => createHash("sha256").update(text).digest("hex");
 const posix = (p: string) => p.split(sep).join("/");
 const sameMap = (a: Record<string, string>, b: Record<string, string>) => {
@@ -277,6 +280,13 @@ function innerRefs(manifest: GitManifest): GitBlobRef[] {
   return [...found.values()];
 }
 
+/** Paths from the root of the repo. */
+interface RepoScan {
+  unstaged: string[];
+  changed: string[];
+  untracked: string[];
+}
+
 interface Repo {
   /** Path from the top repo; "." for the top repo. */
   path: string;
@@ -329,10 +339,12 @@ export function createGitCapture(deps: { dir: string; now(): number }) {
   const spool = createGitSpool(deps.dir);
   /** What a file hashed to, while its size, times and inode stay the same: a turn then reads only the files that changed. */
   const seen = new Map<string, { sig: string; sha: string }>();
+  /** The object id git gives a changed or untracked file, kept in the same way. */
+  const oids = new Map<string, { sig: string; oid: string }>();
 
   async function fileSha(path: string): Promise<{ sha: string; size: number; mode: number }> {
     const st = await lstat(path, { bigint: true });
-    const sig = `${st.size}:${st.mtimeNs}:${st.ctimeNs}:${st.ino}`;
+    const sig = signatureOf(st);
     const known = seen.get(path);
     if (known?.sig === sig) return { sha: known.sha, size: Number(st.size), mode: Number(st.mode) };
     const hash = createHash("sha256");
@@ -343,41 +355,74 @@ export function createGitCapture(deps: { dir: string; now(): number }) {
   }
 
   /**
+   * The files of a repo that differ from its index, those that differ from HEAD in any way, and the untracked ones. One `git status`
+   * finds them all: it is the only command that can use git's file monitor and untracked cache for the whole walk, and each further
+   * scan of a repo with hundreds of thousands of files reads their metadata from disk again.
+   */
+  async function scanRepo(dir: string): Promise<RepoScan> {
+    const out: RepoScan = { unstaged: [], changed: [], untracked: [] };
+    const folders: string[] = [];
+    const lines = (await gitText(dir, ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=normal", "--ignore-submodules=all"])).split("\0");
+    for (const line of lines) {
+      if (!line) continue;
+      const name = line.slice(3);
+      if (line.startsWith("??")) (name.endsWith("/") ? folders : out.untracked).push(name);
+      else {
+        out.changed.push(name);
+        // The second column is the file against the index; in a merge conflict the index has no entry that counts.
+        if (line[1] !== " " || line[0] === "U") out.unstaged.push(name);
+        // Git does not list what is in a folder that took the place of a tracked file.
+        if (line[1] === "D" && (await lstat(join(dir, name)).catch(() => null))?.isDirectory()) folders.push(`${name}/`);
+      }
+    }
+    for (let i = 0; i < folders.length; i += PATHS_PER_COMMAND) {
+      const paths = folders.slice(i, i + PATHS_PER_COMMAND);
+      out.untracked.push(...(await gitText(dir, ["--literal-pathspecs", "ls-files", "--others", "--exclude-standard", "-z", "--", ...paths])).split("\0").filter(Boolean));
+    }
+    return out;
+  }
+
+  /**
    * What git holds for each file of a repo: the index as it is, except for the files that differ from it and the untracked ones, which
    * are hashed from disk. So only changed files are read, and the index goes through as a stream: a repo can hold hundreds of
    * thousands of files. The listing is `path\0kind:oid\n` in path order, with kind `f` (file), `x` (exec bit) or `l` (symlink), and
    * the object id that `git add` would give the file. A folder (a nested repo, a submodule) is no file.
    */
-  async function listingHash(dir: string, untracked: string[]): Promise<string> {
-    const changed = (await gitText(dir, ["diff-files", "--name-only", "-z", "--ignore-submodules=all"])).split("\0").filter(Boolean);
-    const names = [...new Set([...changed, ...untracked])];
+  async function listingHash(dir: string, scan: RepoScan): Promise<string> {
+    const names = [...new Set([...scan.unstaged, ...scan.untracked])];
     const algorithm = (await gitText(dir, ["rev-parse", "--show-object-format"])).trim();
     // Without a usable exec bit on disk (Windows) git takes the one of the index.
     const execOnDisk = (await gitText(dir, ["config", "--bool", "core.fileMode"], { ok: true })).trim() !== "false";
     /** The line of each file that is not taken from the index; null for one that is gone. */
     const own = new Map<string, { kind?: string; oid: string } | null>();
-    const files: string[] = [];
+    const files: { name: string; full: string; sig: string }[] = [];
     for (let i = 0; i < names.length; i += FILE_BATCH) {
       await Promise.all(
         names.slice(i, i + FILE_BATCH).map(async (name) => {
           const full = join(dir, name);
-          const st = await lstat(full).catch(() => null);
+          const st = await lstat(full, { bigint: true }).catch(() => null);
           if (st?.isSymbolicLink()) {
             const target = Buffer.from(await readlink(full));
             own.set(name, { kind: "l", oid: createHash(algorithm).update(`blob ${target.length}\0`).update(target).digest("hex") });
           } else if (st?.isFile()) {
-            own.set(name, { kind: execOnDisk ? (st.mode & 0o100 ? "x" : "f") : undefined, oid: "" });
-            files.push(name);
+            const sig = signatureOf(st);
+            const known = oids.get(full);
+            const oid = known?.sig === sig ? known.oid : "";
+            own.set(name, { kind: execOnDisk ? (st.mode & 0o100n ? "x" : "f") : undefined, oid });
+            if (!oid) files.push({ name, full, sig });
           } else own.set(name, null);
         }),
       );
     }
     if (files.length > 0) {
       // One path per line; git reads a path in quotes with escapes, which is the only way to give it a line break.
-      const quoted = files.map((f) => (/["\\\n]/.test(f) ? `"${f.replace(/["\\]/g, "\\$&").replaceAll("\n", "\\n")}"` : f));
-      const oids = (await gitText(dir, ["hash-object", "--stdin-paths"], { input: `${quoted.join("\n")}\n` })).trim().split("\n");
-      if (oids.length !== files.length) throw new GitSnapshotError("git hash-object did not answer for every file");
-      files.forEach((f, i) => (own.get(f)!.oid = oids[i]!));
+      const quoted = files.map(({ name: f }) => (/["\\\n]/.test(f) ? `"${f.replace(/["\\]/g, "\\$&").replaceAll("\n", "\\n")}"` : f));
+      const hashed = (await gitText(dir, ["hash-object", "--stdin-paths"], { input: `${quoted.join("\n")}\n` })).trim().split("\n");
+      if (hashed.length !== files.length) throw new GitSnapshotError("git hash-object did not answer for every file");
+      files.forEach(({ name, full, sig }, i) => {
+        own.get(name)!.oid = hashed[i]!;
+        oids.set(full, { sig, oid: hashed[i]! });
+      });
     }
     const sorted = [...own].map(([name, what]) => ({ path: Buffer.from(name), what })).sort((x, y) => Buffer.compare(x.path, y.path));
 
@@ -419,12 +464,12 @@ export function createGitCapture(deps: { dir: string; now(): number }) {
    * Hash of the workspace (`TREE_HASH_VERSION`): sha256 over `repo\0<hash of its listing>\n` for the top repo (`.`) and every
    * initialised submodule, sorted by the UTF-8 bytes of the repo path. A replay computes the same hash from its folder.
    */
-  async function treeHash(top: Repo, initialized: string[], untracked: Map<string, string[]>): Promise<string> {
+  async function treeHash(top: Repo, initialized: string[], scans: Map<string, RepoScan>): Promise<string> {
     const hash = createHash("sha256");
     const paths = [".", ...initialized].map((p) => Buffer.from(p)).sort(Buffer.compare);
     for (const path of paths) {
       const name = path.toString();
-      hash.update(path).update(`\0${await listingHash(join(top.dir, name), untracked.get(name) ?? [])}\n`);
+      hash.update(path).update(`\0${await listingHash(join(top.dir, name), scans.get(name) ?? (await scanRepo(join(top.dir, name))))}\n`);
     }
     return hash.digest("hex");
   }
@@ -439,7 +484,7 @@ export function createGitCapture(deps: { dir: string; now(): number }) {
   async function patchBlob(repo: Repo, args: string[], budget: { left: number }): Promise<GitBlob> {
     const extra = (await hasModules(repo.dir)) ? ["--ignore-submodules=all"] : [];
     let blob: GitBlob = "";
-    await runGit(repo.dir, ["diff", ...PATCH_FLAGS, ...extra, ...args], async (out) => void (blob = await spool.put(out, budget)));
+    await runGit(repo.dir, ["--literal-pathspecs", "diff", ...PATCH_FLAGS, ...extra, ...args], async (out) => void (blob = await spool.put(out, budget)));
     return blob;
   }
 
@@ -462,16 +507,18 @@ export function createGitCapture(deps: { dir: string; now(): number }) {
    */
   async function changesOf(repos: Repo[], others: Repo[], heads: Record<string, string>, budget: { left: number }) {
     const value: NonNullable<GitManifest["changes"]> = { tree_hash_version: TREE_HASH_VERSION, repos: [] };
-    /** The untracked names of every repo, by path; the workspace hash uses them too, so the folders are walked once. */
-    const names = new Map<string, string[]>();
+    /** The scan of every repo, by path; the workspace hash uses them too, so each repo is scanned once. */
+    const scans = new Map<string, RepoScan>();
     const later: (() => Promise<void>)[] = [];
     const keys: unknown[] = [];
     for (const repo of [...repos, ...others]) {
-      const diff = await patchBlob(repo, [heads[repo.path]!], budget);
+      const scan = await scanRepo(repo.dir);
+      scans.set(repo.path, scan);
+      // A diff compares every file again unless it gets the names.
+      const paths = scan.changed.length <= PATHS_PER_COMMAND ? ["--", ...scan.changed] : [];
+      const diff = scan.changed.length === 0 ? "" : await patchBlob(repo, [heads[repo.path]!, ...paths], budget);
       const untracked: GitUntracked[] = [];
-      const found = (await gitText(repo.dir, ["ls-files", "--others", "--exclude-standard", "-z"])).split("\0").filter(Boolean);
-      names.set(repo.path, found);
-      for (const name of found) {
+      for (const name of scan.untracked) {
         const full = join(repo.dir, name);
         const st = await lstat(full).catch(() => null);
         if (!st) continue;
@@ -502,7 +549,7 @@ export function createGitCapture(deps: { dir: string; now(): number }) {
     const store = async () => {
       for (let i = 0; i < later.length; i += FILE_BATCH) await Promise.all(later.slice(i, i + FILE_BATCH).map((f) => f()));
     };
-    return { value, digest: sha256Of(JSON.stringify(keys)), names, store };
+    return { value, digest: sha256Of(JSON.stringify(keys)), scans, store };
   }
 
   return {
@@ -549,7 +596,7 @@ export function createGitCapture(deps: { dir: string; now(): number }) {
       if (!moved && changes.digest === prev!.changes) return {};
       await changes.store();
       const top = repos[0]!;
-      const tree_hash = await treeHash(top, initialized, changes.names);
+      const tree_hash = await treeHash(top, initialized, changes.scans);
       const manifest: GitManifest = { ...(checkpoint ? { checkpoint } : {}), changes: changes.value };
       const ref = await spool.putBytes(Buffer.from(JSON.stringify(manifest)));
       await spool.nameRefs(ref.sha256, innerRefs(manifest));

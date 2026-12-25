@@ -137,6 +137,16 @@ describe("submitTeamCatalogChanges", () => {
     expect(calls[1]!.body).toEqual({ ...body, note: "why" });
   });
 
+  it("posts the description only when one is given, an empty one too", async () => {
+    const { api: client, calls } = api(reply({ code: 0, data: { request: summary(), replaced_request_ids: [] } }));
+    await client.submitTeamCatalogChanges(ORIGIN, "inst-1", SECRET, { ...CHANGES, description: "new words" });
+    await client.submitTeamCatalogChanges(ORIGIN, "inst-1", SECRET, { ...CHANGES, description: "" });
+    await client.submitTeamCatalogChanges(ORIGIN, "inst-1", SECRET, CHANGES);
+    expect(calls[0]!.body).toEqual({ ...body, description: "new words" });
+    expect(calls[1]!.body).toEqual({ ...body, description: "" });
+    expect(calls[2]!.body).not.toHaveProperty("description");
+  });
+
   it("fails on a success body without a request", async () => {
     const error = await api(reply({ code: 0, data: {} })).api.submitTeamCatalogChanges(ORIGIN, "inst-1", SECRET, CHANGES).catch((e: unknown) => e);
     expect((error as InventoryApiError).kind).toBe("bad_response");

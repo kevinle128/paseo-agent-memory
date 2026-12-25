@@ -93,6 +93,22 @@ export function hashTeamCatalogFiles(files: readonly PreparedCatalogFile[]): str
   return hash.digest("hex");
 }
 
+/**
+ * What turns the version `base` into the package `full`: the files that are new or have other bytes or another
+ * executable bit, and the paths of `base` that `full` does not have.
+ */
+export function teamCatalogChanges(
+  base: ReadonlyMap<string, Pick<PreparedCatalogFile, "bytes" | "executable">>,
+  full: readonly PreparedCatalogFile[],
+): { files: PreparedCatalogFile[]; deleted: string[] } {
+  const files = full.filter((file) => {
+    const old = base.get(file.path);
+    return !old || old.executable !== file.executable || !old.bytes.equals(file.bytes);
+  });
+  const kept = new Set(full.map((file) => file.path));
+  return { files, deleted: [...base.keys()].filter((path) => !kept.has(path)) };
+}
+
 /** Content identity without the executable bit, so win32 can skip a byte-identical tree. */
 export function hashDiskTree(files: readonly { path: string; bytes: Buffer }[]): string {
   const ordered = [...files].sort((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0));

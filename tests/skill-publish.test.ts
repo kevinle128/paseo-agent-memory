@@ -1,9 +1,10 @@
 import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolvePaths } from "../server/harness-paths";
-import { CatalogRequestRefused, InventoryApiError, type TeamCatalogItemSummary } from "../server/inventory-api";
+import { CatalogRequestRefused, InventoryApiError, createInventoryApi, type TeamCatalogItemSummary } from "../server/inventory-api";
+import { hashTeamCatalogFiles } from "../server/team-catalog";
 import { sealTree } from "./seal-tree";
 import { createSkillPublish, type SkillPublishDeps } from "../server/skill-publish";
 import type { LocatedSkill } from "../server/skill-scanner";
@@ -79,6 +80,10 @@ type SetupOverrides = Omit<Partial<SkillPublishDeps>, "api" | "store"> & {
 function setup(overrides: SetupOverrides = {}) {
   const submit = vi.fn(async () => ({ requestId: REQUEST_ID, fileCount: 2 }));
   const listTeams = vi.fn(async () => TEAMS);
+  // A server without the changes action, so a test reads the full package that the send falls back to.
+  const changes = vi.fn(async (): Promise<{ requestId: string; fileCount: number }> => {
+    throw new CatalogRequestRefused("server_outdated");
+  });
   const { api, store, ...rest } = overrides;
   const deps: SkillPublishDeps = {
     readSettings: async () => ({ origin: "https://panel.example", instanceId: "inst-1" }) as Awaited<ReturnType<SkillPublishDeps["readSettings"]>>,
@@ -88,10 +93,10 @@ function setup(overrides: SetupOverrides = {}) {
     now: () => NOW,
     home: () => root,
     ...rest,
-    api: { listTeams, submitTeamCatalogRequest: submit, listTeamCatalog: async () => [], ...api },
+    api: { listTeams, submitTeamCatalogRequest: submit, submitTeamCatalogChanges: changes, listTeamCatalog: async () => [], ...api },
     store: { readCredential: async () => credential(), readManaged: async () => null, ...store },
   };
-  return { svc: createSkillPublish(deps), submit, listTeams };
+  return { svc: createSkillPublish(deps), submit, changes, listTeams };
 }
 
 /** An installed plugin whose folder is `installReal`: what a key resolves to. */
@@ -588,6 +593,8 @@ describe("adding a skill to a team plugin", () => {
     const result = await plain.svc.publish({ kind: "plugin", source: source(), name: "cocos-build-ios", teamId: "team-a", reviewedPaths: ["SKILL.md", "plugin.json", "scripts/build.sh"], includePaths: ["SKILL.md", "plugin.json", "scripts/build.sh"] });
     expect(result).toEqual({ state: "requested", fileCount: 2 });
     expect(trackUpload).toHaveBeenCalledWith({ requestId: REQUEST_ID, userId: "u1", teamId: "team-a", name: "cocos-build-ios", optIn: true });
+    // Only a skill that joins a team plugin is sent as changes.
+    expect(plain.changes).not.toHaveBeenCalled();
     // An upload from a folder deletes nothing.
     expect(await readFile(join(dir, "SKILL.md"), "utf8")).toBe("# cocos build ios\n");
   });
@@ -596,6 +603,231 @@ describe("adding a skill to a team plugin", () => {
     const { svc } = team({ locateSkills: async () => [at(dir, "project")] });
     expect(await svc.publish(input())).toMatchObject({ state: "requested", personalCopy: "kept_project" });
     expect(await readFile(join(dir, "SKILL.md"), "utf8")).toBe("# cocos build ios\n");
+  });
+
+  describe("sends only what differs from the team copy", () => {
+    type Wire = { path: string; content: string; encoding: "utf-8" | "base64"; is_executable: boolean };
+    type Changes = { teamId: string; name: string; baseVersion: number; contentHash: string; files: Wire[]; deleted: string[] };
+    const SKILL = "skills/cocos-build-ios/";
+    const bytesOf = (file: Wire) => Buffer.from(file.content, file.encoding);
+    const hashed = (files: Wire[]) => hashTeamCatalogFiles(files.map((file) => ({ path: file.path, bytes: bytesOf(file), executable: file.is_executable })));
+    const paths = (files: Wire[]) => files.map((file) => file.path);
+    const argument = <T,>(send: { mock: { calls: unknown[] } }) => (send.mock.calls[0] as [string, string, string, T])[3];
+
+    /** The hash of the package a server builds: its copy of the team version with the changes applied. */
+    async function serverBuilds(body: Changes, recorded?: string[]): Promise<string> {
+      const files = new Map<string, { bytes: Buffer; executable: boolean }>();
+      for (const entry of await readdir(pluginDir, { recursive: true, withFileTypes: true })) {
+        if (!entry.isFile()) continue;
+        const abs = join(entry.parentPath, entry.name);
+        const path = relative(pluginDir, abs).split(sep).join("/");
+        const executable = recorded ? recorded.includes(path) : ((await stat(abs)).mode & 0o111) !== 0;
+        files.set(path, { bytes: await readFile(abs), executable });
+      }
+      // A server refuses a deleted path that its version does not have, and a path that is in both lists.
+      for (const path of body.deleted) expect(files.delete(path)).toBe(true);
+      for (const file of body.files) {
+        expect(body.deleted).not.toContain(file.path);
+        files.set(file.path, { bytes: bytesOf(file), executable: file.is_executable });
+      }
+      return hashTeamCatalogFiles([...files].map(([path, file]) => ({ path, ...file })));
+    }
+
+    /** Ticks every file of the package, and confirms a replacement when the dialog asks for one. */
+    async function everyFile(extra: SetupOverrides = {}) {
+      const preview = await team(extra).svc.preview({ kind: "plugin", source: addSource });
+      if (preview.state !== "ok") throw new Error("expected ok");
+      const sent = preview.files.filter((file) => !file.skipped).map((file) => file.path);
+      return input({ reviewedPaths: sent, includePaths: sent, ...(preview.replacedSkill ? { confirmReplace: preview.replacedSkill.token } : {}) });
+    }
+
+    /** One input against a server with the changes action, then against one without it. */
+    async function bothRoutes(request: ReturnType<typeof input>, extra: SetupOverrides = {}, recorded?: string[]) {
+      const changes = vi.fn(async () => ({ requestId: REQUEST_ID, fileCount: 2 }));
+      const current = team({ ...extra, api: { listTeamCatalog: async () => [TEAM_ITEM], submitTeamCatalogChanges: changes } });
+      expect(await current.svc.publish(request)).toEqual({ state: "requested", fileCount: 2, personalCopy: "kept_pending" });
+      expect(changes).toHaveBeenCalledTimes(1);
+      expect(current.submit).not.toHaveBeenCalled();
+      const old = team(extra);
+      expect(await old.svc.publish(request)).toMatchObject({ state: "requested" });
+      const body = argument<Changes>(changes);
+      const full = argument<{ files: Wire[] }>(old.submit).files;
+      expect(body.contentHash).toBe(hashed(full));
+      expect(await serverBuilds(body, recorded)).toBe(body.contentHash);
+      return { body, full };
+    }
+
+    async function teamFile(path: string, content: string | Buffer, mode?: number): Promise<void> {
+      const abs = join(pluginDir, ...path.split("/"));
+      await mkdir(dirname(abs), { recursive: true });
+      await writeFile(abs, content);
+      if (mode !== undefined) await chmod(abs, mode);
+    }
+
+    it("sends the skill files of a new skill, and no team file", async () => {
+      for (let n = 0; n < 18; n++) await teamFile(`skills/keep/notes/${n}.md`, `note ${n}`);
+      await seal();
+      // A file that is not text goes as base64.
+      await writeFile(join(dir, "data.bin"), Buffer.from([0, 1, 2, 255]));
+      const markInstalled = vi.fn(async () => undefined);
+      const trackUpload = vi.fn(async () => undefined);
+      const request = await everyFile();
+      const { body, full } = await bothRoutes(request, { markInstalled, trackUpload });
+      expect(full).toHaveLength(23);
+      expect(body).toEqual({
+        teamId: "team-a",
+        name: "pack",
+        baseVersion: 3,
+        contentHash: hashed(full),
+        files: full.filter((file) => file.path.startsWith(SKILL)),
+        deleted: [],
+      });
+      expect(paths(body.files)).toEqual([`${SKILL}SKILL.md`, `${SKILL}data.bin`, `${SKILL}scripts/build.sh`]);
+      // Once for each of the two sends.
+      expect(markInstalled).toHaveBeenCalledTimes(2);
+      expect(trackUpload).toHaveBeenCalledTimes(2);
+    });
+
+    it("deletes the old paths of a skill folder whose name differs in case", async () => {
+      await teamFile("skills/Cocos-Build-IOS/SKILL.md", "# old body\n");
+      await teamFile("skills/Cocos-Build-IOS/old.md", "old");
+      await seal();
+      const { body } = await bothRoutes(await everyFile());
+      expect(paths(body.files)).toEqual([`${SKILL}SKILL.md`, `${SKILL}scripts/build.sh`]);
+      expect([...body.deleted].sort()).toEqual(["skills/Cocos-Build-IOS/SKILL.md", "skills/Cocos-Build-IOS/old.md"]);
+    });
+
+    it("leaves out an identical file of a replaced skill, and sends one whose executable bit differs", async () => {
+      await writeFile(join(dir, "run.sh"), "#!/bin/sh\n");
+      await teamFile(`${SKILL}SKILL.md`, "# old body\n");
+      await teamFile(`${SKILL}old.md`, "old");
+      await teamFile(`${SKILL}run.sh`, "#!/bin/sh\n");
+      await teamFile(`${SKILL}scripts/build.sh`, "#!/bin/sh\n");
+      await teamFile("bin/tool.sh", "#!/bin/sh\n", 0o644);
+      await seal();
+      // win32: the bits of the team copy come from its install record, and the skill files on disk have none.
+      executables = ["bin/tool.sh", `${SKILL}run.sh`];
+      const extra = { platform: "win32" as const };
+      const { body } = await bothRoutes(await everyFile(extra), extra, executables);
+      expect(body.files.map((file) => [file.path, file.is_executable])).toEqual([
+        [`${SKILL}SKILL.md`, false],
+        [`${SKILL}run.sh`, false],
+      ]);
+      expect(body.deleted).toEqual([`${SKILL}old.md`]);
+    });
+
+    it("deletes a team file that the member unticked", async () => {
+      const sent = merged.filter((path) => path !== "skills/keep/SKILL.md");
+      const { body } = await bothRoutes(input({ reviewedPaths: merged, includePaths: sent }));
+      expect(paths(body.files)).toEqual([`${SKILL}SKILL.md`, `${SKILL}scripts/build.sh`]);
+      expect(body.deleted).toEqual(["skills/keep/SKILL.md"]);
+    });
+
+    /** The real API client over a fake Panel: what each route receives, byte for byte. */
+    function panel(changesAnswer: (signal: AbortSignal, accepted: () => Response) => Response | Promise<Response>, timeoutMs?: number) {
+      const calls: { route: string; raw: string }[] = [];
+      const staged = {
+        request_id: REQUEST_ID, team_id: "team-a", kind: "plugin", name: "pack", description: "", content_hash: "a".repeat(64),
+        file_count: 2, total_bytes: 10, base_version: 3, submitted_by: "u1", submitted_at_ms: 1, status: "pending",
+        decided_by: null, decided_at_ms: null, reject_reason: null, result_version: null,
+      };
+      const accepted = () => new Response(JSON.stringify({ code: 0, data: { request: staged, replaced_request_ids: [] } }));
+      const client = createInventoryApi({
+        signal: new AbortController().signal,
+        ...(timeoutMs ? { timeoutMs } : {}),
+        fetch: (async (url: string, init: RequestInit) => {
+          const route = url.slice(url.indexOf("team-catalog/"));
+          calls.push({ route, raw: init.body as string });
+          return route === "team-catalog/request/submit-changes" ? changesAnswer(init.signal!, accepted) : accepted();
+        }) as unknown as typeof fetch,
+      });
+      const api = {
+        listTeamCatalog: async () => [TEAM_ITEM],
+        submitTeamCatalogRequest: client.submitTeamCatalogRequest,
+        submitTeamCatalogChanges: client.submitTeamCatalogChanges,
+      };
+      return { calls, api };
+    }
+
+    const answer = (status: number, code: number, message: string, errorCode?: string) => () =>
+      new Response(JSON.stringify({ code, message, ...(errorCode ? { data: { error_code: errorCode } } : {}) }), { status });
+    const noChangesAction = answer(404, 404, "UNKNOWN_SKILL_ACTION");
+
+    it("sends the whole plugin once to a server without the changes action", async () => {
+      const server = panel(noChangesAction);
+      const markInstalled = vi.fn(async () => undefined);
+      const trackUpload = vi.fn(async () => undefined);
+      const { svc } = team({ api: server.api, markInstalled, trackUpload });
+      expect(await svc.publish(input())).toEqual({ state: "requested", fileCount: 2, personalCopy: "kept_pending" });
+      expect(server.calls.map((call) => call.route)).toEqual(["team-catalog/request/submit-changes", "team-catalog/request/submit"]);
+      const [changes, full] = server.calls.map((call) => JSON.parse(call.raw) as { files: Wire[]; content_hash?: string; description?: string });
+      expect(paths(full!.files)).toEqual(merged);
+      expect(hashed(full!.files)).toBe(changes!.content_hash);
+      expect(full!.description).toBe("team pack");
+      expect(markInstalled).toHaveBeenCalledTimes(1);
+      expect(trackUpload).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ["a server that cannot reach its core", answer(502, 502, "KERNEL_UNAVAILABLE"), "server_unavailable", undefined],
+      ["a stale base", answer(502, 40_901, "m", "TEAM_CATALOG_REQUEST_STALE"), "request_stale", undefined],
+      ["a refused request", answer(502, 40_001, "m"), "rejected", undefined],
+      ["a body over the limit", answer(502, 41_301, "m"), "too_large", undefined],
+      ["a network failure", () => { throw new Error("socket closed"); }, "network", undefined],
+      ["a timeout", (signal: AbortSignal) => new Promise<Response>((_, reject) => signal.addEventListener("abort", () => reject(new Error("aborted")))), "network", 20],
+    ] as const)("keeps the error of %s and does not send the whole plugin", async (_name, changesAnswer, code, timeoutMs) => {
+      const server = panel(changesAnswer, timeoutMs);
+      const markInstalled = vi.fn(async () => undefined);
+      const trackUpload = vi.fn(async () => undefined);
+      const { svc } = team({ api: server.api, markInstalled, trackUpload });
+      expect(await svc.publish(input())).toEqual({ state: "error", code });
+      expect(server.calls.map((call) => call.route)).toEqual(["team-catalog/request/submit-changes"]);
+      expect(markInstalled).not.toHaveBeenCalled();
+      expect(trackUpload).not.toHaveBeenCalled();
+    });
+
+    /** A team plugin whose stored description is `stored`, and the body of each route when `typed` is sent. */
+    async function descriptions(stored: string, typed: string, changesAnswer: Parameters<typeof panel>[0]) {
+      const server = panel(changesAnswer);
+      const { svc } = team({ api: { ...server.api, listTeamCatalog: async () => [{ ...TEAM_ITEM, description: stored }] } });
+      expect(await svc.publish(input({ description: typed }))).toMatchObject({ state: "requested" });
+      return server.calls.map((call) => JSON.parse(call.raw) as { description?: string });
+    }
+
+    it.each([
+      ["the member did not touch", "team pack", "team pack"],
+      ["has spaces around it, sent trimmed by the dialog", " Build tools ", "Build tools"],
+      ["differs from the input only by spaces", "Build tools", " Build tools\n"],
+      ["is empty", "", ""],
+    ])("leaves out a description that %s", async (_name, stored, typed) => {
+      const [changes] = await descriptions(stored, typed, (_signal, accepted) => accepted());
+      expect(changes).not.toHaveProperty("description");
+    });
+
+    it.each([
+      ["new words", " Build tools for iOS and Android ", "Build tools for iOS and Android"],
+      ["no words", "", ""],
+    ])("sends a description changed to %s, on both routes", async (_name, typed, trimmed) => {
+      const [changes, full] = await descriptions("Build tools", typed, noChangesAction);
+      expect(changes!.description).toBe(trimmed);
+      // The full send stays as it was: it sends what the client gave.
+      expect(full!.description).toBe(typed);
+    });
+
+    it("sends a body of only the skill for a large team plugin", { timeout: 30_000 }, async () => {
+      // With the manifest and skills/keep: 737 files and about 4.3 MB of invented text.
+      for (let n = 0; n < 735; n++) await teamFile(`skills/bulk-${n % 40}/part-${n}.md`, `invented line ${n}\n`.repeat(330));
+      await seal();
+      await writeFile(join(dir, "notes.md"), "a few notes\n");
+      const request = await everyFile();
+      const current = panel((_signal, accepted) => accepted());
+      const old = panel(noChangesAction);
+      expect(await team({ api: current.api }).svc.publish(request)).toMatchObject({ state: "requested" });
+      expect(await team({ api: old.api }).svc.publish(request)).toMatchObject({ state: "requested" });      const changes = JSON.parse(current.calls[0]!.raw) as { files: Wire[]; deleted: string[] };
+      expect(paths(changes.files)).toEqual([`${SKILL}SKILL.md`, `${SKILL}notes.md`, `${SKILL}scripts/build.sh`]);
+      expect(changes.deleted).toEqual([]);
+      expect(old.calls[1]!.route).toBe("team-catalog/request/submit");
+    });
   });
 
   describe("as a member of the team", () => {

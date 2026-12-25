@@ -29,7 +29,7 @@ import {
   type CollectedFile,
   type PublishPayloadFile,
 } from "./publish-local";
-import { hashDiskTree, hashTeamCatalogFiles, skillFolderRel } from "./team-catalog";
+import { hashDiskTree, hashTeamCatalogFiles, skillFolderRel, teamCatalogChanges } from "./team-catalog";
 import type { ClaudePlugin } from "./claude-plugins";
 import type { CodexDetected } from "./provider-marketplace";
 import { findToolPlugin } from "./tool-adapters";
@@ -43,7 +43,7 @@ import type { OptedInPlugin, PendingUpload, Store } from "./store";
 export interface SkillPublishDeps {
   store: Pick<Store, "readCredential" | "readManaged">;
   readSettings(): Promise<MachineSettings>;
-  api: Pick<InventoryApi, "listTeams" | "listTeamCatalog" | "submitTeamCatalogRequest">;
+  api: Pick<InventoryApi, "listTeams" | "listTeamCatalog" | "submitTeamCatalogRequest" | "submitTeamCatalogChanges">;
   paths: Paths;
   /** Every skill folder this machine can see, to find an installed skill by name. */
   locateSkills(): Promise<readonly LocatedSkill[]>;
@@ -83,6 +83,19 @@ interface Resolved {
    * folder entry deleted after the publish.
    */
   add?: { skillDir: string; moveDir: string; skillName: string; teamId: string; project: boolean; team: TeamCopy };
+}
+
+/** A plugin package as a request sends it. */
+interface Upload {
+  teamId: string;
+  name: string;
+  description: string;
+  files: readonly PublishPayloadFile[];
+}
+
+/** A sent file as the catalog compares and hashes it. */
+function catalogFile(file: PublishPayloadFile) {
+  return { path: file.path, bytes: decodePayload(file), executable: file.is_executable };
 }
 
 interface Session {
@@ -273,7 +286,7 @@ export function createSkillPublish(deps: SkillPublishDeps) {
     const read = (await readPublishFiles(dir, walked)).map((file) =>
       platform === "win32" ? { ...file, is_executable: executables.has(file.path) } : file,
     );
-    const prepared = read.map((file) => ({ path: file.path, bytes: decodePayload(file), executable: file.is_executable }));
+    const prepared = read.map(catalogFile);
     const intact =
       platform === "win32" ? record.diskHash !== undefined && hashDiskTree(prepared) === record.diskHash : hashTeamCatalogFiles(prepared) === record.contentHash;
     if (!intact) throw new Refused("team_copy_modified");
@@ -488,17 +501,43 @@ export function createSkillPublish(deps: SkillPublishDeps) {
   }
 
   /**
+   * The package as the changes against the team copy, which was checked to be the live version. The server builds the
+   * full package from its own copy of that version, and refuses it when the hash is not `contentHash`.
+   */
+  function submitChanges(s: Session, record: Upload, team: TeamCopy) {
+    const full = record.files.map(catalogFile);
+    const base = new Map([...team.files.values()].map((file) => [file.path, catalogFile(file)]));
+    const { files, deleted } = teamCatalogChanges(base, full);
+    const changed = new Set(files.map((file) => file.path));
+    // Both sides are trimmed: the dialog starts from the stored text as it is, and sends it trimmed. A text that the
+    // member did not change is left out, so the server keeps its own, which the text shown here can differ from.
+    const description = record.description.trim();
+    return deps.api.submitTeamCatalogChanges(s.origin, s.instanceId, s.key, {
+      teamId: record.teamId,
+      name: record.name,
+      ...(description !== team.description.trim() ? { description } : {}),
+      baseVersion: team.version,
+      contentHash: hashTeamCatalogFiles(full),
+      files: record.files.filter((file) => changed.has(file.path)),
+      deleted,
+    });
+  }
+
+  /**
    * A member's package goes to the admins of the team, built on the catalog version it started from. Nothing is live
    * and nothing is deleted yet: what is left to do on this machine is recorded with the request id and done when the
    * request is approved (`team-requests.ts`).
    */
-  async function sendRequest(
-    s: Session,
-    record: { teamId: string; name: string; description: string; files: readonly PublishPayloadFile[] },
-    add: Resolved["add"],
-  ): Promise<PublishResult> {
+  async function sendRequest(s: Session, record: Upload, add: Resolved["add"]): Promise<PublishResult> {
     const baseVersion = add ? add.team.version : await catalogVersion(s, record.teamId, record.name);
-    const sent = await deps.api.submitTeamCatalogRequest(s.origin, s.instanceId, s.key, { ...record, baseVersion });
+    const sendWhole = () => deps.api.submitTeamCatalogRequest(s.origin, s.instanceId, s.key, { ...record, baseVersion });
+    const sent = !add
+      ? await sendWhole()
+      : await submitChanges(s, record, add.team).catch((error: unknown) => {
+          if (!(error instanceof CatalogRequestRefused && error.reason === "server_outdated")) throw error;
+          // A server without the changes action. This route reads `files` as the whole plugin, so it gets every file.
+          return sendWhole();
+        });
     // A skill added to a plugin already asked for it here. Any other plugin is installed here only once an admin
     // approves it: a request that is rejected or never decided must not leave an opt-in behind, and for a plugin the
     // team already has, the install would replace the copy the member sent it from.

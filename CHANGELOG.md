@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.20.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.19.0...v0.20.0) (2026-12-25)
+
+
+### Features
+
+* say why a plugin command failed on the plugin card ([#114](https://github.com/kevinle128/paseo-agent-memory/issues/114)) ([6dc0edf](https://github.com/kevinle128/paseo-agent-memory/commit/6dc0edf73a67faa810f68ed1375280d5e50dcaf1))
+
 ## [0.19.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.18.1...v0.19.0) (2026-12-25)
 
 

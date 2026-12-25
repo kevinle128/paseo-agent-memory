@@ -408,6 +408,11 @@
     }
   },
   "publish": {
+    "inParts": {
+      "part": "Part {{part}} of {{total}}",
+      "stopped": "The upload stopped at part {{part}} of {{total}}. Nothing was sent to the team. Upload again: the parts that arrived are kept for 24 hours.",
+      "restart": "The upload starts again."
+    },
     "title": "Upload a team plugin",
     "upload": "Upload",
     "lead": "Publish a plugin folder from this machine. Everyone on the team gets it installed on their machine, so check the files first.",

@@ -21,6 +21,11 @@ import {
   skillHubRpc,
   skillPublishPreviewRpc,
   skillPublishRpc,
+  publishUploadStartRpc,
+  publishUploadProbeRpc,
+  publishUploadPartRpc,
+  publishUploadFinishRpc,
+  publishUploadCancelRpc,
   statusRpc,
   skillCopiesRpc,
   skillCopiesSeenRpc,
@@ -80,7 +85,7 @@ import {
 import { createPluginDescriber, listClaudePlugins } from "./server/claude-plugins";
 import { buildSyncReport, createSkillHub } from "./server/skill-hub";
 import type { HubSyncReport } from "./shared/skill-hub";
-import { createSkillPublish } from "./server/skill-publish";
+import { createSkillPublish, createUploadStates } from "./server/skill-publish";
 import { detectPlugins } from "./server/detected-plugins";
 import { detectCodexPlugins, type CodexProblems } from "./server/provider-marketplace";
 import { scanLocatedSkills } from "./server/skill-scanner";
@@ -627,8 +632,10 @@ export default function contribute(server: PluginServerContext) {
     return managedHome.repairCodexSource(input.action, input.name);
   });
   // The folder is read on this machine only. The workspaces are read per call, like the inventory scan.
+  const uploads = createUploadStates();
   const publisher = (context: PluginHandlerContext) =>
     createSkillPublish({
+      uploads,
       store,
       readSettings,
       api,
@@ -689,6 +696,26 @@ export default function contribute(server: PluginServerContext) {
   server.handle(skillPublishRpc, async (input, context) => {
     await ready();
     return publisher(context).publish(input);
+  });
+  server.handle(publishUploadStartRpc, async (input, context) => {
+    await ready();
+    return publisher(context).upload.start(input);
+  });
+  server.handle(publishUploadProbeRpc, async (input, context) => {
+    await ready();
+    return publisher(context).upload.probe(input);
+  });
+  server.handle(publishUploadPartRpc, async (input, context) => {
+    await ready();
+    return publisher(context).upload.part(input);
+  });
+  server.handle(publishUploadFinishRpc, async (input, context) => {
+    await ready();
+    return publisher(context).upload.finish(input);
+  });
+  server.handle(publishUploadCancelRpc, async (input, context) => {
+    await ready();
+    return publisher(context).upload.cancel(input);
   });
 
   server.handle(teamSkillsRpc, async () => {

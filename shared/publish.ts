@@ -15,6 +15,13 @@ export const PUBLISH_MAX_TOTAL_BYTES = 10_000_000;
 export const PUBLISH_MAX_FILES = 1000;
 /** A package of this size takes longer than the default request timeout. */
 export const PUBLISH_UPSERT_TIMEOUT_MS = 60_000;
+// A first upload goes as one zip, in parts, so that each call fits the time limits on a slow upload line.
+/** Characters of the zip's base64 text in one part. */
+export const PUBLISH_PART_CHARS = 256 * 1024;
+/** How often one part is sent before the send stops. */
+export const PUBLISH_PART_TRIES = 3;
+/** The timer of the call that sends one part, and of the submit after the parts: under the 60 s of one hub call. */
+export const PUBLISH_STEP_TIMEOUT_MS = 50_000;
 
 /** `<name>@<marketplace>` as Claude Code writes it in installed_plugins.json. */
 export const CLAUDE_PLUGIN_KEY = /^[^@/\\\s]{1,128}@[^@/\\\s]{1,128}$/u;
@@ -176,3 +183,39 @@ export const PublishResult = z.discriminatedUnion("state", [
   z.object({ state: z.literal("error"), code: PublishErrorCode }).strict(),
 ]);
 export type PublishResult = z.infer<typeof PublishResult>;
+
+const PublishFailed = z.object({ state: z.literal("error"), code: PublishErrorCode }).strict();
+
+/** `whole`: the team has this plugin already, so the package goes in one call as before. */
+export const PublishUploadStart = z.union([
+  z.object({ handle: z.string(), total: z.number().int().positive() }).strict(),
+  z.object({ whole: z.literal(true) }).strict(),
+  PublishFailed,
+]);
+export type PublishUploadStart = z.infer<typeof PublishUploadStart>;
+
+/** `handle` names the state that one `start` made in the daemon. It is not the upload id of the server. */
+export const PublishUploadRef = z.object({ handle: z.string().min(1).max(128) }).strict();
+export type PublishUploadRef = z.infer<typeof PublishUploadRef>;
+
+export const PublishUploadPartInput = PublishUploadRef.extend({ index: z.number().int().nonnegative() });
+export type PublishUploadPartInput = z.infer<typeof PublishUploadPartInput>;
+
+/** `have`: the parts the server holds. `outdated`: the server takes no parts. */
+export const PublishUploadProbe = z.union([
+  z.object({ have: z.array(z.number().int().nonnegative()) }).strict(),
+  z.object({ outdated: z.literal(true) }).strict(),
+  PublishFailed,
+]);
+export type PublishUploadProbe = z.infer<typeof PublishUploadProbe>;
+
+export const PublishUploadPart = z.union([z.object({ sent: z.number().int().nonnegative() }).strict(), PublishFailed]);
+export type PublishUploadPart = z.infer<typeof PublishUploadPart>;
+
+/** `missing`: parts to send again before the submit. `restart`: the upload starts again from its first part. */
+export const PublishUploadFinish = z.union([
+  PublishResult,
+  z.object({ missing: z.array(z.number().int().nonnegative()).min(1) }).strict(),
+  z.object({ restart: z.literal(true) }).strict(),
+]);
+export type PublishUploadFinish = z.infer<typeof PublishUploadFinish>;

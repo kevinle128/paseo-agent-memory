@@ -731,6 +731,48 @@ describe.skipIf(process.platform === "win32")("the claude and codex processes", 
     ]);
   });
 
+  it("installs the plugin on the next pass after a pass that could not run the claude shim", async () => {
+    const f = await fixture();
+    await teamPlugin(f, "pengi");
+    await ownByTeam(f, "pengi");
+    const npm = join(tmp, "npm");
+    const exe = join(npm, "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe");
+    const log = join(tmp, "calls.log");
+    await mkdir(join(exe, ".."), { recursive: true });
+    const shim = join(npm, "claude.cmd");
+    await writeFile(
+      shim,
+      '@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe"   %*\r\n',
+    );
+    // As on Windows, the shim is what the search finds; the native program it names is what runs.
+    const home = f.homeApi({ platform: "win32", detect: async () => ["claude"], findClaude: async () => shim });
+
+    const first = await home.reconcile();
+
+    expect(first.limitations).toContainEqual(expect.objectContaining({ code: "claude_plugin_command_failed", targetId: "claude" }));
+    expect(await exists(log)).toBe(false);
+
+    await writeFile(
+      exe,
+      [
+        "#!/bin/sh",
+        `echo "$*" >> '${log}'`,
+        'case "$*" in',
+        '  "plugin marketplace list --json"|"plugin list --json") echo "[]" ;;',
+        '  *) echo "{}" ;;',
+        "esac",
+      ].join("\n"),
+    );
+    await chmod(exe, 0o755);
+
+    const second = await home.reconcile();
+
+    const calls = (await readFile(log, "utf8")).trim().split("\n");
+    expect(calls).toContain(`plugin marketplace add --json ${join(f.home, ".agent-memory", "marketplaces", "claude")}`);
+    expect(calls.some((line) => line.startsWith("plugin install") && line.includes(ID))).toBe(true);
+    expect(second.limitations.map((row) => row.code)).not.toContain("claude_plugin_command_failed");
+  });
+
   describe("links in the folders the flow writes", () => {
     const codexOf = (f: Fixture) => join(f.home, ".agent-memory", "marketplaces", "codex");
     const claudeOf = (f: Fixture) => join(f.home, ".agent-memory", "marketplaces", "claude");

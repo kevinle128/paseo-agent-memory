@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { codexHookCommand, createHooksList, migrateCodexHooks, removeMovedHooks, settleCodexHooks, stripConfig, type HooksList } from "../server/codex-hooks";
+import { codexHookCommand, createHooksList, migrateCodexHooks, removeMovedHooks, settleCodexHooks, stripConfig, type HooksList, type HooksListAnswer } from "../server/codex-hooks";
 
 const SNAKE: Record<string, string> = { SessionStart: "session_start", UserPromptSubmit: "user_prompt_submit" };
 
@@ -313,6 +313,274 @@ describe("stripConfig keeps the state of a person's own hook", () => {
     const out = stripConfig(text, OURS, "C:\\Users\\u\\.codex\\config.toml").text;
     expect(out).toContain("[hooks.state.'C:\\Users\\u\\.codex\\config.toml:session_start:0:0']\nenabled = false");
     expect(out).not.toContain("sha256:ours");
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------
+// One hooks.state key is one table, whatever its quote form is.
+
+const NEW_HASH = `sha256:${"ab".repeat(32)}`;
+
+/** Its own small TOML reader for the checks: the tables that are defined twice, and the names set twice in one table. */
+function duplicates(toml: string): string[] {
+  const escapes: Record<string, string> = { b: "\b", t: "\t", n: "\n", f: "\f", r: "\r", e: "\x1b" };
+  const decode = (value: string) =>
+    value.replace(/\\(x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|.)/g, (all, e: string) => (e.length === 1 ? (escapes[e] ?? e) : parseInt(e.slice(1), 16) <= 0x10ffff ? String.fromCodePoint(parseInt(e.slice(1), 16)) : all));
+  const part = /"((?:[^"\\]|\\.)*)"|'([^']*)'|([A-Za-z0-9_-]+)/g;
+  const parts = (text: string) => [...text.matchAll(part)].map((m) => (m[1] !== undefined ? decode(m[1]) : (m[2] ?? m[3]!)));
+  const seen = new Set<string>();
+  const twice: string[] = [];
+  let table = "";
+  let elements = 0;
+  const note = (id: string) => (seen.has(id) ? twice.push(id) : seen.add(id));
+  for (const line of toml.split(/\r?\n/)) {
+    const header = /^\s*\[(\[?)((?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\]"'#])+)\]\]?\s*(?:#.*)?$/.exec(line);
+    const name = /^\s*("(?:[^"\\]|\\.)*"|'[^']*'|[A-Za-z0-9_-]+)\s*=/.exec(line);
+    if (header) {
+      table = JSON.stringify(parts(header[2]!));
+      if (header[1]) table += `#${elements++}`;
+      else note(table);
+    } else if (name) note(`${table} ${parts(name[1]!)[0]}`);
+  }
+  return twice;
+}
+
+const literalTable = (key: string) => `[hooks.state.'${key}']`;
+const basicTable = (key: string) => `[hooks.state."${key.replace(/\\/g, "\\\\")}"]`;
+const table = (header: string, ...lines: string[]) => `${[header, ...lines].join("\n")}\n\n`;
+const PERSON = 'model = "gpt-6.2-sol"\n# my own note\n\n';
+const PERSON_END = '[projects."/work/app"]\ntrust_level = "trusted"\n';
+
+/** hooks.json with a hook of the person and both of ours, so ours are `session_start:1:0` and `user_prompt_submit:0:0`. */
+const movedHooks = (command: string) => ({
+  hooks: {
+    ...userHooksJson().hooks,
+    SessionStart: [...userHooksJson().hooks.SessionStart, { matcher: "startup|resume|clear|fork", hooks: [{ type: "command", command, timeout: 5 }] }],
+    UserPromptSubmit: [{ hooks: [{ type: "command", command, timeout: 5 }] }],
+  },
+});
+
+/** A home with both hooks moved, and the two keys Codex gives them. `spell` changes how the path is written. */
+async function moved(spell: (path: string) => string = (path) => path) {
+  const one = await setup({});
+  await writeFile(join(one.codexDir, "hooks.json"), JSON.stringify(movedHooks(one.command), null, 2) + "\n");
+  const file = spell(join(one.codexDir, "hooks.json"));
+  const configFile = join(one.codexDir, "config.toml");
+  return {
+    ...one,
+    configFile,
+    session: `${file}:session_start:1:0`,
+    prompt: `${file}:user_prompt_submit:0:0`,
+    config: () => readFile(configFile, "utf8"),
+    backups: async () => (await readdir(one.codexDir)).filter((name) => name.startsWith("config.toml.agent-memory-backup")),
+  };
+}
+
+/** A home whose session hook has two tables: a literal one, then a basic one. */
+async function doubled() {
+  const home = await moved();
+  const original =
+    PERSON +
+    table(literalTable(home.session), "enabled = false", 'trusted_hash = "sha256:old"') +
+    table(basicTable(home.prompt), 'trusted_hash = "sha256:prompt"') +
+    table(basicTable(home.session), 'trusted_hash = "sha256:dup"') +
+    PERSON_END;
+  await writeFile(home.configFile, original);
+  return { ...home, original };
+}
+
+const listOf = (command: string, keys: string[], status = (_key: string) => "untrusted"): HooksList =>
+  vi.fn(async () => ({ errors: 0, hooks: keys.map((key) => ({ key, hash: NEW_HASH, command, status: status(key) })) }));
+const count = (text: string, part: string) => text.split(part).length - 1;
+
+/** The one-table result of the doubled file: the person's values and lines stay. */
+async function expectRepaired(home: Awaited<ReturnType<typeof doubled>>) {
+  const config = await home.config();
+  expect(duplicates(config)).toEqual([]);
+  expect(count(config, ":session_start:1:0")).toBe(1);
+  expect(config).toContain(`${literalTable(home.session)}\nenabled = false\ntrusted_hash = `);
+  expect(config).toContain(PERSON);
+  expect(config).toContain(PERSON_END);
+}
+
+const REFUSALS: HooksListAnswer[] = [{ errors: 1, hooks: [] }, "no_answer"];
+
+describe("one hooks.state key is one table", () => {
+  const WINDOWS = "C:\\Users\\u\\.codex\\hooks.json";
+  const session = `${WINDOWS}:session_start:1:0`;
+  const prompt = `${WINDOWS}:user_prompt_submit:0:0`;
+
+  it("leaves a healthy file with literal keys as it is", async () => {
+    const home = await moved();
+    const original = PERSON + table(literalTable(session), `trusted_hash = "${NEW_HASH}"`) + table(literalTable(prompt), `trusted_hash = "${NEW_HASH}"`);
+    await writeFile(home.configFile, original);
+
+    const outcome = await migrateCodexHooks({ ...home, list: listOf(home.command, [session, prompt]), now: 1 });
+
+    expect(outcome).toBe("unchanged");
+    expect(await home.config()).toBe(original);
+    expect(await home.backups()).toEqual([]);
+  });
+
+  it("puts the new hash of an untrusted hook into its literal table", async () => {
+    const home = await moved();
+    await writeFile(home.configFile, PERSON + table(literalTable(session), "enabled = true", 'trusted_hash = "sha256:old"') + table(literalTable(prompt), `trusted_hash = "${NEW_HASH}"`));
+
+    await settleCodexHooks({ ...home, list: listOf(home.command, [session, prompt], (key) => (key === session ? "modified" : "trusted")), now: 1 });
+
+    const config = await home.config();
+    expect(duplicates(config)).toEqual([]);
+    expect(config).toContain(`${literalTable(session)}\nenabled = true\ntrusted_hash = "${NEW_HASH}"`);
+    expect(count(config, "session_start")).toBe(1);
+  });
+
+  it("finds a header with a trailing comment and CRLF line ends, and keeps the line ends", async () => {
+    const home = await moved();
+    const original = (PERSON + table(`${basicTable(session)} # note`, "enabled = true", 'trusted_hash = "sha256:old"') + table(basicTable(prompt), `trusted_hash = "${NEW_HASH}"`)).replace(/\n/g, "\r\n");
+    await writeFile(home.configFile, original);
+
+    await settleCodexHooks({ ...home, list: listOf(home.command, [session, prompt], (key) => (key === session ? "modified" : "trusted")), now: 1 });
+
+    const config = await home.config();
+    expect(duplicates(config)).toEqual([]);
+    expect(config).toBe(original.replace("sha256:old", NEW_HASH));
+  });
+
+  it("finds the table of a key that has a bracket in its path", async () => {
+    const home = await moved();
+    const inBrackets = "C:\\Users\\u [1]\\.codex\\hooks.json";
+    const keys = [`${inBrackets}:session_start:1:0`, `${inBrackets}:user_prompt_submit:0:0`];
+    await writeFile(home.configFile, keys.map((key) => table(literalTable(key), 'trusted_hash = "sha256:old"')).join(""));
+
+    await settleCodexHooks({ ...home, list: listOf(home.command, keys), now: 1 });
+
+    const config = await home.config();
+    expect(duplicates(config)).toEqual([]);
+    expect(count(config, "[hooks.state")).toBe(2);
+    expect(count(config, NEW_HASH)).toBe(2);
+  });
+
+  it("repairs a doubled file, backs up the original, and changes nothing on the next run", async () => {
+    const home = await doubled();
+    const list = fakeList(home.codexDir, home.command);
+
+    expect(await migrateCodexHooks({ ...home, list, now: 1 })).toBe("migrated");
+
+    await expectRepaired(home);
+    const backups = await home.backups();
+    expect(backups).toHaveLength(1);
+    expect(await readFile(join(home.codexDir, backups[0]!), "utf8")).toBe(home.original);
+    const repaired = await home.config();
+    expect(await migrateCodexHooks({ ...home, list, now: 2_000_000 })).toBe("unchanged");
+    expect(await home.config()).toBe(repaired);
+    expect(await home.backups()).toHaveLength(1);
+  });
+
+  it.each(["\n", ""])("keeps CRLF line ends and adds no blank line when the removed table is the last one (file end %j)", async (end) => {
+    const home = await moved();
+    const lines = PERSON + table(literalTable(home.session), "enabled = false", 'trusted_hash = "sha256:old"') + table(basicTable(home.prompt), 'trusted_hash = "sha256:prompt"');
+    const original = `${lines}${basicTable(home.session)} # second copy\ntrusted_hash = "sha256:dup"\ncustom = 1${end}`.replace(/\n/g, "\r\n");
+    await writeFile(home.configFile, original);
+    const list = fakeList(home.codexDir, home.command);
+    const blankRun = (text: string) => Math.max(0, ...text.replace(/\r\n$/, "").split(/\r?\n/).map((line) => (line === "" ? "b" : "x")).join("").split("x").map((run) => run.length));
+
+    await migrateCodexHooks({ ...home, list, now: 1 });
+
+    const config = await home.config();
+    expect(config).not.toMatch(/(?<!\r)\n/);
+    expect(config).not.toMatch(/\r(?!\n)/);
+    expect(blankRun(config)).toBeLessThanOrEqual(blankRun(original));
+    expect(config.endsWith("\r\n\r\n")).toBe(false);
+    expect(config.endsWith("\r\n")).toBe(end !== "");
+    expect(duplicates(config)).toEqual([]);
+    expect(config).toContain('\r\n# second copy\r\n# trusted_hash = "sha256:dup"\r\ncustom = 1\r\n');
+    await migrateCodexHooks({ ...home, list, now: 2_000_000 });
+    expect(await home.config()).toBe(config);
+  });
+
+  it("sees one key in every escape form of a basic string, and keeps the comment of the removed header", async () => {
+    const home = await moved((path) => path.replace(/\//g, "\\"));
+    const escaped = `${basicTable(home.session).replace("session_start", "sessio\\u006e_start")} # second copy`;
+    const original = PERSON + table(literalTable(home.session), "enabled = false", 'trusted_hash = "sha256:old"') + table(basicTable(home.prompt), 'trusted_hash = "sha256:prompt"') + table(escaped, 'trusted_hash = "sha256:dup"') + PERSON_END;
+    await writeFile(home.configFile, original);
+
+    expect(await migrateCodexHooks({ ...home, list: listOf(home.command, [home.session, home.prompt]), now: 1 })).toBe("migrated");
+
+    await expectRepaired({ ...home, original });
+    expect(await home.config()).toContain("\n# second copy\n");
+  });
+
+  it("keeps every line of the later table, and the first value wins a conflict", async () => {
+    const home = await moved();
+    await writeFile(
+      home.configFile,
+      table(literalTable(home.session), "enabled = false", "# person note", 'trusted_hash = "old"') +
+        table(basicTable(home.prompt), 'trusted_hash = "sha256:prompt"') +
+        table(basicTable(home.session), 'trusted_hash = "x"', "custom = [1, 2]", "# later note", "enabled = true"),
+    );
+
+    await migrateCodexHooks({ ...home, list: fakeList(home.codexDir, home.command), now: 1 });
+
+    const config = await home.config();
+    expect(duplicates(config)).toEqual([]);
+    const lines = ["enabled = false", "# person note", `trusted_hash = "${NEW_HASH}"`, "", '# trusted_hash = "x"', "custom = [1, 2]", "# later note", "# enabled = true"].filter(Boolean);
+    expect(config).toContain([literalTable(home.session), ...lines].join("\n"));
+  });
+
+  it.each(["a.b = 1", "list = [", 'text = """'])("leaves both tables as they are when one has a line it cannot read safely: %s", async (line) => {
+    const home = await moved();
+    const original = table(literalTable(home.session), 'trusted_hash = "sha256:old"') + table(basicTable(home.prompt), 'trusted_hash = "sha256:prompt"') + table(basicTable(home.session), line);
+    await writeFile(home.configFile, original);
+
+    await migrateCodexHooks({ ...home, list: fakeList(home.codexDir, home.command), now: 1 });
+
+    expect(await home.config()).toBe(original);
+  });
+
+  it.each(REFUSALS)("repairs a doubled file that Codex refuses to read (%o)", async (refusal) => {
+    const home = await doubled();
+    const real = fakeList(home.codexDir, home.command);
+    const list: HooksList = async () => (duplicates(await home.config()).length > 0 ? refusal : real());
+
+    expect(await migrateCodexHooks({ ...home, list, now: 1 })).toBe("migrated");
+
+    await expectRepaired(home);
+    expect(await home.config()).toContain(`trusted_hash = "${NEW_HASH}"`);
+  });
+
+  it.each(REFUSALS)("keeps the repair when the move fails, and the next run changes nothing (%o)", async (refusal) => {
+    const home = await doubled();
+    const list: HooksList = async () => refusal;
+
+    expect(await migrateCodexHooks({ ...home, list, now: 1 })).toBe("failed");
+
+    await expectRepaired(home);
+    const backups = await home.backups();
+    expect(backups).toHaveLength(1);
+    expect(await readFile(join(home.codexDir, backups[0]!), "utf8")).toBe(home.original);
+    const repaired = await home.config();
+    expect(await migrateCodexHooks({ ...home, list, now: 2_000_000 })).toBe("unchanged");
+    expect(await home.config()).toBe(repaired);
+    expect(await home.backups()).toHaveLength(1);
+  });
+
+  it("leaves a doubled table of the person's own hook as it is", async () => {
+    const home = await moved();
+    const foreign = `${join(home.codexDir, "hooks.json")}:session_start:0:0`;
+    const mine = table(literalTable(foreign), 'trusted_hash = "sha256:mine"') + table(basicTable(foreign), "enabled = false") + table('[hooks.state."\\U00110000"]', "enabled = true");
+    const original = mine + table(basicTable(home.session), `trusted_hash = "${NEW_HASH}"`) + table(basicTable(home.prompt), `trusted_hash = "${NEW_HASH}"`);
+    await writeFile(home.configFile, original);
+
+    await migrateCodexHooks({ ...home, list: fakeList(home.codexDir, home.command), now: 1 });
+
+    expect(await home.config()).toBe(original);
+    expect(duplicates(original)).toHaveLength(1);
+  });
+
+  it("moves the state of a hook to its new place when the key spells its index with escapes", () => {
+    const header = '[hooks.state."/home/u/.codex/config.toml:sessio\\u006e_start:1:0"] # mine';
+    const text = [hookTable("SessionStart", OURS), hookTable("SessionStart", "echo mine"), header, "enabled = false"].join("\n");
+    expect(stripConfig(text, OURS, HOME_CONFIG).text).toContain('[hooks.state."/home/u/.codex/config.toml:session_start:0:0"] # mine\nenabled = false');
   });
 });
 

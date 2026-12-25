@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.18.1](https://github.com/kevinle128/paseo-agent-memory/compare/v0.18.0...v0.18.1) (2026-12-25)
+
+
+### Bug Fixes
+
+* build the workspace hash from the git index, not from every file ([#109](https://github.com/kevinle128/paseo-agent-memory/issues/109)) ([6f70d19](https://github.com/kevinle128/paseo-agent-memory/commit/6f70d190c33abf3df446deb845a68acac4aed350))
+* run a native claude.exe through its npm shim and keep one Codex trust table per hook ([#112](https://github.com/kevinle128/paseo-agent-memory/issues/112)) ([54e83c2](https://github.com/kevinle128/paseo-agent-memory/commit/54e83c23a79cb98907e1fed9cb66894daff4fa00))
+
 ## [0.18.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.17.2...v0.18.0) (2026-12-25)
 
 

@@ -101,7 +101,6 @@ import { createStore } from "./server/store";
 import { createSkillCopies } from "./server/skill-copies";
 import { createTeamUpdateCheck, passSettled, TEAM_UPDATE_CHECK_MS } from "./server/team-update-check";
 import { createWorkQueue } from "./server/work-queue";
-import { createCredentialSessionReload } from "./server/credential-session-reload";
 
 // Under the 2 s the Paseo fork gives one plugin for the hook.
 const RECALL_BUDGET_MS = 1_500;
@@ -150,7 +149,6 @@ export default function contribute(server: PluginServerContext) {
 
   const store = createStore(dir);
   const paths = resolvePaths();
-  const credentialSessionReload = createCredentialSessionReload((message) => console.error(message));
   const readSettings = async () => toMachineSettings(await settings.read());
   const enqueue = createWorkQueue();
   const managedHome = createManagedHome({
@@ -371,7 +369,6 @@ export default function contribute(server: PluginServerContext) {
     readSettingsOrigin: async () => toMachineSettings(await settings.read()).origin,
     now: Date.now,
     log: (message) => console.error(message),
-    credentialApplied: (tool) => credentialSessionReload.applied(tool),
     onSkillCopies: (cause) => (cause === "open" ? skillCopies.opened() : skillCopies.nudged()),
   });
   const machine = createLoginMachine({
@@ -473,8 +470,6 @@ export default function contribute(server: PluginServerContext) {
   );
   // Before Paseo checks that the provider is available: Antigravity's check needs a login that has not ended.
   server.addHook("agent.create.before", deviceAgent.agentCreateHook);
-  server.addHook("agent.close.after", async ({ agent }) => credentialSessionReload.forget(agent.id));
-  server.addHook("agent.archive.after", async ({ agent }) => credentialSessionReload.forget(agent.id));
   // Registered before the hooks below: the plugin host awaits the handlers of one invocation in order, so the reporter
   // handles an event first and is never delayed by the capture handler. It only queues the event and returns.
   const taskSessions = createTaskSessionReporter({
@@ -505,8 +500,6 @@ export default function contribute(server: PluginServerContext) {
       deviceAgent.stripHook,
     ),
   );
-  // After the open chain: its account step may apply a login, and a session must not count that one as a later rotation.
-  server.addHook("agent.open.before", credentialSessionReload.openedSession);
   // Its own callback: the open chain above is not touched, and a failure here never stops a session from opening.
   server.addHook("agent.open.before", createTeamToolHook(createTeamAgentTool({ store, send: (input) => teamChanges.send(input) })));
   // A closed or archived Paseo agent no longer counts as a running session of its Client Type.

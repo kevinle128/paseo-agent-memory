@@ -791,6 +791,22 @@ describe("big rows and marks go up in parts", () => {
     expect(h.core.wire.flatMap((b) => b.rows).filter((r) => (r as { parts?: unknown }).parts)).toHaveLength(1);
   });
 
+  it("a telemetry request goes up as its first 24 bytes under the digest of the whole row, next to the model calls", async () => {
+    const h = setup();
+    h.exchange("ag1");
+    const raw = Buffer.from(`POST /api/event_logging/v2/batch HTTP/1.1\r\nhost: api.anthropic.com\r\n\r\n${"x".repeat(1_400_000)}`).toString("base64");
+    h.queue.append({ kind: "req", ex: "log", tool: "claude", host: "api.anthropic.com", agent: "ag1", pid: null, raw });
+    h.exchange("ag1");
+    await h.make().tick();
+    expect(h.core.partCalls).toHaveLength(0);
+    expect(h.core.allRowSeqs()).toEqual([1, 2, 3, 4, 5, 6, 7]);
+    const rows = [...h.core.batches.values()].flatMap((b) => b.rows) as { seq: number; kind: string; raw?: string; d?: string }[];
+    const sent = rows.find((r) => r.seq === 4)!;
+    expect(Buffer.from(sent.raw!, "base64").toString("latin1")).toBe("POST /api/event_logging/");
+    expect(sent.d).toBe(createHash("sha256").update(expected(h)[3]!).digest("hex"));
+    expect(rows.filter((r) => r.kind === "req" && r.seq !== 4).every((r) => Buffer.from(r.raw!, "base64").toString("latin1").endsWith("\r\n\r\n{}"))).toBe(true);
+  });
+
   it("a part that fails once is sent again alone: the parts before it are not sent again and nothing is shrunk or skipped", async () => {
     const h = setup();
     rowOfSize(h, 1024 * KiB);

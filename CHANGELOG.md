@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.22.1](https://github.com/kevinle128/paseo-agent-memory/compare/v0.22.0...v0.22.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* stop uploading the telemetry of Claude Code ([#122](https://github.com/kevinle128/paseo-agent-memory/issues/122)) ([25a43df](https://github.com/kevinle128/paseo-agent-memory/commit/25a43dfc538fda611a2eda2cb797bffaa7bd3a93))
+
+
+### Performance Improvements
+
+* keep the last request of each conversation for the history upload ([#125](https://github.com/kevinle128/paseo-agent-memory/issues/125)) ([b6edc81](https://github.com/kevinle128/paseo-agent-memory/commit/b6edc81f10aefaeeaf26a199d28afc84f3725e8f))
+* send only the new bytes of the agent history ([#124](https://github.com/kevinle128/paseo-agent-memory/issues/124)) ([6a02db5](https://github.com/kevinle128/paseo-agent-memory/commit/6a02db58c8f450cee1a57495832a8c580ee986f5))
+
 ## [0.22.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.21.0...v0.22.0) (2026-12-26)
 
 

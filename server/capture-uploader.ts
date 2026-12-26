@@ -215,6 +215,9 @@ const STALL_TICKS = 3;
 /** The room the rest of a batch (its header, rows and other marks) may take next to the git state of one mark in one message. */
 const HEALTH_MS = 60_000;
 
+/** The base64 of the first 24 bytes of a request: all that Core reads to tell the telemetry of a coding tool, which it does not keep. */
+const TELEMETRY_HEAD = Buffer.from("POST /api/event_logging/", "latin1").toString("base64");
+
 const sha256 = (text: string | Buffer) => createHash("sha256").update(text).digest("hex");
 const rangeKey = (r: { from: number; until?: number | null; to?: number }) => `${r.from}-${r.until ?? r.to ?? ""}`;
 const byEnd = (a: CaptureMark, b: CaptureMark) => a.end_seq - b.end_seq || a.ended_at - b.ended_at || (a.turn_id < b.turn_id ? -1 : a.turn_id > b.turn_id ? 1 : 0);
@@ -628,6 +631,13 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
     let row = redactRow(queued);
     let json = JSON.stringify(row);
     let size = Buffer.byteLength(json, "utf8");
+    if (row.kind === "req" && typeof row.raw === "string" && row.raw.startsWith(TELEMETRY_HEAD)) {
+      // The digest stays that of the whole row: Core may hold this number already, and another digest would be a conflict.
+      const d = sha256(json);
+      row = { ...row, raw: TELEMETRY_HEAD };
+      json = JSON.stringify(row);
+      return { wire: { ...row, d }, json, size: Buffer.byteLength(json, "utf8"), key: d, queued };
+    }
     if (size > MAX_ROW_BYTES) {
       const copy = await keepOriginal("capture-overflow", `${state.streamId}-${queued.seq}.jsonl`, `${JSON.stringify(queued)}\n`);
       logOnce(`capture: row ${queued.seq} above ${MAX_ROW_BYTES} bytes; original kept in ${copy}`);

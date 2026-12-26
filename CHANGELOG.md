@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.22.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.21.0...v0.22.0) (2026-12-26)
+
+
+### Features
+
+* merge two machine lines of a synced skill and pull the result with a way back ([#120](https://github.com/kevinle128/paseo-agent-memory/issues/120)) ([a6d195d](https://github.com/kevinle128/paseo-agent-memory/commit/a6d195d5399edc5751f081006ca511747e7433a0))
+
 ## [0.21.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.20.0...v0.21.0) (2026-12-25)
 
 

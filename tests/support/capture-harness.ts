@@ -2,12 +2,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
-import { gzipSync } from "node:zlib";
+import { brotliDecompressSync, gzipSync } from "node:zlib";
 import { afterEach } from "vitest";
 import { openQueue } from "../../server/recorder-queue.mjs";
 import { CAPTURE_MESSAGE_BYTES } from "../../server/capture-transport";
 import { type GitBlob, type GitBlobRef, type GitCapture, type GitManifest } from "../../server/capture-git";
-import { createCaptureUploader, type CaptureBatchBody, type CapturePart, type CaptureReply, type PartRef, type Range, type RowRef, type WireMark } from "../../server/capture-uploader";
+import { createCaptureUploader, type CaptureBatchBody, type CapturePart, type CaptureReply, type PartRef, type PackedRow, type Range, type RowRef, type WireMark } from "../../server/capture-uploader";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -54,6 +54,11 @@ export class FakeCore {
   /** Parts staged by the part route, by `stream:seq:upload_id`, then by index. */
   staged = new Map<string, Map<number, string>>();
   partCalls: CapturePart[] = [];
+  /** Core takes packed rows and says so; `forgets` makes it lose the rows that packed ones copy from. */
+  packs = false;
+  forgets = false;
+  /** The whole rows Core stored, by stream and number. */
+  whole = new Map<string, Record<string, unknown>>();
   /** Every body that reached the batch route, as sent (references not yet resolved). */
   wire: CaptureBatchBody[] = [];
   /** An answer for a part that Core refuses, "throw" for a lost connection, or null to take it. */
@@ -168,8 +173,29 @@ export class FakeCore {
         ? { ...wire, rows: wire.rows.map((r) => ((r as RowRef).parts ? { ...JSON.parse(built.text), d: (r as RowRef).d } : r)) }
         : { ...wire, turns: wire.turns.map((m) => (m === markRef ? { ...m, injected: built.text } : m)) };
     }
-    return this.accept(b);
+    const rows: Record<string, unknown>[] = [];
+    for (const r of b.rows) {
+      const row = (r as PackedRow).pack ? this.unpack(b.stream_id, r as PackedRow, rows) : (r as Record<string, unknown>);
+      if (!row) return { status: 400, code: "invalid_param" };
+      rows.push(row);
+    }
+    const reply = await this.accept({ ...b, rows: rows as CaptureBatchBody["rows"] });
+    if (reply.status === 200) for (const r of rows) this.whole.set(`${b.stream_id}:${r.seq}`, r);
+    return reply;
   };
+
+  /** The row that a packed one stands for, or null when it cannot be rebuilt or does not match its digest. */
+  private unpack(stream: string, r: PackedRow, batch: Record<string, unknown>[]): Record<string, unknown> | null {
+    const { row, base, ops, data } = r.pack;
+    const from = base === undefined || this.forgets ? undefined : (batch.find((b) => b.seq === base) ?? this.whole.get(`${stream}:${base}`));
+    if (!this.packs || (base !== undefined && !from)) return null;
+    const bytes = Buffer.from(String(from?.raw ?? ""), "base64");
+    const fresh = brotliDecompressSync(Buffer.from(data, "base64"));
+    let at = 0;
+    const out = ops.flatMap(([n, b, len]) => [fresh.subarray(at, (at += n)), bytes.subarray(b, b + len)]);
+    const whole = { ...row, raw: Buffer.concat([...out, fresh.subarray(at)]).toString("base64") };
+    return sha(JSON.stringify(whole)) === r.d ? { ...whole, d: r.d } : null;
+  }
 
   private covered(b: CaptureBatchBody): boolean {
     let next = b.from_seq;
@@ -259,6 +285,7 @@ export class FakeCore {
       gaps: s.gaps.map((g) => ({ ...g })),
       buffered: s.pieces.size,
       resend: this.resend,
+      ...(this.packs ? { packs: true } : {}),
       missing: lowest && s.pieces.size >= 5 ? [{ from: s.through + 1, to: lowest.from_seq - 1 }] : [],
     };
     this.replies.push(out);

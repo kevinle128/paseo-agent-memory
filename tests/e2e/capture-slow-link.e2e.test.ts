@@ -158,6 +158,29 @@ describe.skipIf(!E2E)("capture over the device channel on a slow or cutting rout
     expect(order).toEqual([...order].sort((a, b) => a - b));
   }, 400_000);
 
+  it("a growing conversation goes up with each part of it once, and Core holds every request exactly", async () => {
+    const w = await workspace();
+    const core = await startCore(process.env.PAM_E2E_CORE_DIR!, w.work, nextPort++);
+    const info = await core.info();
+    const { up, channel, logs } = await uploaderFor(w.root, w.queueDir, core.port, info.deviceKey);
+    small(w.queue, 1, "a");
+    expect(await drain(up, w.queueDir, 60_000)).toBe(true);
+    const said: string[] = [];
+    // The 20th message is large, so that its new bytes alone need parts.
+    for (let i = 0; i < 40; i++) {
+      said.push(random(i === 20 ? 300 * KiB : 4 * KiB));
+      row(w.queue, `talk-${i}`, Buffer.from(`POST /v1/messages HTTP/1.1\r\nauthorization: Bearer SECRET\r\nx-id: ${random(9)}\r\n\r\n${JSON.stringify({ messages: said })}`).toString("base64"));
+    }
+    await up.noteTurnEnd({ tool: "claude", session: AGENT, agent: AGENT });
+    expect(await drain(up, w.queueDir, 120_000)).toBe(true);
+    const rows = await exportedRows(core);
+    for (let seq = 1; seq <= lastSeq(w.queueDir)!; seq++) sameRow(rows, w.queueDir, seq);
+    await everyRowOnce(core, w.queueDir);
+    expect(logs.filter((l) => l.includes("refused"))).toEqual([]);
+    // 460 KiB of new bytes; whole requests would be more than 9 MB.
+    expect(channel.sizes.reduce((a, b) => a + b, 0)).toBeLessThan(800 * KiB);
+  }, 240_000);
+
   it("a heartbeat and an account request are answered while a big row goes up at 10 KiB/s, and the channel is never closed", async () => {
     const w = await workspace();
     const core = await startCore(process.env.PAM_E2E_CORE_DIR!, w.work, nextPort++);

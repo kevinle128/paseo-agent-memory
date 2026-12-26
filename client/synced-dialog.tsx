@@ -1,16 +1,17 @@
-/** The two read-only views of the owner's synced skills: what differs between two versions, and how to rename one of two skills of one name. */
+/** The views of the owner's synced skills: what differs between two versions, with the way to a merge, and how to rename one of two skills of one name. */
 import { useEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { useRpc, useTranslation } from "@getpaseo/plugin/client";
 import { Modal } from "@getpaseo/plugin/client/ui";
 import { InventoryHarnessId } from "../shared/inventory";
-import { skillsSyncedCompareRpc } from "../shared/rpc";
-import type { SyncedCompare, SyncedCompareInput } from "../shared/skill-synced";
+import { skillsSyncedCompareRpc, skillsSyncedMergePrepareRpc } from "../shared/rpc";
+import type { SyncedCompare, SyncedCompareInput, SyncedMergeInput, SyncedMergePrepare } from "../shared/skill-synced";
 import { ChangeViewer } from "./change-viewer";
 import { useMachineInSentence } from "./machine-in-sentence";
 import { messages } from "./messages";
 import type { useStyles } from "./skill-hub-screen";
-import { shortDate, type ComparePair, type CompareSide, type RenameSteps } from "./skill-hub-view";
+import { shortDate, shortMachineName, type ComparePair, type CompareSide, type RenameSteps } from "./skill-hub-view";
+import { useMergeRefusalText, type SyncedMergeTarget } from "./synced-merge-dialog";
 
 type Styles = ReturnType<typeof useStyles>;
 
@@ -47,7 +48,107 @@ function DialogButton({ label, onPress, styles, primary = false }: { label: stri
   );
 }
 
-function CompareView({ teamId, pair, styles, onRename, onClose }: { teamId: string; pair: ComparePair; styles: Styles; onRename: () => void; onClose: () => void }) {
+/** The line of this machine and the other one, of a skill changed on two machines; null when this machine has none. */
+function mergeSides(teamId: string, pair: ComparePair): { input: SyncedMergeInput; other: CompareSide } | null {
+  if (pair.kind !== "diverged") return null;
+  // The newer line first, for the case that both are on this machine.
+  const mine = [pair.right, pair.left].find((side) => side.machine.own);
+  if (!mine) return null;
+  const other = mine === pair.left ? pair.right : pair.left;
+  return { input: { teamId, skillId: mine.skillId, mineVersion: mine.version, otherVersion: other.version }, other };
+}
+
+/** What the merge would take and ask, read once: the caller keys the view by its pair. Null reads nothing. */
+function useMergePlan(input: SyncedMergeInput | null): { state: "loading" } | SyncedMergePrepare {
+  const prepare = useRpc(skillsSyncedMergePrepareRpc);
+  const [loaded, setLoaded] = useState<{ state: "loading" } | SyncedMergePrepare>({ state: "loading" });
+  useEffect(() => {
+    if (input) void prepare(input).then(setLoaded, () => setLoaded({ state: "error", code: "read_failed" }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  return loaded;
+}
+
+/** The merge of a skill changed on two machines: here when this machine holds one of the lines, else where to open it. */
+function MergeEntry({
+  pair,
+  sides,
+  plan,
+  styles,
+  onMerge,
+  onClose,
+}: {
+  pair: ComparePair;
+  sides: ReturnType<typeof mergeSides>;
+  plan: ReturnType<typeof useMergePlan>;
+  styles: Styles;
+  onMerge: (target: SyncedMergeTarget) => void;
+  onClose: () => void;
+}) {
+  const { t } = useTranslation(messages);
+  const inSentence = useMachineInSentence();
+  const refusalText = useMergeRefusalText();
+  const { left, right, name } = pair;
+  // The text says "máy" once, so the first name stands alone and the second is named as in any sentence.
+  if (!sides) return <Text style={styles.text}>{t("synced.merge.elsewhere", { a: shortMachineName(left.machine), b: inSentence(right.machine) })}</Text>;
+  if (plan.state === "loading") return <Text style={styles.muted}>{t("merge.loading")}</Text>;
+  if (plan.state !== "ok") return <Text style={styles.error}>{refusalText(plan, name)}</Text>;
+
+  const { input, other } = sides;
+  const oneSide = plan.files.filter((file) => file.state === "auto" && file.side !== "both").length;
+  const both = plan.files.filter((file) => file.state === "auto" && file.side === "both").length;
+  const lines = [
+    ...(oneSide === 0 ? [] : [oneSide === 1 ? t("synced.merge.oneSideOne") : t("synced.merge.oneSideMany", { count: oneSide })]),
+    // Changed on both machines in different places, so it needs no answer.
+    ...(both === 0 ? [] : [both === 1 ? t("merge.autoOne") : t("merge.autoMany", { count: both })]),
+    ...plan.files
+      .filter((file) => file.state === "conflict")
+      .map(({ path, binary, conflicts }) => {
+        if (conflicts.length === 0) return binary ? t("synced.merge.binary", { path }) : t("merge.wholeTitle", { path });
+        return conflicts.length === 1 ? t("synced.merge.placesOne", { path }) : t("synced.merge.placesMany", { path, count: conflicts.length });
+      }),
+    t("synced.merge.nothingUntil"),
+  ];
+  return (
+    <View style={{ gap: 8 }}>
+      <Text style={styles.strong}>{t("synced.merge.title")}</Text>
+      <Text style={styles.text}>{t("synced.merge.intro", { mine: input.mineVersion, other: input.otherVersion, machine: inSentence(other.machine), base: plan.baseVersion })}</Text>
+      {lines.map((line, index) => (
+        <Text key={index} style={styles.muted}>{`• ${line}`}</Text>
+      ))}
+      <View style={styles.row}>
+        <Pressable
+          testID="synced-merge"
+          accessibilityRole="button"
+          accessibilityLabel={t("synced.merge.button")}
+          onPress={() => onMerge({ ...input, name, otherMachine: other.machine })}
+          style={styles.primary}
+        >
+          <Text style={styles.primaryText}>{t("synced.merge.button")}</Text>
+        </Pressable>
+        <Pressable testID="synced-merge-close" accessibilityRole="button" accessibilityLabel={t("changes.close")} onPress={onClose} style={styles.ghost}>
+          <Text style={styles.text}>{t("changes.close")}</Text>
+        </Pressable>
+      </View>
+    </View>
+  );
+}
+
+function CompareView({
+  teamId,
+  pair,
+  styles,
+  onRename,
+  onMerge,
+  onClose,
+}: {
+  teamId: string;
+  pair: ComparePair;
+  styles: Styles;
+  onRename: () => void;
+  onMerge: (target: SyncedMergeTarget) => void;
+  onClose: () => void;
+}) {
   const { t } = useTranslation(messages);
   const harnessLabel = useHarnessLabel();
   const inSentence = useMachineInSentence();
@@ -61,6 +162,9 @@ function CompareView({ teamId, pair, styles, onRename, onClose }: { teamId: stri
     if (pair.kind === "diverged" && machine.own && machine.name !== null) return t("synced.compare.thisNamed", { name: machine.name });
     return inSentence(machine);
   };
+  const sides = mergeSides(teamId, pair);
+  const plan = useMergePlan(sides?.input ?? null);
+  const base = pair.kind === "diverged" && loaded.state === "ok" ? (loaded.base ?? null) : null;
   const box = (side: CompareSide) => {
     const title = { name: pair.name, machine: machineLabel(side) };
     return (
@@ -73,6 +177,9 @@ function CompareView({ teamId, pair, styles, onRename, onClose }: { teamId: stri
             {side.at === null ? t("synced.version", { n: side.version }) : t("synced.versionDate", { n: side.version, date: shortDate(side.at) })}
           </Text>
         </View>
+        {base === null ? null : (
+          <Text style={styles.muted}>{t("synced.compare.after", { machine: side.machine.own ? t("synced.thisMachineInline") : inSentence(side.machine), k: base })}</Text>
+        )}
         {side.firstAt === null ? null : (
           <Text style={styles.muted}>
             {t(pair.kind === "names" && pair.laterKnown && side === pair.right ? "synced.compare.firstSentLater" : "synced.compare.firstSent", { date: shortDate(side.firstAt) })}
@@ -87,7 +194,11 @@ function CompareView({ teamId, pair, styles, onRename, onClose }: { teamId: stri
   return (
     <View style={{ gap: 12 }}>
       <Text style={styles.muted}>
-        {pair.kind === "names" ? t("synced.compare.namesIntro", { left: machineLabel(pair.left), right: machineLabel(pair.right) }) : t("synced.compare.intro")}
+        {pair.kind === "names"
+          ? t("synced.compare.namesIntro", { left: machineLabel(pair.left), right: machineLabel(pair.right) })
+          : base === null
+            ? t("synced.compare.intro")
+            : `${t("synced.compare.intro")} ${t("synced.compare.shared", { k: base })}`}
       </Text>
       <View style={styles.row}>
         {box(pair.left)}
@@ -102,6 +213,7 @@ function CompareView({ teamId, pair, styles, onRename, onClose }: { teamId: stri
         </>
       ) : null}
       <Text style={styles.muted}>{t("synced.compare.readOnly")}</Text>
+      {pair.kind === "diverged" ? <MergeEntry pair={pair} sides={sides} plan={plan} styles={styles} onMerge={onMerge} onClose={onClose} /> : null}
       {pair.kind === "names" ? (
         <View style={styles.row}>
           {pair.rename ? <DialogButton primary label={t("synced.rename.button")} onPress={onRename} styles={styles} /> : null}
@@ -156,11 +268,13 @@ export function SyncedDialog({
   target,
   styles,
   onView,
+  onMerge,
   onClose,
 }: {
   target: SyncedDialogTarget | null;
   styles: Styles;
   onView: (view: SyncedDialogTarget["view"]) => void;
+  onMerge: (target: SyncedMergeTarget) => void;
   onClose: () => void;
 }) {
   const { t } = useTranslation(messages);
@@ -183,6 +297,7 @@ export function SyncedDialog({
             pair={target.pair}
             styles={styles}
             onRename={() => onView("rename")}
+            onMerge={onMerge}
             onClose={onClose}
           />
         )}

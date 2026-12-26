@@ -5,7 +5,7 @@ import type { CopyChoice } from "../shared/skill-copies";
 import { useMachineInSentence } from "./machine-in-sentence";
 import { messages } from "./messages";
 import type { useStyles } from "./skill-hub-screen";
-import { copyReasonKey, type InboxEntry, type SameNameCard } from "./skill-hub-view";
+import { copyReasonKey, type InboxEntry, type MergedCard, type SameNameCard } from "./skill-hub-view";
 import { NoticeCard, type NoticeTone } from "./skill-notice-card";
 
 export interface SkillInboxProps {
@@ -15,13 +15,15 @@ export interface SkillInboxProps {
   onChoose: (copyId: string, choice: CopyChoice) => Promise<boolean>;
   /** Opens the compare or the rename steps of two skills of one name. */
   onSameName?: (view: "compare" | "rename", card: SameNameCard) => void;
+  /** Asks before the folder of a card takes the newer version. */
+  onPull?: (card: MergedCard) => void;
 }
 
 /**
- * The notices of the Inbox: a removed server copy, two skills of one name, a held removal of team skills, or a skill
+ * The notices of the Inbox: a removed server copy, a merged new version, two skills of one name, a held removal of team skills, or a skill
  * copy to choose, arrived, waiting, failed or taken from you.
  */
-export function SkillInbox({ entries, styles, onChoose, onSameName }: SkillInboxProps) {
+export function SkillInbox({ entries, styles, onChoose, onSameName, onPull }: SkillInboxProps) {
   const { t } = useTranslation(messages);
   const inSentence = useMachineInSentence();
   const [busy, setBusy] = useState<string | null>(null);
@@ -76,7 +78,18 @@ export function SkillInbox({ entries, styles, onChoose, onSameName }: SkillInbox
       </Fragment>
     );
   };
-  const lines = (entry: Exclude<InboxEntry, { kind: "same_name" }>): { tone: NoticeTone; heading: string; name: string; note: string } => {
+  const merged = (card: MergedCard) => (
+    <NoticeCard key={card.key} testID="inbox-merged" tone="warn" heading={t("synced.card.tag")} name={t("synced.merged.title", { name: card.name })} styles={styles}>
+      <Text style={styles.text}>{t("synced.merged.body", { n: card.version, a: card.mine, b: card.other, machine: inSentence(card.machine) })}</Text>
+      <Text style={styles.warnNote}>{t("synced.merged.changed", { a: card.mine })}</Text>
+      <View style={styles.row}>
+        <Pressable testID={`inbox-pull:${card.key}`} accessibilityRole="button" accessibilityLabel={t("synced.pull.button")} onPress={() => onPull?.(card)} style={styles.primary}>
+          <Text style={styles.primaryText}>{t("synced.pull.button")}</Text>
+        </Pressable>
+      </View>
+    </NoticeCard>
+  );
+  const lines = (entry: Exclude<InboxEntry, { kind: "same_name" | "merged" }>): { tone: NoticeTone; heading: string; name: string; note: string } => {
     if (entry.kind === "sync_stopped") {
       return { tone: "bad", heading: t("synced.inboxTag"), name: entry.name ?? t("synced.deletedName"), note: t("synced.inboxBody") };
     }
@@ -105,6 +118,7 @@ export function SkillInbox({ entries, styles, onChoose, onSameName }: SkillInbox
     <View style={{ gap: 12 }}>
       {entries.map((entry) => {
         if (entry.kind === "same_name") return sameName(entry);
+        if (entry.kind === "merged") return merged(entry);
         const { tone, heading, name, note } = lines(entry);
         return (
           <NoticeCard key={entry.key} testID={`inbox-${entry.kind}`} tone={tone} heading={heading} name={name} styles={styles}>

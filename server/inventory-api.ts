@@ -317,7 +317,7 @@ export type SyncSendResult = "have" | "stopped" | "reported" | "too_large" | "re
  * The JSON of a send with files, packed one file at a time: a large folder must not hold the plugin process.
  * A Blob of Blobs copies nothing, and the request still states its length.
  */
-async function packSend({ files, ...fields }: Extract<SyncSendBody, { files: unknown }> & { user_key: string }): Promise<Blob> {
+async function packSend({ files, ...fields }: Record<string, unknown> & { files: readonly unknown[] }): Promise<Blob> {
   const parts: (string | Blob)[] = [JSON.stringify(fields).slice(0, -1), ',"files":['];
   for (const [index, file] of files.entries()) {
     await setImmediate();
@@ -462,7 +462,34 @@ function rowsOf<T>(data: unknown, schema: z.ZodType<T>): T[] {
 /** What the compare reads of a version: SKILL.md, and the paths of the other files. */
 const SyncedVersion = z.object({ content: z.string(), manifest: z.array(z.object({ path: z.string(), is_executable: z.boolean() })) });
 const SyncedFileContent = z.object({ content: z.string(), encoding: z.literal("base64") });
-const SyncedVersions = z.object({ items: z.array(z.object({ version: z.number(), created_at_ms: z.number() })) });
+/**
+ * `folder_hash` is null for a version that no sync and no merge made; an older server sends none of the last three. A
+ * value of another shape counts as none, so that it does not stop the read of the versions.
+ */
+const SyncedVersions = z.object({
+  items: z.array(
+    z.object({
+      version: z.number(),
+      created_at_ms: z.number(),
+      folder_hash: z.string().nullish().catch(null),
+      change_source: z.string().nullish().catch(null),
+      change_summary: z.array(z.string()).nullish().catch(null),
+    }),
+  ),
+});
+export type SyncedVersionRow = z.infer<typeof SyncedVersions>["items"][number];
+/** The largest page that Core gives. */
+const VERSION_PAGE = 1000;
+const SyncedMerged = z.object({ version: z.number() });
+
+/**
+ * True when the answer says that the request was turned down, so nothing was written: a client error code of Core, or
+ * a client error status with no code of Core (a body that the HTTP layer did not take).
+ */
+function isRefusal(status: number, code: number | undefined): boolean {
+  if (code !== undefined) return (code >= 400 && code < 500) || (code >= 40_000 && code < 50_000);
+  return status >= 400 && status < 500;
+}
 
 export function createInventoryApi(opts: InventoryApiOptions) {
   const doFetch = opts.fetch ?? fetch;
@@ -618,18 +645,28 @@ export function createInventoryApi(opts: InventoryApiOptions) {
   }
 
   /** The `data` of a sync route, or the `error_code` of its refusal. The body decides, never the status. It never throws. */
-  async function syncCall(route: string, origin: string, instanceId: string, key: string, body: Record<string, unknown>): Promise<{ data: unknown } | { errorCode: unknown }> {
+  async function syncCall(
+    route: string,
+    origin: string,
+    instanceId: string,
+    key: string,
+    body: Record<string, unknown>,
+    routeTimeoutMs?: number,
+  ): Promise<{ data: unknown } | { errorCode: unknown; refused: boolean }> {
     let answer;
     try {
-      answer = await send(route, `${origin}/api/v1/skill/${route}`, instanceId, key, { user_key: key, ...body });
+      const request = { user_key: key, ...body };
+      // A body with files is built from parts, so a large one is never one string.
+      const packed = Array.isArray(body.files) ? await packSend(request as typeof request & { files: unknown[] }) : request;
+      answer = await send(route, `${origin}/api/v1/skill/${route}`, instanceId, key, packed, routeTimeoutMs);
     } catch {
-      return { errorCode: undefined };
+      return { errorCode: undefined, refused: false };
     }
     const envelope = Envelope.safeParse(answer.json);
     if (answer.status === 200 && envelope.success && envelope.data.code === 0) return { data: envelope.data.data };
     const data = (envelope.success ? envelope.data.data : undefined) as { error_code?: unknown } | null | undefined;
     console.error(`${route} failed (${typeof data?.error_code === "string" ? "refused" : kindFor(answer.status, answer.json)})`);
-    return { errorCode: data?.error_code };
+    return { errorCode: data?.error_code, refused: isRefusal(answer.status, envelope.success ? envelope.data.code : undefined) };
   }
 
   async function syncAction(route: "sync/stop" | "sync/allow", origin: string, instanceId: string, key: string, teamId: string, skillId: string): Promise<SyncedAction> {
@@ -640,7 +677,55 @@ export function createInventoryApi(opts: InventoryApiOptions) {
     return { ok: false, reason: "failed" };
   }
 
+  /** The versions of a synced copy from the newest down to `downTo`, or null when they cannot be read. */
+  async function readSyncedVersions(origin: string, instanceId: string, key: string, teamId: string, skillId: string, downTo = 1): Promise<SyncedVersionRow[] | null> {
+    const rows: SyncedVersionRow[] = [];
+    for (;;) {
+      const pagination = { limit: VERSION_PAGE, offset: rows.length };
+      const result = await syncCall("versions", origin, instanceId, key, { team_id: teamId, skill_id: skillId, pagination });
+      if (!("data" in result)) return null;
+      const page = SyncedVersions.safeParse(result.data);
+      if (!page.success) {
+        console.error("versions failed (bad_response)");
+        return null;
+      }
+      rows.push(...page.data.items);
+      // The total tells the end also when a page is shorter than asked.
+      const total = z.object({ total: z.number() }).safeParse(result.data);
+      const more = total.success ? rows.length < total.data.total : page.data.items.length === VERSION_PAGE;
+      if (page.data.items.length === 0 || !more || page.data.items.at(-1)!.version <= downTo) return rows;
+    }
+  }
+
   return {
+    readSyncedVersions,
+
+    /**
+     * Writes the merged files as one new version of a copy. `headMoved`: the copy has a newer version; `refused`: the
+     * server turned it down; `unanswered`: no answer tells whether it was written.
+     */
+    async mergeSyncedSkill(
+      origin: string,
+      instanceId: string,
+      key: string,
+      body: {
+        team_id: string;
+        skill_id: string;
+        expected_head_version: number;
+        merged_from: [number, number];
+        base_version: number;
+        folder_hash: string;
+        files: { path: string; content: string; encoding: "base64"; is_executable: boolean }[];
+      },
+    ): Promise<{ version: number } | { failed: "headMoved" | "refused" | "unanswered" }> {
+      const result = await syncCall("sync/merge", origin, instanceId, key, body, SYNC_SEND_TIMEOUT_MS);
+      if (!("data" in result)) return { failed: result.errorCode === "SKILL_SYNC_HEAD_MOVED" ? "headMoved" : result.refused ? "refused" : "unanswered" };
+      const merged = SyncedMerged.safeParse(result.data);
+      if (merged.success) return merged.data;
+      console.error("sync/merge failed (bad_response)");
+      return { failed: "unanswered" };
+    },
+
     stopSkillSync: (origin: string, instanceId: string, key: string, teamId: string, skillId: string) => syncAction("sync/stop", origin, instanceId, key, teamId, skillId),
     allowSkillSync: (origin: string, instanceId: string, key: string, teamId: string, skillId: string) => syncAction("sync/allow", origin, instanceId, key, teamId, skillId),
 
@@ -698,15 +783,8 @@ export function createInventoryApi(opts: InventoryApiOptions) {
 
     /** When version 1 of a synced copy was made, or null when the versions cannot be read. */
     async readSyncedFirstAt(origin: string, instanceId: string, key: string, teamId: string, skillId: string): Promise<number | null> {
-      // Newest first: the largest page that Core gives, so that version 1 is in it.
-      const result = await syncCall("versions", origin, instanceId, key, { team_id: teamId, skill_id: skillId, pagination: { limit: 1000 } });
-      if (!("data" in result)) return null;
-      const page = SyncedVersions.safeParse(result.data);
-      if (!page.success) {
-        console.error("versions failed (bad_response)");
-        return null;
-      }
-      return page.data.items.find((row) => row.version === 1)?.created_at_ms ?? null;
+      const versions = await readSyncedVersions(origin, instanceId, key, teamId, skillId);
+      return versions?.find((row) => row.version === 1)?.created_at_ms ?? null;
     },
 
     /** Every active member of a team, or null when they cannot be read. */

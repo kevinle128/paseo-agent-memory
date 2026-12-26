@@ -28,7 +28,9 @@ import { CopySkillDialog } from "./copy-skill-dialog";
 import { SkillInbox } from "./skill-inbox";
 import { useSkillCopies } from "./skill-notices";
 import { SyncedDialog, type SyncedDialogTarget } from "./synced-dialog";
-import { SyncedPersonSelect, SyncedSkillsSection } from "./synced-skills-section";
+import { SyncedMergeDialog, type SyncedMergeTarget } from "./synced-merge-dialog";
+import { SyncedPullDialog } from "./synced-pull-dialog";
+import { SyncedPersonSelect, SyncedSkillsSection, type PushedMerge } from "./synced-skills-section";
 import { TeamSkillsSection } from "./team-skills-section";
 import { messages } from "./messages";
 import { PublishDialog, formatBytes } from "./publish-dialog";
@@ -48,6 +50,9 @@ import {
   isOpenCopy,
   startingInboxFilter,
   syncedInboxCards,
+  syncedRows,
+  shortMachineName,
+  type PullTarget,
   teamSkillRows,
   skillHistory,
   skillHubLocation,
@@ -322,6 +327,11 @@ export function SkillHubScreen({
   const [syncedPerson, setSyncedPerson] = useState<string | null>(null);
   // The compare or rename steps that are open; `fromInbox` brings the Inbox back when they close.
   const [syncedDialog, setSyncedDialog] = useState<(SyncedDialogTarget & { fromInbox: boolean; session: string }) | null>(null);
+  // The merge of two lines that is open over the compare, and the last push of one.
+  const [syncedMerge, setSyncedMerge] = useState<(SyncedMergeTarget & { session: string }) | null>(null);
+  const [pushedMerge, setPushedMerge] = useState<(PushedMerge & { session: string }) | null>(null);
+  // The folder whose pull is asked or shown, from a row or from a card; `fromInbox` brings the Inbox back.
+  const [pulling, setPulling] = useState<(PullTarget & { teamId: string; fromInbox: boolean; session: string }) | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [score, setScore] = useState<ScoreView | "average" | null>(null);
   // The key of the card whose detail is open. A plugin skill's key is `<plugin>:<skill>`.
@@ -384,6 +394,9 @@ export function SkillHubScreen({
     setDiscardFailed({});
     setPullFailedKey((current) => (current === sessionKey ? current : null));
     setSyncedDialog((current) => (current?.session === sessionKey ? current : null));
+    setSyncedMerge((current) => (current?.session === sessionKey ? current : null));
+    setPushedMerge((current) => (current?.session === sessionKey ? current : null));
+    setPulling((current) => (current?.session === sessionKey ? current : null));
     setChangeFailed({});
     setActFailed({});
     setRejecting(null);
@@ -555,6 +568,20 @@ export function SkillHubScreen({
   });
   const chosenName = people?.teams.flatMap((team) => team.members).find((member) => member.userId === chosenPerson)?.username ?? self?.username;
   const peopleFailed = peopleQuery.data?.state === "failed" || (peopleQuery.isError && !peopleQuery.data);
+  const mergeOpen = syncedMerge?.session === sessionKey;
+  /** The compare of a copy that moved, with the versions that the list gives now; closed when nothing differs any more. */
+  const compareAgain = async (teamId: string, skillId: string) => {
+    setSyncedMerge(null);
+    setSyncedDialog(null);
+    await queryClient.invalidateQueries({ queryKey: [...hubKey, "synced"] });
+    const list = await readSyncedList({ ownerUserId: selfId! }).catch(() => null);
+    if (sessionKeyRef.current !== sessionKey || list?.state !== "connected") return;
+    const items = list.teams.find((team) => team.teamId === teamId)?.items ?? [];
+    const pair = syncedRows(items, { machineId: list.machineId, isAdmin: false, toSync: [], label: shortMachineName }).find(
+      (row) => row.skillId === skillId && row.pair?.kind === "diverged",
+    )?.pair;
+    if (pair) setSyncedDialog({ view: "compare", teamId, pair, fromInbox: false, session: sessionKey });
+  };
   const shownFilter = inboxFilter ?? startingInboxFilter(copyState);
   const inbox = inboxMessages(shownFilter, copyState, hubData?.state === "connected" ? hubData.sync : undefined, syncedInboxCards(ownSynced.data));
   const reviewRequest = isConnected ? (model.requests.review.find((row) => row.requestId === reviewId) ?? null) : null;
@@ -1327,6 +1354,8 @@ export function SkillHubScreen({
             styles={styles}
             onChanged={() => queryClient.invalidateQueries({ queryKey: [...hubKey, "synced"] })}
             onCompare={(teamId, pair) => setSyncedDialog({ view: "compare", teamId, pair, fromInbox: false, session: sessionKey })}
+            pushed={pushedMerge?.session === sessionKey && chosenPerson === selfId ? pushedMerge : null}
+            onPull={(teamId, target) => setPulling({ ...target, teamId, fromInbox: false, session: sessionKey })}
           />
         ) : null}
       </View>
@@ -1543,18 +1572,45 @@ export function SkillHubScreen({
               setInboxOpen(false);
               setSyncedDialog({ view, teamId: card.teamId, pair: card.pair, fromInbox: true, session: sessionKey });
             }}
+            onPull={(card) => {
+              setInboxOpen(false);
+              setPulling({ ...card.pull, teamId: card.teamId, fromInbox: true, session: sessionKey });
+            }}
           />
         </Modal.Content>
       </Modal>
       <SyncedDialog
-        // Keyed by the session that opened it, so another account never sees it.
-        target={syncedDialog?.session === sessionKey ? syncedDialog : null}
+        // Keyed by the session that opened it, so another account never sees it. A merge is drawn in its place.
+        target={syncedDialog?.session === sessionKey && !mergeOpen ? syncedDialog : null}
+        onMerge={(target) => setSyncedMerge({ ...target, session: sessionKey })}
         styles={styles}
         onView={(view) => setSyncedDialog((current) => current && { ...current, view })}
         onClose={() => {
           if (syncedDialog?.fromInbox) setInboxOpen(true);
           setSyncedDialog(null);
         }}
+      />
+      <SyncedPullDialog
+        target={pulling?.session === sessionKey ? pulling : null}
+        styles={styles}
+        onClose={() => {
+          if (pulling?.fromInbox) setInboxOpen(true);
+          setPulling(null);
+        }}
+        onChanged={() => queryClient.invalidateQueries({ queryKey: [...hubKey, "synced"] })}
+      />
+      <SyncedMergeDialog
+        target={mergeOpen ? syncedMerge : null}
+        styles={styles}
+        onClose={() => setSyncedMerge(null)}
+        onPushed={(version) => {
+          const { teamId, name, mineVersion, otherVersion } = syncedMerge!;
+          setPushedMerge({ teamId, name, version, from: [mineVersion, otherVersion], session: sessionKey });
+          setSyncedDialog(null);
+          setSyncedMerge(null);
+          void queryClient.invalidateQueries({ queryKey: [...hubKey, "synced"] });
+        }}
+        onCompareAgain={() => void compareAgain(syncedMerge!.teamId, syncedMerge!.skillId)}
       />
       <CopySkillDialog
         skill={copyRow}

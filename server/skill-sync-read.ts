@@ -10,7 +10,7 @@ import { relativeSkillPathError } from "../shared/inventory";
 import { SYNC_MAX_FILE_BYTES, SYNC_MAX_FILES, SYNC_MAX_TOTAL_BYTES } from "../shared/skill-sync";
 import { listClaudePlugins } from "./claude-plugins";
 import type { Paths } from "./harness-paths";
-import { collectPublishFiles, decodePayload, PublishLocalError, readPublishFiles, type PublishPayloadFile } from "./publish-local";
+import { collectPublishFiles, decodePayload, PublishLocalError, readPublishFiles, walkPublishFiles, type CollectedFile, type PublishPayloadFile } from "./publish-local";
 import type { GitIdentity } from "./recall-source";
 import { SEND_REASONS, type SendReason } from "./skill-copies";
 import { CLAUDE_PLUGIN_ROOT_KIND, type LocatedSkill } from "./skill-scanner";
@@ -23,6 +23,15 @@ const MAX_SOURCE_TEXT = 512;
 
 export type FolderRead = { files: PublishPayloadFile[]; hash: string } | { reason: SendReason; reason_path?: string };
 
+/** What a send leaves out: what the walk skips, and a file with stored logins. */
+const isLeftOut = (file: CollectedFile) => file.skipped !== undefined || isLoginFile(file.path);
+
+/** The paths of a skill folder that a send takes, and the files, links and folders that it never takes; a folder ends with "/". */
+export async function syncPaths(folder: string): Promise<{ sent: string[]; unsent: string[] }> {
+  const found = await walkPublishFiles(folder, LIMITS);
+  return { sent: found.filter((file) => !isLeftOut(file)).map((file) => file.path), unsent: found.filter(isLeftOut).map((file) => file.path) };
+}
+
 /** The files of the folder with their hash, or why the folder cannot be sent. */
 export async function readSyncFolder(located: LocatedSkill): Promise<FolderRead> {
   try {
@@ -32,7 +41,7 @@ export async function readSyncFolder(located: LocatedSkill): Promise<FolderRead>
     const collected = (await collectPublishFiles(folder, "skill", LIMITS)).filter((file) => !isLoginFile(file.path));
     // The walk leaves a large file out; the server copy without it would not be the skill.
     if (collected.some((file) => file.skipped === "too_large")) return { reason: "too_large" };
-    const files = await readPublishFiles(folder, collected, LIMITS);
+    const files = await readPublishFiles(folder, collected.filter((file) => !isLeftOut(file)), LIMITS);
     const hash = createHash("sha256");
     // The files are in path order. The scan and the hash of one file run at once, so other calls get a turn between.
     for (const file of files) {

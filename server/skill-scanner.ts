@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { lstat, readFile, readdir, realpath, stat } from "node:fs/promises";
-import { join, resolve, sep } from "node:path";
+import { join, posix, resolve, sep } from "node:path";
 import {
   LocalInventoryItem,
   localSkillNameError,
@@ -24,6 +24,7 @@ import {
 } from "./harness-paths";
 import { listClaudePlugins } from "./claude-plugins";
 import { installDirMatchesPlugin, listContainedSkills, readInstalledName } from "./local-tree";
+import { isReplaceLeftover } from "./replace-folder";
 
 /** One skill folder the walker accepted. The payload builder checks it again. */
 export interface ScannedSkill {
@@ -105,6 +106,26 @@ function projectRoots(workspace: string, canonicalWorkspace: string): RootSpec[]
     { harness: "codex", source: "project", rootKind: "codex_project", dir: join(workspace, ".agents", "skills"), pathPrefix },
     { harness: "cursor", source: "project", rootKind: "cursor_project", dir: join(workspace, ".cursor", "skills"), pathPrefix },
   ];
+}
+
+/**
+ * Where the folder of a skill of a user or project root is, by its names: one path for each open root that fits, none
+ * for another kind of root. The scan leaves some linked folders out, so this does not ask the scan.
+ */
+export async function skillEntryPaths(
+  paths: Paths,
+  workspaces: readonly string[],
+  skill: { harness: string; rootKind: string; relativePath: string },
+): Promise<string[]> {
+  const roots = userRoots(paths);
+  for (const workspace of workspaces) {
+    if (workspace) roots.push(...projectRoots(workspace, await canonicalWorkspace(workspace)));
+  }
+  return roots.flatMap((root) => {
+    const prefix = root.pathPrefix ? `${root.pathPrefix}/` : "";
+    if (root.harness !== skill.harness || root.rootKind !== skill.rootKind || !skill.relativePath.startsWith(prefix)) return [];
+    return [join(root.dir, ...posix.dirname(skill.relativePath.slice(prefix.length)).split("/"))];
+  });
 }
 
 async function pathIdentities(input: string): Promise<Set<string>> {
@@ -216,7 +237,7 @@ async function scanFlatRoot(
   }
   for (const entry of entries) {
     if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
-    if (localSkillNameError(entry.name)) continue;
+    if (localSkillNameError(entry.name) || isReplaceLeftover(entry.name)) continue;
     const relativePath = root.pathPrefix ? `${root.pathPrefix}/${entry.name}/SKILL.md` : `${entry.name}/SKILL.md`;
     if (relativeSkillPathError(relativePath)) continue;
     const skillDir = join(root.dir, entry.name);

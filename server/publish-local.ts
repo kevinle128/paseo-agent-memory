@@ -62,6 +62,9 @@ export function isValidManifestText(text: string): boolean {
   }
 }
 
+/** True for a file name that is never sent because it can hold a secret. */
+export const isSecretFileName = (path: string): boolean => skipReasonForFile(path.split("/").at(-1)!) === "secret";
+
 /** Files that are never sent, whatever the admin ticks. */
 function skipReasonForFile(name: string): PublishSkipReason | null {
   const lower = name.toLowerCase();
@@ -77,7 +80,10 @@ function skipReasonForFile(name: string): PublishSkipReason | null {
  * Checks a tree the way a request walk would read it. `unsendable` lists the paths the walk skips (name rules, a
  * `.git` or `node_modules` folder, a secret name); `tooLarge` is set when a file, the total or the file count is over a limit.
  */
-export function checkSendableTree(files: readonly { path: string; bytes: Buffer }[]): { unsendable: string[]; oversize: string[]; tooLarge: boolean } {
+export function checkSendableTree(
+  files: readonly { path: string; bytes: Buffer }[],
+  limits: SendLimits = PUBLISH_LIMITS,
+): { unsendable: string[]; oversize: string[]; tooLarge: boolean } {
   const unsendable: string[] = [];
   const oversize: string[] = [];
   for (const file of files) {
@@ -87,10 +93,10 @@ export function checkSendableTree(files: readonly { path: string; bytes: Buffer 
       parts.slice(0, -1).some((part) => SKIP_NAMES.has(part.toLowerCase())) ||
       skipReasonForFile(parts[parts.length - 1]!) !== null;
     if (skipped) unsendable.push(file.path);
-    else if (file.bytes.length > PUBLISH_MAX_FILE_BYTES) oversize.push(file.path);
+    else if (file.bytes.length > limits.maxFileBytes) oversize.push(file.path);
   }
   const total = files.reduce((sum, file) => sum + file.bytes.length, 0);
-  return { unsendable, oversize, tooLarge: oversize.length > 0 || files.length > PUBLISH_MAX_FILES || total > PUBLISH_MAX_TOTAL_BYTES };
+  return { unsendable, oversize, tooLarge: oversize.length > 0 || files.length > limits.maxFiles || total > limits.maxTotalBytes };
 }
 
 /** The real folder behind an absolute path. A relative path has no base and is refused. */

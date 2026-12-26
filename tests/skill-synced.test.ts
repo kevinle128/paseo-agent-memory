@@ -183,6 +183,7 @@ function service(over: { git?: string | null; codexHome?: string } = {}) {
   return createSkillSynced({
     store,
     api,
+    sync: { afterUse: async () => undefined, idle: async () => undefined },
     readSettings: async () => ({ origin: ORIGIN, deviceName: "laptop", instanceId: "inst-1" }),
     findGit: async () => (over.git === undefined ? "git" : over.git),
     dataDir: dir,
@@ -191,7 +192,7 @@ function service(over: { git?: string | null; codexHome?: string } = {}) {
 }
 
 const people = async () => SyncedPeople.parse(await service().people());
-const list = async (ownerUserId: string) => SyncedList.parse(await service().list({ ownerUserId }));
+const list = async (ownerUserId: string) => SyncedList.parse(await service().list({ ownerUserId }, []));
 const connected = async (ownerUserId: string) => {
   const result = await list(ownerUserId);
   if (result.state !== "connected") throw new Error(`list is ${result.state}`);
@@ -417,11 +418,11 @@ describe("nothing of the server text or the key leaves the server side", () => {
     const results: unknown[] = [];
     results.push(await service().people());
     for (const route of ["team-member/list", "sync/list", "sync/stop", "sync/allow"]) panel.override[route] = () => reply;
-    results.push(await service().people(), await service().list({ ownerUserId: "u-an" }), await service().stop({ teamId: "T1", skillId: "skl-1" }), await service().allow({ teamId: "T1", skillId: "skl-1" }));
+    results.push(await service().people(), await service().list({ ownerUserId: "u-an" }, []), await service().stop({ teamId: "T1", skillId: "skl-1" }), await service().allow({ teamId: "T1", skillId: "skl-1" }));
     delete panel.override["team-member/list"];
-    results.push(await service().list({ ownerUserId: "u-an" }), await service().stop({ teamId: "T1", skillId: "skl-1" }), await service().allow({ teamId: "T1", skillId: "skl-1" }));
+    results.push(await service().list({ ownerUserId: "u-an" }, []), await service().stop({ teamId: "T1", skillId: "skl-1" }), await service().allow({ teamId: "T1", skillId: "skl-1" }));
     panel.override["team/list"] = () => reply;
-    results.push(await service().people(), await service().list({ ownerUserId: "u-an" }));
+    results.push(await service().people(), await service().list({ ownerUserId: "u-an" }, []));
     const text = `${JSON.stringify(results)}\n${logs.join("\n")}`;
     expect(text).not.toContain(MARKER);
     expect(text).not.toContain(KEY);
@@ -574,7 +575,7 @@ describe("the compare of two synced versions", () => {
 
 describe("the fields that the plugin adds to the own list", () => {
   const items = async (over: Parameters<typeof service>[0] = {}, owner = "u-an") => {
-    const result = SyncedList.parse(await service(over).list({ ownerUserId: owner }));
+    const result = SyncedList.parse(await service(over).list({ ownerUserId: owner }, []));
     if (result.state !== "connected") throw new Error(result.state);
     return result.teams[0]!.items!;
   };

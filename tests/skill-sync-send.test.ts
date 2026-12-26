@@ -1,8 +1,9 @@
 /** When folders are sent, what the answers to a send do, and what is tried again. */
-import { rm, writeFile } from "node:fs/promises";
+import { chmod, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createInventoryApi } from "../server/inventory-api";
+import { replaceWithCopy } from "../server/replace-folder";
 import { SECRET_PATTERNS } from "../server/skill-secrets";
 import { canonicalOrigin } from "../shared/base-url";
 import { SCOPE_USER, ok, refusal, syncHarness, type SyncHarness } from "./support/skill-sync-harness";
@@ -55,6 +56,22 @@ afterEach(() => {
 
 const paths = () => h.sends().map((body) => body.relative_path);
 const many = (count: number, prefix = "s") => Promise.all(Array.from({ length: count }, (_, i) => h.skill(`${prefix}${i}`)));
+
+describe("a folder that a replace could not remove", () => {
+  it("is not sent, also when a turn reads its SKILL.md", async () => {
+    const own = await h.skill("alpha");
+    const next = await h.folder(join(h.tmp, "next"));
+    await chmod(own, 0o500);
+    await replaceWithCopy(next, own);
+    const skills = join(h.home, ".claude", "skills");
+    const left = (await readdir(skills)).find((name) => name !== "alpha")!;
+    await chmod(join(skills, left), 0o700);
+    await h.use(join(skills, left));
+    expect(h.sends()).toEqual([]);
+    await h.use(own);
+    expect(paths()).toEqual(["alpha/SKILL.md"]);
+  });
+});
 
 describe("a large folder", () => {
   /** Counts turns of the event loop: each one is a chance for another call to the plugin to run. */

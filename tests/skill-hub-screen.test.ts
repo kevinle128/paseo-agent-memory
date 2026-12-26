@@ -2396,6 +2396,7 @@ describe("the synced skills of a person in the Skill part", () => {
   const useVietnamese = () => useLanguage(vietnamese);
 
   afterEach(() => {
+    queryCalls.length = 0;
     syncedPeople = undefined;
     syncedLists = {};
     syncedError = false;
@@ -2448,8 +2449,9 @@ describe("the synced skills of a person in the Skill part", () => {
     expect(texts).toContain("synced.thisMachine · hub.harness.claude");
     expect(texts).toContain("WIN-07 · hub.harness.codex");
     expect(texts).toContain('synced.machineName {"name":"cccccc"} · hub.harness.claude');
-    expect(texts).toContain('synced.versionDate {"n":1,"date":"18/12"}');
-    expect(texts).toContain('synced.version {"n":3}');
+    // The folder of WIN-07 is behind, so its row shows the version that the server has now.
+    expect(texts).not.toContain('synced.versionDate {"n":1,"date":"18/12"}');
+    expect(texts.filter((text) => text === 'synced.version {"n":3}')).toHaveLength(2);
     expect(texts).toContain("synced.removed");
     expect(texts).toContain('synced.reason.secret_found_path {"path":"examples/run.sh"}');
     expect(texts).toContain('synced.state.old {"machine":"synced.machineName {\\"name\\":\\"WIN-07\\"}","n":1}');
@@ -2765,10 +2767,11 @@ describe("the synced skills of a person in the Skill part", () => {
     const service = createSkillSynced({
       store: { readCredential: async () => credential, loadOrCreateInstallId: async () => "this-install", readSkillSync: async () => null },
       readSettings: async () => ({ origin: "https://panel.example", deviceName: "laptop", instanceId: "i" }),
+      sync: { afterUse: async () => undefined, idle: async () => undefined },
       api,
     } as unknown as Parameters<typeof createSkillSynced>[0]);
     syncedPeople = people(true);
-    syncedLists = { "u-an": await service.list({ ownerUserId: "u-an" }) };
+    syncedLists = { "u-an": await service.list({ ownerUserId: "u-an" }, []) };
     const rendered = open();
     expect(rendered.texts).toContain("chart");
     expect(rendered.texts).not.toContain("pdf");
@@ -3190,6 +3193,372 @@ describe("the synced skills of a person in the Skill part", () => {
     await openCompare(rendered);
     expect(rendered.texts).toContain(text);
     expect(rendered.texts.join("\n")).not.toContain("server-detail-marker");
+  });
+
+  /** What the prepare of the merge of `changedOnTwo` answers: two places in SKILL.md, a picture, and two files of one side. */
+  const HEX = (letter: string) => letter.repeat(64);
+  const conflictPart = (index: number, line: number, mine: string, other: string) => ({ index, line, mine, server: other, base: "1. Chạy npm run build\n" });
+  const mergeFiles = [
+    { path: "SKILL.md", skill: null, side: "both" as const, state: "conflict" as const, binary: false, conflicts: [conflictPart(0, 5, "1. Chạy make release\n", "1. Chạy npm run build:docker\n"), conflictPart(1, 11, "3. Ghi số bản vào CHANGELOG.md\n", "3. Gửi ghi chú vào kênh\n")] },
+    { path: "assets/flow.png", skill: null, side: "both" as const, state: "conflict" as const, binary: true, conflicts: [] },
+    { path: "notes/windows.md", skill: null, side: "mine" as const, state: "auto" as const, binary: false, conflicts: [] },
+    { path: "templates/notes.md", skill: null, side: "server" as const, state: "auto" as const, binary: false, conflicts: [] },
+  ];
+  const TREES = { base: HEX("b"), mine: HEX("c"), other: HEX("d") };
+  const preparedMerge = { state: "ok", baseVersion: 2, expectedHeadVersion: 4, treeHashes: TREES, files: mergeFiles, changes };
+  const sideChanges = (path: string) => ({ baseVersion: null, files: [{ path, skill: null, status: "M" as const, added: 0, removed: 0, binary: false, hunks: [] }], totals: { files: 1, skills: 0, added: 0, removed: 0 } });
+  const previewed = { state: "ok", changes: { mine: sideChanges("against-mine.md"), other: sideChanges("against-other.md") }, resultVersion: 5, files: 4, bytes: 59392 };
+  const REF = { teamId: "T1", skillId: "skl-r", mineVersion: 4, otherVersion: 3 };
+
+  /** The merge screens of the owner: every RPC answers from `answers`, and each call is kept. */
+  const answerMerge = (answers: Record<string, unknown> = {}) => {
+    const calls: [string, any][] = [];
+    const answered = (given: unknown) => {
+      if (given instanceof Error) throw given;
+      return given;
+    };
+    const defaults: Record<string, unknown> = {
+      "skills.synced.compare": { state: "ok", changes, base: 2 },
+      "skills.synced.merge.prepare": preparedMerge,
+      "skills.synced.merge.preview": previewed,
+      "skills.synced.merge.accept": { state: "ok", version: 5 },
+      "skills.synced.list": { state: "signed_out" },
+    };
+    rescanHandler = async (input, name) => {
+      calls.push([name!, input]);
+      const given = { ...defaults, ...answers }[name!];
+      return answered(given) ?? { state: "signed_out" };
+    };
+    return (name: string) => calls.filter(([called]) => called === name).map(([, input]) => input);
+  };
+  const mergeScreen = async (over: Partial<SyncedItem> = {}, listOver: object = {}) => {
+    useVietnamese();
+    syncedPeople = people(false);
+    syncedLists = { "u-an": listOf([{ teamId: "T1", name: "Một", isAdmin: false, items: [{ ...changedOnTwo, ...over }] }], listOver) };
+    const rendered = open();
+    await openCompare(rendered);
+    await settle();
+    rendered.rerender();
+    return rendered;
+  };
+  const byId = (rendered: ReturnType<typeof open>, id: string) => rendered.press.find((hit) => hit.testID === id);
+  /** The result boxes of the merge; the other inputs of the screen have a placeholder. */
+  const results = (rendered: ReturnType<typeof open>) => rendered.inputs.filter((input) => input.placeholder === undefined);
+  const clickId = async (rendered: ReturnType<typeof open>, id: string) => {
+    const hit = byId(rendered, id);
+    if (!hit) throw new Error(`no control ${id}`);
+    if (!hit.disabled) hit.onPress?.();
+    rendered.rerender();
+    await settle();
+    rendered.rerender();
+  };
+  const openSyncedMerge = async () => {
+    const rendered = await mergeScreen();
+    await clickId(rendered, "synced-merge");
+    return rendered;
+  };
+  /** The other side for the first place, both for the second, and this machine's picture. */
+  const decideAll = async (rendered: ReturnType<typeof open>) => {
+    await clickId(rendered, "merge-take-server:SKILL.md\u00000");
+    await clickId(rendered, "merge-take-both:SKILL.md\u00001");
+    await clickId(rendered, "merge-file:assets/flow.png");
+    await clickId(rendered, "merge-take-mine:assets/flow.png");
+  };
+  const toResult = async () => {
+    const rendered = await openSyncedMerge();
+    await decideAll(rendered);
+    await clickId(rendered, "merge-view-result");
+    return rendered;
+  };
+
+  it("names the shared version and what each machine did after it, on the compare of a skill changed on two machines", async () => {
+    answerMerge();
+    const rendered = await mergeScreen();
+    expect(rendered.texts).toContain("Cùng một skill. Bản chung cuối cùng là Bản 2. Cả 2 máy đã sửa sau đó.");
+    expect(rendered.texts).toContain("Sửa trên MBP-02 sau Bản 2");
+    expect(rendered.texts).toContain("Sửa trên máy này sau Bản 2");
+  });
+
+  it("says what the merge will take and ask, under the compare", async () => {
+    const sent = answerMerge();
+    const rendered = await mergeScreen();
+    expect(sent("skills.synced.merge.prepare")).toEqual([REF]);
+    for (const text of [
+      "Gộp 2 bản",
+      "Gộp Bản 4 (máy này) và Bản 3 (MBP-02), dựa trên Bản 2 (bản chung). File chỉ đổi ở một máy được lấy luôn. Chỗ cả hai máy cùng sửa: bạn chọn. Bạn xem bản gộp trước khi gửi.",
+      "2 file chỉ đổi ở một máy: lấy luôn.",
+      "SKILL.md: 2 chỗ cả hai máy cùng sửa: bạn chọn.",
+      "assets/flow.png: file nhị phân, đổi ở cả hai máy: bạn chọn một bản.",
+      "Chưa gửi gì lên hub và chưa sửa file nào trên máy cho đến khi bạn bấm.",
+    ]) expect(rendered.texts.join("\n")).toContain(text);
+    expect(byId(rendered, "synced-merge")!.label).toBe("Merge 2 bản");
+    expect(byId(rendered, "synced-merge-close")!.label).toBe("Đóng");
+  });
+
+  it.each([
+    [{ state: "error", code: "unsynced" }, "Máy này có bản mới của release-notes chưa đồng bộ. Dùng skill một lần để đồng bộ, rồi gộp. Chưa đổi gì."],
+    [{ state: "error", code: "git_missing" }, "Không gộp được: máy này không có git. Chưa gửi gì. Chưa sửa file nào."],
+    [{ state: "error", code: "read_failed" }, "Không đọc được các bản trên server. Chưa gửi gì. Chưa sửa file nào. Hãy thử lại."],
+  ])("gives no merge button when the merge cannot start: %o", async (answer, text) => {
+    answerMerge({ "skills.synced.merge.prepare": answer });
+    const rendered = await mergeScreen();
+    expect(rendered.texts).toContain(text);
+    expect(byId(rendered, "synced-merge")).toBeUndefined();
+  });
+
+  it("sends the person to a machine of one of the two lines, on any other machine", async () => {
+    const sent = answerMerge();
+    const rendered = await mergeScreen({}, { machineId: "third" });
+    expect(rendered.texts).toContain("Mở trên máy MBP-02 hoặc WIN-07 để gộp");
+    expect(byId(rendered, "synced-merge")).toBeUndefined();
+    expect(sent("skills.synced.merge.prepare")).toEqual([]);
+  });
+
+  it("offers no merge of two different skills of one name", async () => {
+    const sent = answerMerge();
+    useVietnamese();
+    syncedPeople = people(false);
+    syncedLists = { "u-an": one(false, twoNames()) };
+    const rendered = open();
+    await openCompare(rendered);
+    expect(rendered.texts).not.toContain("Gộp 2 bản");
+    expect(sent("skills.synced.merge.prepare")).toEqual([]);
+  });
+
+  it("draws the choices with the two machines named, and keeps each place open until a press or an edit", async () => {
+    answerMerge();
+    const rendered = await openSyncedMerge();
+    expect(modal.title).toBe("Gộp release-notes: Bản 4 (máy này) và Bản 3 (MBP-02)");
+    const text = () => rendered.texts.join("\n");
+    for (const words of ["Còn 3 chỗ cần chọn. Chưa gửi gì. Chưa sửa file nào trên máy.", "SKILL.md · dòng 5 · cả hai máy cùng sửa → bạn chọn", "Gốc (Bản 2)", "Của tôi (Bản 4 · máy này)", "Bản kia (Bản 3 · MBP-02)", "Kết quả (bạn có thể sửa)", "⚠ 2", "tự gộp", "Chọn các chỗ có dấu ⚠ trước.", "Mỗi chỗ ⚠ cần một lần bấm hoặc một lần sửa."]) expect(text()).toContain(words);
+    const part = "SKILL.md\u00000";
+    expect([byId(rendered, `merge-take-mine:${part}`)!.label, byId(rendered, `merge-take-server:${part}`)!.label, byId(rendered, `merge-take-both:${part}`)!.label]).toEqual(["Lấy của tôi", "Lấy bản kia", "Lấy cả hai"]);
+    // Both texts are there from the start, and that is no decision.
+    expect(results(rendered)[0]!.value).toBe("1. Chạy make release\n1. Chạy npm run build:docker\n");
+    expect(byId(rendered, "merge-view-result")!.disabled).toBe(true);
+    await clickId(rendered, `merge-take-server:${part}`);
+    expect(results(rendered)[0]!.value).toBe("1. Chạy npm run build:docker\n");
+    results(rendered)[1]!.onChangeText("3. Một dòng khác\n");
+    rendered.rerender();
+    await clickId(rendered, "merge-file:assets/flow.png");
+    expect(text()).toContain("assets/flow.png: file nhị phân, đổi ở cả hai máy");
+    expect(text()).toContain("Không gộp được từng dòng. Chọn một bản cho cả file.");
+    expect(rendered.press.filter((hit) => hit.testID?.startsWith("merge-take-")).map((hit) => hit.label)).toEqual(["Lấy của tôi", "Lấy bản kia"]);
+    await clickId(rendered, "merge-take-mine:assets/flow.png");
+    expect(text()).toContain("Đã chọn hết. Chưa gửi gì. Chưa sửa file nào trên máy.");
+    expect(text()).toContain("đã chọn");
+    expect(byId(rendered, "merge-view-result")!.disabled).toBe(false);
+    await clickId(rendered, "merge-file:templates/notes.md");
+    expect(text()).toContain("templates/notes.md: chỉ đổi ở một máy, lấy luôn.");
+    expect(byId(rendered, "merge-cancel")!.label).toBe("Huỷ");
+    // The files are those of one skill, not of a plugin.
+    expect(text()).not.toContain(vietnamese.changes.pluginFiles);
+  });
+
+  it("shows the merged result against each side before anything is sent", async () => {
+    const sent = answerMerge();
+    const rendered = await toResult();
+    expect(sent("skills.synced.merge.preview")).toEqual([
+      { ...REF, baseVersion: 2, expectedHeadVersion: 4, treeHashes: TREES, results: [{ path: "SKILL.md", index: 0, text: "1. Chạy npm run build:docker\n" }, { path: "SKILL.md", index: 1, text: "3. Ghi số bản vào CHANGELOG.md\n3. Gửi ghi chú vào kênh\n" }], takes: [{ path: "assets/flow.png", side: "mine" }] },
+    ]);
+    expect(modal.title).toBe("Kết quả trước khi gửi: release-notes Bản 4 + Bản 3 → Bản 5");
+    for (const words of ["So với:", "Đã kiểm tra: không thấy bí mật", "4 file · 58 KB", "Bấm “Đẩy lên hub”: bản gộp thành Bản 5 trên server. Bản 3 và Bản 4 vẫn còn trên server. Chưa file nào trên máy bị sửa: mỗi máy lấy Bản 5 khi bạn bấm “Lấy bản mới”.", "Chưa gửi gì."]) expect(rendered.texts.join("\n")).toContain(words);
+    expect(rendered.texts.join("\n")).toContain("against-mine.md");
+    await clickId(rendered, "synced-merge-side:other");
+    expect(rendered.texts.join("\n")).toContain("against-other.md");
+    expect(byId(rendered, "synced-merge-side:mine")!.label).toBe("Bản 4 (máy này)");
+    expect(byId(rendered, "synced-merge-side:other")!.label).toBe("Bản 3 (MBP-02)");
+    expect(byId(rendered, "merge-accept")!.label).toBe("Đẩy lên hub");
+    expect(byId(rendered, "merge-back")!.label).toBe("Quay lại sửa");
+    expect(sent("skills.synced.merge.accept")).toEqual([]);
+    await clickId(rendered, "merge-back");
+    expect(byId(rendered, "merge-view-result")!.disabled).toBe(false);
+    await clickId(rendered, "merge-file:SKILL.md");
+    expect(results(rendered)[0]!.value).toBe("1. Chạy npm run build:docker\n");
+  });
+
+  it("stops the push of a result that can hold a secret, with its path", async () => {
+    answerMerge({ "skills.synced.merge.preview": { state: "error", code: "secret", paths: ["scripts/push.sh"] } });
+    const rendered = await toResult();
+    expect(rendered.texts).toContain("Bản gộp có thể có bí mật trong scripts/push.sh. Chưa gửi gì lên hub. Hãy sửa rồi gộp lại.");
+    expect(byId(rendered, "merge-accept")!.disabled).toBe(true);
+  });
+
+  it("says which version the push made, and that the merged versions stay", async () => {
+    const sent = answerMerge();
+    const rendered = await toResult();
+    await clickId(rendered, "merge-accept");
+    expect(sent("skills.synced.merge.accept")).toEqual(sent("skills.synced.merge.preview"));
+    expect(rendered.texts).toContain("Đã đẩy lên hub: release-notes Bản 5.");
+    expect(rendered.texts).toContain("Bản 3 và Bản 4 vẫn còn trên server. Chưa file nào trên máy bị sửa.");
+    expect(byId(rendered, "merge-accept")).toBeUndefined();
+    expect(queryCalls).toContain("invalidate:skill-hub");
+  });
+
+  it.each([
+    ["the server cannot tell", { state: "error", code: "unknown" }],
+    ["the call of the screen itself gets no answer", new Error("server-detail-marker")],
+  ])("never says that nothing was sent when %s", async (_name, answer) => {
+    answerMerge({ "skills.synced.merge.accept": answer });
+    const rendered = await toResult();
+    await clickId(rendered, "merge-accept");
+    expect(rendered.texts).toContain("Chưa biết bản gộp đã lên hub hay chưa vì mất kết nối khi đang gửi. Chưa sửa file nào trên máy. Hãy so sánh lại.");
+    expect(byId(rendered, "synced-compare-again")!.label).toBe("So sánh lại");
+    expect(rendered.texts.join("\n")).not.toContain("Chưa gửi gì");
+    await clickId(rendered, "merge-back");
+    expect(rendered.texts.join("\n")).not.toContain("Chưa gửi gì");
+  });
+
+  it("asks for a new compare when the copy moved before the push", async () => {
+    const sent = answerMerge({ "skills.synced.merge.accept": { state: "error", code: "head_moved" }, "skills.synced.list": one(false, [{ ...changedOnTwo, version: 5 }]) });
+    const rendered = await toResult();
+    await clickId(rendered, "merge-accept");
+    expect(rendered.texts).toContain("Không đẩy lên được: release-notes trên server đã đổi sau khi bạn so sánh. Chưa gửi gì. Hãy so sánh lại.");
+    expect(byId(rendered, "synced-compare-again")!.label).toBe("So sánh lại");
+    await clickId(rendered, "synced-compare-again");
+    await settle();
+    rendered.rerender();
+    expect(sent("skills.synced.list")).toEqual([{ ownerUserId: "u-an" }]);
+    expect(modal.title).toBe("So sánh 2 bản: release-notes");
+  });
+
+  /** `changedOnTwo` after its merge: head 5 holds the versions 3 and 4, and no folder has it yet. */
+  const merged = (over: Partial<SyncedItem> = {}): SyncedItem => ({ ...changedOnTwo, version: 5, head_at_ms: december(25), merges: [{ version: 5, from: [4, 3] }], ...over });
+  const [winFolder, mbpFolder] = changedOnTwo.folders as [SyncedFolder, SyncedFolder];
+  const pullButtons = (rendered: ReturnType<typeof open>) => rendered.press.filter((hit) => hit.testID?.startsWith("synced-pull:"));
+  const rowsOf = (copy: SyncedItem, listOver: object = {}) => {
+    useVietnamese();
+    syncedPeople = people(false);
+    syncedLists = { "u-an": listOf([{ teamId: "T1", name: "Một", isAdmin: false, items: [copy] }], listOver) };
+    return open();
+  };
+  const count = (rendered: ReturnType<typeof open>, text: string) => rendered.texts.filter((line) => line === text).length;
+  const DIVERGED = "Skill này đã sửa khác nhau trên 2 máy";
+
+  it("says after a merge that both machines use an old version, with the button on this machine only", () => {
+    const rendered = rowsOf(merged());
+    expect(rendered.texts).toContain("Máy này đang dùng bản cũ (bản 4)");
+    expect(rendered.texts).toContain("Máy MBP-02 đang dùng bản cũ (bản 3)");
+    expect(rendered.texts).not.toContain(DIVERGED);
+    expect(compareButtons(rendered)).toEqual([]);
+    expect(pullButtons(rendered).map((hit) => hit.label)).toEqual(["Lấy bản mới"]);
+    expect(rendered.texts).toContain("Lấy trên máy MBP-02");
+  });
+
+  it("shows the newest version of the server on an old row, and the version of the folder on a row of two changes", () => {
+    const after = rowsOf(merged());
+    expect(count(after, "Bản 5 · 25/12")).toBe(2);
+    expect(after.texts).not.toContain("Bản 4 · 22/12");
+    const before = rowsOf(changedOnTwo);
+    expect(before.texts).toContain("Bản 4 · 22/12");
+    expect(before.texts).toContain("Bản 3 · 20/12");
+  });
+
+  it("dates the newest version by the folder that has it, where the list says no time for it", () => {
+    // As for an admin, or after a failed read of the versions.
+    const older = item({ folders: [folder({ folder_hashes: ["h1"], synced_version: 1, synced_at_ms: december(18) }), folder({ machine_id: "mbp", folder_hashes: ["h1", "h2"], synced_at_ms: december(25) })] });
+    expect(count(rowsOf(older), "Bản 2 · 25/12")).toBe(2);
+  });
+
+  it("offers no pull of a folder that is a link, and keeps what the row says", () => {
+    const rendered = rowsOf(merged({ folders: [{ ...winFolder, linked: true }, mbpFolder] }));
+    expect(rendered.texts).toContain("Máy này đang dùng bản cũ (bản 4)");
+    expect(rendered.texts).toContain("Lấy trên máy MBP-02");
+    expect(pullButtons(rendered)).toEqual([]);
+  });
+
+  it("puts no card in the Inbox for a folder that is a link, and one for a plain folder of the same copy", () => {
+    rowsOf(merged({ folders: [winFolder, { ...mbpFolder, linked: true }] }), { machineId: "mbp" });
+    expect(inbox().texts.join("\n")).not.toContain("có bản mới trên hub");
+    rowsOf(merged({ folders: [winFolder, { ...mbpFolder, linked: true }, { ...mbpFolder, harness: "codex", root_kind: "codex_user" }] }), { machineId: "mbp" });
+    expect(inbox().texts).toContain("release-notes có bản mới trên hub");
+  });
+
+  it("offers the pull on the Inbox card too, with the same question for the folder of the card", async () => {
+    const calls: [string, unknown][] = [];
+    rescanHandler = async (input, name) => {
+      calls.push([name!, input]);
+      return name === "skills.synced.pull" ? { state: "ok", version: 5, backup: "skill-backups/release-notes-x", pulledHash: "a".repeat(64) } : { state: "signed_out" };
+    };
+    rowsOf(merged({ folders: [winFolder, { ...mbpFolder, skill_dir: "~/.claude/skills/release-notes" }] }), { machineId: "mbp" });
+    const home = inbox();
+    const button = () => home.press.find((hit) => hit.testID?.startsWith("inbox-pull:"));
+    expect(button()!.label).toBe("Lấy bản mới");
+    button()!.onPress!();
+    home.rerender();
+    expect(modal.title).toBe("Lấy release-notes Bản 5 về máy này?");
+    expect(home.texts.join("\n")).toContain("Thư mục ~/.claude/skills/release-notes được thay bằng Bản 5.");
+    // Closing it brings the Inbox back, and nothing was called.
+    tap(home, "Huỷ");
+    expect(home.texts).toContain("release-notes có bản mới trên hub");
+    expect(calls.filter(([name]) => name === "skills.synced.pull")).toEqual([]);
+    button()!.onPress!();
+    home.rerender();
+    tap(home, "Lấy bản mới");
+    await settle();
+    expect(calls.filter(([name]) => name === "skills.synced.pull")).toEqual([
+      ["skills.synced.pull", { teamId: "T1", skillId: "skl-r", folder: { harness: "claude", rootKind: "claude_user", relativePath: "release-notes/SKILL.md" } }],
+    ]);
+  });
+
+  it("opens the question of the pull for the folder of the row", () => {
+    const rendered = rowsOf(merged({ folders: [{ ...winFolder, skill_dir: "~/.codex/skills/release-notes" }, mbpFolder] }));
+    pullButtons(rendered)[0]!.onPress!();
+    rendered.rerender();
+    expect(modal.title).toBe("Lấy release-notes Bản 5 về máy này?");
+    expect(rendered.texts.join("\n")).toContain("Thư mục ~/.codex/skills/release-notes được thay bằng Bản 5.");
+    expect(rendered.texts.join("\n")).toContain("thư mục hiện tại (Bản 4)");
+  });
+
+  it("gives the state of two changed machines, and no pull, when no merge is known", () => {
+    const rendered = rowsOf(merged({ merges: undefined }));
+    expect(count(rendered, DIVERGED)).toBe(2);
+    expect(compareButtons(rendered)).toHaveLength(2);
+    expect(pullButtons(rendered)).toEqual([]);
+  });
+
+  it("compares the folder left behind with the newest version when the head no longer holds the merge", async () => {
+    // This machine sent a change without taking version 5, so the server counts no merge.
+    const sent = answerMerge();
+    const rendered = rowsOf(merged({ version: 6, merges: undefined, folders: [{ ...winFolder, folder_hashes: ["h0", "h2", "h6"], synced_version: 6 }, mbpFolder] }), { machineId: "mbp" });
+    expect(rendered.texts).toContain(DIVERGED);
+    expect(pullButtons(rendered)).toEqual([]);
+    await openCompare(rendered);
+    expect(sent("skills.synced.merge.prepare")).toEqual([{ teamId: "T1", skillId: "skl-r", mineVersion: 3, otherVersion: 6 }]);
+  });
+
+  it("gives an admin no pull button for another person", () => {
+    useVietnamese();
+    syncedPeople = people(true);
+    // The server says the merges of the own list only. A plain older folder is still behind for an admin.
+    const older = item({ folders: [folder({ folder_hashes: ["h1"], synced_version: 1 }), folder({ machine_id: "mbp", folder_hashes: ["h1", "h2"] })] });
+    syncedLists = { "u-an": one(true, []), "u-binh": one(true, [older]) };
+    const rendered = open();
+    rendered.selects.find((hit) => hit.label === "Người dùng")!.onValueChange?.("u-binh");
+    rendered.rerender();
+    expect(rendered.texts).toContain("Máy này đang dùng bản cũ (bản 1)");
+    expect(pullButtons(rendered)).toEqual([]);
+    expect(rendered.texts.join("\n")).not.toContain("Lấy trên máy");
+  });
+
+  it("puts a card in the Inbox of a machine that the merge passed by", () => {
+    rowsOf(merged(), { machineId: "mbp" });
+    const texts = inbox().texts;
+    for (const words of [
+      "release-notes có bản mới trên hub",
+      "Cần bạn xem",
+      "Bản 5 là bản gộp của Bản 3 (máy này) và Bản 4 (WIN-07). Máy này còn dùng Bản 3. Bấm “Lấy bản mới” để dùng Bản 5; thư mục hiện tại được lưu bản sao trước.",
+      "Nếu bạn sửa skill trên máy này sau Bản 3, hệ thống không thay gì và đề nghị “So sánh 2 bản” lại.",
+    ]) expect(texts).toContain(words);
+  });
+
+  it.each([
+    ["no merge is known", merged({ merges: undefined })],
+    ["the head is not the merge", merged({ version: 6 })],
+    ["this machine took the merge", merged({ folders: [{ ...winFolder, folder_hashes: ["h0", "h2", "h5"], synced_version: 5 }, mbpFolder] })],
+  ])("gives no card when %s", (_name, copy) => {
+    rowsOf(copy);
+    expect(inbox().texts.join("\n")).not.toContain("có bản mới trên hub");
   });
 });
 

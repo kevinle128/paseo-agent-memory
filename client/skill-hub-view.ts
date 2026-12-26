@@ -28,7 +28,7 @@ import {
   type SkillHubSnapshot,
 } from "../shared/skill-hub";
 import type { TeamHistoryVersion } from "../shared/team-changes";
-import { namesakes, type LocalMark, type SyncedFolder, type SyncedItem, type SyncedList, type SyncedPeople } from "../shared/skill-synced";
+import { divergedFrom, mergedInto, namesakes, type LocalMark, type SyncedFolder, type SyncedFolderKey, type SyncedItem, type SyncedList, type SyncedPeople } from "../shared/skill-synced";
 
 export { SKILL_HUB_SCREEN_ID };
 /** The tab bar. The tab `manage` has no address of its own: each of its parts is a screen tab. */
@@ -844,7 +844,9 @@ export type InboxEntry =
   /** An admin removed the server copy of a skill of the person. */
   | ({ kind: "sync_stopped" } & RemovedCopyCard)
   /** Two different skills of the person have one name. */
-  | ({ kind: "same_name" } & SameNameCard);
+  | ({ kind: "same_name" } & SameNameCard)
+  /** A merge made a new version of a skill that this machine still has an older one of. */
+  | ({ kind: "merged" } & MergedCard);
 
 /**
  * "Needs action" holds the cards of the synced copies (removed by an admin, two skills of one name), the held removals of
@@ -853,7 +855,9 @@ export type InboxEntry =
  */
 export function inboxMessages(filter: InboxFilter, state: SkillCopiesState | undefined, sync?: HubSyncReport, synced: readonly SyncedCard[] = []): InboxEntry[] {
   const held: InboxEntry[] = [
-    ...synced.map((card) => ("pair" in card ? { kind: "same_name" as const, ...card } : { kind: "sync_stopped" as const, ...card })),
+    ...synced.map((card) =>
+      "pair" in card ? { kind: "same_name" as const, ...card } : "version" in card ? { kind: "merged" as const, ...card } : { kind: "sync_stopped" as const, ...card },
+    ),
     ...(sync?.issues ?? []).flatMap((issue) =>
       issue.removedSkills ? [{ kind: "removal_held" as const, key: `removal_held:${issue.teamId}:${issue.name}`, plugin: issue.name, skills: issue.removedSkills }] : [],
     ),
@@ -1005,6 +1009,20 @@ export interface SyncedRow {
   action: "stop" | "allow" | null;
   /** What the owner can compare from this row; null for a state with nothing to compare. */
   pair: ComparePair | null;
+  /** What a pull of the newest version would replace; only on a row of this machine that is behind. */
+  pull: PullTarget | null;
+}
+
+/** One folder of this machine and the version that a pull puts in it. */
+export interface PullTarget {
+  skillId: string;
+  name: string;
+  version: number;
+  /** The version that the folder has now. */
+  current: number;
+  folder: SyncedFolderKey;
+  /** The folder as a person finds it. */
+  path: string;
 }
 
 const machineOf = (folder: SyncedFolder, machineId: string): SyncedMachine => ({
@@ -1072,6 +1090,9 @@ export const shortMachineName = (machine: SyncedMachine) => machine.name ?? mach
 
 const byMachineName = machineOrder((machine) => machine.name ?? machine.id);
 
+/** When a folder took the head of a copy; null when no folder has it. */
+const headSyncedAt = (item: SyncedItem) => item.folders.find((folder) => folder.synced_version === item.version)?.synced_at_ms ?? null;
+
 /** The head of a copy, on the first machine that still has a folder of it. */
 function copySide(item: SyncedItem, machineId: string): { side: CompareSide; folder: SyncedFolder } | null {
   const [first] = item.folders
@@ -1079,7 +1100,7 @@ function copySide(item: SyncedItem, machineId: string): { side: CompareSide; fol
     .map((folder) => ({ folder, machine: machineOf(folder, machineId) }))
     .sort((left, right) => byMachineName(left.machine, right.machine));
   if (!first || item.skill_id === null || item.version === null) return null;
-  const at = item.folders.find((folder) => folder.synced_version === item.version)?.synced_at_ms ?? null;
+  const at = headSyncedAt(item);
   const side = { skillId: item.skill_id, version: item.version, machine: first.machine, harness: first.folder.harness, at, firstAt: item.first_at_ms ?? null };
   return { side, folder: first.folder };
 }
@@ -1113,22 +1134,18 @@ function namesPair(one: SyncedItem, two: SyncedItem, machineId: string): Compare
   return { kind: "names", name, left: earlier.side, right: later.side, laterKnown, suggested, rename };
 }
 
-/** Both folders went on from one content in different ways. */
-function divergedFrom(folder: SyncedFolder, other: SyncedFolder): boolean {
-  const last = folder.folder_hashes.at(-1);
-  const theirs = other.folder_hashes.at(-1);
-  return (
-    last !== undefined &&
-    theirs !== undefined &&
-    !folder.folder_hashes.includes(theirs) &&
-    !other.folder_hashes.includes(last) &&
-    folder.folder_hashes.some((hash) => other.folder_hashes.includes(hash))
-  );
-}
+/**
+ * True when `other` went another way than `folder`. A folder whose version `folder` already has through a merge did
+ * not.
+ */
+const otherWay = (item: SyncedItem, folder: SyncedFolder, other: SyncedFolder): boolean =>
+  divergedFrom(folder, other) && !(folder.synced_version !== null && other.synced_version !== null && mergedInto(item.merges, other.synced_version, folder.synced_version));
 
 /** The versions of one folder and of the folder that went another way. */
 function divergedPair(item: SyncedItem, folder: SyncedFolder, machineId: string): ComparePair | null {
-  const other = item.folders.find((row) => row !== folder && row.synced_version !== null && divergedFrom(folder, row));
+  const others = item.folders.filter((row) => row !== folder && row.synced_version !== null && otherWay(item, folder, row));
+  // A line that no merge holds yet comes first: it is the one that can be merged.
+  const other = others.find((row) => !mergedInto(item.merges, row.synced_version!)) ?? others[0];
   const name = item.name ?? folderName(folder.relative_path);
   if (!other || folder.synced_version === null || item.skill_id === null || name === null) return null;
   const side = (row: SyncedFolder): CompareSide => ({
@@ -1151,6 +1168,10 @@ function folderState(item: SyncedItem, folder: SyncedFolder, toSync: boolean, na
   if (item.skill_id === null) return { kind: "waiting" };
   if (namesake) return { kind: "sameName", ...namesake };
   if (folder.synced_version === null) return { kind: "waiting" };
+  // A merge of this version made a later one, so the folder is behind it.
+  if (item.version !== null && folder.synced_version < item.version && mergedInto(item.merges, folder.synced_version)) {
+    return { kind: "old", n: folder.synced_version };
+  }
   const others = item.folders.filter((other) => other !== folder);
   const mine = folder.folder_hashes;
   const last = mine.at(-1);
@@ -1158,9 +1179,24 @@ function folderState(item: SyncedItem, folder: SyncedFolder, toSync: boolean, na
     if (item.version !== null && folder.synced_version < item.version && others.some((other) => other.folder_hashes.includes(last))) {
       return { kind: "old", n: folder.synced_version };
     }
-    if (others.some((other) => divergedFrom(folder, other))) return { kind: "diverged" };
+    if (others.some((other) => otherWay(item, folder, other))) return { kind: "diverged" };
   }
   return { kind: toSync ? "waiting" : "same" };
+}
+
+function pullTarget(item: SyncedItem, folder: SyncedFolder): PullTarget | null {
+  // A pull refuses a linked folder, so none is offered.
+  if (item.skill_id === null || item.version === null || folder.synced_version === null || folder.linked) return null;
+  const directory = folderName(folder.relative_path) ?? folder.relative_path;
+  const project = PROJECT_SKILLS[folder.root_kind];
+  return {
+    skillId: item.skill_id,
+    name: item.name ?? directory,
+    version: item.version,
+    current: folder.synced_version,
+    folder: { harness: folder.harness, rootKind: folder.root_kind, relativePath: folder.relative_path },
+    path: project ? `${project}/${directory}` : (folder.skill_dir ?? directory),
+  };
 }
 
 /** The rows of one team: one machine after the other with this one first, then by skill name. */
@@ -1177,7 +1213,7 @@ export function syncedRows(
     const base = { skillId: item.skill_id, action };
     if (item.folders.length === 0) {
       const server = item.stopped ? { kind: "removed" as const } : item.version !== null ? { kind: "version" as const, n: item.version, at: null } : { kind: "none" as const };
-      return [{ ...base, key: item.skill_id ?? "", name: item.name, machine: null, harness: null, server, state: { kind: item.stopped ? "stopped" : "gone" }, pair: null }];
+      return [{ ...base, key: item.skill_id ?? "", name: item.name, machine: null, harness: null, server, state: { kind: item.stopped ? "stopped" : "gone" }, pair: null, pull: null }];
     }
     return item.folders.map((folder) => {
       const machine = machineOf(folder, view.machineId);
@@ -1194,11 +1230,15 @@ export function syncedRows(
         harness: folder.harness,
         server: item.stopped
           ? { kind: "removed" as const }
-          : folder.synced_version === null
+          : // A folder that is behind says what the server has now; its own version is in the text of its state.
+            state.kind === "old"
+            ? { kind: "version" as const, n: item.version!, at: item.head_at_ms ?? headSyncedAt(item) }
+            : folder.synced_version === null
             ? { kind: "none" as const }
             : { kind: "version" as const, n: folder.synced_version, at: folder.synced_at_ms ?? null },
         state,
         pair,
+        pull: state.kind === "old" && machine.own ? pullTarget(item, folder) : null,
       };
     });
   });
@@ -1234,7 +1274,42 @@ export interface SameNameCard {
   pair: Extract<ComparePair, { kind: "names" }>;
 }
 
-export type SyncedCard = RemovedCopyCard | SameNameCard;
+/** The head of a copy is a merge that holds the version of a folder of this machine. */
+export interface MergedCard {
+  key: string;
+  teamId: string;
+  /** The pull of the folder of the card. */
+  pull: PullTarget;
+  name: string;
+  version: number;
+  /** The version of the folder here. */
+  mine: number;
+  other: number;
+  machine: SyncedMachine;
+}
+
+export type SyncedCard = RemovedCopyCard | SameNameCard | MergedCard;
+
+/** One card for each copy of the team whose newest version is a merge of what a folder of this machine holds. */
+function mergedCards(teamId: string, items: readonly SyncedItem[], machineId: string): MergedCard[] {
+  return items.flatMap((item): MergedCard[] => {
+    const head = item.merges?.find((merge) => merge.version === item.version);
+    // A row of two skills of one name has no pull, so it gets no card that asks for one.
+    if (!head || item.stopped || item.skill_id === null || item.name === null || namesakes(item, items).length > 0) return [];
+    const folder = item.folders.find(
+      (row) => row.machine_id === machineId && row.present && !row.reason && !row.linked && row.synced_version !== null && head.from.includes(row.synced_version),
+    );
+    const pull = folder ? pullTarget(item, folder) : null;
+    if (!folder || !pull) return [];
+    const mine = folder.synced_version!;
+    const other = head.from.find((version) => version !== mine);
+    const rest = item.folders.filter((row) => row !== folder);
+    // The machine of the other line: the folder that still has its version, else the only other folder.
+    const theirs = rest.find((row) => row.synced_version === other) ?? (rest.length === 1 ? rest[0] : undefined);
+    if (other === undefined || !theirs) return [];
+    return [{ key: `merged:${teamId}:${item.skill_id}`, teamId, pull, name: item.name, version: head.version, mine, other, machine: machineOf(theirs, machineId) }];
+  });
+}
 
 /** One card for each two copies of the team that are different skills of one name. */
 function sameNameCards(teamId: string, items: readonly SyncedItem[], machineId: string): SameNameCard[] {
@@ -1279,5 +1354,6 @@ export function syncedInboxCards(list: SyncedList | undefined): SyncedCard[] {
     ...cards,
     ...[...local].map((name) => ({ key: `sync_stopped:local:${name}`, name })),
     ...list.teams.flatMap((team) => sameNameCards(team.teamId, team.items ?? [], list.machineId)),
+    ...list.teams.flatMap((team) => mergedCards(team.teamId, team.items ?? [], list.machineId)),
   ];
 }

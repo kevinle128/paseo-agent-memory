@@ -23,6 +23,8 @@ export interface Base {
   group: string;
   bytes: Buffer;
   anchors: Map<string, number>;
+  /** The number of an earlier row that this one holds nearly whole: the same conversation, one step on. Later rows need only this one. */
+  replaces?: number;
 }
 
 /** Below this the message as a whole packs a row well enough. */
@@ -30,8 +32,9 @@ const MIN_BYTES = 3 * 1024;
 /** Above this a row goes up as it is: the search would hold the one thread for too long. */
 const MAX_BYTES = 8 * 1024 * 1024;
 const WINDOW = 32;
-const KEEP_PER_GROUP = 16;
-const KEEP_BYTES = 32 * 1024 * 1024;
+/** About one row for each conversation that runs on the machine. One that falls out goes up whole again, with all its pictures. */
+const KEEP_PER_GROUP = 64;
+const KEEP_BYTES = 64 * 1024 * 1024;
 
 /**
  * The places of `b` that its own content picks (about 1 in 64), each with the bytes that follow it. The same text gives the same
@@ -59,12 +62,15 @@ export function packRow(row: { seq: number; raw?: string; [key: string]: unknown
   const x = Buffer.from(row.raw, "base64");
   if (x.toString("base64") !== row.raw) return null;
   const self: Base = { seq: row.seq, group: groupOf(row, x), bytes: x, anchors: anchorsOf(x) };
+  // A sample is enough to choose the base.
+  const every = Math.max(1, self.anchors.size >> 9);
+  const sample = [...self.anchors.keys()].filter((_, i) => i % every === 0);
   let best: Base | undefined;
   let most = 0;
   for (const b of bases) {
     if (b.group !== self.group) continue;
     let shared = 0;
-    for (const key of self.anchors.keys()) if (b.anchors.has(key)) shared++;
+    for (const key of sample) if (b.anchors.has(key)) shared++;
     if (shared >= most && shared > 0) [best, most] = [b, shared];
   }
   const ops: RowPack["ops"] = [];
@@ -86,17 +92,21 @@ export function packRow(row: { seq: number; raw?: string; [key: string]: unknown
     }
   }
   fresh.push(x.subarray(done));
+  if (best && ops.reduce((sum, op) => sum + op[2], 0) >= best.bytes.length * 0.8) self.replaces = best.seq;
   const data = brotliCompressSync(Buffer.concat(fresh), { params: { [constants.BROTLI_PARAM_QUALITY]: 5 } }).toString("base64");
   return { pack: { row: { ...row, raw: "" }, ...(best && ops.length > 0 ? { base: best.seq } : {}), ops, data }, base: self };
 }
 
-/** `bases` with the new ones, the oldest left out above the limits. */
+/** `bases` with the new ones, without those that a newer one replaces and the oldest above the limits. */
 export function keepBases(bases: Base[], added: Base[]): Base[] {
   const count = new Map<string, number>();
   let bytes = 0;
-  return [...bases, ...added]
+  const all = [...bases, ...added];
+  const replaced = new Set(all.map((b) => b.replaces));
+  return all
     .reverse()
     .filter((b) => {
+      if (replaced.has(b.seq)) return false;
       const n = (count.get(b.group) ?? 0) + 1;
       count.set(b.group, n);
       return n <= KEEP_PER_GROUP && (bytes += b.bytes.length) <= KEEP_BYTES;

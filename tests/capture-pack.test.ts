@@ -47,9 +47,26 @@ describe("packing a row", () => {
 
   it("keeps the newest rows of each kind and a bounded number of bytes", () => {
     const b = (seq: number, group: string, bytes = 10): Base => ({ seq, group, bytes: Buffer.alloc(bytes), anchors: new Map() });
-    const many = Array.from({ length: 40 }, (_, i) => b(i, i % 2 ? "a" : "b"));
-    expect(keepBases([], many).map((x) => x.seq)).toEqual(many.slice(8).map((x) => x.seq));
-    expect(keepBases([b(1, "a", 20 << 20)], [b(2, "b", 20 << 20)]).map((x) => x.seq)).toEqual([2]);
+    const many = Array.from({ length: 140 }, (_, i) => b(i, i % 2 ? "a" : "b"));
+    expect(keepBases([], many).map((x) => x.seq)).toEqual(many.slice(12).map((x) => x.seq));
+    expect(keepBases([b(1, "a", 40 << 20)], [b(2, "b", 40 << 20)]).map((x) => x.seq)).toEqual([2]);
+  });
+});
+
+describe("many conversations at once", () => {
+  it("keeps the last request of each, so that none goes up whole a second time", () => {
+    const talks = Array.from({ length: 60 }, () => [text(20_000)]);
+    let bases: Base[] = [];
+    let seq = 0;
+    for (let round = 0; round < 3; round++) {
+      for (const said of talks) {
+        said.push(text(300));
+        const made = packRow(rowOf(++seq, request(said)), bases)!;
+        if (round > 0) expect(JSON.stringify(made.pack).length).toBeLessThan(1_500);
+        bases = keepBases(bases, [made.base]);
+      }
+    }
+    expect(bases.map((b) => b.seq)).toEqual(Array.from({ length: 60 }, (_, i) => 121 + i));
   });
 });
 

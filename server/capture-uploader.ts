@@ -2,8 +2,12 @@ import { randomBytes, randomUUID, createHash } from "node:crypto";
 import { readdirSync } from "node:fs";
 import { mkdir, readFile, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
+import { promisify } from "node:util";
+import { gzip } from "node:zlib";
 import { type GitBlobRef, type GitCapture, type GitMark, type PaneGit } from "./capture-git";
-import { lastSeq, pruneBelow, readQueue, type QueueRow } from "./recorder-queue.mjs";
+import { keepBases, packRow, type Base, type RowPack } from "./capture-pack";
+import { lastSeq, readQueue } from "./queue-reader";
+import { pruneBelow, type QueueRow } from "./recorder-queue.mjs";
 import { createJournal, type JournalOp } from "./capture-journal";
 import { redactRow } from "./capture-redact";
 import { writeAtomic } from "./harness-files";
@@ -71,6 +75,19 @@ export interface RowRef {
   res?: undefined;
 }
 
+/** A row of which only the new bytes go up; see `capture-pack`. It has no `t` and `kind` of its own, so a Core that does not know it refuses it. */
+export interface PackedRow {
+  seq: number;
+  pack: RowPack;
+  /** The digest of the row it stands for. */
+  d: string;
+  t?: undefined;
+  kind?: undefined;
+  raw?: undefined;
+  req?: undefined;
+  res?: undefined;
+}
+
 export type WireMark = Omit<CaptureMark, "injected"> & { injected?: string | null | { parts: PartRef }; d?: string };
 
 /** A mark Core is told to give up: its rows are stored, only the turn end is lost. */
@@ -86,7 +103,7 @@ export interface CaptureBatchBody {
   stream_id: string;
   from_seq: number;
   to_seq: number;
-  rows: (QueueRow | RowRef)[];
+  rows: (QueueRow | RowRef | PackedRow)[];
   turns: WireMark[];
   lost_marks?: LostMark[];
 }
@@ -113,6 +130,8 @@ export interface CaptureReply {
   resend?: Range[];
   /** The hole Core has waited on for 5 pieces: the range to send first. */
   missing?: Range[];
+  /** Core takes packed rows. */
+  packs?: boolean;
   /** For a 409 `parts_missing`: the part numbers Core lacks. */
   partsMissing?: number[];
   /** For a 409 `parts_missing`: the cut cannot be right, cut again. */
@@ -197,6 +216,11 @@ export interface CaptureUploaderDeps {
 
 /** What one capture message may carry (see `CAPTURE_MESSAGE_BYTES`): rows and marks apart, in UTF-8 bytes of JSON before the gzip. */
 const ROW_BYTES = 48 * 1024;
+/** Many small rows pack well: they are taken up to this much JSON, then cut to the packed size that `ROW_BYTES` of base64 has. */
+const FILL_BYTES = 256 * 1024;
+const FILL_PACKED_BYTES = (ROW_BYTES * 3) / 4;
+/** Core holds the rows of one batch in memory as a whole. */
+const WHOLE_BYTES = 8 * 1024 * 1024;
 const MARK_BYTES = 12 * 1024;
 /** The largest row Core rebuilds (its decoded body limit). A row above it is kept whole in a file before a cut copy goes up. */
 const MAX_ROW_BYTES = 96 * 1024 * 1024;
@@ -218,6 +242,7 @@ const HEALTH_MS = 60_000;
 /** The base64 of the first 24 bytes of a request: all that Core reads to tell the telemetry of a coding tool, which it does not keep. */
 const TELEMETRY_HEAD = Buffer.from("POST /api/event_logging/", "latin1").toString("base64");
 
+const gzipAsync = promisify(gzip);
 const sha256 = (text: string | Buffer) => createHash("sha256").update(text).digest("hex");
 const rangeKey = (r: { from: number; until?: number | null; to?: number }) => `${r.from}-${r.until ?? r.to ?? ""}`;
 const byEnd = (a: CaptureMark, b: CaptureMark) => a.end_seq - b.end_seq || a.ended_at - b.ended_at || (a.turn_id < b.turn_id ? -1 : a.turn_id > b.turn_id ? 1 : 0);
@@ -229,6 +254,8 @@ interface Big {
   /** The number the parts are staged under: the row's number, or the end number of the mark. */
   seq: number;
   buf: Buffer;
+  /** A packed row is base64, which packs to 3/4: its parts can be 5/3 as long and still fit in a message. */
+  packed: boolean;
   sha256: string;
   uploadId: string;
   /** End offset of each part in `buf`. */
@@ -266,21 +293,24 @@ function segmentFirsts(queueDir: string): number[] | null {
 /** A row ready to send: redacted once, with its size in UTF-8 bytes of JSON. */
 interface Prepared {
   /** What goes in the batch: the row with its digest, or a gap marker. */
-  wire: QueueRow;
-  /** The redacted row without its digest: what the digest covers, and what a cut into parts carries. */
+  wire: QueueRow | PackedRow;
+  /** What a cut into parts carries: the redacted row without its digest (what the digest covers), or the packed row. */
   json: string;
   size: number;
   /** What the batch id takes from this row. */
   key: string;
   /** The row as the queue holds it. A marker has none. */
   queued?: QueueRow;
+  /** A packed row: what later rows can copy from it once Core has it, and the size of the whole row. */
+  base?: Base;
+  whole?: number;
 }
 
 export function createCaptureUploader(deps: CaptureUploaderDeps) {
   const file = join(deps.dir, "capture-state.json");
   const streamFile = join(deps.queueDir, "queue", "capture-stream");
   const journal = createJournal<PendingEnd, CaptureMark>(join(deps.queueDir, "queue", "capture-marks.jsonl"));
-  const batchRows = deps.batchRows ?? 200;
+  const batchRows = deps.batchRows ?? 500;
   const settleMs = deps.settleMs ?? 1500;
   let state: State = { streamId: randomUUID(), storedThrough: 0, cursor: 0, through: 0, gaps: [], lastEndAt: {}, turnCount: {} };
   /** Turn ends that wait for their end number, and marks Core has not confirmed (oldest end first). Both are in the journal. */
@@ -306,6 +336,12 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
   let big: Big | null = null;
   /** Rows in the next batch; cut down after a batch that Core refuses, built up again after each ack. */
   let limit = batchRows;
+  /** Core said that it takes packed rows. */
+  let packs = false;
+  /** Core refused a batch with packed rows: its rows go whole until Core takes one. */
+  let whole = false;
+  /** Rows Core has, for later ones to copy from. */
+  let bases: Base[] = [];
   /** Marks in the next batch; cut down the same way as `limit`. */
   let markCap = MARKS_PER_BATCH;
   /** After Core refused a batch of rows and marks together, rows and marks go apart so that a bad one cannot hold back a good one. */
@@ -566,6 +602,7 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
     stallTicks = 0;
     probe = false;
     big = null;
+    bases = [];
     if (dropMarks) {
       const gone = marks;
       marks = [];
@@ -599,6 +636,8 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
     failures = 0;
     badTries = 0;
     transferFails = 0;
+    packs = reply.packs === true;
+    whole = false;
     limit = Math.min(batchRows, limit * 2);
     markCap = Math.min(MARKS_PER_BATCH, markCap * 2);
     await save();
@@ -650,6 +689,19 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
     return { wire: { ...row, d }, json, size, key: d, queued };
   }
 
+  /**
+   * The row with only its new bytes, when that is smaller. It copies from a row that Core has stored or from an earlier one of the
+   * same batch, so no batch depends on another that may still be lost.
+   */
+  function pack(p: Prepared, earlier: Prepared[]): Prepared {
+    const made = packRow(JSON.parse(p.json) as QueueRow, [...bases.filter((b) => b.seq <= state.storedThrough), ...earlier.flatMap((e) => e.base ?? [])]);
+    if (!made) return p;
+    const wire: PackedRow = { seq: p.wire.seq, pack: made.pack, d: p.key };
+    const json = JSON.stringify(wire);
+    const size = Buffer.byteLength(json, "utf8");
+    return size < p.size ? { ...p, wire, json, size, base: made.base, whole: p.size } : p;
+  }
+
   /** A marker for the numbers p..q that no row holds. A number inside a segment that is there lost a damaged line; one outside every segment lost its file. */
   function marker(p: number, q: number, firsts: number[], rowAfter: number): Prepared {
     const inFile = firsts.some((f) => f <= p) && !firsts.some((f) => f > p && f <= q + 1) && q < rowAfter;
@@ -669,6 +721,7 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
     const rows: Prepared[] = [];
     let bigRow: Prepared | null = null;
     let bytes = 0;
+    let wholeBytes = 0;
     let next = from;
     let stopped = read.stalled !== null || firsts === null;
     // A row above the range that was read proves that nothing of the range is left to read.
@@ -683,20 +736,33 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
         rows.push(marker(next, r.seq - 1, firsts!, r.seq));
         next = r.seq;
       }
-      const p = await prepare(r);
+      let p = await prepare(r);
+      // A range that Core named goes whole: it may be one whose packed rows Core could not rebuild.
+      if (packs && !whole && until === null) p = pack(p, rows);
       // A row above the part size goes alone: its parts are posted before the batch, and a batch holds one such item.
       if (p.size > Math.min(ROW_BYTES, partBytes)) {
         if (rows.length === 0) (rows.push(p), (bigRow = p), (next = r.seq + 1));
         stopped = true;
         break;
       }
-      if (rows.length > 0 && bytes + p.size > ROW_BYTES) {
+      wholeBytes += p.whole ?? 0;
+      if (rows.length > 0 && (bytes + p.size > FILL_BYTES || wholeBytes > WHOLE_BYTES)) {
         stopped = true;
         break;
       }
       rows.push(p);
       bytes += p.size;
       next = r.seq + 1;
+    }
+    // Rows differ much in how well they pack, so a full message is measured.
+    while (bytes > ROW_BYTES && rows.length > 1) {
+      const packed = (await gzipAsync(JSON.stringify(rows.map((p) => p.wire)))).length;
+      if (packed <= FILL_PACKED_BYTES) break;
+      rows.length = Math.max(1, Math.min(rows.length - 1, Math.floor((rows.length * FILL_PACKED_BYTES) / packed)));
+      bytes = rows.reduce((sum, p) => sum + p.size, 0);
+      const last = rows.at(-1)!.wire;
+      next = (last.kind === "gap" ? (last.gap_to as number) : last.seq) + 1;
+      stopped = true;
     }
     if (!stopped && until !== null && (beyond || read.rows.length < limit) && next <= until) {
       rows.push(marker(next, until, firsts!, (lastSeq(deps.queueDir) ?? 0) + 1));
@@ -738,12 +804,12 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
     return true;
   }
 
-  function startCut(item: { key: string; seq: number; buf: Buffer }, keep?: Big): Big {
+  function startCut(item: Pick<Big, "key" | "seq" | "buf" | "packed">, keep?: Big): Big {
     return {
       ...item,
       sha256: sha256(item.buf),
       uploadId: randomUUID(),
-      ends: cutEnds(item.buf, partBytes),
+      ends: cutEnds(item.buf, item.packed ? Math.floor((partBytes * 5) / 3) : partBytes),
       acked: new Set(),
       missingTries: keep?.missingTries ?? 0,
     };
@@ -894,9 +960,9 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
       }
       // The item that goes as parts, if any. It carries on from its parts when the same item comes again.
       const item = bigRow
-        ? { key: `row:${bigRow.wire.seq}`, seq: bigRow.wire.seq, buf: Buffer.from(bigRow.json, "utf8") }
+        ? { key: `row:${bigRow.wire.seq}${bigRow.base ? " packed" : ""}`, seq: bigRow.wire.seq, buf: Buffer.from(bigRow.json, "utf8"), packed: !!bigRow.base }
         : picked.big
-          ? { key: `mark:${picked.big.turn_id}`, seq: picked.big.end_seq, buf: Buffer.from(picked.big.injected as string, "utf8") }
+          ? { key: `mark:${picked.big.turn_id}`, seq: picked.big.end_seq, buf: Buffer.from(picked.big.injected as string, "utf8"), packed: false }
           : null;
       if (item && big?.key !== item.key) big = startCut(item);
       let refs: Pick<CaptureBatchBody, "rows" | "turns"> = { rows: rows.map((p) => p.wire), turns: wireMarks(turns) };
@@ -929,6 +995,7 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
       if (reply.status === 200 || reply.status === 202) {
         blobTries = 0;
         await follow(reply, batchTo);
+        bases = keepBases(bases, rows.flatMap((p) => p.base ?? []));
         if (reply.status === 200) await markDone(turns);
         if (item) {
           partBytes = Math.min(PART_START, partBytes * 2);
@@ -981,6 +1048,13 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
       const tooBig = reply.status === 413;
       const transfer = isTransfer(reply);
       const refused = reply.status === 400 && reply.code === "invalid_param";
+      if (refused && rows.some((p) => p.base)) {
+        // Core cannot rebuild a packed row (it no longer has the base, or is an older one again). That is no verdict on the row.
+        deps.log("capture: Core refused packed rows; the batch goes with whole rows");
+        whole = true;
+        bases = [];
+        continue;
+      }
       if (tooBig || transfer || refused || reply.status === 400) {
         // Core checks rows and marks apart. With both in the batch, find out which side it is before anything is cut or dropped.
         if (rows.length > 0 && turns.length > 0) {
@@ -1197,6 +1271,7 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
         transferFails = 0;
         partBytes = deps.partBytes ?? PART_START;
         big = null;
+        bases = [];
         limit = batchRows;
         markCap = MARKS_PER_BATCH;
         mode = "both";

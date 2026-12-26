@@ -69,6 +69,7 @@ function toReply(f: CaptureResultFrame, kind: 1 | 2): CaptureReply {
       buffered: isInt(data.buffered) ? data.buffered : 0,
       resend: ranges(data.resend),
       missing: ranges(data.missing),
+      packs: data.packs === true,
     };
   }
   return {

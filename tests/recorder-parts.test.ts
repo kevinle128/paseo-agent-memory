@@ -6,7 +6,8 @@ import { readFileSync } from "node:fs";
 import { tmp } from "./support/recorder-harness";
 // @ts-expect-error plain ESM without types: the recorder runs as its own service
 import { classifyHttp, classifyWsFrame, resetFrom, usageSignal } from "../recorder/quota.mjs";
-import { openQueue, readQueue } from "../server/recorder-queue.mjs";
+import { openQueue } from "../server/recorder-queue.mjs";
+import { lastSeq, readQueue } from "../server/queue-reader";
 // @ts-expect-error plain ESM without types
 import { pidFromLsof, pidFromNetstat } from "../recorder/netstat.mjs";
 // @ts-expect-error plain ESM without types
@@ -130,6 +131,42 @@ describe("record queue", () => {
     expect(whole.stalled).toBeNull();
     expect(whole.rows).toHaveLength(10);
   });
+  it("a read that goes on from the last one gives the same rows as one from the start, also after a new file took the place of the old", () => {
+    const dir = tmp("rq-");
+    const fill = (tag: string, rows: number) => {
+      const q = openQueue(dir, { segmentBytes: 3 << 20 });
+      for (let i = 0; i < rows; i++) q.append({ kind: "req", raw: `${tag}é`.repeat(1 + ((i * 7919) % 9000)) });
+      q.close();
+    };
+    const steps = () => {
+      const out = [];
+      for (let after = 0, rows; (rows = readQueue(dir, after, 37).rows).length > 0; after = rows.at(-1)!.seq) out.push(...rows);
+      return out;
+    };
+    fill("a", 500);
+    expect(steps()).toEqual(readQueue(dir, 0, 1e6).rows);
+    expect(steps()).toHaveLength(500);
+    expect(readQueue(dir, 3, 2).rows.map((r) => r.seq)).toEqual([4, 5]);
+    fill("b", 40);
+    expect(readQueue(dir, 500, 1e6).rows.map((r) => r.seq)).toEqual(Array.from({ length: 40 }, (_, i) => 501 + i));
+    readQueue(dir, 100, 5);
+    rmSync(join(dir, "queue"), { recursive: true });
+    fill("c", 200);
+    expect(readQueue(dir, 100, 1e6).rows).toHaveLength(100);
+  });
+
+  it("finds the last number behind a cut line and in a row larger than the first look", () => {
+    const dir = tmp("rq-");
+    expect(lastSeq(dir)).toBe(0);
+    const q = openQueue(dir);
+    q.append({ kind: "req" });
+    q.append({ kind: "req", inner: { seq: 7 }, raw: "x".repeat(700_000) });
+    q.close();
+    expect(lastSeq(dir)).toBe(2);
+    appendFileSync(join(dir, "queue", readdirSync(join(dir, "queue"))[0]!), `{"seq":3,"raw":"${"y".repeat(90_000)}`);
+    expect(lastSeq(dir)).toBe(2);
+  });
+
   it("a malformed line is skipped and reported with its segment and line number", () => {
     const dir = tmp("queue-");
     const q = openQueue(dir);

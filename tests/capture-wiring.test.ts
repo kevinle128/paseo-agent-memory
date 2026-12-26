@@ -83,8 +83,8 @@ describe("capture transport", () => {
     const channel = new FakeChannel();
     const sent = make(channel).post(batch);
     await channel.written(1);
-    channel.answer(202, { ...ack, duplicate: true, through: 2, stored_through: 1, gaps: [{ from: 2, to: 2 }, { from: "x" }], buffered: 6, resend: [{ from: 9, to: 9 }], missing: [{ from: 3, to: 4 }] });
-    expect(await sent).toEqual({ status: 202, duplicate: true, through: 2, storedThrough: 1, gaps: [{ from: 2, to: 2 }], buffered: 6, resend: [{ from: 9, to: 9 }], missing: [{ from: 3, to: 4 }] });
+    channel.answer(202, { ...ack, duplicate: true, through: 2, stored_through: 1, gaps: [{ from: 2, to: 2 }, { from: "x" }], buffered: 6, resend: [{ from: 9, to: 9 }], missing: [{ from: 3, to: 4 }], packs: true });
+    expect(await sent).toEqual({ status: 202, duplicate: true, through: 2, storedThrough: 1, gaps: [{ from: 2, to: 2 }], buffered: 6, resend: [{ from: 9, to: 9 }], missing: [{ from: 3, to: 4 }], packs: true });
   });
 
   it("reads a refusal as its status and code, with the part numbers or the restart that Core names", async () => {

@@ -2,7 +2,8 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renam
 import { join } from "node:path";
 import { createHash, randomBytes, randomInt } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { openQueue, readQueue } from "../server/recorder-queue.mjs";
+import { openQueue } from "../server/recorder-queue.mjs";
+import { readQueue } from "../server/queue-reader";
 import { createCaptureUploader, type CapturePart, type RowRef } from "../server/capture-uploader";
 import { redactRow } from "../server/capture-redact";
 import { CAPTURE_MESSAGE_BYTES } from "../server/capture-transport";

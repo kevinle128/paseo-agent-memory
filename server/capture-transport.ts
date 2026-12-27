@@ -155,7 +155,7 @@ export function createCaptureTransport(deps: CaptureTransportDeps) {
         }
         throw new CaptureBusy();
       }
-      await new Promise((r) => setTimeout(r, deps.busyPollMs ?? 100));
+      await new Promise((r) => setTimeout(r, deps.busyPollMs ?? 10));
     }
     const timer = setTimeout(() => {
       if (waiters.delete(id)) {

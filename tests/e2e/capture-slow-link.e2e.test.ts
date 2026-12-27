@@ -133,8 +133,12 @@ describe.skipIf(!E2E)("capture over the device channel on a slow or cutting rout
     expect([...seqs].sort((a, b) => a - b)).toEqual(Array.from({ length: lastSeq(queueDir) ?? 0 }, (_, i) => i + 1));
     for (const t of turns) expect(t.rows.map((r) => r.seq as number)).toEqual([...t.rows.map((r) => r.seq as number)].sort((a, b) => a - b));
   };
-  /** The ranges of Core's receive log, in the order Core stored them. */
-  const receiveOrder = (core: Core) => core.logs.flatMap((l) => /device-capture: stored batch .* range=(\d+)-(\d+) /.exec(l)?.slice(1, 3).map(Number) ?? []);
+  /** The ranges of Core's receive log, in the order Core stored them. A batch of turn ends alone holds no number (its range ends before it starts), so it is left out. */
+  const receiveOrder = (core: Core) =>
+    core.logs.flatMap((l) => {
+      const [from, to] = /device-capture: stored batch .* range=(\d+)-(\d+) /.exec(l)?.slice(1, 3).map(Number) ?? [];
+      return from !== undefined && to !== undefined && from <= to ? [from, to] : [];
+    });
 
   it("a 5 MB row goes up as parts over a 64 KiB/s route, every message within 64 KiB, and every row is in Core once, in queue order", async () => {
     const w = await workspace();

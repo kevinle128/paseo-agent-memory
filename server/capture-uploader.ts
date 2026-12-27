@@ -232,7 +232,9 @@ const PART_FLOOR = 16 * 1024;
 const PARTS_MAX = Math.ceil(MAX_ROW_BYTES / (PART_FLOOR - 3));
 /** The most parts without an answer at one time. */
 const PARTS_AT_ONCE = 8;
-/** An answer within the first time lets one more part go out with the others; one over the second time halves their number. */
+/** The most batches without an answer at one time: Core names a hole when 5 batches wait behind it, so there are never that many. */
+const BATCHES_AT_ONCE = 4;
+/** An answer within the first time lets one more message go out with the others; one over the second time halves their number. */
 const PART_FAST_MS = 2_000;
 const PART_SLOW_MS = 6_000;
 const BACKOFF_START_MS = 2_000;
@@ -337,8 +339,10 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
   /** Failures of the route in a row on the same part or the same single row; two of them make the parts smaller. */
   let transferFails = 0;
   let partBytes = deps.partBytes ?? PART_START;
-  /** How many parts may be without an answer now. It starts at one, so a slow route never holds more than it can carry. */
-  let partWindow = 1;
+  /** How many messages may be without an answer now. It starts at one, so a slow route never holds more than it can carry. */
+  let window = 1;
+  /** The last batch was not stored: it goes again alone, and what went with it is not sent a second time. */
+  let alone = false;
   /** The row or mark text that goes as parts now. */
   let big: Big | null = null;
   /** Rows in the next batch; cut down after a batch that Core refuses, built up again after each ack. */
@@ -843,8 +847,14 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
     }
   }
 
+  /** An answer came after `ms`: more or fewer messages may be out from now on. */
+  function answered(ms: number) {
+    if (ms > PART_SLOW_MS) window = Math.max(1, Math.floor(window / 2));
+    else if (ms <= PART_FAST_MS) window = Math.min(PARTS_AT_ONCE, window + 1);
+  }
+
   /**
-   * Runs `post` for each part, up to `partWindow` at a time; Core takes the parts of a value in any order. After the first part
+   * Runs `post` for each part, up to `window` at a time; Core takes the parts of a value in any order. After the first part
    * that does not answer true no new one starts, and the ones that are out are waited for: a caller never acts on a cut while its
    * parts are still on the way. Returns that first other answer, or true.
    */
@@ -855,16 +865,14 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
     const one = async (part: P) => {
       const started = deps.now();
       const answer = await post(part);
-      const ms = deps.now() - started;
       if (answer !== true) {
-        partWindow = 1;
+        window = 1;
         if (result === true) result = answer;
-      } else if (result !== true) return; // parts that were out when one failed keep the window at 1
-      else if (ms > PART_SLOW_MS) partWindow = Math.max(1, Math.floor(partWindow / 2));
-      else if (ms <= PART_FAST_MS) partWindow = Math.min(PARTS_AT_ONCE, partWindow + 1);
+        // Parts that were out when one failed keep the window at 1.
+      } else if (result === true) answered(deps.now() - started);
     };
     while (out.size > 0 || (result === true && next < parts.length)) {
-      while (result === true && next < parts.length && out.size < partWindow) {
+      while (result === true && next < parts.length && out.size < window) {
         const job: Promise<void> = one(parts[next++]!).finally(() => out.delete(job));
         out.add(job);
       }
@@ -936,6 +944,27 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
     deps.log(
       `capture: health stored_through=${state.storedThrough} through=${state.through} depth=${Math.max(0, newest - state.storedThrough)} inflight_age_ms=${state.inflight ? deps.now() - state.inflight.at : 0} pending_gaps=${state.gaps.length} buffered=${buffered} failures=${failures}`,
     );
+  }
+
+  /**
+   * The batches that go up together with the one that ends at `to`: only rows, and none that needs parts. The marks of those rows
+   * go with a later batch, as marks whose rows are already processed do.
+   */
+  async function following(to: number): Promise<{ batch: CaptureBatchBody; rows: Prepared[] }[]> {
+    const more: { batch: CaptureBatchBody; rows: Prepared[] }[] = [];
+    if (alone || whole || skipped || want.length > 0 || buffered > 0 || failures > 0) return more;
+    while (more.length + 1 < Math.min(BATCHES_AT_ONCE, window)) {
+      const from = (more.at(-1)?.batch.to_seq ?? to) + 1;
+      const next = await build(from, null).catch(() => null);
+      if (!next || next.big || next.rows.length === 0) break;
+      more.push({ batch: batchOf(from, next.to, { rows: next.rows.map((p) => p.wire), turns: [] }, next.rows), rows: next.rows });
+    }
+    return more;
+  }
+
+  function batchOf(from: number, to: number, refs: Pick<CaptureBatchBody, "rows" | "turns">, rows: Prepared[]): CaptureBatchBody {
+    const hash = sha256([...rows.map((p) => p.key), ...refs.turns.map((m) => m.d)].join("|")).slice(0, 12);
+    return { batch_id: `${state.streamId}:${from}-${to}:${hash}`, stream_id: state.streamId, from_seq: from, to_seq: to, ...refs };
   }
 
   /** Sends ranges until nothing is left or one fails. */
@@ -1016,24 +1045,41 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
       // A batch of marks only starts where the processed part of the stream ends; it holds no number of its own.
       const batchTo = rows.length > 0 ? to : state.through;
       const from = rows.length > 0 ? target.from : batchTo + 1;
-      const hash = sha256([...rows.map((p) => p.key), ...refs.turns.map((m) => m.d)].join("|")).slice(0, 12);
-      const batch: CaptureBatchBody = { batch_id: `${state.streamId}:${from}-${batchTo}:${hash}`, stream_id: state.streamId, from_seq: from, to_seq: batchTo, ...refs };
+      const batch = batchOf(from, batchTo, refs, rows);
       const single = rows.length === 1 && turns.length === 0;
       // One row or mark alone: two transfer failures in a row make the parts smaller, so it goes as parts next.
       const oneAlone = !item && (single || (rows.length === 0 && turns.length === 1));
+      const more = target.until === null && mode === "both" && rows.length > 0 ? await following(batchTo) : [];
       let reply: CaptureReply;
+      /** The newest answer that carries cursors: Core answers the batches of a stream one after the other. */
+      let cursors: CaptureReply | undefined;
+      const post = async (b: CaptureBatchBody) => {
+        const answer = await deps.post(b);
+        if (answer.status === 200 || answer.status === 202) cursors = answer;
+        return answer;
+      };
+      const started = deps.now();
       try {
-        reply = await transmit(batch.batch_id, () => deps.post(batch));
+        // A batch behind the first that fails is not looked at: its rows are above the cursor, so they are the next to go.
+        const [first] = await transmit(batch.batch_id, () => Promise.allSettled([batch, ...more.map((m) => m.batch)].map(post)));
+        if (first!.status === "rejected") throw first!.reason;
+        reply = first!.value;
+        alone = !(reply.status === 200 || reply.status === 202);
+        if (!alone) answered(deps.now() - started);
       } catch (error) {
+        alone = true;
         if (error instanceof CaptureBusy) return "waiting";
+        window = 1;
         // A timeout is no sign that the same batch will pass the next time: send less, or the rows and the marks apart.
         if (!shrink(rows.length, turns.length) && rows.length > 0 && turns.length > 0) mode = "rows";
         return transferBackoff(oneAlone, `could not reach Core (${(error as Error).message.slice(0, 40)})`);
       }
       if (reply.status === 200 || reply.status === 202) {
         blobTries = 0;
-        await follow(reply, batchTo);
-        bases = keepBases(bases, rows.flatMap((p) => p.base ?? []));
+        await follow(more.length > 0 && reply.status === 200 ? cursors! : reply, batchTo);
+        // What Core holds behind a batch of the group that failed is reached when that one goes again.
+        if (more.length > 0 && reply.status === 200) sentHigh = state.through;
+        bases = keepBases(bases, [...rows, ...more.filter((m) => m.batch.to_seq <= state.through).flatMap((m) => m.rows)].flatMap((p) => p.base ?? []));
         if (reply.status === 200) await markDone(turns);
         if (item) {
           partBytes = Math.min(PART_START, partBytes * 2);
@@ -1317,6 +1363,8 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
         partBytes = deps.partBytes ?? PART_START;
         big = null;
         bases = [];
+        window = 1;
+        alone = false;
         limit = batchRows;
         markCap = MARKS_PER_BATCH;
         mode = "both";

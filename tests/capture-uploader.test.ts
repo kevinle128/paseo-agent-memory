@@ -1196,3 +1196,78 @@ describe("big rows and marks go up in parts", () => {
     expect(existsSync(join(h.dir, "capture-overflow"))).toBe(false);
   });
 });
+
+describe("batches go up side by side", () => {
+  const rowsOf = (h: ReturnType<typeof setup>, n: number) => {
+    // Bytes that do not shrink, so that a message holds only a few rows.
+    for (let i = 0; i < n; i++) h.queue.append({ kind: "req", ex: `x${i}`, tool: "claude", host: "api.anthropic.com", agent: TURN.agent, pid: null, raw: randomBytes(9_000).toString("base64") });
+  };
+  const everything = (h: ReturnType<typeof setup>) => readQueue(h.recorderData, 0, 10_000).rows.map((r) => r.seq);
+
+  it("at most 4 on a fast route and one after the other on a slow one, each batch once", async () => {
+    for (const [ms, most] of [[10, 4], [7_000, 1]] as const) {
+      const h = setup();
+      rowsOf(h, 80);
+      const all = everything(h);
+      let out = 0;
+      let seen = 0;
+      const ids: string[] = [];
+      const up = createCaptureUploader({
+        dir: h.dir, queueDir: h.recorderData, postPart: h.core.postPart, injections: { list: async () => [] }, now: () => h.clock.now, settleMs: 0, log: () => undefined,
+        post: async (b) => {
+          seen = Math.max(seen, ++out);
+          ids.push(b.batch_id);
+          await new Promise((r) => setTimeout(r, 2));
+          h.clock.now += ms;
+          out -= 1;
+          return h.core.post(b);
+        },
+      });
+      await up.start();
+      for (let i = 0; i < 50 && up.status().cursor < all.length; i++) await up.tick();
+      expect(h.core.held()).toEqual(all);
+      expect(seen).toBe(most);
+      expect(new Set(ids).size).toBe(ids.length);
+    }
+  });
+
+  it("lost batches, lost answers, refusals and any order of arrival leave every row and turn end in Core once", async () => {
+    for (let seed = 1; seed <= 12; seed++) {
+      let state = seed * 7919;
+      const random = () => ((state = (Math.imul(state, 1103515245) + 12345) >>> 0) >>> 8) / 2 ** 24;
+      const h = setup();
+      let faults = 25;
+      let most = 0;
+      const up = createCaptureUploader({
+        dir: h.dir, queueDir: h.recorderData, postPart: h.core.postPart, injections: { list: async () => [] }, now: () => h.clock.now, settleMs: 0, log: () => undefined,
+        post: async (b) => {
+          await new Promise((r) => setTimeout(r, Math.floor(random() * 4)));
+          const fault = faults > 0 ? random() : 1;
+          if (fault < 0.3) faults -= 1;
+          if (fault < 0.1) throw new Error("lost on the way");
+          if (fault < 0.2) return { status: 500 };
+          const answer = await h.core.post(b);
+          most = Math.max(most, answer.buffered ?? 0);
+          if (fault < 0.3) throw new Error("the answer is lost");
+          return answer;
+        },
+      });
+      await up.start();
+      for (let turn = 0; turn < 4; turn++) {
+        rowsOf(h, 15);
+        await up.noteTurnEnd(TURN);
+      }
+      const all = everything(h);
+      for (let i = 0; i < 400 && (up.status().cursor < all.length || up.status().pendingMarks > 0); i++) {
+        await up.tick();
+        h.clock.now += 61_000;
+      }
+      expect({ seed, held: h.core.held() }).toEqual({ seed, held: all });
+      expect(up.status()).toMatchObject({ storedThrough: all.length, pendingMarks: 0, pendingGaps: 0 });
+      expect(new Set(h.core.marks.map((m) => m.turn_id)).size).toBe(4);
+      expect(h.core.marks).toHaveLength(4);
+      // Core never comes near the 10 waiting batches at which it gives up a hole.
+      expect(most).toBeLessThan(5);
+    }
+  }, 60_000);
+});

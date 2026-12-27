@@ -256,7 +256,7 @@ describe("capture uploader: git state of a pane", () => {
     expect(h.core.gitBlobs.get(sha)!.equals(bytes)).toBe(true);
     // Four chunks of at most 48 KiB, sent once for both turns.
     const own = h.core.partCalls.filter((p) => p.upload_id === sha);
-    expect(own.map((p) => p.index)).toEqual([0, 1, 2, 3]);
+    expect(own.map((p) => p.index).sort()).toEqual([0, 1, 2, 3]);
     expect(own.every((p) => p.sha256 === sha && p.total === 4)).toBe(true);
     // The manifest goes up first, in one chunk, once for both turns.
     expect(h.core.partCalls).toHaveLength(5);

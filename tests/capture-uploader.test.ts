@@ -999,6 +999,60 @@ describe("big rows and marks go up in parts", () => {
     expect(new Set(g.core.partCalls.map((p) => p.upload_id)).size).toBe(2);
   });
 
+  /** An uploader whose parts take `partMs` on the clock; it counts the parts that are out at the same time. */
+  const partCounter = (h: ReturnType<typeof setup>, partMs: number, fail?: (p: CapturePart, out: number) => boolean) => {
+    const seen = { out: 0, most: 0, outAtPost: [] as number[], failed: false, outAfterFail: [] as number[] };
+    const up = createCaptureUploader({
+      dir: h.dir, queueDir: h.recorderData, injections: { list: async () => [] }, now: () => h.clock.now, settleMs: 0, log: () => undefined,
+      post: async (b) => (seen.outAtPost.push(seen.out), h.core.post(b)),
+      postPart: async (p) => {
+        seen.most = Math.max(seen.most, ++seen.out);
+        if (seen.failed) seen.outAfterFail.push(seen.out);
+        const failed = fail?.(p, seen.out) ?? false;
+        await new Promise((r) => setTimeout(r, 5));
+        h.clock.now += partMs;
+        seen.out -= 1;
+        if (failed) {
+          seen.failed = true;
+          throw new Error("offline");
+        }
+        return h.core.postPart(p);
+      },
+    });
+    return { up, seen };
+  };
+
+  it("parts go up side by side on a fast route, at most 8, and one after the other on a slow one", async () => {
+    for (const [partMs, most] of [[10, 8], [7_000, 1]] as const) {
+      const h = setup();
+      rowOfSize(h, 1536 * KiB);
+      const { up, seen } = partCounter(h, partMs);
+      await run(up, h, () => up.status().cursor === 1);
+      expect(seen.most).toBe(most);
+      const { total } = h.core.partCalls[0]!;
+      expect(total).toBeGreaterThan(16);
+      expect(h.core.partCalls.map((p) => p.index).sort((a, b) => a - b)).toEqual(Array.from({ length: total }, (_, i) => i));
+      expect(digests(stored(h))).toEqual(digests(expected(h)));
+    }
+  });
+
+  it("a lost part stops new ones, waits for those that are out, and only what Core lacks goes again", async () => {
+    const h = setup();
+    rowOfSize(h, 1536 * KiB);
+    let lost: CapturePart | undefined;
+    const { up, seen } = partCounter(h, 10, (p, out) => !lost && out === 8 && !!(lost = p));
+    await run(up, h, () => up.status().cursor === 1);
+    expect(lost).toBeDefined();
+    // The part that was lost never reached the fake Core, so each part is there once.
+    const { total } = h.core.partCalls[0]!;
+    expect(h.core.partCalls.map((p) => p.index).sort((a, b) => a - b)).toEqual(Array.from({ length: total }, (_, i) => i));
+    expect(new Set(h.core.partCalls.map((p) => p.upload_id)).size).toBe(1);
+    expect(seen.outAtPost.every((n) => n === 0)).toBe(true);
+    // The error sets the window back to 1, also when parts that were out answer fast after it.
+    expect(seen.outAfterFail.slice(0, 2)).toEqual([1, 1]);
+    expect(digests(stored(h))).toEqual(digests(expected(h)));
+  });
+
   it("parts_missing with indexes sends only those parts again, under the same upload id", async () => {
     const h = setup();
     rowOfSize(h, 300 * KiB);

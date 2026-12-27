@@ -230,6 +230,11 @@ const PART_START = 48 * 1024;
 const PART_FLOOR = 16 * 1024;
 /** The most parts Core takes for one value: its limit at the smallest part size. */
 const PARTS_MAX = Math.ceil(MAX_ROW_BYTES / (PART_FLOOR - 3));
+/** The most parts without an answer at one time. */
+const PARTS_AT_ONCE = 8;
+/** An answer within the first time lets one more part go out with the others; one over the second time halves their number. */
+const PART_FAST_MS = 2_000;
+const PART_SLOW_MS = 6_000;
 const BACKOFF_START_MS = 2_000;
 const BACKOFF_MAX_MS = 60_000;
 const BAD_BATCH_TRIES = 5;
@@ -332,6 +337,8 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
   /** Failures of the route in a row on the same part or the same single row; two of them make the parts smaller. */
   let transferFails = 0;
   let partBytes = deps.partBytes ?? PART_START;
+  /** How many parts may be without an answer now. It starts at one, so a slow route never holds more than it can carry. */
+  let partWindow = 1;
   /** The row or mark text that goes as parts now. */
   let big: Big | null = null;
   /** Rows in the next batch; cut down after a batch that Core refuses, built up again after each ack. */
@@ -837,29 +844,60 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
   }
 
   /**
+   * Runs `post` for each part, up to `partWindow` at a time; Core takes the parts of a value in any order. After the first part
+   * that does not answer true no new one starts, and the ones that are out are waited for: a caller never acts on a cut while its
+   * parts are still on the way. Returns that first other answer, or true.
+   */
+  async function inParallel<P, T>(parts: P[], post: (part: P) => Promise<true | T>): Promise<true | T> {
+    let result: true | T = true;
+    let next = 0;
+    const out = new Set<Promise<void>>();
+    const one = async (part: P) => {
+      const started = deps.now();
+      const answer = await post(part);
+      const ms = deps.now() - started;
+      if (answer !== true) {
+        partWindow = 1;
+        if (result === true) result = answer;
+      } else if (result !== true) return; // parts that were out when one failed keep the window at 1
+      else if (ms > PART_SLOW_MS) partWindow = Math.max(1, Math.floor(partWindow / 2));
+      else if (ms <= PART_FAST_MS) partWindow = Math.min(PARTS_AT_ONCE, partWindow + 1);
+    };
+    while (out.size > 0 || (result === true && next < parts.length)) {
+      while (result === true && next < parts.length && out.size < partWindow) {
+        const job: Promise<void> = one(parts[next++]!).finally(() => out.delete(job));
+        out.add(job);
+      }
+      await Promise.race(out);
+    }
+    return result;
+  }
+
+  /**
    * Posts the parts that Core has not acked. "again": the cut changed, build the batch anew. "failed": back off; parts that were
    * acked are not sent again. "waiting": the channel could not take a message now.
    */
   async function sendParts(b: Big): Promise<"ok" | "again" | "failed" | "waiting"> {
-    for (let index = 0; index < b.ends.length; index++) {
-      if (b.acked.has(index)) continue;
-      const data = b.buf.toString("utf8", index === 0 ? 0 : b.ends[index - 1], b.ends[index]);
-      let reply: CaptureReply;
-      try {
-        reply = await transmit(`part:${b.uploadId}:${index}`, () => deps.postPart({ stream_id: state.streamId, seq: b.seq, upload_id: b.uploadId, sha256: b.sha256, total: b.ends.length, index, data }));
-      } catch (error) {
-        if (error instanceof CaptureBusy) return "waiting";
-        return partFailed(`could not reach Core (${(error as Error).message.slice(0, 40)})`, true);
-      }
-      if (reply.status === 200) {
+    const wanted = b.ends.map((_, i) => i).filter((i) => !b.acked.has(i));
+    const lost = await transmit(`part:${b.uploadId}`, () =>
+      inParallel<number, "waiting" | { why: string; transfer: boolean; tooBig: boolean }>(wanted, async (index) => {
+        const data = b.buf.toString("utf8", index === 0 ? 0 : b.ends[index - 1], b.ends[index]);
+        let reply: CaptureReply;
+        try {
+          reply = await deps.postPart({ stream_id: state.streamId, seq: b.seq, upload_id: b.uploadId, sha256: b.sha256, total: b.ends.length, index, data });
+        } catch (error) {
+          if (error instanceof CaptureBusy) return "waiting";
+          return { why: `could not reach Core (${(error as Error).message.slice(0, 40)})`, transfer: true, tooBig: false };
+        }
+        if (reply.status !== 200) return { why: `Core answered ${reply.status} to a part`, transfer: isTransfer(reply), tooBig: reply.status === 413 };
         b.acked.add(index);
         failures = 0;
         transferFails = 0;
-        continue;
-      }
-      return partFailed(`Core answered ${reply.status} to a part`, isTransfer(reply), reply.status === 413);
-    }
-    return "ok";
+        return true;
+      }),
+    );
+    if (lost === true) return "ok";
+    return lost === "waiting" ? "waiting" : partFailed(lost.why, lost.transfer, lost.tooBig);
   }
 
   /** A part that did not go: 2 transfer failures in a row, or a 413, make the parts smaller; anything else waits. */
@@ -1124,33 +1162,40 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
 
   /**
    * Uploads the chunks of git values that Core named: the numbers it listed, or every chunk after a restart. They are read from the
-   * spool, one chunk at a time. "lost": a chunk cannot be read, so the values cannot reach Core.
+   * spool, a few chunks at a time. "lost": a chunk cannot be read, so the values cannot reach Core.
    */
   async function sendBlobs(named: NonNullable<CaptureReply["blobsMissing"]>, owners: { ref: GitBlobRef; seq: number }[]): Promise<"ok" | "failed" | "waiting" | "lost"> {
-    for (const n of named) {
+    const chunks = named.flatMap((n) => {
       const owner = owners.find((o) => o.ref.sha256 === n.sha256);
-      if (!owner || !deps.gitCapture) continue;
+      if (!owner) return [];
       const { ref, seq } = owner;
       const wanted = n.restart || !n.missing?.length ? Array.from({ length: ref.total }, (_, i) => i) : n.missing.filter((i) => i < ref.total);
-      for (const index of wanted) {
+      return wanted.map((index) => ({ ref, seq, index }));
+    });
+    const git = deps.gitCapture;
+    if (!git || chunks.length === 0) return "ok";
+    const stopped = await transmit(`part:${chunks[0]!.ref.sha256}`, () =>
+      inParallel<(typeof chunks)[number], "lost" | "waiting" | { why: string }>(chunks, async ({ ref, seq, index }) => {
         let data: string;
         try {
-          data = await deps.gitCapture.chunk(ref, index);
+          data = await git.chunk(ref, index);
         } catch {
           return "lost";
         }
         let reply: CaptureReply;
         try {
-          reply = await transmit(`part:${ref.sha256}:${index}`, () => deps.postPart({ stream_id: state.streamId, seq, upload_id: ref.sha256, sha256: ref.sha256, total: ref.total, index, data }));
+          reply = await deps.postPart({ stream_id: state.streamId, seq, upload_id: ref.sha256, sha256: ref.sha256, total: ref.total, index, data });
         } catch (error) {
           if (error instanceof CaptureBusy) return "waiting";
-          return backoff(`could not reach Core (${(error as Error).message.slice(0, 40)})`);
+          return { why: `could not reach Core (${(error as Error).message.slice(0, 40)})` };
         }
-        if (reply.status !== 200) return backoff(`Core answered ${reply.status} to a git chunk`);
+        if (reply.status !== 200) return { why: `Core answered ${reply.status} to a git chunk` };
         failures = 0;
-      }
-    }
-    return "ok";
+        return true;
+      }),
+    );
+    if (stopped === true) return "ok";
+    return typeof stopped === "string" ? stopped : backoff(stopped.why);
   }
 
   /** Marks whose git values cannot reach Core go on without them: the turn says why, and the pane starts a new chain. */

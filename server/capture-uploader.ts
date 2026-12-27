@@ -859,7 +859,8 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
       if (answer !== true) {
         partWindow = 1;
         if (result === true) result = answer;
-      } else if (ms > PART_SLOW_MS) partWindow = Math.max(1, Math.floor(partWindow / 2));
+      } else if (result !== true) return; // parts that were out when one failed keep the window at 1
+      else if (ms > PART_SLOW_MS) partWindow = Math.max(1, Math.floor(partWindow / 2));
       else if (ms <= PART_FAST_MS) partWindow = Math.min(PARTS_AT_ONCE, partWindow + 1);
     };
     while (out.size > 0 || (result === true && next < parts.length)) {

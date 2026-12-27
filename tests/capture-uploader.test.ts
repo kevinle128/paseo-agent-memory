@@ -1001,17 +1001,21 @@ describe("big rows and marks go up in parts", () => {
 
   /** An uploader whose parts take `partMs` on the clock; it counts the parts that are out at the same time. */
   const partCounter = (h: ReturnType<typeof setup>, partMs: number, fail?: (p: CapturePart, out: number) => boolean) => {
-    const seen = { out: 0, most: 0, outAtPost: [] as number[] };
+    const seen = { out: 0, most: 0, outAtPost: [] as number[], failed: false, outAfterFail: [] as number[] };
     const up = createCaptureUploader({
       dir: h.dir, queueDir: h.recorderData, injections: { list: async () => [] }, now: () => h.clock.now, settleMs: 0, log: () => undefined,
       post: async (b) => (seen.outAtPost.push(seen.out), h.core.post(b)),
       postPart: async (p) => {
         seen.most = Math.max(seen.most, ++seen.out);
+        if (seen.failed) seen.outAfterFail.push(seen.out);
         const failed = fail?.(p, seen.out) ?? false;
         await new Promise((r) => setTimeout(r, 5));
         h.clock.now += partMs;
         seen.out -= 1;
-        if (failed) throw new Error("offline");
+        if (failed) {
+          seen.failed = true;
+          throw new Error("offline");
+        }
         return h.core.postPart(p);
       },
     });
@@ -1044,6 +1048,8 @@ describe("big rows and marks go up in parts", () => {
     expect(h.core.partCalls.map((p) => p.index).sort((a, b) => a - b)).toEqual(Array.from({ length: total }, (_, i) => i));
     expect(new Set(h.core.partCalls.map((p) => p.upload_id)).size).toBe(1);
     expect(seen.outAtPost.every((n) => n === 0)).toBe(true);
+    // The error sets the window back to 1, also when parts that were out answer fast after it.
+    expect(seen.outAfterFail.slice(0, 2)).toEqual([1, 1]);
     expect(digests(stored(h))).toEqual(digests(expected(h)));
   });
 

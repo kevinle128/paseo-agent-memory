@@ -1,8 +1,9 @@
-import { spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { type BigIntStats, createReadStream } from "node:fs";
 import { lstat, mkdir, open, readFile, readdir, readlink, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { isAbsolute, join, relative, sep } from "node:path";
+import { taskkillExe } from "./hooks-installer";
 
 /**
  * The git state of a pane at a turn end, in the wire format Core stores: a checkpoint (the commits, and the patches that lead to
@@ -97,6 +98,7 @@ const INLINE_BUDGET = Number.POSITIVE_INFINITY;
 /** Version 2 is built from the object ids of git; the replay tool of Agent-Memory holds the same definition. */
 export const TREE_HASH_VERSION = 2;
 const GIT_TIMEOUT_MS = 120_000;
+const TASKKILL_WAIT_MS = 5_000;
 const FILE_BATCH = 32;
 /** Paths given to one git command as arguments; more would not fit a command line on every system. */
 const PATHS_PER_COMMAND = 200;
@@ -122,28 +124,79 @@ interface Run {
   stderr: string;
 }
 
+/** Ends git and what it started, then cuts the pipes: a process that left the tree can hold them open for ever. */
+async function stopGit(child: ChildProcess): Promise<void> {
+  if (child.pid && process.platform !== "win32") {
+    try {
+      process.kill(-child.pid, "SIGKILL");
+    } catch {
+      // The group is already gone.
+    }
+  } else if (child.pid) {
+    // taskkill walks the tree from git, so the pipes stay whole until it ends: git that dies first of a broken pipe hides its children.
+    await new Promise<void>((resolve) => {
+      const done = (ended: boolean) => {
+        clearTimeout(wait);
+        if (!ended) child.kill();
+        resolve();
+      };
+      const wait = setTimeout(() => done(false), TASKKILL_WAIT_MS);
+      const killer = spawn(taskkillExe(process.env), ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+      killer.on("error", () => done(false));
+      killer.on("exit", (code) => done(code === 0));
+      killer.unref();
+    });
+  }
+  child.stdout?.destroy();
+  child.stderr?.destroy();
+}
+
 /** Runs git and hands its stdout to `sink`; throws when git fails or runs out of time. */
 async function runGit(cwd: string, args: string[], sink: (out: AsyncIterable<Buffer>) => Promise<void>, o: { input?: string; ok?: boolean } = {}): Promise<void> {
-  const child = spawn("git", ["-C", cwd, ...args], { env: { ...process.env, ...GIT_ENV }, stdio: ["pipe", "pipe", "pipe"] });
+  // Outside Windows git leads its own process group, so a stop reaches what it started. On Windows a detached git has no console,
+  // and every console program it starts would open a window.
+  const child = spawn("git", ["-C", cwd, ...args], { env: { ...process.env, ...GIT_ENV }, stdio: ["pipe", "pipe", "pipe"], detached: process.platform !== "win32" });
   let stderr = "";
   child.stderr.on("data", (c: Buffer) => void (stderr = (stderr + c.toString("utf8")).slice(-400)));
-  const timer = setTimeout(() => child.kill("SIGKILL"), GIT_TIMEOUT_MS);
+  let timedOut = false;
+  /** Git has exited and nothing holds its output any more. */
+  let closed = false;
+  let stopped!: () => void;
+  /** After a stop `close` may never come, when the stop could not end git. */
+  const gaveUp = new Promise<void>((resolve) => (stopped = resolve));
+  const timer = setTimeout(() => {
+    timedOut = true;
+    void stopGit(child).then(stopped);
+  }, GIT_TIMEOUT_MS);
   const done = new Promise<Run>((resolve, reject) => {
     child.on("error", reject);
-    child.on("close", (code) => resolve({ code, stderr }));
+    child.on("close", (code) => {
+      // Git has ended and closed its output: what the sink still does with it is no part of the time limit.
+      closed = true;
+      clearTimeout(timer);
+      resolve({ code, stderr });
+    });
   });
   done.catch(() => undefined);
   child.stdin.on("error", () => undefined);
   child.stdin.end(o.input ?? "");
+  const failed = (why: string, detail: string) => new GitSnapshotError(`git ${args[0]} failed${why}: ${detail}`.slice(0, 300));
+  const lastLine = () => stderr.trim().split("\n").at(-1) ?? "";
   try {
-    await sink(child.stdout);
-    const { code } = await done;
-    // `ok` allows an exit code that says "no": a missing ref or remote. A timeout is never allowed.
-    if (code === null || (code !== 0 && !o.ok)) throw new GitSnapshotError(`git ${args[0]} failed${code === null ? " (timeout)" : ""}: ${stderr.trim().split("\n").at(-1) ?? ""}`.slice(0, 300));
+    // A sink that throws must not close the pipe by itself: `stopGit` decides when.
+    await sink(child.stdout.iterator({ destroyOnReturn: false }));
+    const run = await Promise.race([done, gaveUp]);
+    // A git ended by taskkill has exit code 1, which `ok` would take for an answer.
+    if (timedOut || !run) throw failed(" (timeout)", lastLine());
+    // `ok` allows an exit code that says "no": a missing ref or remote. A signal is no answer.
+    if (run.code === null || (run.code !== 0 && !o.ok)) throw failed("", lastLine());
   } catch (error) {
-    child.kill("SIGKILL");
+    // The timer stops git itself. A call that ended by itself gets no signal, so what git left running on purpose lives on;
+    // until then, what git started may still hold its output, even when git itself has gone.
+    if (timedOut) throw failed(" (timeout)", lastLine());
+    if (!closed) await stopGit(child);
     if (error instanceof GitSnapshotError) throw error;
-    throw new GitSnapshotError(`git ${args[0]} failed: ${(error as Error).message.slice(0, 200)}`);
+    throw failed("", (error as Error).message.slice(0, 200));
   } finally {
     clearTimeout(timer);
   }

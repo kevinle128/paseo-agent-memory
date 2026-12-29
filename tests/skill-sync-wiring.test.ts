@@ -76,7 +76,7 @@ beforeAll(async () => {
   vi.spyOn(console, "log").mockImplementation(() => {});
   vi.spyOn(console, "error").mockImplementation(() => {});
   const { default: contribute } = await import("../index.server");
-  cleanup = contribute({ registerSettings: () => ({ read: async () => ({ status: "invalid" }) }), addHook: () => () => {}, handle: (rpc: { name: string }) => void handled.push(rpc.name) } as never) as () => Promise<unknown>;
+  cleanup = contribute({ registerSettings: () => ({ read: async () => ({ status: "invalid" }), subscribe: () => () => {} }), addHook: () => () => {}, handle: (rpc: { name: string }) => void handled.push(rpc.name) } as never) as () => Promise<unknown>;
 });
 afterAll(async () => {
   await cleanup?.();

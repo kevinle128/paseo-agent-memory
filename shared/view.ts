@@ -7,12 +7,13 @@ export function credentialMatchesOrigin(settingsOrigin: string | null, credentia
   return settingsOrigin !== null && canonicalOrigin(settingsOrigin) === canonicalOrigin(credentialOrigin);
 }
 
-/** The switch value of the `mcp` settings document. Only a document that is ready can turn the MCP on. */
-export function mcpEnabled(
+/** The value of a switch document (`mcp`, `git-capture`). Only a document that is ready can turn its switch on. */
+export function switchEnabled(
   state: { status: string; values?: { enabled: boolean } } | undefined,
 ): boolean {
   return state?.status === "ready" && state.values?.enabled === true;
 }
+export const mcpEnabled = switchEnabled;
 
 export type ScreenName = "login" | "waiting" | "pending" | "connected";
 

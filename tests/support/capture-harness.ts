@@ -303,7 +303,8 @@ export interface HarnessOptions {
   segmentBytes?: number;
   partBytes?: number;
   injections?: { session: string; text: string; at: string }[];
-  gitCapture?: Pick<GitCapture, "take" | "link" | "chunk" | "keep" | "clear" | "blobs">;
+  /** The switch is on unless the capture says otherwise. */
+  gitCapture?: Pick<GitCapture, "take" | "link" | "chunk" | "keep" | "clear" | "blobs"> & { enabled?(): boolean };
 }
 
 export function setup(over: HarnessOptions = {}) {
@@ -326,7 +327,7 @@ export function setup(over: HarnessOptions = {}) {
       batchRows: over.batchRows ?? 200,
       ...(over.partBytes ? { partBytes: over.partBytes } : {}),
       ...(over.git ? { git: over.git } : {}),
-      ...((gitCapture ?? over.gitCapture) ? { gitCapture: (gitCapture ?? over.gitCapture)! } : {}),
+      ...((gitCapture ?? over.gitCapture) ? { gitCapture: { enabled: () => true, ...(gitCapture ?? over.gitCapture)! } } : {}),
       settleMs: over.settleMs ?? 0,
       log: (line) => logs.push(line),
       setTimer: (fn, ms) => (timers.push({ fn, at: clock.now + ms }), () => {}),

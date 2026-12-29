@@ -71,6 +71,9 @@
   "mcpSwitch": "Bật MCP agent-memory",
   "mcpOn": "Mọi agent mở trong Paseo đều được gắn MCP agent-memory, trừ Pi. Thay đổi có hiệu lực khi một agent được mở. Antigravity nhận MCP từ tệp cấu hình riêng của nó khi khóa được cấp, và công tắc này không đổi điều đó.",
   "mcpOff": "MCP agent-memory đang tắt.",
+  "gitSwitch": "Ghi lại trạng thái git của mỗi lượt",
+  "gitOn": "Cuối mỗi lượt, plugin ghi lại các commit, thay đổi chưa commit và tệp mới, rồi gửi lên Agent-Memory. Dữ liệu này dùng để dựng lại mã nguồn của một lượt cũ. Chỉ ghi ở các pane có task Plane.",
+  "gitOff": "Đang tắt. Khi bật, cuối mỗi lượt plugin ghi lại các commit, thay đổi chưa commit và tệp mới rồi gửi lên Agent-Memory, để sau này dựng lại mã nguồn của lượt đó. Chỉ ghi ở các pane có task Plane.",
   "localSkillsTitle": "Skill trên máy",
   "localSkillsEmpty": "Không thấy thư mục skill nào trên máy này.",
   "localSkillsRescan": "Quét lại",
@@ -89,6 +92,7 @@
     "bad_response": "Agent-Memory trả về dữ liệu không đúng."
   },
   "mcpInvalid": "MCP agent-memory đang tắt vì không đọc được cài đặt đã lưu. Hãy đặt lại để bật lại.",
+  "gitInvalid": "Trạng thái git không được ghi vì không đọc được cài đặt đã lưu. Hãy đặt lại, rồi bật lại nếu bạn cần.",
   "harness": {
     "claude": "Claude Code",
     "codex": "Codex",

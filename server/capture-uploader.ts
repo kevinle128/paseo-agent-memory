@@ -211,7 +211,10 @@ export interface CaptureUploaderDeps {
   /** The git remote and toplevel of a folder. Without it no turn gets a project. */
   git?(cwd: string): Promise<{ toplevel: string | null; remote: string | null }>;
   /** Takes the git state of a pane at its turn end and gives the spooled values to Core. Without it no turn carries git state. */
-  gitCapture?: Pick<GitCapture, "take" | "link" | "chunk" | "keep" | "clear" | "blobs">;
+  gitCapture?: Pick<GitCapture, "take" | "link" | "chunk" | "keep" | "clear" | "blobs"> & {
+    /** The switch of the capture now. It gates new work only: what was taken before still goes up. Synchronous, so no turn starts while it is asked. */
+    enabled(): boolean;
+  };
 }
 
 /** What one capture message may carry (see `CAPTURE_MESSAGE_BYTES`): rows and marks apart, in UTF-8 bytes of JSON before the gzip. */
@@ -1283,7 +1286,7 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
     async noteTurnEnd(end: TurnEnd) {
       await load();
       const at = deps.now();
-      const p: PendingEnd = { ...end, at, turn_id: turnIdOf(end.session, at), ...(deps.gitCapture && end.task && end.agent && end.cwd ? { git_wanted: true as const } : {}) };
+      const p: PendingEnd = { ...end, at, turn_id: turnIdOf(end.session, at), ...(deps.gitCapture?.enabled() && end.task && end.agent && end.cwd ? { git_wanted: true as const } : {}) };
       pending.push(p);
       const written = journal.append([endOp(p)]);
       if (p.git_wanted) startSnapshot(p);
@@ -1309,7 +1312,7 @@ export function createCaptureUploader(deps: CaptureUploaderDeps) {
      */
     async noteTurnStart(agent: string, link?: { cwd: string; task: string }) {
       await load();
-      if (link && deps.gitCapture) startLink(agent, link);
+      if (link && deps.gitCapture?.enabled()) startLink(agent, link);
       const mine = pending.filter((p) => (p.agent ?? p.session) === agent);
       for (const p of mine) closeEnd(p);
       // An end that finalize already moved to the marks may still be in a write on the journal's line: that write is awaited too.

@@ -42,7 +42,7 @@ describe("turn request handlers", () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     const { default: contribute } = await import("../index.server");
     cleanup = contribute({
-      registerSettings: () => ({ read: async () => ({ status: "invalid" }) }),
+      registerSettings: () => ({ read: async () => ({ status: "invalid" }), subscribe: () => () => {} }),
       addHook: (name: string, handler: TurnHandler) => {
         if (name === "agent.turn.request") turnHandlers.push(handler);
         return () => {};

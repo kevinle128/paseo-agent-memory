@@ -35,3 +35,12 @@ export const mcp = defineSettings({
     enabled: z.boolean().default(true),
   }),
 });
+
+export const gitCapture = defineSettings({
+  id: "git-capture",
+  scope: "host",
+  version: 1,
+  schema: z.object({
+    enabled: z.boolean().default(false),
+  }),
+});

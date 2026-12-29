@@ -71,6 +71,9 @@
   "mcpSwitch": "Turn on the agent-memory MCP",
   "mcpOn": "Every agent opened in Paseo gets the agent-memory MCP, except Pi. A change applies when an agent opens. Antigravity gets it from its own config file when the key is issued, and this switch does not change that.",
   "mcpOff": "The agent-memory MCP is off.",
+  "gitSwitch": "Record the git state of each turn",
+  "gitOn": "At the end of each turn, the plugin records the commits, the uncommitted changes and the new files, and sends them to Agent-Memory. They are used to rebuild the code of an old turn. Only panes with a Plane task are recorded.",
+  "gitOff": "Off. When it is on, the plugin records the commits, the uncommitted changes and the new files at the end of each turn and sends them to Agent-Memory, to rebuild the code of an old turn later. Only panes with a Plane task are recorded.",
   "localSkillsTitle": "Local skills",
   "localSkillsEmpty": "No skill folders were found on this machine.",
   "localSkillsRescan": "Rescan",
@@ -89,6 +92,7 @@
     "bad_response": "Agent-Memory sent an unexpected answer."
   },
   "mcpInvalid": "The agent-memory MCP is off because its saved setting cannot be read. Reset it to turn it on again.",
+  "gitInvalid": "The git state is not recorded because the saved setting cannot be read. Reset it, then turn it on again if you want it.",
   "harness": {
     "claude": "Claude Code",
     "codex": "Codex",

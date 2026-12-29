@@ -22,9 +22,9 @@ import {
 } from "@getpaseo/plugin/client/ui";
 import type { HarnessId } from "../shared/harness";
 import { accountsRpc, watchdogRpc, installHookRpc, loginRpc, loginKeyRpc, logoutRpc, pollRpc, statusRpc } from "../shared/rpc";
-import { connection, mcp } from "../shared/settings";
+import { connection, gitCapture, mcp } from "../shared/settings";
 import type { AccountStatus } from "../shared/status";
-import { mcpEnabled, refetchIntervalFor } from "../shared/view";
+import { switchEnabled, refetchIntervalFor } from "../shared/view";
 import { clearHubCaches, STATUS_QUERY_KEY } from "./query-keys";
 import { messages } from "./messages";
 
@@ -571,7 +571,8 @@ function ConnectedCard({
       ) : status.lastError ? (
         <Text style={styles.error}>{t(`errors.${status.lastError}`)}</Text>
       ) : null}
-      <McpSwitch styles={styles} />
+      <SettingSwitch document={mcp} texts="mcp" styles={styles} />
+      <SettingSwitch document={gitCapture} texts="git" styles={styles} />
       <WatchdogNotice styles={styles} />
       <RecorderNotice styles={styles} />
       <AccountNotices styles={styles} />
@@ -640,12 +641,12 @@ function ConnectionForm({
   );
 }
 
-function McpSwitch({ styles }: { styles: Styles }) {
+function SettingSwitch({ document, texts, styles }: { document: typeof mcp; texts: "mcp" | "git"; styles: Styles }) {
   const { t } = useTranslation(messages);
-  const settings = useSettings(mcp);
+  const settings = useSettings(document);
   const ready = settings.status === "ready";
-  // A document that is not ready counts as off: the server attaches nothing for it.
-  const enabled = mcpEnabled(settings);
+  // A document that is not ready counts as off, as it does on the server.
+  const enabled = switchEnabled(settings);
   const toggle = useCallback(
     (value: boolean) => {
       if (settings.status === "ready") void settings.save({ enabled: value }, settings.revision);
@@ -656,13 +657,13 @@ function McpSwitch({ styles }: { styles: Styles }) {
   return (
     <View style={styles.section}>
       <SettingsSwitch
-        label={t("mcpSwitch")}
+        label={t(`${texts}Switch`)}
         value={enabled}
         onValueChange={toggle}
         disabled={!ready || settings.saving}
         error={ready ? settings.saveError : settings.error}
       />
-      <Text style={styles.muted}>{t(ready ? (enabled ? "mcpOn" : "mcpOff") : "mcpInvalid")}</Text>
+      <Text style={styles.muted}>{t(ready ? `${texts}${enabled ? "On" : "Off"}` : `${texts}Invalid`)}</Text>
       {settings.status === "invalid" ? (
         <SettingsAction label={t("restoreDefaults")} actionLabel={t("reset")} onPress={settings.reset} />
       ) : null}

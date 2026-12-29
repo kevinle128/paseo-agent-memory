@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.23.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.22.1...v0.23.0) (2026-12-29)
+
+
+### Features
+
+* add a switch for the git state capture, off until you turn it on ([#129](https://github.com/kevinle128/paseo-agent-memory/issues/129)) ([f19f7e9](https://github.com/kevinle128/paseo-agent-memory/commit/f19f7e9596202fe5b79719063053429781f16e92))
+
+
+### Performance Improvements
+
+* send up to 4 batches of history rows side by side ([#127](https://github.com/kevinle128/paseo-agent-memory/issues/127)) ([23891fb](https://github.com/kevinle128/paseo-agent-memory/commit/23891fb0775a1fa6d31a585988e35360ada2b487))
+
 ## [0.22.1](https://github.com/kevinle128/paseo-agent-memory/compare/v0.22.0...v0.22.1) (2026-12-27)
 
 

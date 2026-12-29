@@ -54,8 +54,8 @@ import {
   teamSendRpc,
   teamUninstallRpc,
 } from "./shared/rpc";
-import { connection, mcp } from "./shared/settings";
-import { mcpEnabled } from "./shared/view";
+import { connection, gitCapture, mcp } from "./shared/settings";
+import { mcpEnabled, switchEnabled } from "./shared/view";
 import { ensureDataDir, resolveDataDir } from "./server/data-dir";
 import { createDeviceApi } from "./server/device-api";
 import { createInventoryApi } from "./server/inventory-api";
@@ -148,6 +148,20 @@ async function workspaceDirs(paseo: PluginHandlerContext["paseo"]): Promise<stri
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(connection);
   const mcpSettings = server.registerSettings(mcp);
+  const gitSettings = server.registerSettings(gitCapture);
+  // The uploader asks for this switch without waiting, so it is kept here. Off until the first read returns.
+  let captureGit = false;
+  let gitSwitchChanged = false;
+  const unsubscribeGit = gitSettings.subscribe((state) => {
+    gitSwitchChanged = true;
+    captureGit = switchEnabled(state);
+  });
+  void gitSettings.read().then(
+    (state) => {
+      if (!gitSwitchChanged) captureGit = switchEnabled(state);
+    },
+    () => console.error("the git state switch could not be read; it counts as off"),
+  );
   const lifetime = new AbortController();
   const dir = resolveDataDir();
   console.log(`data dir: ${dir}`);
@@ -316,7 +330,7 @@ export default function contribute(server: PluginServerContext) {
     postPart: captureTransport.postPart,
     injections: createInjectionLog({ dir }),
     git: gitIdentity,
-    gitCapture: createGitCapture({ dir: join(dir, "capture-git-spool"), now: Date.now }),
+    gitCapture: { ...createGitCapture({ dir: join(dir, "capture-git-spool"), now: Date.now }), enabled: () => captureGit },
     now: Date.now,
     log: (message) => console.error(message),
     setTimer: (fn, ms) => {
@@ -810,6 +824,7 @@ export default function contribute(server: PluginServerContext) {
     skillCopies.stop();
     void taskSessions.stop();
     machine.stop();
+    await unsubscribeGit();
     // Awaited, so the recorder's recovery is cancelled and drained before the plugin is gone.
     await deviceAgent.stop().catch(() => console.error("device agent stop failed"));
   };

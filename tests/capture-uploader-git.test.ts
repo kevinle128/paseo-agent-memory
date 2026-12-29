@@ -403,3 +403,101 @@ describe("capture uploader: git state of a pane", () => {
     mkdirSync(g.spoolDir, { recursive: true });
   });
 });
+
+describe("capture uploader: the git state switch", () => {
+  /** A scripted capture behind a switch that the test turns. */
+  function switched(h: ReturnType<typeof setup>) {
+    const g = scripted(h);
+    const sw = { on: false };
+    g.plan((i) => g.changed((i.prev?.n ?? 0) + 1));
+    return { g, sw, capture: { ...g.capture, enabled: () => sw.on } };
+  }
+  const link = { cwd: "/work/task", task: "task-1" };
+
+  it("off: no link and no snapshot, the turn has no git field, and its rows upload", async () => {
+    const h = setup();
+    const { g, capture } = switched(h);
+    const up = h.make(capture);
+    await up.noteTurnStart("ag1", link);
+    const seqs = h.exchange("ag1");
+    await up.noteTurnEnd(linked);
+    await drain(h, up, 1);
+    await flush();
+    expect(g.links).toHaveLength(0);
+    expect(g.calls).toHaveLength(0);
+    expect(h.core.marks[0]).not.toHaveProperty("git");
+    expect(h.core.held()).toEqual(seqs);
+    expect(journalHas(h, "git_wanted")).toBe(false);
+  });
+
+  it("off: a stop right after the turn end leaves no lost snapshot behind", async () => {
+    const h = setup({ settleMs: 60_000 });
+    const { g, capture } = switched(h);
+    g.plan(() => new Promise(() => undefined));
+    const first = h.make(capture);
+    h.exchange("ag1");
+    await first.noteTurnEnd(linked);
+    const second = h.make(switched(h).capture);
+    await second.start();
+    await second.tick();
+    expect(h.core.marks).toHaveLength(1);
+    expect(h.core.marks[0]).not.toHaveProperty("git");
+  });
+
+  it("on again: a task linked while off is linked at the next turn start, and the turn end takes its snapshot", async () => {
+    const h = setup();
+    const { g, sw, capture } = switched(h);
+    const up = h.make(capture);
+    await up.noteTurnStart("ag1", link);
+    h.exchange("ag1");
+    await up.noteTurnEnd(linked);
+    sw.on = true;
+    await up.noteTurnStart("ag1", link);
+    h.exchange("ag1");
+    await up.noteTurnEnd(linked);
+    await drain(h, up, 2);
+    expect(g.links).toHaveLength(1);
+    expect(g.calls).toHaveLength(1);
+    expect(h.core.marks[0]).not.toHaveProperty("git");
+    expect(h.core.marks[1]!.git).toHaveProperty("manifest");
+  });
+
+  it("on in the middle of a turn: the turn end takes a first snapshot", async () => {
+    const h = setup();
+    const { g, sw, capture } = switched(h);
+    const up = h.make(capture);
+    await up.noteTurnStart("ag1", link);
+    h.exchange("ag1");
+    await up.noteTurnEnd(linked);
+    sw.on = true;
+    h.exchange("ag1");
+    await up.noteTurnEnd(linked);
+    await drain(h, up, 2);
+    expect(g.calls.map((c) => c.prev)).toEqual([undefined]);
+    expect(h.core.marks[1]!.git).toHaveProperty("manifest");
+  });
+
+  it("off again: a snapshot already taken still uploads, and no new one is taken", async () => {
+    const h = setup();
+    const { g, sw, capture } = switched(h);
+    const bytes = randomBytes(100_000);
+    let ref!: GitBlobRef;
+    g.plan(async () => {
+      ref = (await g.spool.put(stream(bytes), { left: 0 })) as GitBlobRef;
+      return { git: await g.mark({ changes: { repos: [{ path: ".", diff: ref, untracked: [] }] } }), next: g.state(1) };
+    });
+    sw.on = true;
+    const up = h.make(capture);
+    h.exchange("ag1");
+    await up.noteTurnEnd(linked);
+    sw.on = false;
+    await drain(h, up, 1);
+    h.exchange("ag1");
+    await up.noteTurnEnd(linked);
+    await drain(h, up, 2);
+    expect(h.core.gitBlobs.get(ref.sha256)!.equals(bytes)).toBe(true);
+    expect(h.core.marks[0]!.git).toHaveProperty("manifest");
+    expect(h.core.marks[1]).not.toHaveProperty("git");
+    expect(g.calls).toHaveLength(1);
+  });
+});

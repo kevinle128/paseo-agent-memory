@@ -46,7 +46,7 @@ beforeAll(async () => {
   vi.spyOn(console, "error").mockImplementation(() => {});
   const { default: contribute } = await import("../index.server");
   cleanup = contribute({
-    registerSettings: () => ({ read: async () => ({ status: "invalid" }) }),
+    registerSettings: () => ({ read: async () => ({ status: "invalid" }), subscribe: () => () => {} }),
     addHook: () => () => {},
     handle: (rpc: { name: string }, handler: (input: unknown, context: unknown) => Promise<unknown>) => void handlers.set(rpc.name, handler),
   } as never) as () => unknown;

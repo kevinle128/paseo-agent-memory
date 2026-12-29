@@ -108,7 +108,7 @@ afterEach(async () => {
 async function start() {
   const { default: contribute } = await import("../index.server");
   cleanup = contribute({
-    registerSettings: () => ({ read: async () => ({ status: "invalid" }) }),
+    registerSettings: () => ({ read: async () => ({ status: "invalid" }), subscribe: () => () => {} }),
     addHook: () => () => {},
     handle: () => {},
   } as never) as () => Promise<unknown>;

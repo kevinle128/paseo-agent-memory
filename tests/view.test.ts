@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { RENEW_WINDOW_MS } from "../shared/constants";
 import type { AccountStatus } from "../shared/status";
+import * as settings from "../shared/settings";
+import * as view from "../shared/view";
 import { credentialMatchesOrigin, isRenewDue, refetchIntervalFor, screenFor } from "../shared/view";
 
 const origin = "https://am.example.net";
@@ -67,5 +69,15 @@ describe("credentialMatchesOrigin", () => {
   });
   it("does not match when the settings have no origin", () => {
     expect(credentialMatchesOrigin(null, legacy)).toBe(false);
+  });
+});
+
+describe("the git state switch", () => {
+  it("is off when nothing is stored", () => {
+    expect(settings.gitCapture?.schema.parse({})).toEqual({ enabled: false });
+  });
+  it("is on only for a saved value that is ready and true", () => {
+    const states = [{ status: "ready", values: { enabled: true } }, { status: "ready", values: { enabled: false } }, { status: "invalid" }, undefined];
+    expect(states.map((state) => view.switchEnabled?.(state))).toEqual([true, false, false, false]);
   });
 });

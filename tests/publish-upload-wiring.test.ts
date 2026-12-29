@@ -93,7 +93,7 @@ beforeAll(async () => {
     // The first settings are the connection, the second the MCP switch.
     registerSettings: () => {
       const connection = registered++ === 0;
-      return { read: async () => (connection ? { status: "ready", values: { baseUrl: ORIGIN, deviceName: "laptop", instanceId: "inst-1" } } : { status: "invalid" }) };
+      return { read: async () => (connection ? { status: "ready", values: { baseUrl: ORIGIN, deviceName: "laptop", instanceId: "inst-1" } } : { status: "invalid" }), subscribe: () => () => {} };
     },
     addHook: () => () => {},
     handle: (rpc: { name: string }, handler: Handler) => void handlers.set(rpc.name, handler),

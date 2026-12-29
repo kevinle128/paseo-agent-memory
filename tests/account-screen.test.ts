@@ -7,6 +7,7 @@ const ops: string[] = [];
 let statusMode: "connected" | "signed_out" = "connected";
 let rpcReply: unknown;
 const rpcInputs: unknown[] = [];
+const saved: unknown[] = [];
 
 vi.mock("react-native", () => ({
   ActivityIndicator: "ActivityIndicator",
@@ -42,13 +43,16 @@ vi.mock("@getpaseo/plugin/client", () => ({
     status: "ready",
     values: definition.id === "mcp"
       ? { enabled: true }
+      : definition.id === "git-capture"
+      ? { enabled: false }
       : { baseUrl: "https://panel.example", deviceName: "", instanceId: "default" },
     revision: 1,
     saving: false,
     saveError: null,
     error: null,
-    save: async () => {
+    save: async (values: unknown) => {
       ops.push(`save:${definition.id}`);
+      saved.push(values);
       return true;
     },
     reload() {},
@@ -125,6 +129,19 @@ describe("AccountScreen", () => {
     expect(loggedIn).toContain("connTitle");
     expect(loggedIn).not.toContain("localSkillsTitle");
     expect(loggedIn).not.toContain("LocalSkillsSection");
+  });
+
+  it("saves each switch of the connected screen in its own document", () => {
+    statusMode = "connected";
+    ops.length = 0;
+    saved.length = 0;
+    const { selects } = renderSurface(createElement(AccountScreen, props));
+    // A switch sends a boolean; the renderer types every changed value as text.
+    const change = (label: string, value: boolean) => (selects.find((item) => item.label === label)?.onValueChange as ((value: boolean) => void) | undefined)?.(value);
+    change("gitSwitch", true);
+    change("mcpSwitch", false);
+    expect(ops).toEqual(["save:git-capture", "save:mcp"]);
+    expect(saved).toEqual([{ enabled: true }, { enabled: false }]);
   });
 
   it("shows the key login next to the VTC login and that sends the key once and clears the field", async () => {

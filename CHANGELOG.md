@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.24.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.23.0...v0.24.0) (2026-12-31)
+
+
+### Features
+
+* name on the plugin card a tool whose start hooks are not on, with a button to try again ([#134](https://github.com/kevinle128/paseo-agent-memory/issues/134)) ([357e62f](https://github.com/kevinle128/paseo-agent-memory/commit/357e62f2480d8027ca37b6454ac04207ab8913b1))
+* name the changed files on the plugin card and save the old copy before a replace ([#130](https://github.com/kevinle128/paseo-agent-memory/issues/130)) ([21ba58b](https://github.com/kevinle128/paseo-agent-memory/commit/21ba58b45ba995a307c987583c0cd4a9b9723079))
+* turn on the start hooks of team plugins in Codex, Antigravity and Cursor ([#133](https://github.com/kevinle128/paseo-agent-memory/issues/133)) ([2daa41b](https://github.com/kevinle128/paseo-agent-memory/commit/2daa41b070b111414b93d2c657a138c3c157f69e))
+
+
+### Bug Fixes
+
+* count a team plugin copy as changed only when a real file differs ([#132](https://github.com/kevinle128/paseo-agent-memory/issues/132)) ([6aff2ab](https://github.com/kevinle128/paseo-agent-memory/commit/6aff2ab0a34cf8bc122fb40fa645dbb36790e827))
+
 ## [0.23.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.22.1...v0.23.0) (2026-12-29)
 
 

@@ -95,9 +95,11 @@ async function writeHookFile(tool: FolderTool, adapter: Pick<ToolAdapter, "slot"
   if (file.state === "broken") return "failed";
   const held = await readFile(target, "utf8").catch(() => null);
   // Without a text there is to be no file: the one that an earlier pass wrote goes.
-  if (held === file.text) return null;
-  // No part of the way to the file is a link, so nothing is written or removed through one.
+  if (held === null && file.text === null) return null;
+  // No part of the way to the file is a link, so nothing is written or removed through one, and a file that is
+  // read through a link is not taken as the one written here, even when its text matches now.
   if (!(await adapter.guard(slot)) || !(await ownParentInside(target, root, true, paths)) || (await isLink(target))) return "copy_differs";
+  if (held === file.text) return null;
   if (file.text === null) {
     await rm(target, { force: true });
     return null;

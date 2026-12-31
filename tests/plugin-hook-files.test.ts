@@ -224,6 +224,18 @@ describe.each(TOOLS)("the hook file of a team plugin in %s", (tool) => {
     expect(writes).toEqual([]);
   });
 
+  it("is not taken as written when it is a link to a file outside the copy with the same text", async () => {
+    await teamPlugin();
+    const w = world(tool);
+    await w.pass();
+    const outside = join(tmp, "outside.json");
+    await writeFile(outside, await readFile(generated(tool), "utf8"));
+    await unlink(generated(tool));
+    await symlink(outside, generated(tool));
+    expect([...(await w.pass()).hooksOff]).toEqual(["pengi"]);
+    expect(await readFile(outside, "utf8")).toContain("start.js");
+  });
+
   it("is taken out again when a file of the copy changes while it is written", async () => {
     await teamPlugin();
     const w = world(tool);

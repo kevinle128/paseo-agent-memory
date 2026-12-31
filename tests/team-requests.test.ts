@@ -166,6 +166,28 @@ describe("a skill added to a team plugin by a member", () => {
     expect(await exists(personal)).toBe(false);
   });
 
+  it.each([
+    ["only the user's folder", () => personal],
+    ["only the team copy", () => installedSkill],
+  ])("does not keep a folder for compiled Python files that %s holds", async (_name, side) => {
+    const cache = join(side(), "scripts", "__pycache__");
+    await mkdir(cache);
+    await writeFile(join(cache, "helper.cpython-313.pyc"), "generated");
+    await writeFile(join(cache, "notes.md"), "generated");
+    await writeFile(join(side(), "loose.pyc"), "generated");
+    const { pass } = await fixture({ list: [request()] });
+    await pass();
+    expect(await exists(personal)).toBe(false);
+  });
+
+  it("keeps a folder that has another difference beside compiled Python files", async () => {
+    await writeFile(join(personal, "loose.pyc"), "generated");
+    await writeFile(join(personal, "pycache.md"), "mine");
+    const { pass } = await fixture({ list: [request()] });
+    await pass();
+    expect(await exists(join(personal, "pycache.md"))).toBe(true);
+  });
+
   it("keeps a folder with a file that was never sent: a secret, or a file the team copy lacks", async () => {
     await writeFile(join(personal, ".env"), `TOKEN=${SECRET}`);
     const secret = await fixture({ list: [request()] });

@@ -100,6 +100,44 @@ describe("local state of a team plugin copy", () => {
   });
 });
 
+const CACHE = "__pycache__";
+
+describe("files that Python generates in a team plugin copy", () => {
+  itPosix("are no change when added, changed or removed, and are not in the files", async () => {
+    await mkdir(join(dir, "skills", "a", CACHE));
+    for (const path of [join(CACHE, "helper.cpython-313.pyc"), join(CACHE, "notes.md"), "Loose.PYC"]) {
+      const file = join(dir, "skills", "a", path);
+      for (const text of ["new", "changed"]) {
+        await writeFile(file, text);
+        const local = await readLocalTeamTree(dir, record, "darwin");
+        expect(local).toMatchObject({ hash: installed, changed: false, unsendable: [] });
+        expect(local?.files.map((item) => item.path)).toEqual(["plugin.json", "run.sh", "skills/a/SKILL.md"]);
+      }
+      await rm(file);
+      expect(await readLocalTeamTree(dir, record, "darwin")).toMatchObject({ changed: false });
+    }
+  });
+
+  itPosix("keep a package that holds such files unchanged with only a file-manager file, but not with a changed one", async () => {
+    await writeFile(join(dir, "loose.pyc"), "packed");
+    const contentHash = hashTeamCatalogFiles([
+      { path: "loose.pyc", bytes: bytes("packed"), executable: false },
+      { path: "plugin.json", bytes: bytes("{}"), executable: false },
+      { path: "run.sh", bytes: bytes("echo hi"), executable: true },
+      { path: "skills/a/SKILL.md", bytes: bytes("body"), executable: false },
+    ]);
+    await writeFile(join(dir, ".DS_Store"), "junk");
+    expect(await readLocalTeamTree(dir, { ...record, contentHash }, "darwin")).toMatchObject({ hash: contentHash, changed: false, unsendable: [] });
+    await writeFile(join(dir, "loose.pyc"), "generated");
+    expect(await readLocalTeamTree(dir, { ...record, contentHash }, "darwin")).toMatchObject({ changed: true });
+  });
+
+  it.each(["skills/a/pycache.md", "x.pyc.md", `skills/a/${CACHE}`])("leave %s as a change", async (path) => {
+    await writeFile(join(dir, ...path.split("/")), "mine");
+    expect((await readLocalTeamTree(dir, record, "darwin"))?.changed).toBe(true);
+  });
+});
+
 describe("local state of a team plugin copy on win32", () => {
   // win32 keeps no executable bit on disk, so the install record names the executable paths.
   const crlf = bytes("line one\r\nline two\r\n");

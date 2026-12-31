@@ -1549,6 +1549,22 @@ describe("SkillHubScreen card of a new version for a changed plugin", () => {
     return view.texts.filter((entry) => entry.includes(needle)).length - inControls;
   };
 
+  it("shows no difference and reads no copy when the hub gives a copy as the catalog version", async () => {
+    // The hub answer: the managed item is the catalog version, with no `local`.
+    (hub as { managed: unknown }).managed = [{ kind: "plugin", name: "alpha-plugin", teamId: "team-1", version: 2 }];
+    (hub as { requests?: unknown }).requests = { review: [], mine: [request({ status: "approved", resultVersion: 2 })] };
+    countsData = undefined;
+    countsFn = undefined;
+    const view = renderSurface(createElement(SkillHubScreen, { ...screenProps, theme: named, params: { tab: "team" } } as unknown as PluginScreenProps));
+    expect(text(view)).toContain('changes.cardApproved {"version":2}');
+    expect(view.texts).toContain('hub.synced {"version":2}');
+    expect(ids(view)).toEqual([]);
+    expect(view.styles.some((style) => style.backgroundColor === "statusWarning26")).toBe(false);
+    expect(text(view)).not.toContain("changes.reason");
+    // No read of the copy is set up.
+    expect(countsFn).toBeUndefined();
+  });
+
   it("shows the new version once, the real file names and two actions in the warning color", async () => {
     say(vietnamese);
     const view = await show({ local: read(["skills/pengi/SKILL.md"]) });

@@ -648,6 +648,20 @@ exit 0
     expect(report.conflicts.some((row) => row.targetId === "cursor" && row.name === "pack")).toBe(true);
   });
 
+  it("gives no team rights to a team plugin folder with an extra compiled Python file", async () => {
+    const { home, store, reconcile } = await fixture();
+    const plugin = join(home, ".agent-memory", "plugins", "pack");
+    await writeJson(plugin, "plugin.json", { name: "pack" });
+    await ownByTeam(store, home, "pack");
+    await writeFile(join(plugin, "helper.pyc"), "generated");
+    const userDir = join(home, ".cursor", "plugins", "local", "pack");
+    await mkdir(userDir, { recursive: true });
+    await writeFile(join(userDir, "mine.txt"), "user-copy");
+    const report = await reconcile();
+    expect(await readFile(join(userDir, "mine.txt"), "utf8")).toBe("user-copy");
+    expect(report.replaced).toEqual([]);
+  });
+
   it("does not displace a tool copy for a team plugin whose catalog folder was edited", async () => {
     const { home, store, reconcile } = await fixture();
     const plugin = join(home, ".agent-memory", "plugins", "pack");

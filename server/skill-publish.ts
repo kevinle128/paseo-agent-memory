@@ -42,7 +42,7 @@ import type { ClaudePlugin } from "./claude-plugins";
 import type { CodexDetected } from "./provider-marketplace";
 import { findToolPlugin } from "./tool-adapters";
 import { agentMemoryPluginsDir, agentMemorySkillsDir, agyPluginsDir, cursorLocalPluginsDir, type Paths } from "./harness-paths";
-import { MANIFEST_FILES, isStrictlyInside } from "./local-tree";
+import { MANIFEST_FILES, PYTHON_GENERATED, isStrictlyInside } from "./local-tree";
 import { ownParentInside } from "./own-parent";
 import type { MachineSettings } from "./login-machine";
 import type { LocatedSkill } from "./skill-scanner";
@@ -328,15 +328,22 @@ export function createSkillPublish(deps: SkillPublishDeps) {
     if (platform === "win32" && record.executables === undefined) throw new Refused("team_copy_modified");
     const executables = new Set(record.executables ?? []);
     const walked = await walkPublishFiles(dir);
-    // A file that cannot be sent (a link, a secret name) was not installed by the pull: the copy was changed.
-    if (walked.some((file) => file.skipped)) throw new Refused("team_copy_modified");
-    const read = (await readPublishFiles(dir, walked)).map((file) =>
+    const all = (await readPublishFiles(dir, walked)).map((file) =>
       platform === "win32" ? { ...file, is_executable: executables.has(file.path) } : file,
     );
-    const prepared = read.map(catalogFile);
-    const intact =
-      platform === "win32" ? record.diskHash !== undefined && hashDiskTree(prepared) === record.diskHash : hashTeamCatalogFiles(prepared) === record.contentHash;
-    if (!intact) throw new Refused("team_copy_modified");
+    // The files that count, when they are exactly the installed package.
+    const installed = (counts: (path: string) => boolean): PublishPayloadFile[] | null => {
+      // A file that cannot be sent (a link, a secret name) was not installed by the pull: the copy was changed.
+      if (walked.some((file) => file.skipped && counts(file.path))) return null;
+      const counted = all.filter((file) => counts(file.path));
+      const prepared = counted.map(catalogFile);
+      const intact =
+        platform === "win32" ? record.diskHash !== undefined && hashDiskTree(prepared) === record.diskHash : hashTeamCatalogFiles(prepared) === record.contentHash;
+      return intact ? counted : null;
+    };
+    // A package can hold generated Python files itself. Else a script run wrote them: they are not an edit.
+    const read = installed(() => true) ?? installed((path) => !PYTHON_GENERATED.test(path));
+    if (!read) throw new Refused("team_copy_modified");
     return {
       dir,
       version: record.version,
@@ -383,10 +390,12 @@ export function createSkillPublish(deps: SkillPublishDeps) {
     };
   }
 
-  async function collect(resolved: Resolved) {
-    return resolved.add
-      ? collectPluginWithSkill([...resolved.add.team.files.values()], resolved.add.skillDir, resolved.add.skillName)
-      : collectPublishFiles(resolved.dir, "plugin");
+  async function collect(resolved: Resolved): Promise<CollectedFile[]> {
+    const files = resolved.add
+      ? await collectPluginWithSkill([...resolved.add.team.files.values()], resolved.add.skillDir, resolved.add.skillName)
+      : await collectPublishFiles(resolved.dir, "plugin");
+    // Listed as left out, so the member sees that they are not sent.
+    return files.map((file) => (!file.skipped && PYTHON_GENERATED.test(file.path) ? { ...file, skipped: "system" as const } : file));
   }
 
   /**

@@ -1,10 +1,16 @@
-import { chmod, lstat, mkdir, mkdtemp, readFile, readlink, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { appendFile, chmod, lstat, mkdir, mkdtemp, readFile, readlink, readdir, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, win32 } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createManagedHome, type ManagedHomeDeps, type ProviderCliRunner } from "../server/managed-home";
-import { detectCodexPlugins } from "../server/provider-marketplace";
-import { MARKETPLACE_NAME, resolvePaths } from "../server/harness-paths";
+import { detectCodexPlugins, versionFolder } from "../server/provider-marketplace";
+import { agentMemoryPluginsDir, agentMemorySkillsDir, MARKETPLACE_NAME, providerMarketplaceDir, resolvePaths } from "../server/harness-paths";
+import { codexHookCommand, settleCodexHooks, type HooksList, type HooksListAnswer } from "../server/codex-hooks";
+import { loadLocalCatalog } from "../server/local-tree";
+import { ownParentInside } from "../server/own-parent";
+import type { ManagedToolPlugin } from "../server/store";
+import { syncTool } from "../server/tool-flow";
+import { createWorkQueue } from "../server/work-queue";
 import { createCodexAdapter } from "../server/provider-marketplace";
 import { createStore } from "../server/store";
 import { fakeClaude, fakeCodex } from "./fake-tools";
@@ -42,7 +48,7 @@ async function fixture(options: { claude?: ReturnType<typeof fakeClaude>; codex?
       systemDirs: [],
       detect: async () => ["claude", "codex"],
       ...(options.claude ? { runClaude: options.claude.run } : {}),
-      ...(codexFake ? { runCodex: codexFake.run } : {}),
+      ...(codexFake ? { runCodex: codexFake.run, listCodexHooks: codexFake.listHooks } : {}),
       ...extra,
     });
   return { home, codexHome, configFile, paths, store, storeDir, homeApi, reconcile: () => homeApi().reconcile() };
@@ -285,8 +291,9 @@ describe("provider marketplaces", () => {
 
   it("uninstalls a plugin that left the catalog and removes its marketplace entry", async () => {
     const claude = fakeClaude();
-    const codex = fakeCodex();
-    const f = await fixture({ claude, codex });
+    let codex!: ReturnType<typeof fakeCodex>;
+    // With its config file the fake keeps the plugin table there, which is how a removed plugin is still found.
+    const f = await fixture({ claude, codexFor: (configFile) => (codex = fakeCodex(configFile)) });
     const dir = await teamPlugin(f, "pengi");
     await ownByTeam(f, "pengi");
     await f.reconcile();
@@ -351,8 +358,8 @@ describe("provider marketplaces", () => {
     expect(codex.others).toEqual([]);
     expect([...codex.installed]).toEqual([ID]);
     expect(report.replaced).toEqual(expect.arrayContaining([{ kind: "plugin", name: "pengi", targetId: "claude" }, { kind: "plugin", name: "pengi", targetId: "codex" }]));
-    // The config file of Codex is not edited: nothing is disabled any more.
-    expect(await readFile(f.configFile, "utf8")).toBe(config);
+    // The app does not edit the config file of Codex: nothing is disabled any more. The one new table is Codex's own, of the install.
+    expect(await readFile(f.configFile, "utf8")).toBe(`${config}\n[plugins."${ID}"]\nenabled = true\n`);
 
     // A later pass finds nothing to remove.
     claude.calls.length = 0;
@@ -728,6 +735,8 @@ describe.skipIf(process.platform === "win32")("the claude and codex processes", 
       `plugin marketplace add --json ${join(f.home, ".agent-memory", "marketplaces", "codex")}`,
       "plugin marketplace list --json",
       `plugin add --json ${ID}`,
+      // Codex is asked which hooks it loads, with the same environment as the commands above.
+      "app-server",
     ]);
   });
 
@@ -1560,4 +1569,420 @@ describe("a Codex marketplace that makes `marketplace list` fail", () => {
       expect(limitations(report)).toEqual(["codex_plugin_command_failed"]);
     });
   });
+});
+
+describe("trust of the hooks of a team plugin in Codex", () => {
+  const hooksJson = (script: string) => ({
+    hooks: {
+      SessionStart: [{ hooks: [{ type: "command", command: `node ./hooks/${script}` }] }],
+      UserPromptSubmit: [{ hooks: [{ type: "command", command: `node ./hooks/${script} prompt` }] }],
+    },
+  });
+
+  async function putPlugin(f: Fixture, body: string, version = "1.0.0") {
+    const dir = join(f.home, ".agent-memory", "plugins", "pengi");
+    await writeJson(dir, ".codex-plugin/plugin.json", { name: "pengi", version });
+    await writeJson(dir, "hooks/hooks.json", hooksJson("start.js"));
+    await writeFile(join(dir, "hooks", "start.js"), body);
+    return dir;
+  }
+
+  /** The Codex adapter, wired as `server/managed-home.ts` wires it, with a team plugin that has two hooks. */
+  async function world(seed = 'model = "x"\n') {
+    const f = await fixture({ seedConfig: seed });
+    const cache = join(f.codexHome, "plugins", "cache");
+    const codex = fakeCodex(f.configFile, [], cache);
+    await putPlugin(f, "run-1");
+    const root = providerMarketplaceDir(f.paths, "codex");
+    const lists = { count: 0, before: new Map<number, () => Promise<unknown>>(), answer: new Map<number, (real: Exclude<HooksListAnswer, string>) => HooksListAnswer>() };
+    const list: HooksList = async () => {
+      const call = ++lists.count;
+      await lists.before.get(call)?.();
+      const real = (await codex.listHooks()) as Exclude<HooksListAnswer, string>;
+      return lists.answer.get(call)?.(real) ?? real;
+    };
+    const adapter = createCodexAdapter({
+      run: (argv) => codex.run({ argv, signal: new AbortController().signal }),
+      codexHome: f.codexHome,
+      home: f.home,
+      root,
+      guard: (target) => ownParentInside(target, root, true, f.paths),
+      platform: process.platform,
+      stateFiles: [f.configFile],
+      stateGuard: async () => true,
+      codexHooks: { list, queue: createWorkQueue(), guard: (target) => ownParentInside(target, join(cache, MARKETPLACE_NAME), false, f.paths) },
+    });
+    const state: { records: ManagedToolPlugin[]; fingerprint?: string } = { records: [] };
+    const pass = async (options: { force?: boolean; uninstall?: boolean } = {}) => {
+      const catalog = await loadLocalCatalog(agentMemorySkillsDir(f.paths), agentMemoryPluginsDir(f.paths));
+      const result = await syncTool({
+        adapter,
+        active: true,
+        plugins: options.uninstall ? [] : catalog.plugins.map((plugin) => ({ ...plugin, team: true })),
+        records: state.records,
+        unreadable: catalog.unreadablePlugins,
+        ...(state.fingerprint ? { fingerprint: state.fingerprint } : {}),
+        force: options.force === true,
+      });
+      state.records = result.records;
+      state.fingerprint = result.fingerprint;
+      return result;
+    };
+    const copy = (version = "1.0.0") => join(cache, MARKETPLACE_NAME, "pengi", version);
+    const config = () => readFile(f.configFile, "utf8");
+    const statuses = async () => ((await codex.listHooks()) as Exclude<HooksListAnswer, string>).hooks.map((hook) => hook.status);
+    const adds = () => codex.calls.filter((argv) => argv[1] === "add").length;
+    const edit = () => writeFile(join(copy(), "hooks", "start.js"), "edited");
+    return { f, codex, cache, adapter, lists, state, pass, copy, config, statuses, adds, edit };
+  }
+
+  const count = (text: string, part: string) => text.split(part).length - 1;
+  const TRUSTED = ["trusted", "trusted"];
+  const TABLE = '\n[plugins."pengi@agent-memory-team"]\nenabled = true\n';
+  /** config.toml after the install, when no trust was written. */
+  const ADDED = `model = "x"\n${TABLE}`;
+
+  beforeEach(() => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  it("writes both values for each hook at install, so Codex trusts them", async () => {
+    const w = await world();
+    const result = await w.pass();
+    expect([...result.hooksOff]).toEqual([]);
+    expect(await w.statuses()).toEqual(TRUSTED);
+    expect(count(await w.config(), "trusted_hash = ")).toBe(2);
+    expect(count(await w.config(), "trusted_content_hash = ")).toBe(2);
+  });
+
+  it("is wired into the team sync", async () => {
+    const f = await fixture({ seedConfig: 'model = "x"\n' });
+    const codex = fakeCodex(f.configFile, [], join(f.codexHome, "plugins", "cache"));
+    await putPlugin(f, "run-1");
+    await ownByTeam(f, "pengi");
+    await f.homeApi({ runCodex: codex.run, listCodexHooks: codex.listHooks, detect: async () => ["codex"] }).reconcile();
+    expect(count(await readFile(f.configFile, "utf8"), "trusted_content_hash = ")).toBe(2);
+  });
+
+  it("keeps every other table and line byte for byte, after trust and after uninstall", async () => {
+    const seed = [
+      "# mine",
+      'model = "x"',
+      "",
+      '[plugins."pengi@pengi-local"]',
+      "enabled = true",
+      "",
+      '[hooks.state."pengi@pengi-local:hooks/hooks.json:session_start:0:0"]',
+      'trusted_hash = "sha256:theirs"',
+      'trusted_content_hash = "sha256:theirs2"',
+      "",
+      '[hooks.state."/home/x/.codex/hooks.json:session_start:0:0"]',
+      'trusted_hash = "sha256:own"',
+      "",
+    ].join("\n");
+    const w = await world(seed);
+    await w.pass();
+    const trusted = await w.config();
+    expect(trusted.startsWith(seed)).toBe(true);
+    expect(trusted).not.toBe(seed);
+    await w.pass({ uninstall: true });
+    expect(await w.config()).toBe(seed);
+  });
+
+  it("writes nothing for a copy that differs, and nothing for a copy behind a link", async () => {
+    const changed = await world();
+    await changed.pass();
+    await writeFile(changed.f.configFile, 'model = "x"\n');
+    await changed.edit();
+    expect([...(await changed.pass()).hooksOff]).toEqual(["pengi"]);
+    expect(await changed.config()).toBe('model = "x"\n');
+
+    for (const linked of ["pengi/1.0.0", "pengi"]) {
+      const w = await world();
+      await w.pass();
+      await writeFile(w.f.configFile, 'model = "x"\n');
+      const at = join(w.cache, MARKETPLACE_NAME, ...linked.split("/"));
+      const outside = join(tmp, "outside");
+      await rename(at, outside);
+      await symlink(outside, at);
+      expect([...(await w.pass()).hooksOff]).toEqual(["pengi"]);
+      expect(await w.config()).toBe('model = "x"\n');
+    }
+  });
+
+  it.each([
+    ["before the first list", 1],
+    ["between the first comparison and the second", 2],
+    ["after the write", 3],
+  ])("leaves no trust for a copy that changes %s", async (_when, call) => {
+    const w = await world();
+    w.lists.before.set(call, w.edit);
+    const result = await w.pass();
+    expect([...result.hooksOff]).toEqual(["pengi"]);
+    expect(await w.config()).toBe(ADDED);
+    expect(result.fingerprint).toBeUndefined();
+  });
+
+  it("keeps what another program wrote between the write and the check, when the trust holds and when it does not", async () => {
+    const theirs = '\n[projects."/work"]\ntrust_level = "trusted"\n';
+    const held = await world();
+    held.lists.before.set(3, () => appendFile(held.f.configFile, theirs));
+    expect([...(await held.pass()).hooksOff]).toEqual([]);
+    expect(await held.config()).toContain(theirs);
+    expect(await held.statuses()).toEqual(TRUSTED);
+
+    const refused = await world();
+    refused.lists.before.set(3, () => Promise.all([appendFile(refused.f.configFile, theirs), refused.edit()]));
+    expect([...(await refused.pass()).hooksOff]).toEqual(["pengi"]);
+    expect(await refused.config()).toContain(theirs);
+    expect(await refused.config()).not.toContain("trusted_");
+    expect(await refused.config()).not.toContain("hooks.state");
+  });
+
+  it.each([
+    ["gives no answer to the first list", 1, () => "no_answer" as const],
+    ["gives no answer to the check", 3, () => "no_answer" as const],
+    ["reports a new error at the check", 3, (real: Exclude<HooksListAnswer, string>) => ({ ...real, errors: 1, errorMessages: ["bad config"] })],
+    ["does not trust a hook at the check", 3, (real: Exclude<HooksListAnswer, string>) => ({ ...real, hooks: real.hooks.map((hook, at) => (at === 0 ? { ...hook, status: "untrusted" } : hook)) })],
+  ])("puts the former text back when Codex %s", async (_name, call, answer) => {
+    const w = await world();
+    w.lists.answer.set(call, answer);
+    const result = await w.pass();
+    expect([...result.hooksOff]).toEqual(["pengi"]);
+    expect([...result.installed]).toEqual(["pengi"]);
+    expect(await w.config()).toBe(ADDED);
+  });
+
+  it("writes nothing when Codex gives a hash that could end its TOML string, and keeps the plugin installed", async () => {
+    const w = await world();
+    const hostile = (real: Exclude<HooksListAnswer, string>) => ({ ...real, hooks: real.hooks.map((hook) => ({ ...hook, hash: `${hook.hash}"\n[projects."/x"]\ntrust_level = "trusted` })) });
+    for (const call of [1, 2]) w.lists.answer.set(call, hostile);
+    // Codex calls it trusted at the check, so a write would stay: only a refusal before the write leaves the file.
+    w.lists.answer.set(3, (real) => ({ ...real, hooks: hostile(real).hooks.map((hook) => ({ ...hook, status: "trusted" })) }));
+    const result = await w.pass();
+    expect(await w.config()).toBe(ADDED);
+    expect([...result.hooksOff]).toEqual(["pengi"]);
+    expect([...result.installed]).toEqual(["pengi"]);
+  });
+
+  it("replaces the values in the same tables after an update with a changed script", async () => {
+    const w = await world();
+    await w.pass();
+    const first = await w.config();
+    await putPlugin(w.f, "run-2", "2.0.0");
+    const result = await w.pass();
+    expect([...result.hooksOff]).toEqual([]);
+    expect(await w.statuses()).toEqual(TRUSTED);
+    expect(await w.config()).not.toBe(first);
+    expect(count(await w.config(), "[hooks.state.")).toBe(2);
+  });
+
+  it("puts the team copy back by itself after a file manager wrote into it, once for each time", async () => {
+    const w = await world();
+    await w.pass();
+    for (const round of [1, 2]) {
+      await writeFile(join(w.copy(), ".DS_Store"), `finder-${round}`);
+      expect([...(await w.pass()).hooksOff]).toEqual([]);
+      expect(w.adds()).toBe(1 + round);
+      expect(await w.statuses()).toEqual(TRUSTED);
+    }
+    await w.pass();
+    expect(w.adds()).toBe(3);
+  });
+
+  it("gives copy_differs for a copy that was edited before the pass, without asking Codex a second time", async () => {
+    const w = await world();
+    await w.pass();
+    await w.edit();
+    const asked = w.lists.count;
+    const catalog = await loadLocalCatalog(agentMemorySkillsDir(w.f.paths), agentMemoryPluginsDir(w.f.paths));
+    const off = await w.adapter.turnOnHooks!(catalog.plugins.map((plugin) => ({ ...plugin, team: true })));
+    expect([...off]).toEqual([["pengi", "copy_differs"]]);
+    expect(w.lists.count - asked).toBe(1);
+  });
+
+  it("does not replace an edited copy in a pass that is not forced, and repairs it in a forced pass", async () => {
+    const w = await world();
+    await w.pass();
+    await w.edit();
+    expect([...(await w.pass()).hooksOff]).toEqual(["pengi"]);
+    expect(w.adds()).toBe(1);
+    expect([...(await w.pass({ force: true })).hooksOff]).toEqual([]);
+    expect(w.adds()).toBe(2);
+    expect(await w.statuses()).toEqual(TRUSTED);
+  });
+
+  it("starts no command for a new compiled Python file, which Codex does not count", async () => {
+    const w = await world();
+    await w.pass();
+    await writeFile(join(w.copy(), "hooks", "cached.pyc"), "compiled");
+    const before = { calls: w.codex.calls.length, lists: w.lists.count, config: (await stat(w.f.configFile)).mtimeMs };
+    const result = await w.pass();
+    expect({ calls: w.codex.calls.length, lists: w.lists.count, config: (await stat(w.f.configFile)).mtimeMs }).toEqual(before);
+    expect([...result.installed]).toEqual(["pengi"]);
+    expect(await w.statuses()).toEqual(TRUSTED);
+  });
+
+  it("writes nothing in a pass that finds all hooks trusted", async () => {
+    const w = await world();
+    await w.pass();
+    const before = (await stat(w.f.configFile)).mtimeMs;
+    await w.pass({ force: true });
+    expect((await stat(w.f.configFile)).mtimeMs).toBe(before);
+  });
+
+  it("leaves a hook that the member switched off as it is, through install, update and uninstall", async () => {
+    const w = await world();
+    await w.pass();
+    const off = "[hooks.state.\"pengi@agent-memory-team:hooks/hooks.json:session_start:0:0\"]\nenabled = false\n";
+    await writeFile(w.f.configFile, (await w.config()).replace("session_start:0:0\"]\n", "session_start:0:0\"]\nenabled = false\n"));
+    const first = await w.config();
+    expect([...(await w.pass({ force: true })).hooksOff]).toEqual([]);
+    expect(await w.config()).toBe(first);
+    await putPlugin(w.f, "run-2", "2.0.0");
+    expect([...(await w.pass()).hooksOff]).toEqual([]);
+    expect(await w.config()).toContain("enabled = false");
+    // Only the hook that is still on got the values of the new content.
+    expect((await w.config()).split("[hooks.state.")[1]).toBe(first.split("[hooks.state.")[1]);
+    await w.pass({ uninstall: true });
+    expect(await w.config()).toContain(off);
+    expect(await w.config()).not.toContain("trusted_");
+  });
+
+  it("uninstalls with a Codex that lists only the plugins of the marketplace file: the table, the trust, the copy and the record go", async () => {
+    const w = await world();
+    await w.pass();
+    const result = await w.pass({ uninstall: true });
+    expect(w.codex.calls).toContainEqual(["plugin", "remove", "--json", ID]);
+    expect(await w.config()).toBe('model = "x"\n');
+    expect(await exists(w.copy())).toBe(false);
+    expect(result.records).toEqual([]);
+    expect([...result.failed]).toEqual([]);
+  });
+
+  it("reports a failed list and keeps the record when config.toml cannot be read at uninstall, and removes on the next pass", async () => {
+    const w = await world();
+    await w.pass();
+    // A folder in its place: the file is there, and it cannot be read.
+    await rename(w.f.configFile, `${w.f.configFile}.aside`);
+    await mkdir(w.f.configFile);
+    const failed = await w.pass({ uninstall: true });
+    expect(failed.records.map((row) => row.pluginName)).toEqual(["pengi"]);
+    expect(vi.mocked(console.error)).toHaveBeenCalledWith(expect.stringMatching(/^tool pass: codex open or list failed \(/));
+    expect(w.codex.calls.filter((argv) => argv[1] === "remove")).toEqual([]);
+
+    await rm(w.f.configFile, { recursive: true });
+    await rename(`${w.f.configFile}.aside`, w.f.configFile);
+    expect((await w.pass({ uninstall: true })).records).toEqual([]);
+    expect(await w.config()).toBe('model = "x"\n');
+  });
+
+  it("never adds or removes a plugin table of another marketplace", async () => {
+    const theirs = 'model = "x"\n\n[plugins."pengi@pengi-local"]\nenabled = true\n';
+    const w = await world(theirs);
+    await w.pass();
+    await w.pass({ uninstall: true });
+    expect(await w.config()).toBe(theirs);
+    expect(w.codex.calls.filter((argv) => argv[1] === "remove")).toEqual([["plugin", "remove", "--json", ID]]);
+  });
+
+  it("installs a wanted plugin again whose copy was removed by hand, and trusts its hooks", async () => {
+    const w = await world();
+    await w.pass();
+    await rm(dirname(w.copy()), { recursive: true });
+    const result = await w.pass({ force: true });
+    expect(w.adds()).toBe(2);
+    expect([...result.hooksOff]).toEqual([]);
+    expect(await w.statuses()).toEqual(TRUSTED);
+  });
+
+  it("takes out the table and the trust at uninstall also when the copy was removed by hand", async () => {
+    const w = await world();
+    await w.pass();
+    await rm(dirname(w.copy()), { recursive: true });
+    const result = await w.pass({ uninstall: true });
+    expect(await w.config()).toBe('model = "x"\n');
+    expect(result.records).toEqual([]);
+  });
+
+  it("keeps the record when the remove fails after the trust was taken out", async () => {
+    const w = await world();
+    await w.pass();
+    w.codex.fail.when = (argv) => argv[1] === "remove";
+    const result = await w.pass({ uninstall: true });
+    expect(await w.config()).not.toContain("trusted_");
+    expect(result.records.map((row) => row.pluginName)).toEqual(["pengi"]);
+    expect(result.failed.get("pengi")).toBe("command_failed");
+    w.codex.fail.when = null;
+    expect((await w.pass({ uninstall: true })).records).toEqual([]);
+  });
+
+  it("takes one value for a Codex that gives a hash of one part", async () => {
+    const w = await world();
+    const single = (real: Exclude<HooksListAnswer, string>) => ({ ...real, hooks: real.hooks.map((hook) => ({ ...hook, hash: hook.hash.split("/")[0]! })) });
+    w.lists.answer.set(1, single);
+    w.lists.answer.set(2, single);
+    w.lists.answer.set(3, (real) => ({ ...real, hooks: single(real).hooks.map((hook) => ({ ...hook, status: "trusted" })) }));
+    expect([...(await w.pass()).hooksOff]).toEqual([]);
+    expect(count(await w.config(), "trusted_hash = ")).toBe(2);
+    expect(await w.config()).not.toContain("trusted_content_hash");
+  });
+
+  it("gives no trust to the hooks of a plugin from another source that Codex lists", async () => {
+    const w = await world();
+    const other = (real: Exclude<HooksListAnswer, string>) => ({ ...real, hooks: [...real.hooks, { ...real.hooks[0]!, key: "pengi@pengi-local:hooks/hooks.json:session_start:0:0", pluginId: "pengi@pengi-local", status: "untrusted" }] });
+    for (const call of [1, 2, 3]) w.lists.answer.set(call, other);
+    expect([...(await w.pass()).hooksOff]).toEqual([]);
+    expect(await w.config()).not.toContain("pengi-local");
+  });
+
+  it("keeps both results when the move of the Agent-Memory hooks and a pass write config.toml at one time", async () => {
+    const command = codexHookCommand("/home/x", "linux");
+    const block = `[[hooks.SessionStart]]\n[[hooks.SessionStart.hooks]]\ntype = "command"\ncommand = "${command}"\n[[hooks.UserPromptSubmit]]\n[[hooks.UserPromptSubmit.hooks]]\ntype = "command"\ncommand = "${command}"\n`;
+    const f = await fixture({ seedConfig: block });
+    const codex = fakeCodex(f.configFile, [], join(f.codexHome, "plugins", "cache"));
+    await putPlugin(f, "run-1");
+    await ownByTeam(f, "pengi");
+    const queue = createWorkQueue();
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const moved = queue(() =>
+      settleCodexHooks({
+        home: f.home,
+        codexDir: f.codexHome,
+        command,
+        list: async () => {
+          await gate;
+          const trusted = (await readFile(f.configFile, "utf8")).includes("hooks.json:session_start");
+          return { errors: 0, hooks: ["session_start", "user_prompt_submit"].map((event) => ({ key: `${join(f.codexHome, "hooks.json")}:${event}:0:0`, hash: "sha256:am", command, status: trusted ? "trusted" : "untrusted" })) };
+        },
+        now: 1,
+      }),
+    );
+    let calls = 0;
+    const pass = f
+      .homeApi({
+        runCodex: codex.run,
+        detect: async () => ["codex"],
+        codexConfigQueue: queue,
+        listCodexHooks: async () => {
+          // The pass is about to write: the move goes on a moment later.
+          if (++calls === 2) setTimeout(release, 200);
+          return codex.listHooks();
+        },
+      })
+      .reconcile();
+    await Promise.all([moved, pass]);
+    const config = await readFile(f.configFile, "utf8");
+    expect(config).toContain("hooks.json:session_start");
+    expect(count(config, "trusted_content_hash = ")).toBe(2);
+  });
+});
+
+it("finds the version folder of a Windows path that Codex gives with backslashes", () => {
+  const plugin = "C:\\Users\\an\\.codex\\plugins\\cache\\agent-memory-team\\pengi";
+  expect(versionFolder(plugin, `${plugin}\\5.3.7\\hooks\\hooks.json`, win32)).toBe("5.3.7");
+  expect(versionFolder(plugin, "c:\\users\\an\\.codex\\plugins\\cache\\agent-memory-team\\pengi\\5.3.7\\hooks.json", win32)).toBe("5.3.7");
+  for (const outside of ["D:\\pengi\\5.3.7\\hooks.json", `${plugin}-old\\5.3.7\\hooks.json`, `${plugin}\\hooks.json`, plugin]) expect(versionFolder(plugin, outside, win32), outside).toBeNull();
 });

@@ -170,12 +170,15 @@ export default function contribute(server: PluginServerContext) {
   const paths = resolvePaths();
   const readSettings = async () => toMachineSettings(await settings.read());
   const enqueue = createWorkQueue();
+  // Each read-change-write of the Codex config.toml takes its turn here: the tool pass and the harness jobs run side by side.
+  const codexConfigQueue = createWorkQueue();
   const managedHome = createManagedHome({
     store,
     paths,
     env: process.env,
     signal: lifetime.signal,
     enqueue,
+    codexConfigQueue,
   });
   const api = createInventoryApi({ signal: lifetime.signal });
   const teamCatalog = createTeamCatalogSync({
@@ -271,13 +274,15 @@ export default function contribute(server: PluginServerContext) {
   // The Codex hooks live in hooks.json only; the proxy installer writes them into config.toml, so this runs after it.
   const codexCommand = codexHookCommand(paths.home);
   const moveCodexHooks = () =>
-    settleCodexHooks({
-      home: paths.home,
-      codexDir: codexDir(paths),
-      command: codexCommand,
-      list: createHooksList({ codexBinary: () => findCodexBinary(process.env, paths), env: process.env, cwd: paths.home, command: codexCommand }),
-      now: Date.now(),
-    });
+    codexConfigQueue(() =>
+      settleCodexHooks({
+        home: paths.home,
+        codexDir: codexDir(paths),
+        command: codexCommand,
+        list: createHooksList({ codexBinary: () => findCodexBinary(process.env, paths), env: process.env, cwd: paths.home, command: codexCommand }),
+        now: Date.now(),
+      }),
+    );
   const harness = createHarnessSetup({
     store,
     paths,
@@ -286,7 +291,7 @@ export default function contribute(server: PluginServerContext) {
     now: Date.now,
     signal: lifetime.signal,
     afterCodexHooks: moveCodexHooks,
-    removeCodexHooks: (saved) => removeMovedHooks({ codexDir: codexDir(saved), command: codexHookCommand(saved.home), now: Date.now() }),
+    removeCodexHooks: (saved) => codexConfigQueue(() => removeMovedHooks({ codexDir: codexDir(saved), command: codexHookCommand(saved.home), now: Date.now() })),
   });
   // One runner for the whole run, so it remembers a probe child that did not end and starts no second one for that tool.
   const toolRun = runTool(25_000, searchDirs(process.env, paths).join(delimiter), { log: (message) => console.error(message) });

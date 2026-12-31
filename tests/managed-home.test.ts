@@ -1068,3 +1068,29 @@ describe.skipIf(process.platform === "win32")("a failed Codex command", () => {
     expect(`${inspect(failure)} ${JSON.stringify(failure)} ${String(failure)}`).not.toContain("private");
   });
 });
+
+describe("the hooks of a team plugin in Antigravity and Cursor", () => {
+  it("go into the copies that the pass installed, and the files of the member keep their bytes", async () => {
+    const { home, store, reconcile } = await fixture();
+    const plugin = join(home, ".agent-memory", "plugins", "pack");
+    await writeJson(plugin, "plugin.json", { name: "pack" });
+    await writeJson(plugin, "hooks/agy-hooks.json", { pack: { SessionStart: [{ type: "command", command: 'node "pack_DIR/hooks/start.js"' }] } });
+    await writeJson(plugin, "hooks/cursor-hooks.json", { version: 1, hooks: { sessionStart: [{ command: 'node "pack_DIR/hooks/start.js"' }] } });
+    await writeFile(join(plugin, "hooks", "start.js"), "start");
+    await ownByTeam(store, home, "pack");
+    const members = [join(home, ".gemini", "config", "hooks.json"), join(home, ".cursor", "hooks.json")];
+    for (const file of members) {
+      await mkdir(join(file, ".."), { recursive: true });
+      await writeFile(file, '{ "hooks": {} }\n\n');
+    }
+
+    const report = await reconcile();
+
+    expect(report.limitations.filter((row) => row.targetId === "agy" || row.targetId === "cursor")).toEqual([]);
+    const agy = await readFile(join(home, ".gemini", "config", "plugins", "pack", "hooks.json"), "utf8");
+    expect(agy).toContain('node \\"./hooks/start.js\\"');
+    const cursor = await readFile(join(home, ".cursor", "plugins", "local", "pack", ".cursor-plugin", "plugin.json"), "utf8");
+    expect(cursor).toContain('node \\"${CURSOR_PLUGIN_ROOT}/hooks/start.js\\"');
+    for (const file of members) expect(await readFile(file, "utf8")).toBe('{ "hooks": {} }\n\n');
+  });
+});

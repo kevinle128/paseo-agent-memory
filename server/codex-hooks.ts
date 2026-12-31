@@ -48,9 +48,15 @@ export interface ListedHook {
   hash: string;
   /** What Codex says about trust (`trusted`, `untrusted`, ...). */
   status?: string;
+  /** False when the person switched the hook off. */
+  enabled?: boolean;
+  /** `<name>@<marketplace>` for the hook of a plugin. */
+  pluginId?: string | null;
+  /** The file that declares the hook. */
+  sourcePath?: string;
 }
-/** What `codex app-server` says to hooks/list, only for the Agent-Memory hook command. */
-export type HooksListAnswer = { errors: number; hooks: (ListedHook & { command: string })[] } | "no_codex" | "no_answer";
+/** What `codex app-server` says to hooks/list, for the hooks that the caller asked for. */
+export type HooksListAnswer = { errors: number; errorMessages?: string[]; hooks: (ListedHook & { command: string })[] } | "no_codex" | "no_answer";
 export type HooksList = () => Promise<HooksListAnswer>;
 /** `failed`: the move went wrong and the files were put back. `restore_failed`: they could not be put back either. */
 export type MigrateOutcome = "none" | "unchanged" | "migrated" | "untrusted" | "failed" | "restore_failed";
@@ -238,23 +244,59 @@ export function stripConfig(text: string, command: string, source: string): Stri
   return { text: out.join("\n"), found };
 }
 
+/** One hash, or two with `/` between them, of the characters of an encoded digest: none of these can end a TOML string. */
+const HASH = /^[A-Za-z0-9:+=_-]+(\/[A-Za-z0-9:+=_-]+)?$/;
+
+/** The values of a hash as config.toml keeps them: `<definition hash>/<content hash>` is two, any other hash is one. */
+const trustValues = (hash: string) => hash.split("/").map((value, part) => [part === 0 ? "trusted_hash" : "trusted_content_hash", value] as const);
+
 /**
- * Sets `trusted_hash` of the state table for `key`, in whatever form its header spells the key: one key is one table. The
- * table is added at the end only when there is none. The line ends of the file are kept.
+ * Sets the trust values of the state table for `key`, in whatever form its header spells the key: one key is one table.
+ * The table is added at the end only when there is none. The line ends of the file are kept. Both come from Codex, so
+ * one that could end its string, and so add to the file, is refused before anything is written.
  */
-function setTrust(text: string, key: string, hash: string): string {
+export function setTrust(text: string, key: string, hash: string): string {
+  if (!HASH.test(hash) || /\p{Cc}/u.test(key)) throw new Error("hooks/list gave a key or a hash that cannot be written");
   const sections = splitSections(text);
   const own = sections.find((section) => stateKey(section) === key);
-  const trust = `trusted_hash = "${hash}"`;
+  const values = trustValues(hash);
   if (!own) {
     const eol = text.includes("\r\n") ? "\r\n" : "\n";
-    return `${text.replace(/[\r\n]*$/, eol)}${eol}${tableHeader(key)}${eol}${trust}${eol}`;
+    return `${text.replace(/[\r\n]*$/, eol)}${eol}${tableHeader(key)}${eol}${values.map(([name, value]) => `${name} = "${value}"${eol}`).join("")}`;
   }
-  const at = own.lines.findIndex((line) => /^\s*trusted_hash\s*=/.test(line));
-  const cr = (at >= 0 ? own.lines[at]! : own.header!).endsWith("\r") ? "\r" : "";
-  if (at >= 0) own.lines[at] = `${trust}${cr}`;
-  else own.lines.unshift(`${trust}${cr}`);
+  // A value that is not there yet goes to the top of the table, so the last one is added first.
+  for (const [name, value] of values.reverse()) {
+    const at = own.lines.findIndex((line) => assignedName(line) === name);
+    const cr = (at >= 0 ? own.lines[at]! : own.header!).endsWith("\r") ? "\r" : "";
+    if (at >= 0) own.lines[at] = `${name} = "${value}"${cr}`;
+    else own.lines.unshift(`${name} = "${value}"${cr}`);
+  }
   return joinSections(sections);
+}
+
+/**
+ * Takes out the trust values that `pick` names, by the key of their table and their value. A table that is then empty
+ * goes; one with another setting, or a comment, stays. The file ends as it did.
+ */
+export function dropTrust(text: string, pick: (key: string, value: string) => boolean): string {
+  let changed = false;
+  const kept = splitSections(text).filter((section) => {
+    const key = stateKey(section);
+    if (key === null) return true;
+    const lines = section.lines.filter((line) => {
+      const match = ASSIGNMENT.exec(line);
+      const name = match && keyText(match);
+      if (name !== "trusted_hash" && name !== "trusted_content_hash") return true;
+      return !pick(key, /^["']([^"']*)["']/.exec(match![4]!)?.[1] ?? "");
+    });
+    if (lines.length === section.lines.length) return true;
+    changed = true;
+    section.lines = lines;
+    return !lines.every(isBlank);
+  });
+  if (!changed) return text;
+  const fileEnd = /[\r\n]*$/;
+  return joinSections(kept).replace(fileEnd, "") + fileEnd.exec(text)![0];
 }
 
 /** Whether a value ends on its own line: no multi-line string, and no array or table left open. */
@@ -314,6 +356,44 @@ function mergeTrustTables(text: string, ours: (key: string) => boolean): string 
   // The file ends as it did: a removed last table leaves no blank line and no half line end behind.
   const fileEnd = /[\r\n]*$/;
   return joinSections(sections.filter((section) => !drop.has(section))).replace(fileEnd, "") + fileEnd.exec(text)![0];
+}
+
+/** How often a change starts again when another program wrote config.toml in the meantime. */
+const CONFIG_TRIES = 3;
+class ConfigMoved extends Error {
+  readonly code = "config_moved";
+}
+
+async function bytesOrNull(file: string): Promise<Buffer | null> {
+  try {
+    return await readFile(file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+/**
+ * Changes config.toml, which Codex and editors write too: the new text takes the file's place only when the file still
+ * has the bytes that the change was made from, else the change starts again from the new text. A file system has no
+ * compare-and-replace, so the short time between that read and the rename stays open. Returns the text before and after.
+ */
+export async function changeCodexConfig(file: string, change: (text: string) => string): Promise<{ before: string; after: string }> {
+  for (let attempt = 1; ; attempt++) {
+    const bytes = await bytesOrNull(file);
+    const before = bytes?.toString("utf8") ?? "";
+    const after = change(before);
+    if (after === before) return { before, after };
+    try {
+      await writeAtomic(file, after, false, async () => {
+        const now = await bytesOrNull(file);
+        if (bytes === null ? now !== null : now === null || !now.equals(bytes)) throw new ConfigMoved();
+      });
+      return { before, after };
+    } catch (error) {
+      if (!(error instanceof ConfigMoved) || attempt === CONFIG_TRIES) throw error;
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -545,10 +625,11 @@ async function forgetSavedBlocks(home: string) {
 const LIST_TIMEOUT_MS = 15_000;
 
 /**
- * Asks `codex app-server` (stdio JSON-RPC) for the hooks Codex loads. The environment is the daemon's own, so the keys
- * carry the same config path the person's Codex uses (CODEX_HOME is never set here).
+ * Asks `codex app-server` (stdio JSON-RPC) for the hooks Codex loads: those of `command`, or all of them when it is left
+ * out. For the Agent-Memory hooks the environment is the daemon's own, so the keys carry the same config path the
+ * person's Codex uses (CODEX_HOME is never set there).
  */
-export function createHooksList(options: { codexBinary: () => Promise<string | null>; env: NodeJS.ProcessEnv; cwd: string; command: string; timeoutMs?: number; platform?: NodeJS.Platform; spawn?: typeof spawn }): HooksList {
+export function createHooksList(options: { codexBinary: () => Promise<string | null>; env: NodeJS.ProcessEnv; cwd: string; command?: string; timeoutMs?: number; platform?: NodeJS.Platform; spawn?: typeof spawn }): HooksList {
   const start = options.spawn ?? spawn;
   return async () => {
     const binary = await options.codexBinary();
@@ -575,18 +656,26 @@ export function createHooksList(options: { codexBinary: () => Promise<string | n
       child.stdout.on("data", (chunk: Buffer) => {
         buffer += chunk.toString("utf8");
         for (const line of buffer.split("\n").slice(0, -1)) {
-          let message: { id?: number; error?: unknown; result?: { data?: { errors?: unknown[]; hooks?: { key: string; currentHash: string; command: string; trustStatus?: string }[] }[] } };
+          type Listed = { key: string; currentHash: string; command?: string; trustStatus?: string; enabled?: boolean; pluginId?: string | null; sourcePath?: string };
+          let message: { id?: number; error?: unknown; result?: { data?: { errors?: unknown[]; hooks?: Listed[] }[] } };
           try {
             message = JSON.parse(line);
           } catch {
             continue;
           }
           if (message.id !== 2) continue;
-          if (message.error) return finish({ errors: 1, hooks: [] });
+          // An error answer lists nothing: it must not read as a Codex without hooks.
+          if (message.error) return finish("no_answer");
           const data = message.result?.data ?? [];
+          const errors = data.flatMap((entry) => entry.errors ?? []);
           return finish({
-            errors: data.reduce((sum, entry) => sum + (entry.errors?.length ?? 0), 0),
-            hooks: data.flatMap((entry) => (entry.hooks ?? []).filter((hook) => hook.command === options.command).map((hook) => ({ key: hook.key, hash: hook.currentHash, status: hook.trustStatus, command: hook.command }))),
+            errors: errors.length,
+            ...(errors.length > 0 ? { errorMessages: errors.map((error) => JSON.stringify(error)) } : {}),
+            hooks: data.flatMap((entry) =>
+              (entry.hooks ?? [])
+                .filter((hook) => options.command === undefined || hook.command === options.command)
+                .map((hook) => ({ key: hook.key, hash: hook.currentHash, status: hook.trustStatus, enabled: hook.enabled, pluginId: hook.pluginId, sourcePath: hook.sourcePath, command: hook.command ?? "" })),
+            ),
           });
         }
         buffer = buffer.slice(buffer.lastIndexOf("\n") + 1);

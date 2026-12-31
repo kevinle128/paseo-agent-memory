@@ -1,5 +1,8 @@
-import { cp, lstat, readFile, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { cp, lstat, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import type { HooksList } from "../server/codex-hooks";
+import { hashTree, PYTHON_GENERATED } from "../server/local-tree";
 import type { ProviderCliRunner } from "../server/managed-home";
 
 export interface Other {
@@ -62,10 +65,69 @@ export function fakeClaude(seed: Other[] = []) {
   return { run, marketplaces, plugins, calls, fail, verbs };
 }
 
+const sha256 = (text: string) => `sha256:${createHash("sha256").update(text).digest("hex")}`;
+const namesIn = (dir: string) => readdir(dir).then((names) => names.sort(), () => [] as string[]);
+
+/** The body lines of the state table of `key`, as one text. */
+function stateTable(config: string, key: string): string {
+  const lines = config.split(/\r?\n/);
+  const start = lines.indexOf(`[hooks.state."${key}"]`) + 1;
+  if (start === 0) return "";
+  const end = lines.findIndex((line, at) => at >= start && line.startsWith("["));
+  return lines.slice(start, end === -1 ? undefined : end).join("\n");
+}
+
+/**
+ * A stand-in for `hooks/list` of `codex app-server`: the hooks of `hooks/hooks.json` in each copy of the plugin cache.
+ * A hook is trusted only while config.toml holds both values of what the copy holds now. Codex does not count Python
+ * cache files.
+ */
+export function fakeHooksList(configFile: string, cache: string): HooksList {
+  return async () => {
+    const config = await readFile(configFile, "utf8").catch(() => "");
+    const hooks = [];
+    for (const marketplace of await namesIn(cache)) {
+      for (const name of await namesIn(join(cache, marketplace))) {
+        for (const version of await namesIn(join(cache, marketplace, name))) {
+          const dir = join(cache, marketplace, name, version);
+          const file = join(dir, "hooks", "hooks.json");
+          const written = await readFile(file, "utf8").catch(() => null);
+          if (written === null) continue;
+          const tree = await hashTree(await realpath(dir), process.platform, (rel) => PYTHON_GENERATED.test(rel));
+          const content = sha256(tree.ok ? tree.modeHash : tree.reason);
+          const events = (JSON.parse(written) as { hooks: Record<string, { hooks: { command: string }[] }[]> }).hooks;
+          for (const [event, groups] of Object.entries(events)) {
+            for (const [g, group] of groups.entries()) {
+              for (const [h, hook] of group.hooks.entries()) {
+                const snake = event.replace(/(?<=.)[A-Z]/g, (letter) => `_${letter}`).toLowerCase();
+                const key = `${name}@${marketplace}:hooks/hooks.json:${snake}:${g}:${h}`;
+                const definition = sha256(hook.command);
+                const table = stateTable(config, key);
+                const trusted = table.includes(`trusted_hash = "${definition}"`) && table.includes(`trusted_content_hash = "${content}"`);
+                hooks.push({
+                  key,
+                  hash: `${definition}/${content}`,
+                  status: trusted ? "trusted" : table.includes("trusted_hash") ? "modified" : "untrusted",
+                  enabled: !/^enabled = false/m.test(table),
+                  pluginId: `${name}@${marketplace}`,
+                  sourcePath: await realpath(file),
+                  command: hook.command,
+                });
+              }
+            }
+          }
+        }
+      }
+    }
+    return { errors: 0, errorMessages: [], hooks };
+  };
+}
+
 /**
  * A stand-in for `codex plugin`. Whether another plugin is enabled is read from the config file, like Codex does.
  * With `cache`, `add` puts a whole new copy of the plugin there, in a folder named by its manifest version, as the
- * real CLI does.
+ * real CLI does. As the real CLI, it keeps a `[plugins."<id>"]` table for an installed plugin, and `list` leaves out an
+ * installed plugin that the marketplace file does not name, or whose copy in the cache is gone.
  */
 export function fakeCodex(configFile?: string, seed: { id: string; name: string; marketplace: string; remote?: boolean }[] = [], cache?: string) {
   const others = [...seed];
@@ -100,7 +162,12 @@ export function fakeCodex(configFile?: string, seed: { id: string; name: string;
       if (!argv.includes("-m") || !only) throw new Error("unfiltered codex plugin list");
       const config = configFile ? await readFile(configFile, "utf8").catch(() => "") : "";
       const enabled = (id: string) => !new RegExp(`\\[plugins\\."${id}"\\]\\nenabled = false`).test(config);
-      const ours = [...installed].map((id) => ({ pluginId: id, name: id.split("@")[0], marketplaceName: id.split("@")[1], version: versions.get(id) ?? "1.0.0", enabled: enabled(id) }));
+      const root = marketplaces.get(only);
+      const file = root ? await readFile(join(root, ".agents", "plugins", "marketplace.json"), "utf8").catch(() => null) : null;
+      const named = new Set((file ? (JSON.parse(file) as { plugins: { name: string }[] }).plugins : []).map((row) => `${row.name}@${only}`));
+      const held = [];
+      for (const id of installed) if (named.has(id) && (!cache || (await lstat(join(cache, only, id.split("@")[0]!)).then(() => true, () => false)))) held.push(id);
+      const ours = held.map((id) => ({ pluginId: id, name: id.split("@")[0], marketplaceName: id.split("@")[1], version: versions.get(id) ?? "1.0.0", enabled: enabled(id) }));
       const theirs = others.map((row) => ({ pluginId: row.id, name: row.name, marketplaceName: row.marketplace, enabled: enabled(row.id) }));
       return JSON.stringify({ installed: [...ours, ...theirs].filter((row) => row.marketplaceName === only), available: [] });
     }
@@ -124,10 +191,15 @@ export function fakeCodex(configFile?: string, seed: { id: string; name: string;
         const config = await readFile(configFile, "utf8").catch(() => "");
         const off = new RegExp(`(\\[plugins\\."${id}"\\]\\nenabled = )false`);
         if (off.test(config)) await writeFile(configFile, config.replace(off, "$1true"));
+        else if (!config.includes(`[plugins."${id}"]`)) await writeFile(configFile, `${config}\n[plugins."${id}"]\nenabled = true\n`);
       }
       return "{}";
     }
     if (command === "remove") {
+      const [name, marketplace] = id.split("@") as [string, string];
+      if (cache) await rm(join(cache, marketplace, name), { recursive: true, force: true });
+      const config = configFile && installed.has(id) ? await readFile(configFile, "utf8").catch(() => null) : null;
+      if (config !== null) await writeFile(configFile!, config.replace(new RegExp(`\\n?\\[plugins\\."${id}"\\]\\nenabled = (true|false)\\n`), ""));
       installed.delete(id);
       const at = others.findIndex((row) => row.id === id);
       if (at !== -1) others.splice(at, 1);
@@ -135,5 +207,6 @@ export function fakeCodex(configFile?: string, seed: { id: string; name: string;
     }
     throw new Error(`unexpected codex command ${argv.join(" ")}`);
   };
-  return { run, marketplaces, installed, versions, others, calls, fail };
+  const listHooks: HooksList = configFile && cache ? fakeHooksList(configFile, cache) : async () => ({ errors: 0, hooks: [] });
+  return { run, listHooks, marketplaces, installed, versions, others, calls, fail };
 }

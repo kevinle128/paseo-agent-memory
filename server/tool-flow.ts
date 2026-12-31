@@ -27,6 +27,12 @@ export interface ToolCopy {
 }
 
 /**
+ * Why the hooks of a plugin are not on. `generated_files`: only files that programs write make the copy of the tool
+ * differ from the team plugin. `copy_differs`: any other difference. `failed`: all other causes.
+ */
+export type HooksOffReason = "generated_files" | "copy_differs" | "failed";
+
+/**
  * What differs between Claude Code, Codex, Antigravity and Cursor: how to find the tool, how to list what it holds,
  * and how to install and remove one plugin. The steps around these calls are the same for every tool (`syncTool`).
  */
@@ -62,6 +68,11 @@ export interface ToolAdapter {
   remove(copy: ToolCopy): Promise<void>;
   /** Turns a disabled copy on. Left out: the tool has no disabled copies. */
   enable?(copy: ToolCopy): Promise<void>;
+  /**
+   * Turns on the hooks of installed team plugins, and returns those whose hooks are not on, by name. It writes nothing
+   * when all are on. Left out: the tool runs the hooks of an installed plugin by itself.
+   */
+  turnOnHooks?(plugins: readonly ToolPlugin[]): Promise<Map<string, HooksOffReason>>;
   /** The cause of a failed command, when the card can name it. */
   causeOf?(error: unknown): HubCommandFailure | undefined;
   /** Where the slot is, for a report. */
@@ -101,6 +112,8 @@ export interface ToolPassResult {
   replaced: Set<string>;
   /** Plugins this tool cannot take in full, with the reason when there is one. */
   unsupported: Map<string, ToolIssueCode | null>;
+  /** Installed team plugins whose hooks are not on. */
+  hooksOff: Set<string>;
   fingerprint?: string;
 }
 
@@ -127,7 +140,7 @@ function commandFailed(adapter: ToolAdapter, result: ToolPassResult, name: strin
  */
 export async function syncTool(input: ToolPassInput): Promise<ToolPassResult> {
   const { adapter, plugins, records } = input;
-  const result: ToolPassResult = { records: [], installed: new Set(), failed: new Map(), causes: new Map(), conflicts: new Map(), replaced: new Set(), unsupported: new Map() };
+  const result: ToolPassResult = { records: [], installed: new Set(), failed: new Map(), causes: new Map(), conflicts: new Map(), replaced: new Set(), unsupported: new Map(), hooksOff: new Set() };
   const wanted: ToolPlugin[] = [];
   for (const plugin of plugins) {
     if (adapter.supports(plugin)) wanted.push(plugin);
@@ -159,6 +172,42 @@ export async function syncTool(input: ToolPassInput): Promise<ToolPassResult> {
   }
 }
 
+/**
+ * Turns on the hooks of the team plugins that this pass left installed. A copy that differs only in files that
+ * programs write is installed once more, and in a forced pass also a copy that was changed. There is no third try.
+ * A failure here leaves the plugin installed.
+ */
+async function turnOnHooks({ adapter, force }: ToolPassInput, wanted: readonly ToolPlugin[], result: ToolPassResult): Promise<void> {
+  const given = wanted.filter((plugin) => plugin.team && result.installed.has(plugin.name) && !result.failed.has(plugin.name) && !result.conflicts.has(plugin.name));
+  if (!adapter.turnOnHooks || given.length === 0) return;
+  const ask = async (plugins: readonly ToolPlugin[]): Promise<Map<string, HooksOffReason>> => {
+    try {
+      return await adapter.turnOnHooks!(plugins);
+    } catch (error) {
+      logStep(adapter.id, "hooks", error);
+      return new Map(plugins.map((plugin) => [plugin.name, "failed"]));
+    }
+  };
+  const off = await ask(given);
+  const again: ToolPlugin[] = [];
+  for (const plugin of given) {
+    const reason = off.get(plugin.name);
+    if (reason !== "generated_files" && !(reason === "copy_differs" && force)) continue;
+    try {
+      await adapter.install(plugin, true);
+      again.push(plugin);
+    } catch (error) {
+      logStep(adapter.id, "install", error);
+      commandFailed(adapter, result, plugin.name, error);
+    }
+  }
+  if (again.length > 0) {
+    const still = await ask(again);
+    for (const plugin of again) if (!still.has(plugin.name)) off.delete(plugin.name);
+  }
+  for (const name of off.keys()) result.hooksOff.add(name);
+}
+
 async function pass(
   input: ToolPassInput,
   wanted: readonly ToolPlugin[],
@@ -171,7 +220,8 @@ async function pass(
   const measure = async (kept: readonly ManagedToolPlugin[]): Promise<string | undefined> => {
     if (!adapter.stamp) return undefined;
     const listed = wanted.map((plugin) => [plugin.name, plugin.contentHash, plugin.modeHash]);
-    return createHash("sha256").update(JSON.stringify([adapter.id, listed, kept, await adapter.stamp()])).digest("hex");
+    // The fixed word makes a fingerprint that was stored without the hook step differ, so that one full pass runs.
+    return createHash("sha256").update(JSON.stringify([adapter.id, "hooks", listed, kept, await adapter.stamp()])).digest("hex");
   };
 
   // Nothing the last complete pass left has moved: no command is needed. A forced pass repairs what was changed by hand.
@@ -368,7 +418,9 @@ async function pass(
     }
   }
 
+  await turnOnHooks(input, wanted, result);
+
   // Measured after the commands, which changed the tool's files. A failed pass leaves none, so the next one retries.
-  if (result.failed.size === 0) result.fingerprint = await measure(result.records);
+  if (result.failed.size === 0 && result.hooksOff.size === 0) result.fingerprint = await measure(result.records);
   return result;
 }

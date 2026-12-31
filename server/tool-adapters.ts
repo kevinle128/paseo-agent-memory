@@ -1,11 +1,13 @@
-import { lstat, mkdir, readdir, realpath, rm, stat } from "node:fs/promises";
+import { lstat, mkdir, readFile, readdir, realpath, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { writeAtomic } from "./harness-files";
 import { agyPluginsDir, cursorLocalPluginsDir, type Paths } from "./harness-paths";
 import { ownParentInside } from "./own-parent";
 import { replaceWithCopy } from "./replace-folder";
-import { installedVersion, isStrictlyInside, readInstalledVersion } from "./local-tree";
+import { copyDifference, installedVersion, isStrictlyInside, readInstalledVersion } from "./local-tree";
+import { HOOK_FILE, hookFile } from "./plugin-hook-files";
 import { sameFolder } from "./team-catalog";
-import type { ToolAdapter, ToolCopy } from "./tool-flow";
+import type { HooksOffReason, ToolAdapter, ToolCopy, ToolPlugin } from "./tool-flow";
 
 export type FolderTool = "cursor" | "agy";
 
@@ -76,8 +78,57 @@ export async function findToolPlugin(paths: Paths, tool: FolderTool, slot: strin
   return (await listToolPlugins(paths, tool)).find((row) => row.slot === slot);
 }
 
+const isLink = (target: string) => lstat(target).then((info) => info.isSymbolicLink(), () => false);
+
+/**
+ * Writes into the copy of one plugin the hook file that the tool loads from there, or says why not. A file is written
+ * only into a copy that holds the team content, and it goes again when the copy does not hold it after the write.
+ */
+async function writeHookFile(tool: FolderTool, adapter: Pick<ToolAdapter, "slot" | "guard">, plugin: ToolPlugin, paths: Paths, platform: NodeJS.Platform): Promise<HooksOffReason | null> {
+  const root = tool === "cursor" ? cursorLocalPluginsDir(paths) : agyPluginsDir(paths);
+  const slot = adapter.slot(plugin);
+  const copy = join(root, slot);
+  const name = HOOK_FILE[tool];
+  const target = join(copy, name);
+  const file = await hookFile(tool, plugin, copy, paths);
+  if (file.state === "theirs") return null;
+  if (file.state === "broken") return "failed";
+  const held = await readFile(target, "utf8").catch(() => null);
+  // Without a text there is to be no file: the one that an earlier pass wrote goes.
+  if (held === null && file.text === null) return null;
+  // No part of the way to the file is a link, so nothing is written or removed through one, and a file that is
+  // read through a link is not taken as the one written here, even when its text matches now.
+  if (!(await adapter.guard(slot)) || !(await ownParentInside(target, root, true, paths)) || (await isLink(target))) return "copy_differs";
+  if (held === file.text) return null;
+  if (file.text === null) {
+    await rm(target, { force: true });
+    return null;
+  }
+  const difference = () => copyDifference(copy, plugin, platform, name);
+  const before = await difference();
+  if (before) return before;
+  await writeAtomic(target, file.text);
+  const after = await difference();
+  if (after) await rm(target, { force: true });
+  return after;
+}
+
+/**
+ * The hook files of the plugins of a tool that keeps each plugin as a folder. The tool replaces the whole folder at an
+ * install, so a file is written again after each one, and it goes with the folder at an uninstall.
+ */
+async function writeHookFiles(tool: FolderTool, adapter: Pick<ToolAdapter, "slot" | "guard">, plugins: readonly ToolPlugin[], paths: Paths, platform: NodeJS.Platform): Promise<Map<string, HooksOffReason>> {
+  const off = new Map<string, HooksOffReason>();
+  for (const plugin of plugins) {
+    const reason = await writeHookFile(tool, adapter, plugin, paths, platform);
+    if (reason) off.set(plugin.name, reason);
+  }
+  return off;
+}
+
 export interface AgyAdapterDeps {
   paths: Paths;
+  platform?: NodeJS.Platform;
   /** False when the `agy` command was not found. */
   available: boolean;
   /** Runs `agy plugin install <folder>` or `agy plugin uninstall <name>`. */
@@ -87,7 +138,7 @@ export interface AgyAdapterDeps {
 /** Antigravity installs a plugin by copying its folder into `~/.gemini/config/plugins` under the name in its manifest. */
 export function createAgyAdapter(deps: AgyAdapterDeps): ToolAdapter {
   const root = agyPluginsDir(deps.paths);
-  return {
+  const adapter: ToolAdapter = {
     id: "agy",
     // A plugin that has only a Codex manifest is not an Antigravity plugin.
     supports: (plugin) => !plugin.codexOnly,
@@ -112,17 +163,20 @@ export function createAgyAdapter(deps: AgyAdapterDeps): ToolAdapter {
       }
     },
     where: (slot) => join(root, slot),
+    turnOnHooks: (plugins) => writeHookFiles("agy", adapter, plugins, deps.paths, deps.platform ?? process.platform),
   };
+  return adapter;
 }
 
 export interface CursorAdapterDeps {
   paths: Paths;
+  platform?: NodeJS.Platform;
 }
 
 /** Cursor rejects a plugin link that leaves `~/.cursor/plugins/local`, so a plugin is a copy of its folder. */
 export function createCursorAdapter(deps: CursorAdapterDeps): ToolAdapter {
   const root = cursorLocalPluginsDir(deps.paths);
-  return {
+  const adapter: ToolAdapter = {
     id: "cursor",
     supports: (plugin) => !plugin.codexOnly,
     async open() {
@@ -140,5 +194,7 @@ export function createCursorAdapter(deps: CursorAdapterDeps): ToolAdapter {
     // A link is removed as a link: its target is not touched.
     remove: (copy) => rm(join(root, copy.slot), { recursive: true, force: true }),
     where: (slot) => join(root, slot),
+    turnOnHooks: (plugins) => writeHookFiles("cursor", adapter, plugins, deps.paths, deps.platform ?? process.platform),
   };
+  return adapter;
 }

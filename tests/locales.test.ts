@@ -21,6 +21,11 @@ describe("locale files", () => {
   const english = flatten(en);
   const vietnamese = flatten(vi);
 
+  it("name the tool in the text of hooks that are not on, with its button, in both languages", () => {
+    expect([english.get("hub.issue.plugin_hooks_off"), english.get("hub.retryHooks")]).toEqual(["The parts of this plugin that start by themselves are not on in {{tool}}.", "Try again"]);
+    expect([vietnamese.get("hub.issue.plugin_hooks_off"), vietnamese.get("hub.retryHooks")]).toEqual(["Phần tự chạy của plugin chưa bật được ở {{tool}}.", "Thử lại"]);
+  });
+
   it("have the same keys", () => {
     expect([...vietnamese.keys()].sort()).toEqual([...english.keys()].sort());
   });

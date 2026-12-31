@@ -96,6 +96,8 @@ export const HubSyncIssueCode = z.enum([
   /** The plugin has hooks, commands or MCP servers but no `.codex-plugin/plugin.json`, so only its skills reach Codex. */
   "codex_manifest_missing",
   "cursor_plugin_copy_failed",
+  /** The plugin is installed in the tool, but the parts of it that start by themselves are not on there. */
+  "plugin_hooks_off",
   /** Informational: a copy Agent-Memory did not install was removed and the team copy took its place. */
   "replaced_local_copy",
   /** The member's edits hold back a newer version that removes skills, so this machine still has them. */

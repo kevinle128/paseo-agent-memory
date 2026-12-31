@@ -302,6 +302,7 @@
     "installPlugin": "Install",
     "installingPlugin": "Installing…",
     "retryPlugin": "Retry install",
+    "retryHooks": "Try again",
     "cancelPlugin": "Cancel install",
     "uninstallPlugin": "Uninstall",
     "uninstallingPlugin": "Removing…",
@@ -333,6 +334,7 @@
       "codex_plugin_command_failed_settings_line": "Codex cannot read its settings file ({{file}}, line {{line}}), so no codex plugin command can run. Fix the file, then press Rescan.",
       "codex_manifest_missing": "This plugin has no Codex manifest (.codex-plugin/plugin.json), so only its skills were linked into Codex. Ask the owner to add the manifest.",
       "cursor_plugin_copy_failed": "The copy into Cursor failed, or an older copy there could not be removed.",
+      "plugin_hooks_off": "The parts of this plugin that start by themselves are not on in {{tool}}.",
       "other_team": "This machine already has a plugin with this name from another team.",
       "replaced_local_copy": "Your own copy was replaced by the team copy.",
       "removal_held": "An admin removed skill {{skills}} from plugin {{plugin}}; this machine still keeps it because you are editing the plugin."

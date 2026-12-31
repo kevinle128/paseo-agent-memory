@@ -193,6 +193,27 @@ describe("server wiring of the background catalog check", () => {
     expect(check.passEnded).toHaveBeenLastCalledWith(stamp);
   });
 
+  it("keeps the check going while hooks of a team plugin are not on, and settles when a pass turned them on", async () => {
+    const { createStore } = await import("../server/store");
+    await createStore(join(tmp, "data")).writeManaged({
+      version: 1,
+      symlinks: [],
+      agyPlugins: [],
+      cursorPlugins: [],
+      claudePlugins: [],
+      codexPlugins: [],
+      catalogItems: [{ kind: "plugin", name: "pengi", teamId: "team-a", itemId: "i", version: 1, contentHash: "a".repeat(64), diskHash: "b".repeat(64) }],
+      optedIn: [],
+    });
+    home.reconcileOnce.mockResolvedValueOnce(report({ limitations: [{ code: "plugin_hooks_off", targetId: "codex", name: "pengi" }] }));
+    const check = await start();
+
+    await check.deps.sync();
+    expect(check.passEnded).toHaveBeenLastCalledWith(undefined);
+    await check.deps.sync();
+    expect(check.passEnded).toHaveBeenLastCalledWith("s1");
+  });
+
   it("reports nothing settled when the pass throws", async () => {
     catalog.syncOnce.mockRejectedValue(new Error("boom"));
     const check = await start();

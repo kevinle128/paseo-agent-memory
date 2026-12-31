@@ -2095,11 +2095,11 @@ describe("a plugin that a pass may not touch", () => {
     expect(await readFile(skillFile(dirs[0]!), "utf8")).toBe("edited");
   });
 
-  it("leaves them for a plugin whose folder cannot be read", async () => {
+  it("leaves them for a plugin whose folder cannot be read", async ({ skip }) => {
     const { f, dirs, removals } = await installed("pengi");
     await chmod(skillFile(dirs[0]!), 0o000);
     try {
-      if (await readFile(skillFile(dirs[0]!)).then(() => true, () => false)) return;
+      if (await readFile(skillFile(dirs[0]!)).then(() => true, () => false)) skip("chmod 000 does not make the file unreadable here (root?)");
       const before = await bytesOf(roots(f));
 
       await f.homeApi().reconcileOnce({ force: true });
@@ -2183,7 +2183,7 @@ describe("a plugin that a pass may not touch", () => {
     expect(removals()).toEqual([]);
   });
 
-  it("keeps the copies in all four tools of a plugin whose folder is edited and cannot be read", async () => {
+  it("keeps the copies in all four tools of a plugin whose folder is edited and cannot be read", async ({ skip }) => {
     const claude = fakeClaude();
     const codex = fakeCodex();
     const f = await fixture({ claude, codex });
@@ -2205,7 +2205,7 @@ describe("a plugin that a pass may not touch", () => {
     const unreadable = join(dir, ".claude-plugin", "plugin.json");
     await chmod(unreadable, 0o000);
     try {
-      if (await readFile(unreadable).then(() => true, () => false)) return;
+      if (await readFile(unreadable).then(() => true, () => false)) skip("chmod 000 does not make the file unreadable here (root?)");
       const copies = [...roots(f), join(f.home, ".cursor", "plugins", "local"), agyRoot];
       const before = await bytesOf(copies);
       const records = await f.store.readManaged();
@@ -2277,7 +2277,7 @@ describe("a plugin that a pass may not touch", () => {
     expect(await readFile(skillFile(renamed), "utf8")).toBe("edited");
   });
 
-  it("keeps the copies of a record whose folder the member respelled and that cannot be read", async () => {
+  it("keeps the copies of a record whose folder the member respelled and that cannot be read", async ({ skip }) => {
     const claude = fakeClaude();
     const codex = fakeCodex();
     const f = await fixture({ claude, codex });
@@ -2302,7 +2302,7 @@ describe("a plugin that a pass may not touch", () => {
     const unreadable = join(renamed, ".claude-plugin", "plugin.json");
     await chmod(unreadable, 0o000);
     try {
-      if (await readFile(unreadable).then(() => true, () => false)) return;
+      if (await readFile(unreadable).then(() => true, () => false)) skip("chmod 000 does not make the file unreadable here (root?)");
       const copies = [...roots(f), join(f.home, ".cursor", "plugins", "local"), agyRoot];
       const before = await bytesOf(copies);
       claude.calls.length = 0;

@@ -553,3 +553,103 @@ describe("buildReplacePayload limit", () => {
     expect(payload.items.at(-1)?.name).toBe("s1999");
   });
 });
+
+describe("scanLocalSkills while a member edits a team plugin", () => {
+  type Tool = "cursor" | "agy";
+  const ROOTS = { cursor: [".cursor", "plugins", "local"], agy: [".gemini", "config", "plugins"] } as const;
+
+  /** The folder of the member and the held team version, both as the team has it, and the copy of the tool. */
+  async function edited(tool: Tool, options: { held?: boolean; inTool?: string } = {}) {
+    tmp = await mkdtemp(join(tmpdir(), "skill-scan-held-"));
+    const home = join(tmp, "home");
+    const folder = join(home, ".agent-memory", "plugins", "pack");
+    const held = join(home, ".agent-memory", "team-versions", "plugins", "pack");
+    await writeSkill(join(folder, "skills", "first"), "team-first");
+    await writeSkill(join(folder, "skills", "second"), "team-second");
+    await writeFile(join(folder, "plugin.json"), JSON.stringify({ name: "pack-team" }));
+    await cp(folder, held, { recursive: true });
+    const copy = join(home, ...ROOTS[tool], tool === "agy" ? "pack-team" : "pack");
+    await cp(held, copy, { recursive: true });
+    if (options.held === false) await rm(held, { recursive: true });
+    if (options.inTool !== undefined) await writeFile(join(copy, "skills", "first", "SKILL.md"), options.inTool);
+    const reported = async () =>
+      (await scanLocalSkills({ paths: resolvePaths({ PATH: "" }, home), env: { PATH: "" }, systemDirs: [] }))
+        .filter((item) => item.harness === tool)
+        .map((item) => [item.name, item.content_hash]);
+    return { folder, reported };
+  }
+  const named = (rows: (string | undefined)[][]) => rows.map((row) => row[0]).sort();
+
+  describe.each(["cursor", "agy"] as const)("%s", (tool) => {
+    it("reports a skill whose text the member changed, with the hash of the folder of the member", async () => {
+      const { folder, reported } = await edited(tool);
+      await writeFile(join(folder, "skills", "first", "SKILL.md"), "mine");
+      // The manifest name of the member does not say where the tool holds the team version.
+      await writeFile(join(folder, "plugin.json"), JSON.stringify({ name: "pack-mine" }));
+
+      expect((await reported()).sort()).toEqual([
+        ["first", sha("mine")],
+        ["second", sha("team-second")],
+      ]);
+    });
+
+    it("does not report a skill that only the folder of the member has", async () => {
+      const { folder, reported } = await edited(tool);
+      await writeSkill(join(folder, "skills", "added"), "new");
+
+      expect(named(await reported())).toEqual(["first", "second"]);
+    });
+
+    it("reports the skills that stay when the member removed one", async () => {
+      const { folder, reported } = await edited(tool);
+      await rm(join(folder, "skills", "second"), { recursive: true });
+
+      expect(named(await reported())).toEqual(["first"]);
+    });
+
+    it("does not report a different plugin at the same place in the tool", async () => {
+      const { folder, reported } = await edited(tool, { inTool: "another plugin" });
+      await writeFile(join(folder, "skills", "first", "SKILL.md"), "mine");
+
+      expect(await reported()).toEqual([]);
+    });
+
+    it("compares only with the folder of the member when no team version is held", async () => {
+      const { folder, reported } = await edited(tool, { held: false });
+      expect(named(await reported())).toEqual(["first", "second"]);
+
+      await writeFile(join(folder, "skills", "first", "SKILL.md"), "mine");
+
+      expect(await reported()).toEqual([]);
+    });
+  });
+});
+
+describe("scanLocalSkills for the skill links of a team plugin that the member edits", () => {
+  it.each([
+    ["codex", "child links", [".codex", "skills"]],
+    ["claude", "child links", [".claude", "skills"]],
+    ["claude", "a link to the whole plugin", [".claude", "skills"]],
+  ] as const)("reports for %s, through %s into the held folder, the skills that the team version has", async (harness, kind, root) => {
+    tmp = await mkdtemp(join(tmpdir(), "skill-scan-links-"));
+    const home = join(tmp, "home");
+    const folder = join(home, ".agent-memory", "plugins", "pack");
+    const held = join(home, ".agent-memory", "team-versions", "plugins", "pack");
+    await writeSkill(join(folder, "skills", "first"), "team-first");
+    await cp(folder, held, { recursive: true });
+    const links = join(home, ...root);
+    await mkdir(links, { recursive: true });
+    if (kind === "child links") {
+      // The link of the second name leads nowhere: the held folder does not have that skill.
+      for (const name of ["first", "added"]) await symlink(join(held, "skills", name), join(links, name));
+    } else {
+      await symlink(held, join(links, "pack"));
+    }
+    await writeFile(join(folder, "skills", "first", "SKILL.md"), "mine");
+    await writeSkill(join(folder, "skills", "added"), "new");
+
+    const found = await scanLocalSkills({ paths: resolvePaths({ PATH: "" }, home), env: { PATH: "" }, systemDirs: [] });
+
+    expect(found.filter((item) => item.source === "third_party_plugin").map((item) => [item.harness, item.name, item.content_hash])).toEqual([[harness, "first", sha("mine")]]);
+  });
+});

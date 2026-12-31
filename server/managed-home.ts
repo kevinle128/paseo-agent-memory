@@ -8,6 +8,7 @@ import { WINDOWS_ENV } from "./hooks-installer";
 import {
   agyConfigSkillsDir,
   agentMemoryDir,
+  agentMemoryHeldPluginsDir,
   agentMemoryPluginsDir,
   agentMemorySkillsDir,
   claudeDir,
@@ -28,8 +29,8 @@ import { ownParentInside } from "./own-parent";
 import type { CodexRepair, CodexRepairResult } from "../shared/plugins";
 import { createClaudeAdapter, createCodexAdapter, repairCodexSource, type ProviderRun, type ProviderTool } from "./provider-marketplace";
 import { createHooksList, type HooksList } from "./codex-hooks";
-import { isStrictlyInside, loadLocalCatalog, type LocalSkill } from "./local-tree";
-import { installedTreeMatches } from "./team-catalog";
+import { isStrictlyInside, loadLocalCatalog, loadPlugin, type LocalPlugin, type LocalSkill } from "./local-tree";
+import { folderIsExact, heldIsReady, sameFolder } from "./team-catalog";
 import type { ManagedFile, Store } from "./store";
 import { createAgyAdapter, createCursorAdapter } from "./tool-adapters";
 import type { HubCommandFailure } from "../shared/skill-hub";
@@ -610,17 +611,29 @@ export function createManagedHome(deps: ManagedHomeDeps) {
     // that Agent-Memory did not install. An entry the user put in ~/.agent-memory by hand, or a team folder edited
     // since, leaves the tool alone.
     const teamItems = new Set<string>();
-    const onDisk = new Map<string, Set<string>>();
-    for (const item of previous.catalogItems) {
-      const root = item.kind === "skill" ? agentMemorySkillsDir(paths) : agentMemoryPluginsDir(paths);
-      if (!onDisk.has(root)) onDisk.set(root, new Set(await readdir(root).catch(() => [])));
-      // The folder must carry the recorded spelling: on a disk that does not tell `Pack` from `pack` apart, a
-      // `pack` folder is not the team's `Pack`, and a local plugin matched only by a folded name never gets the rights.
-      if (!onDisk.get(root)!.has(item.name)) continue;
-      const intact =
-        item.diskHash !== undefined &&
-        (await installedTreeMatches(join(root, item.name), item.kind, { diskHash: item.diskHash, contentHash: item.contentHash }, platform));
-      if (intact) teamItems.add(`${item.kind}\0${item.name}`);
+    for (const item of previous.catalogItems) if (await folderIsExact(paths, item, platform)) teamItems.add(`${item.kind}\0${item.name}`);
+
+    // A recorded plugin whose folder is not that version: no tool gets the folder. The team version that the sync holds
+    // takes its place, and without one what the tools hold stays.
+    const unreadable = new Set(catalog.unreadablePlugins);
+    let ownPlugins = catalog.plugins;
+    const heldPlugins: LocalPlugin[] = [];
+    for (const record of previous.catalogItems) {
+      if (record.kind !== "plugin" || teamItems.has(`plugin\0${record.name}`)) continue;
+      const folder = join(agentMemoryPluginsDir(paths), record.name);
+      const isRecord = async (name: string) => name === record.name || (await sameFolder(join(agentMemoryPluginsDir(paths), name), folder));
+      const others: LocalPlugin[] = [];
+      for (const plugin of ownPlugins) if (!(await isRecord(plugin.name))) others.push(plugin);
+      ownPlugins = others;
+      for (const name of unreadable) if (await isRecord(name)) unreadable.delete(name);
+      const root = agentMemoryHeldPluginsDir(paths);
+      const copy = (await heldIsReady(paths, record, platform)) ? await loadPlugin(await realpath(root), record.name, join(root, record.name), platform) : null;
+      if (copy && copy !== "unreadable") {
+        heldPlugins.push(copy);
+        teamItems.add(`plugin\0${record.name}`);
+      } else {
+        unreadable.add(record.name);
+      }
     }
     const fromTeam = (kind: ManagedDelivery["kind"], item: string) => teamItems.has(`${kind}\0${item}`);
 
@@ -636,7 +649,10 @@ export function createManagedHome(deps: ManagedHomeDeps) {
     };
 
     // Every tool goes through the same steps. A failure stays with its tool.
-    const plugins: ToolPlugin[] = catalog.plugins.map((plugin) => ({ ...plugin, team: fromTeam("plugin", plugin.name) }));
+    // In the order of the catalog, which the marketplace files follow.
+    const plugins: ToolPlugin[] = [...ownPlugins, ...heldPlugins]
+      .sort((left, right) => left.name.localeCompare(right.name))
+      .map((plugin) => ({ ...plugin, team: fromTeam("plugin", plugin.name) }));
     const adapters = new Map<ManagedTargetId, ToolAdapter>();
     const passes = new Map<ManagedTargetId, ToolPassResult>();
     const fingerprints: NonNullable<ManagedFile["providerFingerprints"]> = {};
@@ -649,7 +665,8 @@ export function createManagedHome(deps: ManagedHomeDeps) {
         active: targetSet.has(tool),
         plugins,
         records: previous[TOOL_RECORDS[tool]],
-        unreadable: catalog.unreadablePlugins,
+        unreadable,
+        sameName: (left, right) => sameFolder(join(agentMemoryPluginsDir(paths), left), join(agentMemoryPluginsDir(paths), right)),
         ...(known ? { fingerprint: known } : {}),
         force: options.force === true,
       });
@@ -714,7 +731,7 @@ export function createManagedHome(deps: ManagedHomeDeps) {
     const desiredTargets = new Set(desired.map((link) => link.target));
     const keptTargets = new Set(linked.map((link) => link.target));
     const retainSource = (source: string) => {
-      for (const name of catalog.unreadablePlugins) {
+      for (const name of unreadable) {
         const marker = `${sep}plugins${sep}${name}`;
         if (source.endsWith(marker) || source.includes(`${marker}${sep}`)) return true;
       }

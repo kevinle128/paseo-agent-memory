@@ -299,7 +299,8 @@ describe("team catalog sync and the files that Python generates", () => {
     const { plugin, sync, write } = await installedAlpha(v1);
     await write(CACHED, "generated");
     await write("SKILL.md", "mine");
-    expect(await sync(v1)).toBe(0);
+    // One read, for the team version that the tools run while the folder is edited.
+    expect(await sync(v1)).toBe(1);
     expect(await readFile(join(plugin, "SKILL.md"), "utf8")).toBe("mine");
     expect(await readFile(join(plugin, CACHED), "utf8")).toBe("generated");
   });
@@ -332,6 +333,54 @@ describe("team catalog sync and the files that Python generates", () => {
     await write(CACHED, "packed");
     await write("scripts/extra.pyc", "generated");
     expect(await trusted()).toBe(false);
+  });
+});
+
+describe("the team version held while a member edits", () => {
+  const held = (home: string) => join(home, ".agent-memory", "team-versions", "plugins", "alpha");
+
+  /** A package with a script, installed and then edited, with the syncs of one platform. */
+  async function edited(platform: NodeJS.Platform) {
+    const { home, store, paths } = await fixture();
+    const files = [MANIFEST, textFile("SKILL.md", "team"), textFile("scripts/run.sh", "echo hi", true)];
+    const item = summary(files.map((file) => file.prepared), { kind: "plugin", name: "alpha", team_id: "team-a" });
+    panel.always("team-catalog-list", envelope({ items: [item] }));
+    panel.always("team-catalog-get", envelope({ item, files: files.map((file) => file.wire) }));
+    const catalog = createTeamCatalogSync({
+      store,
+      paths,
+      api: createInventoryApi({ signal: lifetime.signal }),
+      readSettings: async () => ({ origin: panel.origin, deviceName: "laptop", instanceId: "inst-1" }),
+      platform,
+    });
+    await catalog.sync();
+    const skill = join(home, ".agent-memory", "plugins", "alpha", "SKILL.md");
+    await writeFile(skill, "mine");
+    await catalog.sync();
+    return { home, store, catalog, skill, item };
+  }
+
+  it.each(["darwin", "win32"] as const)("is made once for an edited copy with an executable file, on %s", async (platform) => {
+    const { home, store, catalog, skill, item } = await edited(platform);
+
+    await catalog.sync();
+
+    expect(panel.count("team-catalog-get")).toBe(2);
+    expect(await readFile(join(held(home), "SKILL.md"), "utf8")).toBe("team");
+    expect(await readFile(skill, "utf8")).toBe("mine");
+    expect((await store.readManaged())!.catalogItems[0]!.held).toEqual({ version: 1, contentHash: item.content_hash, diskHash: expect.any(String), executables: ["scripts/run.sh"] });
+  });
+
+  it("goes when the member closes the edit while the list cannot be read", async () => {
+    const { home, store, catalog, skill } = await edited("darwin");
+    await writeFile(skill, "team");
+    panel.always("team-catalog-list", { status: 500, body: {} });
+
+    await catalog.sync();
+
+    expect(await stat(held(home)).then(() => true, () => false)).toBe(false);
+    expect((await store.readManaged())!.catalogItems[0]!.held).toBeUndefined();
+    expect(await readFile(skill, "utf8")).toBe("team");
   });
 });
 
@@ -447,7 +496,7 @@ describe("team catalog sync", () => {
     // The read of the two file lists touches nothing on this machine.
     expect(await readFile(edited, "utf8")).toBe("my edit");
     expect(await readdir(join(plugin, "skills"))).toEqual(["a", "b", "c"]);
-    expect((await store.readManaged())!.catalogItems).toEqual([record]);
+    expect((await store.readManaged())!.catalogItems).toEqual([{ ...record, held: expect.objectContaining({ version: 2 }) }]);
     expect(panel.requests.filter((request) => request.route === "team-catalog-history-get").map((request) => request.body.version)).toEqual([1]);
   });
 
@@ -487,14 +536,16 @@ describe("team catalog sync", () => {
     expect(await syncTo(alphaSkills(2, "a", "b", "c", "d"))).toEqual([]);
   });
 
-  it.each(["team-catalog-get", "team-catalog-history-get"] as const)("reports nothing and keeps the held copy when %s fails", async (route) => {
+  it.each(["team-catalog-get", "team-catalog-history-get"] as const)("names no removed skill and keeps the edited copy when %s fails", async (route) => {
     const { edited, catalog, v1 } = await heldAlpha();
     const next = alphaSkills(2, "a");
     panel.queue("team-catalog-list", next.list);
     panel.queue("team-catalog-get", route === "team-catalog-get" ? { status: 500, body: {} } : next.get);
     panel.queue("team-catalog-history-get", route === "team-catalog-history-get" ? { status: 500, body: {} } : v1.history);
 
-    expect((await catalog.syncOnce()).issues).toEqual([]);
+    // Without the package the tools cannot get the newest version, which is said.
+    const failed = route === "team-catalog-get" ? [{ kind: "plugin", name: "alpha", teamId: "team-a", code: "download_failed" }] : [];
+    expect((await catalog.syncOnce()).issues).toEqual(failed);
     expect(await readFile(edited, "utf8")).toBe("my edit");
   });
 
@@ -535,16 +586,18 @@ describe("team catalog sync", () => {
     await writeFile(skill, "v1 with my edits");
     const record = (await store.readManaged())!.catalogItems[0]!;
 
-    // Same version: nothing is downloaded and nothing is reported.
+    // Same version: the team version is read once for the tools, and nothing is reported.
     panel.queue("team-catalog-list", v1.list);
+    panel.queue("team-catalog-get", v1.get);
     expect((await catalog.syncOnce()).issues).toEqual([]);
     // Newer version: the edit stays, the record still names the version the edit started from.
     panel.queue("team-catalog-list", v2.list);
+    panel.queue("team-catalog-get", v2.get);
     expect((await catalog.syncOnce()).issues).toEqual([]);
-    // The newer version is read once for its file list, to tell which skills it removes; nothing of it is written.
-    expect(panel.count("team-catalog-get")).toBe(2);
+    // One read of the newer version serves the held copy and the names of removed skills.
+    expect(panel.count("team-catalog-get")).toBe(3);
     expect(await readFile(skill, "utf8")).toBe("v1 with my edits");
-    expect((await store.readManaged())!.catalogItems).toEqual([record]);
+    expect((await store.readManaged())!.catalogItems).toEqual([{ ...record, held: expect.objectContaining({ version: 2 }) }]);
     // The kept record gives the edited folder no team rights.
     expect(await installedTreeMatches(join(home, ".agent-memory", "plugins", "alpha"), "plugin", { diskHash: record.diskHash!, contentHash: record.contentHash }, "darwin")).toBe(false);
     expect(await stat(join(home, ".agent-memory", "backups")).then(() => true, () => false)).toBe(false);
@@ -563,8 +616,7 @@ describe("team catalog sync", () => {
     expect((await catalog.syncOnce()).issues).toEqual([]);
     expect(panel.count("team-catalog-get")).toBe(1);
     const record = (await store.readManaged())!.catalogItems[0]!;
-    expect(record).toMatchObject({ version: 2, contentHash: v2.item.content_hash });
-    expect(record.updatedFrom).toBeUndefined();
+    expect(record).toMatchObject({ version: 2, contentHash: v2.item.content_hash, updatedFrom: 1 });
     // The next pull finds an intact install and does nothing.
     panel.queue("team-catalog-list", v2.list);
     await catalog.sync();
@@ -878,7 +930,7 @@ describe("team catalog sync", () => {
     const v1 = alphaVersion("v1");
     const v2 = alphaVersion("v2", 2);
     panel.queue("team-catalog-list", v1.list, v2.list, v2.list);
-    panel.queue("team-catalog-get", v1.get, { status: 500, body: { code: 50000 } });
+    panel.queue("team-catalog-get", v1.get, { status: 500, body: { code: 50000 } }, v2.get);
     await catalog.sync();
     expect((await catalog.syncOnce()).issues).toEqual([{ kind: "plugin", name: "alpha", teamId: "team-a", code: "download_failed" }]);
     expect((await store.readManaged())?.catalogItems.map((row) => row.version)).toEqual([1]);
@@ -886,7 +938,7 @@ describe("team catalog sync", () => {
     expect((await catalog.syncOnce()).issues).toEqual([]);
     expect((await store.readManaged())?.catalogItems.map((row) => row.version)).toEqual([1]);
     expect(await readFile(join(home, ".agent-memory", "plugins", "alpha", "SKILL.md"), "utf8")).toBe("v1 edited");
-    // The third read is the file list of the newer version, for the held copy.
+    // The third read is the newer version, for the copy held for the tools.
     expect(panel.count("team-catalog-get")).toBe(3);
   });
 
@@ -1011,12 +1063,15 @@ describe("team catalog sync", () => {
       files.map((file) => file.prepared),
       { kind: "plugin", name: "alpha", team_id: "team-a" },
     );
-    panel.queue("team-catalog-list", envelope({ items: [item] }), envelope({ items: [item] }));
-    panel.queue("team-catalog-get", envelope({ item, files: files.map((file) => file.wire) }));
+    const get = envelope({ item, files: files.map((file) => file.wire) });
+    panel.queue("team-catalog-list", envelope({ items: [item] }), envelope({ items: [item] }), envelope({ items: [item] }));
+    panel.queue("team-catalog-get", get, get);
     await catalog.sync();
     await rm(join(home, ".agent-memory", "plugins", "alpha", "SKILL.md"));
     await catalog.sync();
-    expect(panel.count("team-catalog-get")).toBe(1);
+    await catalog.sync();
+    // The second read is the copy held for the tools. The folder is not written again.
+    expect(panel.count("team-catalog-get")).toBe(2);
     expect(await stat(join(home, ".agent-memory", "plugins", "alpha", "SKILL.md")).then(() => true, () => false)).toBe(false);
     expect((await store.readManaged())?.catalogItems).toHaveLength(1);
   });
@@ -1126,9 +1181,10 @@ describe("team catalog sync", () => {
 
     // A changed executable bit is an edit on POSIX, so the copy stays as it is.
     await chmod(script, 0o644);
-    panel.queue("team-catalog-list", envelope({ items: [item] }));
+    respond();
     await catalog.sync();
-    expect(panel.count("team-catalog-get")).toBe(2);
+    // The third read is the copy held for the tools.
+    expect(panel.count("team-catalog-get")).toBe(3);
     expect((await stat(script)).mode & 0o111).toBe(0);
 
     const gets = panel.count("team-catalog-get");

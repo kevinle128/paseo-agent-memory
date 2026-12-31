@@ -1440,13 +1440,14 @@ describe("SkillHubScreen own changes on a team plugin card", () => {
       expect(ids(surface)).toEqual(["hub-change-compare:item-1", "hub-change-use:item-1"]);
     }));
 
-  it("returns to the changed state once a merge based the copy on the server version, whatever the old request says", () =>
+  it("returns to the changed state once a merge based the copy on the server version, and says of a pending request that it cannot be approved", () =>
     withState({ version: 2, local: "changed", localHash: HASH_B }, [request({ status: "stale" })], (surface) => {
       expect(surface.texts.join("\n")).toContain("changes.cardLocal");
       expect(ids(surface)).toEqual(["hub-change-review:item-1", "hub-change-discard:item-1"]);
     }).then(() =>
       withState({ version: 2, local: "changed", localHash: HASH_B }, [request({ baseVersion: 1 })], (surface) => {
-        expect(surface.texts.join("\n")).toContain("changes.cardPending");
+        expect(surface.texts.join("\n")).toContain("changes.resendMerged");
+        expect(surface.texts.join("\n")).not.toContain("changes.cardPending");
       }),
     ));
 
@@ -1574,7 +1575,7 @@ describe("SkillHubScreen card of a new version for a changed plugin", () => {
     expect(namings(view, "version 2")).toBe(1);
     expect(ids(view)).toEqual(["hub-change-compare:item-1", "hub-change-use:item-1"]);
     expect(control(view, "hub-change-compare:item-1")?.label).toBe("Xem khác nhau");
-    expect(control(view, "hub-change-use:item-1")?.label).toBe("Dùng version 2");
+    expect(control(view, "hub-change-use:item-1")?.label).toBe("Bỏ thay đổi của tôi, lấy version 2");
     expect(view.styles.some((style) => style.color === "statusDanger" || style.backgroundColor === "statusDanger26")).toBe(false);
     expect(view.styles.some((style) => style.backgroundColor === "statusWarning26")).toBe(true);
     // The second action has an outline of the warning color, which shows on the block in both themes.
@@ -1685,9 +1686,9 @@ describe("SkillHubScreen card of a new version for a changed plugin", () => {
     ["en", english, `The request you sent at ${TIME} is based on an older version, so it cannot be approved any more.`],
   ])("says in %s in the list of the member's requests that an overtaken one cannot be approved", async (_language, messages, sentence) => {
     say(messages);
-    // The copy is not based on the old version here, so the card does not say it: only the list does.
+    // The changes are on the server version here, so the card says it of its own request, and so does the list.
     const view = await show({ managed: merged, mine: [request()] });
-    expect(view.texts.filter((entry) => entry === sentence)).toHaveLength(1);
+    expect(view.texts.filter((entry) => entry === sentence)).toHaveLength(2);
     expect(view.texts).not.toContain(messages.hub.requests.status.pending);
     expect(view.texts).toContain(sentAt(messages));
     expect(control(view, WITHDRAW)).toBeDefined();
@@ -1708,6 +1709,110 @@ describe("SkillHubScreen card of a new version for a changed plugin", () => {
     expect(text(view)).not.toContain("changes.cardOvertaken");
   });
 
+  const runs = (messages: typeof vietnamese, version: number) => (messages.changes as Record<string, string>).toolsRun!.replace("{{version}}", String(version));
+  const onServer = { version: 2 };
+  /** Each open edit a card can show: what the hub gives of the copy, and the requests of the member. */
+  const openEdits: Array<[string, Record<string, unknown>, HubRequest[]]> = [
+    ["local", onServer, []],
+    ["pending", onServer, [request({ baseVersion: 2 })]],
+    ["rejected", onServer, [request({ status: "rejected", baseVersion: 2 })]],
+    ["stale", {}, [request()]],
+    ["conflict", {}, []],
+    ["resend", onServer, [request()]],
+  ];
+
+  it.each(openEdits)("says in the %s state which version the tools run, only when the hub knows it", async (kind, managed, mine) => {
+    for (const messages of [vietnamese, english]) {
+      say(messages);
+      const without = await show({ managed, mine });
+      expect(text(without)).not.toContain(runs(messages, 2));
+      const view = await show({ managed: { ...managed, toolsVersion: 2 }, mine });
+      const said = view.texts.filter((entry) => entry === runs(messages, 2));
+      // In the conflict state one line says both: what the tools run and what the folder holds.
+      if (kind === "conflict") {
+        expect(said).toHaveLength(0);
+        expect(view.texts).toContain((messages.changes as Record<string, string>).toolsAheadOne!.replace("{{version}}", "2").replace("{{base}}", "1"));
+        expect(text(view)).not.toContain(messages.changes.reasonOne);
+      } else {
+        expect(said).toHaveLength(1);
+        // Only this line is new, and it stands where the block starts: before the first line that the block had.
+        const at = view.texts.indexOf(runs(messages, 2));
+        expect(view.texts.filter((entry) => entry !== runs(messages, 2))).toEqual(without.texts);
+        const block = messages.changes;
+        const first: Record<string, string> = { local: block.cardLocal, pending: block.cardPending, rejected: block.cardRejected, stale: block.newVersion, resend: block.cardOvertaken };
+        expect(view.texts[at + 1]!.startsWith(first[kind]!.split("{{")[0]!)).toBe(true);
+      }
+    }
+  });
+
+  it.each([
+    ["one file", paths(1), "toolsAheadOne"],
+    ["more files", paths(2), "toolsAheadMany"],
+    ["no names", [], "toolsAheadNoNames"],
+  ])("says that the tools are ahead of the folder for %s", async (_label, files, key) => {
+    say(english);
+    const view = await show({ managed: { toolsVersion: 2 }, local: read(files) });
+    expect(view.texts).toContain((english.changes as Record<string, string>)[key]!.replace("{{version}}", "2").replace("{{base}}", "1"));
+  });
+
+  it("keeps the reason that the app did not update while the tools run an older version than the server has", async () => {
+    say(vietnamese);
+    const view = await show({ managed: { toolsVersion: 1 } });
+    expect(view.texts).toContain(vietnamese.changes.reasonOne);
+    expect(view.texts).toContain(runs(vietnamese, 1));
+    expect(text(view)).not.toContain("Các công cụ đã chạy version");
+  });
+
+  it.each([
+    ["while the file names load", "pending"],
+    ["when the copy cannot be read", { state: "error", code: "write_failed" }],
+  ])("still says which version the tools run %s", async (_label, local) => {
+    say(english);
+    const view = await show({ managed: { toolsVersion: 2 }, local });
+    expect(view.texts).toContain(runs(english, 2));
+  });
+
+  it("says nothing of the tools once the edit is closed", async () => {
+    say(english);
+    const view = await show({ managed: { local: undefined, localHash: undefined, version: 2 } });
+    expect(text(view)).not.toContain("Your tools run");
+  });
+
+  it.each([
+    ["vi", vietnamese, "đang chờ admin"],
+    ["en", english, "waiting for a team admin"],
+  ])("says in %s after a merge that the request cannot be approved, and lets the member send again", async (_language, messages, waiting) => {
+    say(messages);
+    const mine = [request()];
+    const view = await show({ managed: merged, mine });
+    const resend = (messages.changes as Record<string, string>).resendMerged!.replace("{{version}}", "2");
+    const overtaken = messages.changes.cardOvertaken.replace("{{time}}", TIME);
+    expect(view.texts).toContain(resend);
+    // Once on the card and once in the list of the member's requests.
+    expect(view.texts.filter((entry) => entry === overtaken)).toHaveLength(2);
+    expect(text(view)).not.toContain(waiting);
+    expect(ids(view)).toEqual(["hub-change-review:item-1", "hub-change-view:item-1", "hub-change-withdraw:item-1"]);
+    expect(control(view, "hub-change-review:item-1")?.label).toBe(messages.changes.review);
+    for (const id of ids(view)) expect(control(view, id!)?.disabled).toBe(false);
+
+    await press(view, "hub-change-withdraw:item-1");
+    expect(calls.filter(([name]) => name === "team.request").map(([, input]) => input)).toEqual([{ action: "withdraw", requestId: "tcreq-AbCdEf123456" }]);
+
+    // After a new send the new request waits as any request does.
+    const sent = await show({ managed: merged, mine: [request({ baseVersion: 2 })] });
+    expect(text(sent)).toContain(waiting);
+    expect(text(sent)).not.toContain(resend);
+  });
+
+  it.each([
+    ["hub-change-review:item-1", "changes.sendTitle"],
+    ["hub-change-view:item-1", "changes.viewTitle"],
+  ])("opens the dialog of %s for a request that a merge overtook", async (id, title) => {
+    const view = await show({ managed: merged, mine: [request()] });
+    await press(view, id);
+    expect(modal.title).toContain(title);
+  });
+
   it("leaves a copy that is only behind as it was", async () => {
     const view = await show({ managed: { local: undefined, localHash: undefined } });
     expect(text(view)).toContain('hub.outdated {"local":1,"version":2}');
@@ -1716,8 +1821,8 @@ describe("SkillHubScreen card of a new version for a changed plugin", () => {
   });
 
   it.each([
-    ["vi", vietnamese, `Yêu cầu thay đổi bạn gửi lúc ${TIME} dựa trên version cũ nên không duyệt được nữa. Thay đổi của bạn vẫn còn trên máy này, ở file:`, "Muốn gửi lại: bấm Xem khác nhau, gộp, rồi gửi.", "Dùng version 2"],
-    ["en", english, `The change request you sent at ${TIME} is based on an older version, so it cannot be approved any more. Your changes are still on this machine, in the file:`, "To send again: press See the differences, merge, then send.", "Use version 2"],
+    ["vi", vietnamese, `Yêu cầu thay đổi bạn gửi lúc ${TIME} dựa trên version cũ nên không duyệt được nữa. Thay đổi của bạn vẫn còn trên máy này, ở file:`, "Muốn gửi lại: bấm Xem khác nhau, gộp, rồi gửi.", "Bỏ thay đổi của tôi, lấy version 2"],
+    ["en", english, `The change request you sent at ${TIME} is based on an older version, so it cannot be approved any more. Your changes are still on this machine, in the file:`, "To send again: press See the differences, merge, then send.", "Drop my changes, take version 2"],
   ])("tells a member in %s that the sent request cannot be approved any more", async (_language, messages, sentence, again, use) => {
     say(messages);
     const view = await show({ mine: [request()] });

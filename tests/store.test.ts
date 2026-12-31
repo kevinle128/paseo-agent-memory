@@ -202,6 +202,19 @@ describe("store", () => {
     expect(await store.readManaged()).toBeNull();
   });
 
+  it("keeps the held team version of a catalog item, and reads a record written without one", async () => {
+    const store = createStore(dir);
+    const hash = "a".repeat(64);
+    const plain = { kind: "plugin" as const, name: "alpha", teamId: "team-a", itemId: "i1", version: 1, contentHash: hash, diskHash: hash };
+    const record = { version: 1 as const, symlinks: [], agyPlugins: [], cursorPlugins: [], claudePlugins: [], codexPlugins: [] };
+    const held = { version: 2, contentHash: "b".repeat(64), diskHash: "c".repeat(64), executables: ["run.sh"] };
+
+    await store.writeManaged({ ...record, catalogItems: [{ ...plain, held }] });
+    expect((await store.readManaged())?.catalogItems).toEqual([{ ...plain, held }]);
+    await store.writeManaged({ ...record, catalogItems: [plain] });
+    expect((await store.readManaged())?.catalogItems).toEqual([plain]);
+  });
+
   it("opts in what an older file installed, and keeps an empty opt-in list empty", () => {
     const item = (name: string, kind: "skill" | "plugin") => ({
       kind,

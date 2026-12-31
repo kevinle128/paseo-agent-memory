@@ -142,6 +142,18 @@ const ManagedCatalogItem = z.object({
   updatedFrom: z.number().optional(),
   /** The folder that holds the copy the member replaced with this version. */
   backup: z.string().optional(),
+  /**
+   * The newest team version, which the app keeps in its own folder for the tools while the folder of the member is
+   * edited. It can be newer than `version`, which the edit is based on.
+   */
+  held: z
+    .object({
+      version: z.number(),
+      contentHash: z.string().regex(/^[0-9a-f]{64}$/),
+      diskHash: z.string().regex(/^[0-9a-f]{64}$/),
+      executables: z.array(z.string()),
+    })
+    .optional(),
 });
 export type ManagedCatalogItem = z.infer<typeof ManagedCatalogItem>;
 

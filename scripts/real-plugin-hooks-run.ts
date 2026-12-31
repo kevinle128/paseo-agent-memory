@@ -1,7 +1,8 @@
 /**
  * A manual check, not shipped with the plugin: do the start hooks of a team plugin run in the real `codex`, `agy`,
  * `claude` and Cursor after the app installs and updates it, and is all of it gone after an uninstall? The sync of the
- * app (`createManagedHome`) does each step, with a catalog record that makes the plugin a team plugin.
+ * app (`createManagedHome`) does each step, with a catalog record that makes the plugin a team plugin. For an edit of
+ * the member that stays open, the catalog sync of the app reads the team versions from a server on this machine.
  *
  * The input is a folder of the pengi plugin, or of one laid out like it: its start hook puts
  * "pengi MODE ACTIVE — level: <level>" (in Codex "pengi CONTROL ... mode=<level>") into the request to the model, and
@@ -45,6 +46,8 @@ const ROWS = [
   "Copy with `.pyc` and `.DS_Store`, hooks not on: a pass that is not forced turns them on",
   "Uninstall: member content unchanged, nothing of the plugin left",
   "An executable file of the plugin keeps its bit in the copy",
+  "Edit open: the team text runs and not the edited text, folder unchanged",
+  "Edit open and a newer team version: its text runs, folder unchanged",
 ] as const;
 type Row = (typeof ROWS)[number];
 type Cells = Partial<Record<Row, string>>;
@@ -230,6 +233,24 @@ async function modelServer(): Promise<{ port: number; requests: string[]; close:
   return { port: (server.address() as { port: number }).port, requests, close: () => (server.closeAllConnections(), server.close()) };
 }
 
+/** Answers the two catalog reads of the app with the one package that `serve` was last given. */
+async function catalogServer(): Promise<{ origin: string; serve: (held: { item: object; files: object[] }) => void; close: () => void }> {
+  let held: { item: object; files: object[] } | undefined;
+  const server = createServer((request, response) => {
+    request.resume();
+    request.on("end", () => {
+      const data = request.url?.endsWith("/list") ? { items: held ? [held.item] : [] } : held;
+      response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ code: 0, data }));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return {
+    origin: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+    serve: (next) => (held = next),
+    close: () => (server.closeAllConnections(), server.close()),
+  };
+}
+
 /** Runs the plugin loader that the installed Cursor ships, and prints the hooks of each user plugin. */
 const CURSOR_LOADER = `const fs = require("fs"), Module = require("module");
 const D = ${JSON.stringify(`${CURSOR_APP}/extensions/cursor-agent-host/dist`)};
@@ -278,10 +299,11 @@ async function inner(root: string, tool: Tool, binary: string): Promise<void> {
     say(`- ${value.startsWith("FAIL") ? "CHECK" : "check"}, ${row}: ${value}`);
   };
 
-  const { agentMemoryPluginsDir, codexDir, resolvePaths, MARKETPLACE_NAME } = await import("../server/harness-paths.ts");
+  const { agentMemoryHeldPluginsDir, agentMemoryPluginsDir, codexDir, resolvePaths, MARKETPLACE_NAME } = await import("../server/harness-paths.ts");
   const { createManagedHome } = await import("../server/managed-home.ts");
   const { createStore } = await import("../server/store.ts");
-  const { collectInstalledTree, hashDiskTree, hashTeamCatalogFiles } = await import("../server/team-catalog.ts");
+  const { collectInstalledTree, createTeamCatalogSync, hashDiskTree, hashTeamCatalogFiles } = await import("../server/team-catalog.ts");
+  const { createInventoryApi } = await import("../server/inventory-api.ts");
 
   const home = join(root, tool, "home");
   const work = join(root, tool, "work");
@@ -449,11 +471,15 @@ async function inner(root: string, tool: Tool, binary: string): Promise<void> {
   await row(ROWS[1], levels);
 
   const MARKER = "UPDATED-HOOK-TEXT";
-  await row(ROWS[2], async () => {
-    const hook = join(team, "hooks", "pengi-instructions.js");
+  /** Adds a marker to the text that the start hook of the plugin folder `dir` gives. */
+  const mark = async (dir: string, marker: string) => {
+    const hook = join(dir, "hooks", "pengi-instructions.js");
     const text = await readFile(hook, "utf8");
     // Codex takes its text from a second function.
-    await writeFile(hook, `${text}\nfor (const key of ["getpengiInstructions", "getCodexActivation"]) {\n  const previous = module.exports[key];\n  module.exports[key] = (...args) => previous(...args) + "\\n${MARKER}";\n}\n`);
+    await writeFile(hook, `${text}\nfor (const key of ["getpengiInstructions", "getCodexActivation"]) {\n  const previous = module.exports[key];\n  module.exports[key] = (...args) => previous(...args) + "\\n${marker}";\n}\n`);
+  };
+  await row(ROWS[2], async () => {
+    await mark(team, MARKER);
     await publish();
     await sync();
     const texts = await session();
@@ -521,6 +547,77 @@ async function inner(root: string, tool: Tool, binary: string): Promise<void> {
     });
   }
 
+  // The member asks for the plugin and keeps an edit of it open, while the team catalog is a server on this machine.
+  const catalogApi = await catalogServer();
+  const account = "member";
+  await store.writeCredential({
+    version: 1,
+    origin: catalogApi.origin,
+    instanceId: "instance",
+    installId: await store.loadOrCreateInstallId(),
+    keyId: "key",
+    key: "local-key",
+    expiresAt: "2099-01-01T00:00:00.000Z",
+    account: { userId: account, username: account },
+    teams: [],
+    deviceName: "run",
+    savedAt: new Date().toISOString(),
+  });
+  const catalog = createTeamCatalogSync({
+    store,
+    paths,
+    api: createInventoryApi({ signal: new AbortController().signal }),
+    readSettings: async () => ({ origin: catalogApi.origin, deviceName: "run", instanceId: "instance" }),
+  });
+  /** The server now holds the plugin folder `dir` as the team version `number`. */
+  const serve = async (dir: string, number: number) => {
+    const files = await collectInstalledTree(dir, process.platform);
+    if (!files) throw new Error("the served folder cannot be read as a catalog package");
+    catalogApi.serve({
+      item: { item_id: "item", team_id: "team", kind: "plugin", name, description: "", version: number, content_hash: hashTeamCatalogFiles(files), file_count: files.length, total_bytes: files.reduce((sum, file) => sum + file.bytes.length, 0), updated_by: "admin", created_at_ms: 1, updated_at_ms: number },
+      files: files.map((file) => ({ path: file.path, content: file.bytes.toString("base64"), encoding: "base64", size_bytes: file.bytes.length, is_executable: file.executable })),
+    });
+  };
+  const folderHash = async () => hashTeamCatalogFiles((await collectInstalledTree(team, process.platform))!);
+  /** One sync as the daemon runs it: the team catalog first, then the tools. */
+  const pull = async () => {
+    const result = await catalog.syncOnce();
+    if (result.listFailed || result.issues.length > 0) throw new Error(`the catalog sync reported ${JSON.stringify(result.issues)}`);
+    await sync();
+  };
+  const published = join(root, tool, "published");
+  const MINE = "EDITED-BY-MEMBER";
+  /** What a new session shows while the edit is open: the text of the team, not that of the member, the folder as it was. */
+  const teamRuns = async (marker: string, mine: string): Promise<string[]> => {
+    const texts = await session();
+    const seen = levelIn(texts);
+    const has = (wanted: string) => texts.some((value) => value.includes(wanted));
+    say(`  - session, edit open: level ${seen}, ${marker} ${has(marker) ? "present" : "absent"}, ${MINE} ${has(MINE) ? "present" : "absent"}`);
+    return [
+      ...(seen === "full" ? [] : [`level ${seen}, expected full`]),
+      ...(has(marker) ? [] : ["the text of the team version is not there"]),
+      ...(has(MINE) ? ["the edited text of the member ran"] : []),
+      ...((await folderHash()) === mine ? [] : ["the folder of the member changed"]),
+    ];
+  };
+  await row(ROWS[8], async () => {
+    await cp(team, published, { recursive: true, preserveTimestamps: true });
+    await serve(published, teamVersion);
+    await store.writeManaged({ ...(await store.readManaged())!, optedIn: [{ teamId: "team", name, userId: account }] });
+    await mark(team, MINE);
+    const mine = await folderHash();
+    await pull();
+    return teamRuns(MARKER, mine);
+  });
+  await row(ROWS[9], async () => {
+    const NEWER = "NEWER-TEAM-TEXT";
+    const mine = await folderHash();
+    await mark(published, NEWER);
+    await serve(published, teamVersion + 1);
+    await pull();
+    return teamRuns(NEWER, mine);
+  });
+
   await row(ROWS[6], async () => {
     const problems: string[] = [];
     const off = `[hooks.state."${name}@${MARKETPLACE_NAME}:`;
@@ -530,9 +627,12 @@ async function inner(root: string, tool: Tool, binary: string): Promise<void> {
       const at = text.indexOf("\n", text.indexOf(off)) + 1;
       await writeFile(configToml, `${text.slice(0, at)}enabled = false\n${text.slice(at)}`);
     }
-    await rm(team, { recursive: true });
-    await store.writeManaged({ ...(await store.readManaged())!, catalogItems: [] });
+    // Uninstall while the edit is open: the member no longer asks for the plugin, and the catalog sync retires it.
+    await store.writeManaged({ ...(await store.readManaged())!, optedIn: [] });
+    await catalog.syncOnce();
     await sync(true);
+    if (await exists(team)) problems.push("the plugin folder is still there");
+    if ((await readdir(agentMemoryHeldPluginsDir(paths)).catch(() => [])).length > 0) problems.push("a held team version is still there");
 
     for (const [file, before] of Object.entries(member[tool])) {
       const after = (await readText(file)) ?? "";
@@ -569,6 +669,7 @@ async function inner(root: string, tool: Tool, binary: string): Promise<void> {
     return problems;
   });
   server.close();
+  catalogApi.close();
 }
 
 const args = process.argv.slice(2);

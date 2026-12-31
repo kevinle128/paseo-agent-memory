@@ -5,7 +5,7 @@ import { skillOfPath } from "../shared/team-changes";
 import { credentialMatchesOrigin } from "../shared/view";
 import { localSkillNameError } from "../shared/inventory";
 import { PUBLISH_MAX_FILES } from "../shared/publish";
-import { agentMemoryPluginsDir, agentMemorySkillsDir, type Paths } from "./harness-paths";
+import { agentMemoryHeldPluginsDir, agentMemoryPluginsDir, agentMemorySkillsDir, type Paths } from "./harness-paths";
 import { isStrictlyInside, MANIFEST_FILES } from "./local-tree";
 import { readLocalTeamTree } from "./team-local";
 import { ownParentInside } from "./own-parent";
@@ -499,6 +499,36 @@ export async function installedTreeMatches(
   return manifestOk(files);
 }
 
+/** True when the folder of the record is the version that it records, under the recorded spelling. */
+export async function folderIsExact(paths: Paths, record: ManagedCatalogItem, platform: NodeJS.Platform): Promise<boolean> {
+  const root = catalogRoot(paths, record.kind);
+  // On a disk that does not tell `Pack` from `pack` apart, a `pack` folder is not the team's `Pack`, and a local
+  // plugin matched only by a folded name never gets the team rights.
+  return (
+    record.diskHash !== undefined &&
+    (await readdir(root).catch((): string[] => [])).includes(record.name) &&
+    installedTreeMatches(join(root, record.name), record.kind, { diskHash: record.diskHash, contentHash: record.contentHash }, platform)
+  );
+}
+
+/** True when the held folder of the record is there, reached through no link, and equal to what the record says of it. */
+export async function heldIsReady(paths: Paths, record: ManagedCatalogItem, platform: NodeJS.Platform): Promise<boolean> {
+  if (!record.held || localSkillNameError(record.name)) return false;
+  const root = agentMemoryHeldPluginsDir(paths);
+  const dest = join(root, record.name);
+  return (await ownParentInside(dest, root, false, paths)) && installedTreeMatches(dest, record.kind, record.held, platform);
+}
+
+/** A new record of the version that is held keeps the held copy. */
+export function keepHeld(prior: ManagedCatalogItem | undefined, next: ManagedCatalogItem): ManagedCatalogItem {
+  const held = prior?.held;
+  return held && prior.itemId === next.itemId && held.version === next.version && held.contentHash === next.contentHash ? { ...next, held } : next;
+}
+
+const withoutHeld = ({ held: _held, ...record }: ManagedCatalogItem): ManagedCatalogItem => record;
+
+const executablesOf = (files: readonly PreparedCatalogFile[]) => files.filter((file) => file.executable).map((file) => file.path).sort();
+
 /**
  * What a pass would act on: the account, the plugins it asked for and their server rows. Equal stamps mean that a
  * pass has nothing new to do. `asked` holds `teamId\0name` keys.
@@ -541,13 +571,18 @@ export function createTeamCatalogSync(deps: TeamCatalogDeps) {
    * The skills that the recorded version of a plugin has and the server version does not. Only file lists are read:
    * nothing is written. Empty when a read fails; a failure is not kept, so the next sync reads again.
    */
-  async function removedSkills(current: { origin: string; instanceId: string; key: string }, item: TeamCatalogItemSummary, recorded: number): Promise<string[]> {
+  async function removedSkills(
+    current: { origin: string; instanceId: string; key: string },
+    item: TeamCatalogItemSummary,
+    recorded: number,
+    live: () => Promise<TeamCatalogPackage>,
+  ): Promise<string[]> {
     const known = removedCache.get(item.item_id);
     if (known && known.recorded === recorded && known.server === item.version) return known.skills;
     const { origin, instanceId, key } = current;
     const skillsOf = (files: readonly { path: string }[]) => new Set(files.flatMap((file) => skillOfPath(file.path) ?? []));
     try {
-      const next = skillsOf((await deps.api.getTeamCatalogItem(origin, instanceId, key, { teamId: item.team_id, kind: item.kind, name: item.name })).files);
+      const next = skillsOf((await live()).files);
       const before = skillsOf((await deps.api.getTeamCatalogVersion(origin, instanceId, key, { teamId: item.team_id, name: item.name, version: recorded })).files);
       const skills = [...before].filter((skill) => !next.has(skill)).sort();
       removedCache.set(item.item_id, { recorded, server: item.version, skills });
@@ -556,6 +591,76 @@ export function createTeamCatalogSync(deps: TeamCatalogDeps) {
       console.error(`team catalog removed skills read failed (${error instanceof InventoryApiError ? error.kind : error instanceof Error ? error.name : "unknown"})`);
       return [];
     }
+  }
+
+  /**
+   * Puts the newest team version next to an edited folder, for the tools, and returns the record that says so. The
+   * folder of the member is not touched. After a failure the copy that was held before stays.
+   */
+  async function holdTeamVersion(
+    prior: ManagedCatalogItem,
+    item: TeamCatalogItemSummary,
+    live: () => Promise<TeamCatalogPackage>,
+    issue: (code: CatalogSyncIssue["code"]) => void,
+  ): Promise<ManagedCatalogItem> {
+    // The name now belongs to another plugin than the recorded one, so nothing is held for this record.
+    if (item.item_id !== prior.itemId) return withoutHeld(prior);
+    const contentHash = item.content_hash.toLowerCase();
+    if (prior.held?.version === item.version && prior.held.contentHash === contentHash && (await heldIsReady(deps.paths, prior, platform))) return prior;
+    let pack: TeamCatalogPackage;
+    try {
+      pack = await live();
+    } catch (error) {
+      issue("download_failed");
+      console.error(`team catalog get failed (${error instanceof InventoryApiError ? error.kind : error instanceof Error ? error.name : "unknown"})`);
+      return prior;
+    }
+    const files = verifyTeamPackage(item, pack);
+    if (!files) {
+      issue("package_rejected");
+      console.error("team catalog package rejected");
+      return prior;
+    }
+    const root = agentMemoryHeldPluginsDir(deps.paths);
+    const dest = join(root, prior.name);
+    const drop = (aside: string): Promise<OldTree> =>
+      rm(aside, { recursive: true, force: true }).then(
+        () => "removed",
+        () => "kept",
+      );
+    try {
+      const old = await installTree(dest, files, drop, () => ownParentInside(dest, root, true, deps.paths));
+      if (old === "kept" || old === "refused") {
+        issue("write_failed");
+        return prior;
+      }
+    } catch (error) {
+      issue("write_failed");
+      console.error(`team catalog write failed (${error instanceof Error ? error.name : "unknown"})`);
+      return prior;
+    }
+    return { ...prior, held: { version: item.version, contentHash, diskHash: hashDiskTree(files), executables: executablesOf(files) } };
+  }
+
+  /**
+   * An entry of the held folders stays only while a record names it, it is what that record says, and the folder of
+   * the member is not exact. Returns the records, without `held` where no entry stayed.
+   */
+  async function dropHeld(records: readonly ManagedCatalogItem[]): Promise<ManagedCatalogItem[]> {
+    const root = agentMemoryHeldPluginsDir(deps.paths);
+    const used = new Set<ManagedCatalogItem>();
+    for (const entry of await readdir(root).catch((): string[] => [])) {
+      const record = records.find((row) => row.kind === "plugin" && row.name === entry);
+      if (record && (await heldIsReady(deps.paths, record, platform)) && !(await folderIsExact(deps.paths, record, platform))) {
+        used.add(record);
+        continue;
+      }
+      const dest = join(root, entry);
+      // Nothing is removed through a linked folder.
+      if (!(await ownParentInside(dest, root, false, deps.paths))) continue;
+      await rm(dest, { recursive: true, force: true }).catch(() => console.error("team catalog kept a held folder in place"));
+    }
+    return records.map((row) => (row.held && !used.has(row) ? withoutHeld(row) : row));
   }
 
   /** Returns why an item was not installed or updated. */
@@ -578,6 +683,9 @@ export function createTeamCatalogSync(deps: TeamCatalogDeps) {
     const asked = new Set(optedInOf(previous, current.userId).map((item) => `${item.teamId}\0${item.name}`));
     // Without a list nothing is installed or updated. A copy this account did not ask for is another account's: removing it needs no list.
     if (listFailed && previous.catalogItems.every((row) => asked.has(`${row.teamId}\0${row.name}`))) {
+      // An edit can be closed with no server, and then its held copy goes.
+      const records = await dropHeld(previous.catalogItems);
+      if (records.some((row, at) => row !== previous.catalogItems[at])) await deps.store.writeManaged({ ...previous, catalogItems: records });
       return { userId: current.userId, listFailed: true, issues };
     }
     const held = new Map(previous.catalogItems.map((row) => [slotKey(row.kind, row.name), row.teamId] as const));
@@ -665,13 +773,19 @@ export function createTeamCatalogSync(deps: TeamCatalogDeps) {
           issue("folder_taken");
           continue;
         }
+        // The version that the copy had before, for the "updated" line of the hub.
+        const from = item.version > prior.version ? prior.version : item.version === prior.version ? prior.updatedFrom : undefined;
         if (local.changed) {
           // A copy that equals the server version is taken over without a write; any other edit stays, whatever the server has.
           const equal = local.unsendable.length === 0 && local.hash === hash;
-          next.push(equal ? ownedRecord(item, hashDiskTree(local.files), local.files.filter((file) => file.executable).map((file) => file.path).sort(), undefined, backup) : prior);
-          // A held copy keeps the skills that a newer version removed, so the member is told which ones.
+          // One read of the server package serves both uses of it below.
+          let read: Promise<TeamCatalogPackage> | undefined;
+          const live = () =>
+            (read ??= deps.api.getTeamCatalogItem(current.origin, current.instanceId, current.key, { teamId: item.team_id, kind: item.kind, name: item.name }));
+          next.push(equal ? keepHeld(prior, ownedRecord(item, hashDiskTree(local.files), executablesOf(local.files), from, backup)) : await holdTeamVersion(prior, item, live, issue));
+          // An edited folder keeps the skills that a newer version removed, so the member is told which ones.
           if (!equal && prior.itemId === item.item_id && item.version > prior.version) {
-            const removed = await removedSkills(current, item, prior.version);
+            const removed = await removedSkills(current, item, prior.version, live);
             if (removed.length > 0) issues.push({ kind: item.kind, name: item.name, teamId: item.team_id, code: "removal_held", removedSkills: removed });
           }
           continue;
@@ -686,10 +800,10 @@ export function createTeamCatalogSync(deps: TeamCatalogDeps) {
           (prior.executables !== undefined || platform !== "win32") &&
           (await installedTreeMatches(dest, item.kind, { diskHash: prior.diskHash, contentHash: prior.contentHash }, platform))
         ) {
-          next.push(ownedRecord(item, prior.diskHash, prior.executables, prior.updatedFrom, backup));
+          next.push(keepHeld(prior, ownedRecord(item, prior.diskHash, prior.executables, prior.updatedFrom, backup)));
           continue;
         }
-        updatedFrom = item.version > prior.version ? prior.version : item.version === prior.version ? prior.updatedFrom : undefined;
+        updatedFrom = from;
       }
       // The record stays while its folder is there, edited or not: sync must never take an edited folder for one it did
       // not install, and a record gives no team rights to a folder that differs from it (managed-home checks the folder).
@@ -729,15 +843,7 @@ export function createTeamCatalogSync(deps: TeamCatalogDeps) {
           issue("folder_taken");
           continue;
         }
-        next.push(
-          ownedRecord(
-            item,
-            hashDiskTree(files),
-            files.filter((file) => file.executable).map((file) => file.path).sort(),
-            updatedFrom,
-            backup,
-          ),
-        );
+        next.push(keepHeld(prior, ownedRecord(item, hashDiskTree(files), executablesOf(files), updatedFrom, backup)));
         if (old === "replaced_local") issue("replaced_local_copy");
         // The record was written for another spelling of this name: its own folder goes, unless it is this one.
         if (prior && prior.name !== item.name && !(await retire(prior, [dest]))) next.push(prior);
@@ -758,9 +864,10 @@ export function createTeamCatalogSync(deps: TeamCatalogDeps) {
       if (!(await retire(old, winnerDests))) next.push(old);
     }
 
+    const records = await dropHeld(next);
     const latest = (await deps.store.readManaged()) ?? previous;
     // The opt-in list is written here too, so a file from an older build keeps what it installed, for this account.
-    await deps.store.writeManaged({ ...latest, catalogItems: next, optedIn: adoptOptIns(latest, current.userId) });
+    await deps.store.writeManaged({ ...latest, catalogItems: records, optedIn: adoptOptIns(latest, current.userId) });
     return { userId: current.userId, listFailed, issues, ...(listFailed ? {} : { stamp: stampOf(current.userId, asked, listed) }) };
   }
 

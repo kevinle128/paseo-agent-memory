@@ -9,6 +9,7 @@ import {
   type InventorySource,
 } from "../shared/inventory";
 import {
+  agentMemoryHeldPluginsDir,
   agentMemoryPluginsDir,
   agentMemorySkillsDir,
   agyDataDir,
@@ -515,35 +516,50 @@ async function scanAgentMemoryPlugins(paths: Paths, push: (item: LocatedSkill) =
         await emitSkill(harness, skill, join(publishRoot, "skills", skill.name, "SKILL.md"));
       }
     };
+    // While the member edits a team plugin, the tools get the team version that the app keeps for them.
+    const held = await realpath(join(agentMemoryHeldPluginsDir(paths), entry.name)).catch(() => null);
     const emitLinkedSkills = async (harness: InventoryHarnessId, skillsRoot: string) => {
       for (const skill of skills) {
         const link = join(skillsRoot, skill.name);
-        if (await pointsAt(link, skill.real)) {
+        const heldSkill = held ? await realpath(join(held, "skills", skill.name)).catch(() => null) : null;
+        if ((await pointsAt(link, skill.real)) || (heldSkill !== null && (await pointsAt(link, heldSkill)))) {
           await emitSkill(harness, skill, join(link, "SKILL.md"));
         }
       }
     };
+    /** A copy of another version of the plugin than the folder: only the skills that it has. */
+    const emitCopied = async (harness: InventoryHarnessId, root: string) => {
+      for (const skill of skills) {
+        const opened = join(root, "skills", skill.name, "SKILL.md");
+        if (await lstat(opened).then((info) => info.isFile(), () => false)) await emitSkill(harness, skill, opened);
+      }
+    };
     const claudeSkills = join(paths.home, ".claude", "skills");
-    if (await pointsAt(join(claudeSkills, entry.name), pluginReal)) {
-      await emit("claude", join(claudeSkills, entry.name));
+    const claudePlugin = join(claudeSkills, entry.name);
+    if (await pointsAt(claudePlugin, pluginReal)) {
+      await emit("claude", claudePlugin);
+    } else if (held && (await pointsAt(claudePlugin, held))) {
+      await emitCopied("claude", claudePlugin);
     } else {
       await emitLinkedSkills("claude", claudeSkills);
     }
     await emitLinkedSkills("codex", join(codexDir(paths), "skills"));
     // A plugin installed in Codex through the Agent-Memory marketplace lives in Codex's own cache, not behind a link.
     const codexInstalled = await newestChild(join(codexDir(paths), "plugins", "cache", MARKETPLACE_NAME, entry.name));
-    if (codexInstalled) {
-      for (const skill of skills) {
-        const opened = join(codexInstalled, "skills", skill.name, "SKILL.md");
-        if (await lstat(opened).then((info) => info.isFile(), () => false)) await emitSkill("codex", skill, opened);
-      }
+    if (codexInstalled) await emitCopied("codex", codexInstalled);
+    const agyCopy = join(agyPluginsDir(paths), await readInstalledName(pluginReal));
+    if (await installDirMatchesPlugin(agyCopy, pluginReal)) {
+      await emit("agy", agyCopy);
+    } else if (held) {
+      // Under the name of the held manifest, as the tool has it: the member can have changed the other one.
+      const copy = join(agyPluginsDir(paths), (await readInstalledName(held)) || entry.name);
+      if (await installDirMatchesPlugin(copy, held)) await emitCopied("agy", copy);
     }
-    const installedName = await readInstalledName(pluginReal);
-    if (await installDirMatchesPlugin(join(agyPluginsDir(paths), installedName), pluginReal)) {
-      await emit("agy", join(agyPluginsDir(paths), installedName));
-    }
-    if (await installDirMatchesPlugin(join(cursorLocalPluginsDir(paths), entry.name), pluginReal)) {
-      await emit("cursor", join(cursorLocalPluginsDir(paths), entry.name));
+    const cursorCopy = join(cursorLocalPluginsDir(paths), entry.name);
+    if (await installDirMatchesPlugin(cursorCopy, pluginReal)) {
+      await emit("cursor", cursorCopy);
+    } else if (held && (await installDirMatchesPlugin(cursorCopy, held))) {
+      await emitCopied("cursor", cursorCopy);
     }
   }
 }

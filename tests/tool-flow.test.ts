@@ -698,3 +698,41 @@ describe("the one flow every tool goes through", () => {
     });
   });
 });
+
+describe("the names a pass keeps", () => {
+  const spelled = async (left: string, right: string) => left.toLowerCase() === right.toLowerCase();
+
+  it("gives the tool the kept names that have a record, and only those", async () => {
+    const tool = fakeTool([{ slot: "blur", name: "blur", ours: true }]);
+    const seen: (readonly string[])[] = [];
+    tool.adapter.open = async (_wanted, kept) => {
+      seen.push(kept);
+      return "ready";
+    };
+    await pass(tool, { plugins: [], records: [record("blur")], unreadable: new Set(["blur", "never-installed"]) });
+    expect(seen).toEqual([["blur"]]);
+  });
+
+  it("keeps a record whose plugin is the same disk entry as a kept name, and reports it as installed", async () => {
+    const tool = fakeTool([{ slot: "Pack", name: "Pack", ours: true }]);
+    const result = await pass(tool, { plugins: [], records: [record("Pack")], unreadable: new Set(["pack"]), sameName: spelled });
+    expect(tool.calls).toEqual(["open"]);
+    expect(result.records).toEqual([record("Pack")]);
+    expect([...result.installed]).toEqual(["Pack"]);
+  });
+
+  it("removes the copy when the two spellings are two entries on the disk", async () => {
+    const tool = fakeTool([{ slot: "Pack", name: "Pack", ours: true }]);
+    const result = await pass(tool, { plugins: [], records: [record("Pack")], unreadable: new Set(["pack"]), sameName: async () => false });
+    expect(tool.calls).toEqual(["open", "remove Pack"]);
+    expect(result.records).toEqual([]);
+  });
+
+  it("counts a kept copy as installed when the tool cannot be reached", async () => {
+    const tool = fakeTool();
+    tool.refuse.open = "throws";
+    const result = await pass(tool, { plugins: [], records: [record("Pack")], unreadable: new Set(["pack"]), sameName: spelled });
+    expect([...result.installed]).toEqual(["Pack"]);
+    expect(result.records).toEqual([record("Pack")]);
+  });
+});

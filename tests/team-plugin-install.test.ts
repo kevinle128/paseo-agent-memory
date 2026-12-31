@@ -1,6 +1,6 @@
-import { cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MARKETPLACE_NAME, resolvePaths, type ManagedTargetId } from "../server/harness-paths";
 import { createInventoryApi, type TeamCatalogFile, type TeamCatalogItemSummary } from "../server/inventory-api";
@@ -15,6 +15,7 @@ import { createWorkQueue } from "../server/work-queue";
 import { fakeClaude, fakeCodex } from "./fake-tools";
 import { startFakePanel, type FakePanel } from "./fake-panel";
 import { sealTree } from "./seal-tree";
+import { GIT } from "./support/git-binary";
 
 const ALL: ManagedTargetId[] = ["claude", "codex", "agy", "cursor"];
 const ID = `pengi@${MARKETPLACE_NAME}`;
@@ -322,38 +323,42 @@ describe("a team plugin is installed only on request, kept up to date, and remov
       savedAt: "2026-01-01T00:00:00.000Z",
     };
     if (!options.signedOut) await w.store.writeCredential(credential);
-    const enqueue = createWorkQueue();
     const controller = new AbortController();
-    const home = createManagedHome({
-      store: w.store,
-      paths: w.paths,
-      env: { PATH: join(tmp, "no-such-bin") },
-      systemDirs: [],
-      detect: async () => ALL,
-      runAgy: async (run) => {
-        w.agy.calls.push([...run.argv]);
-        if (run.argv[1] === "install") await cp(run.argv[2], join(w.agyPlugins, basename(run.argv[2])), { recursive: true });
-        else await rm(join(w.agyPlugins, run.argv[2]), { recursive: true, force: true });
-      },
-      runClaude: w.claude.run,
-      runCodex: w.codex.run,
-      listCodexHooks: w.codex.listHooks,
-      enqueue,
-    });
-    const catalog = createTeamCatalogSync({
-      store: w.store,
-      paths: w.paths,
-      api: createInventoryApi({ signal: controller.signal, timeoutMs: options.timeoutMs }),
-      readSettings: async () => ({ origin: panel!.origin, deviceName: "laptop", instanceId: "inst-1" }),
-      enqueue,
-    });
-    /** What the daemon runs on a sync: the team catalog first, then the tools. */
-    const sync = async () => {
-      await catalog.syncOnce();
-      return home.reconcileOnce();
+    const services = () => {
+      const enqueue = createWorkQueue();
+      const home = createManagedHome({
+        store: w.store,
+        paths: w.paths,
+        env: { PATH: join(tmp, "no-such-bin") },
+        systemDirs: [],
+        detect: async () => ALL,
+        runAgy: async (run) => {
+          w.agy.calls.push([...run.argv]);
+          if (run.argv[1] === "install") await cp(run.argv[2], join(w.agyPlugins, basename(run.argv[2])), { recursive: true });
+          else await rm(join(w.agyPlugins, run.argv[2]), { recursive: true, force: true });
+        },
+        runClaude: w.claude.run,
+        runCodex: w.codex.run,
+        listCodexHooks: w.codex.listHooks,
+        enqueue,
+      });
+      const catalog = createTeamCatalogSync({
+        store: w.store,
+        paths: w.paths,
+        api: createInventoryApi({ signal: controller.signal, timeoutMs: options.timeoutMs }),
+        readSettings: async () => ({ origin: panel!.origin, deviceName: "laptop", instanceId: "inst-1" }),
+        enqueue,
+      });
+      /** What the daemon runs on a sync: the team catalog first, then the tools. */
+      const sync = async (options?: { force?: boolean }) => {
+        const pulled = await catalog.syncOnce();
+        return { ...(await home.reconcileOnce(options)), issues: pulled.issues.map((issue) => issue.code) };
+      };
+      return { enqueue, home, catalog, sync };
     };
-    const publish = (version: number, body: string | Skills, name = "pengi", teamId = "team-a") => {
-      const files = pluginFiles(body, name).map((file) => wire(file.path, file.text));
+    const { enqueue, home, catalog, sync } = services();
+    const publish = (version: number, body: string | Skills, name = "pengi", teamId = "team-a", extra: { path: string; text: string }[] = []) => {
+      const files = [...pluginFiles(body, name), ...extra].map((file) => wire(file.path, file.text));
       const prepared = files.map((file) => file.prepared);
       const item: TeamCatalogItemSummary = {
         item_id: `${teamId}-${name}`,
@@ -375,7 +380,7 @@ describe("a team plugin is installed only on request, kept up to date, and remov
       panel!.queue("team-catalog-list", { body: { code: 0, data: { items: listed.map((row) => row.item) } } });
       for (const row of listed) panel!.queue("team-catalog-get", { body: { code: 0, data: { item: row.item, files: row.files } } });
     };
-    return { ...w, catalog, managedHome: home, enqueue, sync, publish, serve, close: () => controller.abort() };
+    return { ...w, catalog, managedHome: home, enqueue, sync, services, publish, serve, close: () => controller.abort() };
   }
 
   const nothing = { claude: [], codex: [], agy: [], cursor: [], records: { claude: [], codex: [], agy: [], cursor: [] } };
@@ -434,8 +439,9 @@ describe("a team plugin is installed only on request, kept up to date, and remov
     await writeAt(w.plugin, "skills/child/SKILL.md", "mine");
     w.serve(w.publish(2, "body-2"));
     await w.sync();
-    // Sync keeps the edited copy, so no tool gets the new version by itself.
-    for (const tool of ALL) expect((await skillsIn(w.copies[tool]).catch((): Skills => ({}))).child, tool).not.toBe("body-2");
+    // Sync keeps the edited copy, and the tools run the new version from the copy the app holds.
+    for (const tool of ALL) expect((await skillsIn(w.copies[tool])).child, tool).toBe("body-2");
+    expect(await readFile(join(w.plugin, "skills", "child", "SKILL.md"), "utf8")).toBe("mine");
 
     const controller = new AbortController();
     const changes = createTeamChanges({
@@ -573,6 +579,552 @@ describe("a team plugin is installed only on request, kept up to date, and remov
     w.close();
   });
 
+  describe("while the member edits the folder of a team plugin", () => {
+    type World = Awaited<ReturnType<typeof world>>;
+    type Row = ReturnType<World["publish"]>;
+    const ITEM = { teamId: "team-a", name: "pengi" };
+
+    /** The hooks of one version, in the form each tool reads. */
+    const hooks = (body: string) => [
+      { path: "hooks/hooks.json", text: JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: "command", command: `echo ${body}` }] }] } }) },
+      { path: "hooks/cursor-hooks.json", text: JSON.stringify({ hooks: { sessionStart: [{ command: `echo ${body}` }] } }) },
+      { path: "hooks/agy-hooks.json", text: JSON.stringify({ team: { SessionStart: [{ command: `echo ${body}` }] } }) },
+    ];
+    const version = (w: World, number: number, body: string, teamId = "team-a") => w.publish(number, body, "pengi", teamId, hooks(body));
+    const held = (w: World) => join(w.home, ".agent-memory", "team-versions", "plugins");
+    /** What the server answers from now on. */
+    const live = (row: Row) => {
+      panel!.always("team-catalog-list", { body: { code: 0, data: { items: [row.item] } } });
+      panel!.always("team-catalog-get", { body: { code: 0, data: { item: row.item, files: row.files } } });
+    };
+    const offline = () => {
+      panel!.always("team-catalog-list", { status: 500, body: {} });
+      panel!.always("team-catalog-get", { status: 500, body: {} });
+    };
+    const bytes = (dir: string) => sealTree(dir).then((sealed) => sealed.contentHash, () => null);
+    const record = async (w: World) => (await w.store.readManaged())!.catalogItems[0]!;
+    const toolCopies = async (w: World) => Object.fromEntries(await Promise.all(ALL.map(async (tool) => [tool, await bytes(w.copies[tool])] as const)));
+    /** The text of the skill that each tool holds. */
+    const bodies = async (w: World) =>
+      Object.fromEntries(await Promise.all(ALL.map(async (tool) => [tool, await readFile(join(w.copies[tool], "skills", "child", "SKILL.md"), "utf8").catch(() => null)] as const)));
+    const all = (body: string) => Object.fromEntries(ALL.map((tool) => [tool, body]));
+    const commands = (w: World) => ({
+      claude: w.claude.verbs("install", "update", "uninstall").length,
+      codex: w.codex.calls.filter((argv) => argv[1] === "add" || argv[1] === "remove").length,
+      agy: w.agy.calls.length,
+    });
+    const noCommand = { claude: 0, codex: 0, agy: 0 };
+    const forget = (w: World) => {
+      w.claude.calls.length = 0;
+      w.codex.calls.length = 0;
+      w.agy.calls.length = 0;
+    };
+
+    /** Version 1 is in all four tools, with its hooks. */
+    async function installed() {
+      const w = await world();
+      await w.catalog.changeOptIn(ITEM, true);
+      live(version(w, 1, "team-1"));
+      await w.sync();
+      expect(await bodies(w)).toEqual(all("team-1"));
+      forget(w);
+      return w;
+    }
+
+    /** The member changes the skill and the command of a hook. Returns the bytes of the folder, which must stay. */
+    async function edit(w: World) {
+      await writeAt(w.plugin, "skills/child/SKILL.md", "mine");
+      await writeAt(w.plugin, "hooks/hooks.json", hooks("mine")[0]!.text);
+      return bytes(w.plugin);
+    }
+
+    async function hooksOfTheTeam(w: World, body: string) {
+      // Antigravity loads the file that the app writes. The other tools read the hooks file of the plugin.
+      expect(await readFile(join(w.copies.agy, "hooks.json"), "utf8")).toContain(`echo ${body}`);
+      for (const tool of ["claude", "codex", "cursor"] as const) expect(await readFile(join(w.copies[tool], "hooks", "hooks.json"), "utf8")).toContain(`echo ${body}`);
+      expect(await readFile(w.configFile, "utf8")).toContain("trusted_hash");
+    }
+
+    it("runs the team version with its hooks in all four tools, and leaves the folder alone", async () => {
+      const w = await installed();
+      const mine = await edit(w);
+
+      const report = await w.sync({ force: true });
+
+      expect(report.limitations).toEqual([]);
+      expect(report.issues).toEqual([]);
+      expect(await bodies(w)).toEqual(all("team-1"));
+      await hooksOfTheTeam(w, "team-1");
+      expect(await bytes(w.plugin)).toBe(mine);
+      expect(await bytes(join(held(w), "pengi"))).toBe((await record(w)).held!.contentHash);
+      expect(await record(w)).toMatchObject({ version: 1, held: { version: 1 } });
+    });
+
+    it.each(["cursor", "agy"] as const)("leaves out of %s a hook that the member already runs from the plugin folder", async (tool) => {
+      const w = await world();
+      await w.catalog.changeOptIn(ITEM, true);
+      // The command of each tool names a script of the plugin, and the member starts that script by hand.
+      const command = "node pengi_DIR/scripts/start.js";
+      const extra = [
+        { path: "hooks/cursor-hooks.json", text: JSON.stringify({ hooks: { sessionStart: [{ command }] } }) },
+        { path: "hooks/agy-hooks.json", text: JSON.stringify({ team: { SessionStart: [{ command }] } }) },
+        { path: "scripts/start.js", text: "start\n" },
+      ];
+      const own = `node ${join(w.plugin, "scripts", "start.js")}`;
+      const member =
+        tool === "cursor"
+          ? { file: join(w.home, ".cursor", "hooks.json"), body: { hooks: { sessionStart: [{ command: own }] } } }
+          : { file: join(w.home, ".gemini", "config", "hooks.json"), body: { mine: { SessionStart: [{ command: own }] } } };
+      await mkdir(dirname(member.file), { recursive: true });
+      await writeFile(member.file, JSON.stringify(member.body));
+      const hookFile = join(w.copies[tool], tool === "cursor" ? join(".cursor-plugin", "plugin.json") : "hooks.json");
+      const written = () => readFile(hookFile, "utf8").catch(() => "");
+      live(w.publish(1, "team-1", "pengi", "team-a", extra));
+      await w.sync();
+      expect(await written()).not.toContain("start.js");
+
+      await writeAt(w.plugin, "skills/child/SKILL.md", "mine");
+      const mine = await bytes(w.plugin);
+      await w.sync({ force: true });
+
+      expect((await record(w)).held).toBeDefined();
+      expect(await written()).not.toContain("start.js");
+      const copy = await bytes(w.copies[tool]);
+      const time = await stat(hookFile).then((info) => info.mtimeMs, () => null);
+
+      await w.sync({ force: true });
+
+      expect(await bytes(w.copies[tool])).toBe(copy);
+      expect(await stat(hookFile).then((info) => info.mtimeMs, () => null)).toBe(time);
+      expect(await bytes(w.plugin)).toBe(mine);
+    });
+
+    it("runs a newer team version while the folder stays on the version before", async () => {
+      const w = await installed();
+      const mine = await edit(w);
+      live(version(w, 2, "team-2"));
+
+      const report = await w.sync();
+
+      expect(report.limitations).toEqual([]);
+      expect(await bodies(w)).toEqual(all("team-2"));
+      await hooksOfTheTeam(w, "team-2");
+      expect(await bytes(w.plugin)).toBe(mine);
+      expect(await record(w)).toMatchObject({ version: 1, held: { version: 2 } });
+    });
+
+    it("runs the team version when the edit broke the manifest of the folder", async () => {
+      const w = await installed();
+      await writeAt(w.plugin, ".claude-plugin/plugin.json", "{");
+      await writeAt(w.plugin, ".codex-plugin/plugin.json", "{");
+      await writeAt(w.plugin, ".antigravity-plugin/plugin.json", "{");
+      const mine = await bytes(w.plugin);
+
+      await w.sync({ force: true });
+
+      expect(await bodies(w)).toEqual(all("team-1"));
+      expect(await bytes(w.plugin)).toBe(mine);
+    });
+
+    it("repairs in the first sync the tools that lost the plugin or hold the edit", async () => {
+      const w = await installed();
+      const mine = await edit(w);
+      // As an earlier build left it: Claude Code has no plugin, and Antigravity and Cursor have the edited copy.
+      w.claude.plugins.length = 0;
+      await rm(w.copies.claude, { recursive: true, force: true });
+      for (const tool of ["agy", "cursor"] as const) {
+        await rm(w.copies[tool], { recursive: true, force: true });
+        await cp(w.plugin, w.copies[tool], { recursive: true });
+      }
+      const edited = (await hashTree(w.plugin)) as { ok: true; hash: string; modeHash: string };
+      const file = (await w.store.readManaged())!;
+      const asEdited = (rows: typeof file.agyPlugins) => rows.map((row) => ({ ...row, contentHash: edited.hash, treeHash: edited.modeHash }));
+      // What the earlier build measured does not fit the list of this one, so its first pass is a full one.
+      const { providerFingerprints: _measured, ...rest } = file;
+      await w.store.writeManaged({ ...rest, agyPlugins: asEdited(file.agyPlugins), cursorPlugins: asEdited(file.cursorPlugins) });
+
+      await w.sync();
+
+      expect(await bodies(w)).toEqual(all("team-1"));
+      expect(w.claude.plugins.map((row) => row.id)).toEqual([ID]);
+      await hooksOfTheTeam(w, "team-1");
+      expect(await bytes(w.plugin)).toBe(mine);
+    });
+
+    it("does not use a package that does not prove its hash", async () => {
+      const w = await installed();
+      const mine = await edit(w);
+      const before = await toolCopies(w);
+      const next = version(w, 2, "team-2");
+      live({ item: next.item, files: version(w, 2, "forged").files });
+
+      const report = await w.sync({ force: true });
+
+      expect(report.issues).toContain("package_rejected");
+      expect(await toolCopies(w)).toEqual(before);
+      expect(await bytes(join(held(w), "pengi"))).toBeNull();
+      expect((await record(w)).held).toBeUndefined();
+      expect(await bytes(w.plugin)).toBe(mine);
+    });
+
+    it("does not use a held copy that was changed, and makes it again", async () => {
+      const w = await installed();
+      const mine = await edit(w);
+      await w.sync();
+      await writeAt(join(held(w), "pengi"), "skills/child/SKILL.md", "tampered");
+
+      await w.managedHome.reconcileOnce({ force: true });
+
+      expect(await bodies(w)).toEqual(all("team-1"));
+
+      await w.sync({ force: true });
+
+      expect(await readFile(join(held(w), "pengi", "skills", "child", "SKILL.md"), "utf8")).toBe("team-1");
+      expect(await bodies(w)).toEqual(all("team-1"));
+      expect(await bytes(w.plugin)).toBe(mine);
+    });
+
+    it.each([
+      ["no tool copy is touched", false],
+      ["also a tool that holds the edit or nothing", true],
+    ])("leaves the tools as they are with no held copy and no server: %s", async (_case, damaged) => {
+      const w = await installed();
+      const mine = await edit(w);
+      if (damaged) {
+        await rm(w.copies.claude, { recursive: true, force: true });
+        await writeAt(w.copies.cursor, "skills/child/SKILL.md", "mine");
+      }
+      const before = await toolCopies(w);
+      offline();
+
+      await w.sync();
+      await w.sync({ force: true });
+
+      expect(await toolCopies(w)).toEqual(before);
+      expect(commands(w)).toEqual(noCommand);
+      expect((await w.state()).records).toEqual({ claude: ["pengi"], codex: ["pengi"], agy: ["pengi"], cursor: ["pengi"] });
+      expect(await bytes(w.plugin)).toBe(mine);
+
+      live(version(w, 1, "team-1"));
+      await w.sync({ force: true });
+
+      expect(await readFile(join(w.copies.claude, "skills", "child", "SKILL.md"), "utf8")).toBe("team-1");
+      expect(await bytes(join(held(w), "pengi"))).not.toBeNull();
+      expect(await bytes(w.plugin)).toBe(mine);
+    });
+
+    it.each([
+      ["with no held copy", false],
+      ["with a held copy", true],
+    ])("keeps the tool copies of a recorded plugin whose folder is gone, %s, until a sync installs it again", async (_case, wasEdited) => {
+      const w = await installed();
+      if (wasEdited) {
+        await edit(w);
+        await w.sync();
+        forget(w);
+      }
+      await rm(w.plugin, { recursive: true });
+      offline();
+
+      await w.sync({ force: true });
+
+      expect(await bodies(w)).toEqual(all("team-1"));
+      expect(commands(w)).toEqual(noCommand);
+      expect((await w.state()).records).toEqual({ claude: ["pengi"], codex: ["pengi"], agy: ["pengi"], cursor: ["pengi"] });
+
+      live(version(w, 1, "team-1"));
+      await w.sync();
+
+      expect(await bytes(w.plugin)).not.toBeNull();
+      expect(await readdir(held(w)).catch(() => [])).toEqual([]);
+      expect(await bodies(w)).toEqual(all("team-1"));
+    });
+
+    it("removes the tool copies, the held copy and the folder at Uninstall, which needs a login", async () => {
+      const w = await installed();
+      const mine = await edit(w);
+      await w.sync();
+      const before = await toolCopies(w);
+      const credential = (await w.store.readCredential())!;
+      await w.store.deleteCredential();
+
+      expect(await w.catalog.changeOptIn(ITEM, false)).toEqual({ ok: false, reason: "signed_out" });
+      await w.sync({ force: true });
+
+      expect(await toolCopies(w)).toEqual(before);
+      expect(await bytes(w.plugin)).toBe(mine);
+      expect(await bytes(join(held(w), "pengi"))).not.toBeNull();
+
+      await w.store.writeCredential(credential);
+      expect(await w.catalog.changeOptIn(ITEM, false)).toEqual({ ok: true });
+      await w.sync();
+
+      expect(await w.state()).toEqual(nothing);
+      expect(await exists(w.plugin)).toBe(false);
+      expect(await readdir(held(w))).toEqual([]);
+    });
+
+    it.each(["u1", "u2"])("drops the held copy when the account %s asks for the plugin of this name from another team", async (userId) => {
+      const w = await installed();
+      const mine = await edit(w);
+      await w.sync();
+      const credential = (await w.store.readCredential())!;
+      await w.store.writeCredential({ ...credential, account: { ...credential.account, userId } });
+      await w.store.writeManaged({ ...(await w.store.readManaged())!, optedIn: [{ teamId: "team-b", name: "pengi", userId }] });
+      live(version(w, 1, "other-team", "team-b"));
+
+      await w.sync();
+
+      expect(await readdir(held(w))).toEqual([]);
+      expect(await record(w)).toMatchObject({ teamId: "team-a" });
+      expect((await record(w)).held).toBeUndefined();
+      expect(await bytes(w.plugin)).toBe(mine);
+    });
+
+    it("uses the held copy with no server, and keeps it when the newer version cannot be read", async () => {
+      const w = await installed();
+      const mine = await edit(w);
+      await w.sync();
+      offline();
+      w.claude.plugins.length = 0;
+      await rm(w.copies.claude, { recursive: true, force: true });
+
+      await w.sync({ force: true });
+
+      expect(await bodies(w)).toEqual(all("team-1"));
+      expect(w.claude.plugins.map((row) => row.id)).toEqual([ID]);
+
+      live(version(w, 2, "team-2"));
+      panel!.always("team-catalog-get", { status: 500, body: {} });
+      const report = await w.sync({ force: true });
+
+      expect(report.issues).toEqual(["download_failed"]);
+      expect(await bodies(w)).toEqual(all("team-1"));
+      expect(await record(w)).toMatchObject({ version: 1, held: { version: 1 } });
+      expect(await bytes(w.plugin)).toBe(mine);
+    });
+
+    /** The held copy and its record go, and the tools run the version that the record names now. */
+    async function closed(w: World, expected: { version: number; updatedFrom?: number }, body: string) {
+      expect(await readdir(held(w))).toEqual([]);
+      const row = await record(w);
+      expect(row.held).toBeUndefined();
+      expect({ version: row.version, updatedFrom: row.updatedFrom }).toEqual({ updatedFrom: undefined, ...expected });
+      expect(await bodies(w)).toEqual(all(body));
+    }
+
+    it("closes an edit that was approved with the same content", async () => {
+      const w = await installed();
+      await edit(w);
+      await w.sync();
+      const next = version(w, 2, "mine");
+      for (const file of next.files) await writeAt(w.plugin, file.path, Buffer.from(file.content, "base64").toString("utf8"));
+      const mine = await bytes(w.plugin);
+      live(next);
+
+      await w.sync();
+
+      await closed(w, { version: 2, updatedFrom: 1 }, "mine");
+      expect(await bytes(w.plugin)).toBe(mine);
+    });
+
+    it("closes an edit that the member undid, at the same version and at a newer one", async () => {
+      const w = await installed();
+      const team = await bytes(w.plugin);
+      for (const [number, body] of [[1, "team-1"], [2, "team-2"]] as const) {
+        await edit(w);
+        live(version(w, number, body));
+        await w.sync();
+        expect((await record(w)).held).toBeDefined();
+        for (const file of version(w, 1, "team-1").files) await writeAt(w.plugin, file.path, Buffer.from(file.content, "base64").toString("utf8"));
+        expect(await bytes(w.plugin)).toBe(team);
+
+        await w.sync();
+
+        await closed(w, number === 1 ? { version: 1 } : { version: 2, updatedFrom: 1 }, body);
+      }
+    });
+
+    /** The buttons of the card, over the same store and panel. */
+    async function buttons(w: World, run: (changes: ReturnType<typeof createTeamChanges>, treeHash: string) => Promise<unknown>, after: () => Promise<unknown> = w.sync) {
+      const controller = new AbortController();
+      const changes = createTeamChanges({
+        store: w.store,
+        readSettings: async () => ({ origin: panel!.origin, deviceName: "laptop", instanceId: "inst-1" }),
+        api: createInventoryApi({ signal: controller.signal }),
+        paths: w.paths,
+        dataDir: join(tmp, "data"),
+        findGit: async () => GIT,
+        enqueue: w.enqueue,
+        reconcile: after,
+      });
+      const local = (await readLocalTeamTree(w.plugin, await record(w), process.platform))!;
+      expect(await run(changes, local.hash)).toEqual({ state: "ok" });
+      controller.abort();
+    }
+
+    it("closes the edit and drops the held copy when the member takes the team version", async () => {
+      const w = await installed();
+      await edit(w);
+      live(version(w, 2, "team-2"));
+      await w.sync();
+
+      await buttons(w, (changes, treeHash) => changes.discard({ ...ITEM, treeHash, serverVersion: 2 }));
+
+      await closed(w, { version: 2 }, "team-2");
+    });
+
+    /** An open edit and a version 2 that changes another file, so the edit can be merged with no conflict. */
+    async function mergeable() {
+      const w = await installed();
+      const next = version(w, 2, "team-1");
+      // Version 2 changes another file than the edit, so the merge has no conflict.
+      const added = w.publish(2, "team-1", "pengi", "team-a", [...hooks("team-1"), { path: "skills/added/SKILL.md", text: "new in 2" }]);
+      await writeAt(w.plugin, "skills/child/SKILL.md", "mine");
+      live(added);
+      panel!.always("team-catalog-history-get", { body: { code: 0, data: { version: { ...next.item, note: "", approved_by: null, request_id: null, changes: null }, files: version(w, 1, "team-1").files } } });
+      await w.sync();
+      expect(await record(w)).toMatchObject({ version: 1, held: { version: 2 } });
+      forget(w);
+      return w;
+    }
+    const merge = (changes: ReturnType<typeof createTeamChanges>, treeHash: string) => changes.mergeAccept({ ...ITEM, treeHash, serverVersion: 2, results: [], takes: [] });
+
+    it("keeps the held copy through a button when the sync after it cannot read the server", async () => {
+      const w = await mergeable();
+      let reads = -1;
+
+      await buttons(w, merge, async () => {
+        offline();
+        w.claude.plugins.length = 0;
+        await rm(w.copies.claude, { recursive: true, force: true });
+        const before = panel!.count("team-catalog-get");
+        await w.sync({ force: true });
+        reads = panel!.count("team-catalog-get") - before;
+      });
+
+      expect(reads).toBe(0);
+      expect(await record(w)).toMatchObject({ version: 2, held: { version: 2 } });
+      expect(await readdir(held(w))).toEqual(["pengi"]);
+      // Claude Code lost its copy and gets it again from the held version, with the file that version 2 added.
+      expect(w.claude.plugins.map((row) => row.id)).toEqual([ID]);
+      for (const tool of ALL) expect(Object.keys(await skillsIn(w.copies[tool])).sort(), tool).toEqual(["added", "child"]);
+    });
+
+    it("keeps the held copy after a merge that leaves the folder edited", async () => {
+      const w = await mergeable();
+
+      await buttons(w, merge);
+
+      expect(await readFile(join(w.plugin, "skills", "child", "SKILL.md"), "utf8")).toBe("mine");
+      expect(await record(w)).toMatchObject({ version: 2, held: { version: 2 } });
+      expect(await bodies(w)).toEqual(all("team-1"));
+      await hooksOfTheTeam(w, "team-1");
+      expect(commands(w)).toEqual(noCommand);
+    });
+
+    it("does no download, command or write in a second pass, also after a restart of the app", async () => {
+      const w = await installed();
+      const mine = await edit(w);
+      await w.sync();
+      forget(w);
+      const downloads = panel!.count("team-catalog-get");
+      const stamp = async () => (await stat(join(held(w), "pengi"))).ino;
+      const made = await stamp();
+      const file = await w.store.readManaged();
+
+      await w.sync();
+      await w.services().sync();
+
+      expect(panel!.count("team-catalog-get")).toBe(downloads);
+      expect(commands(w)).toEqual(noCommand);
+      expect(await stamp()).toBe(made);
+      expect(await w.store.readManaged()).toEqual(file);
+      expect(await bytes(w.plugin)).toBe(mine);
+    });
+
+    it("makes the held copy again when an older app wrote the record without it", async () => {
+      const w = await installed();
+      const mine = await edit(w);
+      await w.sync();
+      const file = (await w.store.readManaged())!;
+      await w.store.writeManaged({ ...file, catalogItems: file.catalogItems.map(({ held: _held, ...row }) => row) });
+      await writeAt(join(held(w), ".tmp-left"), "skills/child/SKILL.md", "staged and left");
+
+      await w.sync();
+
+      expect(await record(w)).toMatchObject({ held: { version: 1 } });
+      expect(await readdir(held(w))).toEqual(["pengi"]);
+      expect(await bytes(w.plugin)).toBe(mine);
+    });
+
+    it("writes and reads no held copy through a linked folder", async () => {
+      const w = await installed();
+      const mine = await edit(w);
+      const elsewhere = join(tmp, "elsewhere");
+      await mkdir(elsewhere, { recursive: true });
+      await symlink(elsewhere, join(w.home, ".agent-memory", "team-versions"));
+      const before = await toolCopies(w);
+
+      const report = await w.sync({ force: true });
+
+      expect(report.issues).toEqual(["write_failed"]);
+      expect(await readdir(elsewhere)).toEqual([]);
+      expect(await toolCopies(w)).toEqual(before);
+      expect(await bytes(w.plugin)).toBe(mine);
+    });
+
+    it("gives no tool a held copy that is reached through a link, and removes nothing through it", async () => {
+      const w = await installed();
+      const mine = await edit(w);
+      await w.sync();
+      const elsewhere = join(tmp, "elsewhere");
+      await rename(join(w.home, ".agent-memory", "team-versions"), elsewhere);
+      await symlink(elsewhere, join(w.home, ".agent-memory", "team-versions"));
+      w.claude.plugins.length = 0;
+      await rm(w.copies.claude, { recursive: true, force: true });
+
+      await w.managedHome.reconcileOnce({ force: true });
+
+      expect(await exists(w.copies.claude)).toBe(false);
+      expect(await bytes(w.plugin)).toBe(mine);
+
+      for (const file of version(w, 1, "team-1").files) await writeAt(w.plugin, file.path, Buffer.from(file.content, "base64").toString("utf8"));
+      await w.sync();
+
+      expect(await readdir(join(elsewhere, "plugins"))).toEqual(["pengi"]);
+    });
+
+    it("holds the team version by the recorded name when the member also changed the letter case of the folder", async () => {
+      const w = await installed();
+      // Only a disk that ignores case reads the two names as one folder.
+      const upper = join(dirname(w.plugin), "Pengi");
+      if (!(await exists(upper))) return;
+      await rename(w.plugin, join(dirname(w.plugin), "respelling"));
+      await rename(join(dirname(w.plugin), "respelling"), upper);
+      const mine = await edit(w);
+      live(version(w, 2, "team-2"));
+
+      await w.sync({ force: true });
+
+      expect(await readdir(dirname(w.plugin))).toEqual(["Pengi"]);
+      expect(await readdir(held(w))).toEqual(["pengi"]);
+      expect(await bodies(w)).toEqual(all("team-2"));
+      expect(await bytes(upper)).toBe(mine);
+    });
+
+    it("makes no held copy for a folder that only holds a compiled Python file, and repairs it", async () => {
+      const w = await installed();
+      await writeAt(w.plugin, "scripts/__pycache__/helper.cpython-313.pyc", "compiled");
+
+      await w.sync();
+
+      expect(await exists(join(held(w), "pengi"))).toBe(false);
+      expect(await bodies(w)).toEqual(all("team-1"));
+      expect((await record(w)).held).toBeUndefined();
+    });
+  });
+
   describe("the background check installs a new team version while the daemon runs", () => {
     type World = Awaited<ReturnType<typeof world>>;
     type Row = ReturnType<World["publish"]>;
@@ -706,11 +1258,13 @@ describe("a team plugin is installed only on request, kept up to date, and remov
       w.close();
     });
 
-    it("holds a copy the member edited: it writes nothing and does not run again", async () => {
+    it("holds a copy the member edited: the folder stays, the tools get the new version, and it does not run again", async () => {
       const w = await installed();
       await writeAt(w.plugin, "skills/child/SKILL.md", "mine");
       // An ordinary pass settles what the tools do with an edited folder, so only the new version is left to act on.
-      list(w.publish(1, "body-1"));
+      const first = w.publish(1, "body-1");
+      list(first);
+      get(first);
       await w.pass();
       w.claude.calls.length = 0;
       w.codex.calls.length = 0;
@@ -719,7 +1273,7 @@ describe("a team plugin is installed only on request, kept up to date, and remov
       const next = w.publish(2, "body-2");
       list(next);
       list(next);
-      // The pass reads the file lists of both versions to name removed skills; it installs nothing from them.
+      // One read of the new package serves the copy the app holds and the names of removed skills.
       get(next);
       panel!.queue("team-catalog-history-get", { body: { code: 0, data: { files: [] } } });
       const gets = getCount();
@@ -727,11 +1281,15 @@ describe("a team plugin is installed only on request, kept up to date, and remov
       await w.check.tick();
 
       expect(getCount() - gets).toBe(1);
-      expect(await onDisk(w)).toEqual(before);
+      expect((await onDisk(w)).team).toEqual(before.team);
       expect(await version(w)).toEqual(["pengi@1"]);
-      quiet(w);
+      for (const tool of ALL) expect((await skillsIn(w.copies[tool])).child, tool).toBe("body-2");
+      w.claude.calls.length = 0;
+      w.codex.calls.length = 0;
+      w.agy.calls.length = 0;
       list(next);
       await w.check.tick();
+      quiet(w);
       expect(w.passes()).toBe(3);
       expect(getCount() - gets).toBe(1);
       w.close();

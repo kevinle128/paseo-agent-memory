@@ -214,6 +214,8 @@ export interface TeamCard {
   myRequest: HubRequest | null;
   /** Catalog hash of the changed copy on this machine, or null when it is not changed. */
   localHash: string | null;
+  /** The team version that the tools run while the copy has changes, or null when the app does not know it. */
+  toolsVersion: number | null;
 }
 
 /** A request on an older version than the catalog's: the server refuses its approval, so no admin can take it. */
@@ -230,7 +232,9 @@ export type ChangeCardState =
   | { kind: "stale"; version: number; request: HubRequest }
   | { kind: "conflict"; version: number }
   /** A pending request on an older version than the catalog's, with no change left on this machine: no admin can approve it. */
-  | { kind: "overtaken"; request: HubRequest };
+  | { kind: "overtaken"; request: HubRequest }
+  /** The same request while the changes are on the catalog version, as after a merge: the member can send them again. */
+  | { kind: "resend"; version: number; request: HubRequest };
 
 export function changeCardState(card: Pick<TeamCard, "localChange" | "localVersion" | "version" | "myRequest" | "localHash">): ChangeCardState | null {
   const request = card.myRequest;
@@ -241,6 +245,7 @@ export function changeCardState(card: Pick<TeamCard, "localChange" | "localVersi
     const old = overtaken(request, card.version);
     if (behind && old) return { kind: "stale", version: card.version, request };
     if (!changed && old) return { kind: "overtaken", request };
+    if (old) return { kind: "resend", version: card.version, request };
     return { kind: "pending", request, canUpdate: changed && card.localHash !== null && card.localHash !== request.contentHash };
   }
   if (request?.status === "stale" && behind) return { kind: "stale", version: card.version, request };
@@ -790,6 +795,7 @@ export function buildHubScreen(input: HubScreenInput): HubScreenModel {
         note: item.note ?? "",
         myRequest: newestRequest(hub?.requests?.mine, item),
         localHash: entry?.local === "changed" ? (entry.localHash ?? null) : null,
+        toolsVersion: entry?.toolsVersion ?? null,
       };
     });
   // A managed plugin that Claude Code also installed is one group in the installed section, not two.

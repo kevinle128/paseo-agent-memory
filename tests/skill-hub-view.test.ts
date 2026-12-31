@@ -363,6 +363,8 @@ describe("Skill Hub view", () => {
     // The catalog moved on while the copy has changes: that is the conflict.
     expect(card([{ ...base, version: 3, local: "changed", localHash: HASH }]).localChange).toBe("conflict");
     expect(card([{ ...base, version: 4, updatedFrom: 3 }]).updatedFrom).toBe(3);
+    expect(card([{ ...base, version: 3, local: "changed", localHash: HASH, toolsVersion: 4 }]).toolsVersion).toBe(4);
+    expect(card([{ ...base, version: 3, local: "changed", localHash: HASH }]).toolsVersion).toBeNull();
     expect(card([], []).localChange).toBe("none");
     const mine = [request("tcreq-AAAAAAAAAAAA", 10), request("tcreq-BBBBBBBBBBBB", 30), request("tcreq-CCCCCCCCCCCC", 20), request("tcreq-DDDDDDDDDDDD", 99, "other-plugin")];
     expect(card([{ ...base, version: 4 }], mine).myRequest?.requestId).toBe("tcreq-BBBBBBBBBBBB");
@@ -374,7 +376,9 @@ describe("Skill Hub view", () => {
       changeCardState({ localChange, localVersion: localChange === "conflict" ? 1 : 2, version: 2, myRequest: { ...request, baseVersion }, localHash: localChange === "none" ? null : HASH })?.kind;
     expect(state("none", 1)).toBe("overtaken");
     expect(state("none", 2)).toBe("pending");
-    expect(state("changed", 1)).toBe("pending");
+    // The copy is on the server version after a merge: the request before it cannot be approved, so it does not wait.
+    expect(state("changed", 1)).toBe("resend");
+    expect(state("changed", 2)).toBe("pending");
     expect(state("conflict", 1)).toBe("stale");
     expect(savedCopy({ backup: "~/copy", localVersion: 2, version: 2 })).toBe("~/copy");
     expect(savedCopy({ backup: "~/copy", localVersion: 2, version: 3 })).toBeNull();

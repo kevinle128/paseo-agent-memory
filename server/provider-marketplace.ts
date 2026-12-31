@@ -9,6 +9,7 @@ import { changeCodexConfig, dropTrust, headerName, setTrust, splitSections, unes
 import { MARKETPLACE_NAME } from "./harness-paths";
 import { CODEX_MANIFEST, copyDifference, hashTree, installedVersion, isStrictlyInside, MANIFEST_FILES, PYTHON_GENERATED, readVersions } from "./local-tree";
 import { replaceWithCopy } from "./replace-folder";
+import { sameFolder } from "./team-catalog";
 import type { HooksOffReason, ToolAdapter, ToolCopy, ToolPlugin } from "./tool-flow";
 import type { WorkQueue } from "./work-queue";
 
@@ -19,7 +20,7 @@ export type ProviderRun = (argv: string[]) => Promise<string>;
 
 export interface ProviderPlugin {
   name: string;
-  /** The managed copy under `~/.agent-memory/plugins`, which the marketplace copy is made from. */
+  /** The folder under `~/.agent-memory` that the marketplace copy is made from: the plugin, or the held team version. */
   real: string;
   contentHash: string;
   modeHash: string;
@@ -30,6 +31,8 @@ interface MarketplaceInput {
   root: string;
   /** Intact team plugins this tool installs from the marketplace. */
   eligible: readonly ProviderPlugin[];
+  /** Plugins that the pass may not touch: their folder stays as it is, and so does their entry in the list. */
+  kept: readonly string[];
   /** True when a folder below `root` is not reached through a link. */
   guard: (target: string) => Promise<boolean>;
   platform: NodeJS.Platform;
@@ -93,38 +96,34 @@ async function readIfExists(file: string): Promise<string | null> {
   }
 }
 
-function manifest(tool: ProviderTool, plugins: readonly ProviderPlugin[]): { file: string; text: string } {
+const manifestFile = (tool: ProviderTool) => join(tool === "claude" ? ".claude-plugin" : join(".agents", "plugins"), "marketplace.json");
+
+function manifestText(tool: ProviderTool, names: readonly string[]): string {
   if (tool === "claude") {
-    return {
-      file: join(".claude-plugin", "marketplace.json"),
-      text: JSON.stringify(
-        {
-          name: MARKETPLACE_NAME,
-          owner: { name: "Agent-Memory" },
-          description: "Team plugins that Agent-Memory installs. Do not edit: Agent-Memory rewrites this file.",
-          plugins: plugins.map((plugin) => ({ name: plugin.name, source: `./plugins/${plugin.name}` })),
-        },
-        null,
-        2,
-      ),
-    };
-  }
-  return {
-    file: join(".agents", "plugins", "marketplace.json"),
-    text: JSON.stringify(
+    return JSON.stringify(
       {
         name: MARKETPLACE_NAME,
-        interface: { displayName: "Agent-Memory team" },
-        plugins: plugins.map((plugin) => ({
-          name: plugin.name,
-          source: { source: "local", path: `./plugins/${plugin.name}` },
-          policy: { installation: "AVAILABLE", authentication: "ON_INSTALL" },
-        })),
+        owner: { name: "Agent-Memory" },
+        description: "Team plugins that Agent-Memory installs. Do not edit: Agent-Memory rewrites this file.",
+        plugins: names.map((name) => ({ name, source: `./plugins/${name}` })),
       },
       null,
       2,
-    ),
-  };
+    );
+  }
+  return JSON.stringify(
+    {
+      name: MARKETPLACE_NAME,
+      interface: { displayName: "Agent-Memory team" },
+      plugins: names.map((name) => ({
+        name,
+        source: { source: "local", path: `./plugins/${name}` },
+        policy: { installation: "AVAILABLE", authentication: "ON_INSTALL" },
+      })),
+    },
+    null,
+    2,
+  );
 }
 
 /** True when `dest` is a real folder (not a link) whose files are the plugin's files. */
@@ -138,21 +137,27 @@ async function copyIsCurrent(dest: string, plugin: ProviderPlugin, platform: Nod
   }
 }
 
+/** True when `entry` is the folder of one of `names` under `dir`, in the same or another spelling. */
+async function isFolderOf(dir: string, entry: string, names: readonly string[]): Promise<boolean> {
+  if (names.includes(entry)) return true;
+  for (const name of names) if (await sameFolder(join(dir, entry), join(dir, name))) return true;
+  return false;
+}
+
 /**
- * Makes the marketplace folder list exactly `eligible`: one folder per plugin, a copy of the managed plugin,
- * and the manifest the tool reads. A link would not do: Claude Code refuses the paths inside a plugin that
- * resolve outside the marketplace folder, which would drop the hooks. The folder is owned by Agent-Memory,
- * so an entry that is not wanted is removed.
+ * Makes the marketplace folder list `eligible`: one folder per plugin, a copy of the managed plugin, and the
+ * manifest the tool reads. A link would not do: Claude Code refuses the paths inside a plugin that resolve
+ * outside the marketplace folder, which would drop the hooks. The folder is owned by Agent-Memory, so an entry
+ * that is neither wanted nor kept is removed. A kept folder is listed as it is. Returns the listed names.
  */
-async function writeMarketplace(input: MarketplaceInput): Promise<void> {
+async function writeMarketplace(input: MarketplaceInput): Promise<string[]> {
   const { root, tool, eligible } = input;
   const pluginsDir = join(root, "plugins");
   // Every folder this function writes in or removes from is checked first: none may be reached through a link.
   const guarded = async (target: string) => {
     if (!(await input.guard(target))) throw new Error("marketplace folder is reached through a link");
   };
-  const { file, text } = manifest(tool, eligible);
-  const target = join(root, file);
+  const target = join(root, manifestFile(tool));
   await guarded(join(pluginsDir, "probe"));
   await guarded(target);
   await mkdir(pluginsDir, { recursive: true });
@@ -161,11 +166,19 @@ async function writeMarketplace(input: MarketplaceInput): Promise<void> {
     await guarded(dest);
     if (!(await copyIsCurrent(dest, plugin, input.platform))) await replaceWithCopy(plugin.real, dest);
   }
-  const wanted = new Set(eligible.map((plugin) => plugin.name));
+  const wanted = eligible.map((plugin) => plugin.name);
+  const listed = [...wanted];
   for (const entry of await readdir(pluginsDir)) {
-    if (!wanted.has(entry)) await rm(join(pluginsDir, entry), { recursive: true, force: true });
+    if (await isFolderOf(pluginsDir, entry, wanted)) continue;
+    const dest = join(pluginsDir, entry);
+    if (!(await isFolderOf(pluginsDir, entry, input.kept))) await rm(dest, { recursive: true, force: true });
+    // The tool follows what the list names, so a link there is not named.
+    else if ((await lstat(dest)).isDirectory()) listed.push(entry);
   }
-  if ((await readIfExists(target)) === `${text}\n`) return;
+  // In the order of the catalog, so a plugin that goes from wanted to kept leaves the same bytes.
+  listed.sort((left, right) => left.localeCompare(right));
+  const text = manifestText(tool, listed);
+  if ((await readIfExists(target)) === `${text}\n`) return listed;
   await mkdir(dirname(target), { recursive: true });
   const temp = `${target}.${randomBytes(4).toString("hex")}.tmp`;
   try {
@@ -175,6 +188,7 @@ async function writeMarketplace(input: MarketplaceInput): Promise<void> {
     await rm(temp, { force: true }).catch(() => undefined);
     throw error;
   }
+  return listed;
 }
 
 function splitId(id: string): { name: string; marketplace: string } {
@@ -758,7 +772,7 @@ function createMarketplaceAdapter(tool: ProviderTool, deps: MarketplaceAdapterDe
     return run;
   };
   let incomplete = false;
-  /** The plugins that `open` wrote into the marketplace file. */
+  /** The plugins that `open` named in the marketplace file. */
   let written = new Set<string>();
   const codexHome = tool === "codex" ? deps.codexHome : undefined;
   const trust: CodexTrust | undefined = codexHome && deps.codexHooks ? { ...deps.codexHooks, codexHome, platform: deps.platform } : undefined;
@@ -769,12 +783,11 @@ function createMarketplaceAdapter(tool: ProviderTool, deps: MarketplaceAdapterDe
     ...(tool === "codex"
       ? { unsupportedCode: (plugin: ToolPlugin) => (plugin.hasCodexParts && !plugin.hasCodexManifest ? ("codex_manifest_missing" as const) : null) }
       : {}),
-    async open(wanted) {
+    async open(wanted, kept) {
       if (!run) return "cli_missing";
       // The commands below write the tool's own folders: they do not run when those lie behind a link.
       if (!(await deps.stateGuard())) throw new Error("tool folder is reached through a link");
-      await writeMarketplace({ tool, root: deps.root, eligible: wanted, guard: deps.guard, platform: deps.platform });
-      written = new Set(wanted.map((plugin) => plugin.name));
+      written = new Set(await writeMarketplace({ tool, root: deps.root, eligible: wanted, kept, guard: deps.guard, platform: deps.platform }));
       await register({ tool, root: deps.root }, run, deps);
       return "ready";
     },

@@ -34,6 +34,10 @@ import {
   SyncedPullInput,
   SyncedRestore,
   SyncedRestoreInput,
+  ImprovementApply,
+  ImprovementApplyInput,
+  ImprovementReject,
+  ImprovementRejectInput,
 } from "./skill-synced";
 import { AccountStatus } from "./status";
 import { TeamChangesInput, TeamChangesResult, TeamDiscardInput, TeamDiscardResult, TeamHistoryInput, TeamHistoryResult, TeamMergeAcceptInput, TeamMergeAcceptResult, TeamMergePrepareInput, TeamMergePrepareResult, TeamMergePreviewInput, TeamMergePreviewResult, TeamSendInput, TeamSendResult } from "./team-changes";
@@ -218,5 +222,7 @@ export const skillsSyncedMergePrepareRpc = defineRpc({ name: "skills.synced.merg
 export const skillsSyncedMergePreviewRpc = defineRpc({ name: "skills.synced.merge.preview", input: SyncedMergeAnswers, output: SyncedMergePreview });
 export const skillsSyncedMergeAcceptRpc = defineRpc({ name: "skills.synced.merge.accept", input: SyncedMergeAnswers, output: SyncedMergeAccept });
 /** The owner replaces one folder of this machine with the newest version, with a backup, and can go back. */
+export const skillsImprovementApplyRpc = defineRpc({ name: "skills.improvements.apply", input: ImprovementApplyInput, output: ImprovementApply });
+export const skillsImprovementRejectRpc = defineRpc({ name: "skills.improvements.reject", input: ImprovementRejectInput, output: ImprovementReject });
 export const skillsSyncedPullRpc = defineRpc({ name: "skills.synced.pull", input: SyncedPullInput, output: SyncedPull });
 export const skillsSyncedRestoreRpc = defineRpc({ name: "skills.synced.restore", input: SyncedRestoreInput, output: SyncedRestore });

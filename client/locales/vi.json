@@ -896,5 +896,100 @@
       "body": "Bản {{n}} là bản gộp của Bản {{a}} (máy này) và Bản {{b}} ({{machine}}). Máy này còn dùng Bản {{a}}. Bấm “Lấy bản mới” để dùng Bản {{n}}; thư mục hiện tại được lưu bản sao trước.",
       "changed": "Nếu bạn sửa skill trên máy này sau Bản {{a}}, hệ thống không thay gì và đề nghị “So sánh 2 bản” lại."
     }
+  },
+  "improve": {
+    "tag": "Gợi ý sửa skill",
+    "open": "Xem gợi ý",
+    "mark": "{{count}} gợi ý sửa",
+    "adminNote": "Bạn đang xem skill của {{name}}. Admin đọc được gợi ý, nhưng chỉ {{name}} duyệt hoặc từ chối được.",
+    "card": {
+      "repeats": "Lỗi này lặp lại trong {{count}} phiên của bạn.",
+      "correctedOne": "Trong một phiên, bạn đã sửa lại agent.",
+      "corrected": "Trong {{count}} phiên, bạn đã sửa lại agent.",
+      "lines": "Hệ thống đề nghị sửa {{count}} dòng.",
+      "rate": "{{uses}} trong {{judged}} lần dùng gặp lỗi này"
+    },
+    "title": "Gợi ý sửa {{name}}",
+    "versionTag": "bản {{n}}",
+    "waitsYou": "Chờ bạn quyết định",
+    "waitsOwner": "Chờ {{name}} quyết định",
+    "whose": "Skill riêng của {{name}}",
+    "what": "Sửa gì",
+    "change": "Bản {{from}} → bản {{to}} · {{count}} dòng thay đổi",
+    "permission": "Bản sửa này đổi quyền của skill: skill được phép chạy lệnh trên máy bạn. Hãy chắc là bạn muốn vậy.",
+    "fields": "Bản sửa này đổi phần cần chú ý của skill: {{fields}}. Hãy chắc là bạn muốn vậy.",
+    "why": "Vì sao",
+    "kind": {
+      "outdated_command": "Lệnh trong skill đã cũ",
+      "missing_step": "Skill thiếu một bước",
+      "wrong_order": "Các bước trong skill sai thứ tự",
+      "unclear_text": "Chữ trong skill chưa rõ"
+    },
+    "rate": "{{uses}} trong {{judged}} lần dùng bản {{n}} gặp lỗi này.",
+    "usesTitle": "Các phiên gặp lỗi này",
+    "correctedTitle": "Phiên bạn đã sửa lại agent",
+    "usesGone": "Các phiên này đã bị xoá nên không xem lại được. Bạn vẫn có thể đọc thay đổi ở trên và quyết định.",
+    "goal": "Việc xong không?",
+    "goalValue": {
+      "yes": "Có",
+      "no": "Không"
+    },
+    "follow": "Có theo skill không?",
+    "followValue": {
+      "full": "Làm theo đủ",
+      "broken": "Bỏ hoặc làm sai bước bắt buộc",
+      "not_used": "Gần như không dùng"
+    },
+    "goodTitle": "Các lần skill chạy tốt",
+    "readOnly": "Bạn chỉ đọc được. Đây là skill riêng của {{name}}, nên chỉ {{name}} duyệt hoặc từ chối được.",
+    "untested": "Hệ thống chưa tự thử bản sửa này. Bạn đọc kỹ trước khi duyệt.",
+    "kit": "Nếu skill này do một bộ cài sẵn đưa vào máy, sau khi sửa, nó có thể không nhận bản cập nhật của bộ đó nữa, hoặc bị bản cập nhật ghi đè.",
+    "elsewhere": "Skill này nằm ở máy {{machine}}. Mở Skill Hub trên máy đó để duyệt.",
+    "notHere": "Máy này chưa có bản {{n}} của skill. Lấy bản mới ở “Quản lý Skill” rồi duyệt.",
+    "plan": "Khi bạn duyệt: hệ thống cất bản cũ, sửa skill cho {{tools}} trên máy này, rồi gửi bản mới lên server.",
+    "and": "và",
+    "approve": "Duyệt",
+    "reject": "Từ chối",
+    "rejectWhy": "Vì sao bạn từ chối?",
+    "rejectExample": "Ví dụ: lệnh mới chỉ có ở nhánh dev",
+    "rejectSend": "Từ chối gợi ý",
+    "cancel": "Huỷ",
+    "reasonNeeded": "Cần có lý do.",
+    "rejected": "Đã từ chối. Skill giữ nguyên.",
+    "yourReason": "Lý do của bạn: “{{reason}}”.",
+    "rejectedNext": "Hệ thống chỉ viết gợi ý khác cho bản này khi có thêm 3 phiên gặp lỗi mới, và nó sẽ đọc lý do này.",
+    "rejectFailed": "Không gửi được lời từ chối. Hãy thử lại.",
+    "done": "Đã sửa {{name}}",
+    "folderDone": "{{tool}} trên máy này: đã dùng bản mới.",
+    "folder": {
+      "changed": "{{tool}} trên máy này: chưa sửa, vì thư mục đã đổi từ lúc có gợi ý. Bản đang có được giữ nguyên.",
+      "link": "{{tool}} trên máy này: chưa sửa, vì thư mục skill là một đường dẫn tắt.",
+      "missing": "{{tool}} trên máy này: chưa sửa, vì không tìm thấy thư mục skill.",
+      "read_only": "{{tool}} trên máy này: chưa sửa, vì không được phép ghi vào thư mục skill.",
+      "write_failed": "{{tool}} trên máy này: chưa sửa, vì không ghi được.",
+      "unknown": "{{tool}} trên máy này: không rõ đã sửa hay chưa. Hãy xem lại thư mục skill."
+    },
+    "none": {
+      "changed": "Skill đã đổi trên máy từ lúc có gợi ý. Chưa ghi gì.",
+      "changedNext": "Gợi ý này sẽ hết hiệu lực ở lần đồng bộ sau. Bản bạn đang có được giữ nguyên.",
+      "link": "Không ghi được vì thư mục skill là một đường dẫn tắt. Chưa ghi gì.",
+      "missing": "Không tìm thấy thư mục skill trên máy. Chưa ghi gì.",
+      "read_only": "Không được phép ghi vào thư mục skill. Chưa ghi gì.",
+      "write_failed": "Không ghi được vào thư mục skill. Chưa ghi gì.",
+      "unknown": "Không rõ đã sửa hay chưa. Hãy xem lại thư mục skill rồi thử lại."
+    },
+    "error": {
+      "gone": "Gợi ý này không còn chờ nữa. Chưa ghi gì.",
+      "not_here": "Máy này không có bản của gợi ý. Chưa ghi gì.",
+      "not_owner": "Chỉ chủ skill duyệt được. Chưa ghi gì.",
+      "read_failed": "Không đọc được từ server. Chưa ghi gì."
+    },
+    "sent": "Server đã có bản {{n}}.",
+    "notSent": "Đã sửa trên máy. Sẽ gửi lên server ở lần đồng bộ sau.",
+    "nextOpen": "Có hiệu lực từ lần mở skill tiếp theo.",
+    "kept": "Bản cũ đã được cất trên máy này.",
+    "back": "Quay lại bản trước",
+    "wentBack": "Đã quay lại bản {{n}} trên máy này.",
+    "stillOnServer": "Bản {{n}} vẫn ở trên server."
   }
 }

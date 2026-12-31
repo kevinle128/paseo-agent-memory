@@ -102,6 +102,16 @@ Manage skills > Plugin also lists **Skills of teammates**: the personal skills o
 - Core drives both sides with a `skill-copies` frame on the device channel. On that frame and on each channel open the plugin lists its copies and does the open work, so a restart or a lost frame needs nothing from the user. An install is recorded in `<plugin data>/skill-copies.json` before the folder is moved in, so a crash or a second plugin process does not install twice.
 - A server without skill copy shows none of this. The plugin asks again when the channel next opens.
 
+## Suggestions for a personal skill
+
+When the server suggests a change of the `SKILL.md` of one of your synced skills, the Inbox of the Skill Hub shows a card, and the row of the skill under Manage skills has a mark. The suggestion shows the change (this needs `git` on the daemon search path), the reason and the sessions behind it. The system does not try the change first.
+
+- **Approve** writes the suggested text into each folder of this machine (Claude Code, Codex and so on) that is still as the last sync left it. The plugin keeps a backup in `<plugin data>/skill-backups/` first, and changes only `SKILL.md`. It writes nothing into a folder that changed, is a link, is missing or is read-only. The folder is then synced, and the server takes it as the new version.
+- **Go back to the previous version** puts the folder back from the backup, while the folder is still as the approval left it.
+- **Reject** needs a reason.
+- A team admin can read the suggestions of another person under Manage skills, but only the owner decides.
+- A server without suggestions shows none of this.
+
 ## Send a change to a team plugin
 
 A team plugin copy that you or an agent edited in `~/.agent-memory/plugins/<plugin>/` shows on its card in Skill Hub as changed on this machine. **Review and send** opens a git-style view of the changes (files grouped by skill, added/modified/deleted, line numbers) against the version the copy started from, and sends them as a change request that a team admin approves. While the request waits, **Update request** replaces it with the current files (Core withdraws the older one), and **Withdraw** cancels it. **Discard my changes** saves your copy and then puts the server version back; it refuses when the folder changed after you looked at it (see [The saved copy](#the-saved-copy)). The diff needs `git` on the daemon search path; without it the view says so, and sending still works.

@@ -9,7 +9,7 @@ import {
   type LocalInventoryRow,
 } from "../shared/inventory";
 import { SkillCopyRow, TeamSkill } from "../shared/skill-copies";
-import { SyncedItem, type SyncedAction, type SyncedActionRefusal } from "../shared/skill-synced";
+import { ImprovementRow, SyncedItem, type SyncedAction, type SyncedActionRefusal } from "../shared/skill-synced";
 import { SYNC_SEND_TIMEOUT_MS, SyncAnswer } from "../shared/skill-sync";
 import { buildReplacePayload, type ScannedSkill } from "./skill-scanner";
 
@@ -745,6 +745,40 @@ export function createInventoryApi(opts: InventoryApiOptions) {
         console.error("sync/list failed (bad_response)");
         return { error: "unavailable" };
       }
+    },
+
+    /**
+     * The waiting suggestions for the copies of one person in one team, or null when they cannot be read. A server or
+     * a Panel without the route has none. A row that this build cannot read is left out.
+     */
+    async listSkillImprovements(origin: string, instanceId: string, key: string, teamId: string, ownerUserId: string): Promise<ImprovementRow[] | null> {
+      let answer;
+      try {
+        const body = { user_key: key, team_id: teamId, owner_user_id: ownerUserId };
+        answer = await send("improvements/list", `${origin}/api/v1/skill/improvements/list`, instanceId, key, body);
+      } catch {
+        return null;
+      }
+      const envelope = Envelope.safeParse(answer.json);
+      const code = envelope.success ? envelope.data.code : undefined;
+      if (answer.status === 404 || code === 404) return [];
+      try {
+        if (answer.status === 200 && code === 0) return rowsOf(envelope.data!.data, ImprovementRow);
+      } catch {
+        // A success with no list of items.
+      }
+      console.error(`improvements/list failed (${code === 0 ? "bad_response" : kindFor(answer.status, answer.json)})`);
+      return null;
+    },
+
+    /** Turns a waiting suggestion down, with the reason of the person; false when the server did not take it. */
+    async rejectSkillImprovement(
+      origin: string,
+      instanceId: string,
+      key: string,
+      body: { team_id: string; proposal_id: string; user_id: string; reason: string },
+    ): Promise<boolean> {
+      return "data" in (await syncCall("proposals/reject", origin, instanceId, key, body));
     },
 
     /**

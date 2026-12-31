@@ -109,6 +109,44 @@ export type SyncedPeople = z.infer<typeof SyncedPeople>;
 const LocalMark = z.object({ teamId: z.string(), harness: z.string(), rootKind: z.string(), relativePath: z.string() });
 export type LocalMark = z.infer<typeof LocalMark>;
 
+/** One judged use of a skill behind a suggestion. Core field names are kept. */
+const ImprovementUse = z.object({
+  at_ms: z.number(),
+  tool: z.string(),
+  task: z.string(),
+  goal: z.string(),
+  follow: z.string(),
+  /** The person corrected the agent in this use. */
+  corrected: z.boolean(),
+  step: z.string().nullable(),
+  problem: z.string().nullable(),
+  note: z.string().nullable(),
+});
+export type ImprovementUse = z.infer<typeof ImprovementUse>;
+
+const improvement = {
+  proposal_id: z.string(),
+  skill_id: z.string(),
+  name: z.string(),
+  base_version: z.number(),
+  /** True only for the owner of the copy. */
+  can_decide: z.boolean(),
+  reason: z.string(),
+  kind: z.string(),
+  numbers: z.object({ sessions: z.number(), uses: z.number(), judged: z.number() }),
+  uses: z.array(ImprovementUse),
+  good_uses: z.array(z.object({ at_ms: z.number(), tool: z.string(), task: z.string() })),
+  protected_fields: z.array(z.string()),
+};
+
+/** A waiting suggestion as Core gives it, with the whole SKILL.md before and after. */
+export const ImprovementRow = z.object({ ...improvement, old_content: z.string(), new_content: z.string() });
+export type ImprovementRow = z.infer<typeof ImprovementRow>;
+
+/** The suggestion as the screens get it: the change as a diff, so no file text goes to them or comes back. */
+export const Improvement = z.object({ ...improvement, changes: ChangeSet.optional(), diff_error: z.enum(["git_missing", "diff_failed"]).optional() });
+export type Improvement = z.infer<typeof Improvement>;
+
 export const SyncedList = z.discriminatedUnion("state", [
   z.object({ state: z.literal("signed_out") }),
   /** The caller may not read this person in any team. */
@@ -126,6 +164,8 @@ export const SyncedList = z.discriminatedUnion("state", [
         /** Absent when the read of this team failed; `error` then says how. */
         items: z.array(SyncedItem).optional(),
         error: z.enum(["refused", "unavailable"]).optional(),
+        /** The waiting suggestions for these copies; absent when there is none. */
+        improvements: z.array(Improvement).optional(),
       }),
     ),
     /** Folders of this machine that still have to be sent, and folders that the server stopped. Own list only. */
@@ -239,3 +279,31 @@ export type SyncedPull = z.infer<typeof SyncedPull>;
 
 export const SyncedRestore = z.discriminatedUnion("state", [z.object({ state: z.literal("ok") }), z.object({ state: z.literal("error"), code: PullRefusal })]);
 export type SyncedRestore = z.infer<typeof SyncedRestore>;
+
+/** The ids only: the plugin reads the suggestion from the server again before it writes. */
+export const ImprovementApplyInput = SyncedActionInput.extend({ proposalId: z.string().min(1).max(128) });
+export type ImprovementApplyInput = z.infer<typeof ImprovementApplyInput>;
+
+export const IMPROVEMENT_REASON_MAX = 1000;
+export const ImprovementRejectInput = ImprovementApplyInput.extend({ reason: z.string().trim().min(1).max(IMPROVEMENT_REASON_MAX) });
+export type ImprovementRejectInput = z.infer<typeof ImprovementRejectInput>;
+
+export const ImprovementReject = z.object({ ok: z.boolean() });
+export type ImprovementReject = z.infer<typeof ImprovementReject>;
+
+/** `already`: the folder held the suggested text, so nothing was written. */
+const ImprovementFolderResult = z.enum(["written", "already", "changed", "link", "missing", "read_only", "write_failed", "unknown"]);
+export type ImprovementFolderResult = z.infer<typeof ImprovementFolderResult>;
+
+export const ImprovementApply = z.discriminatedUnion("state", [
+  z.object({
+    state: z.literal("ok"),
+    /** `pulledHash`: a written folder as the approval left it; the way back checks that it is still so. */
+    folders: z.array(z.object({ folder: SyncedFolderKey, result: ImprovementFolderResult, pulledHash: TreeHash.optional() })),
+    /** The version that the server made of these folders; null while it does not have them. */
+    version: z.number().nullable(),
+  }),
+  /** `gone`: the suggestion does not wait any more. `not_here`: no folder of this machine has its version. */
+  z.object({ state: z.literal("error"), code: z.enum(["gone", "not_here", "not_owner", "read_failed"]) }),
+]);
+export type ImprovementApply = z.infer<typeof ImprovementApply>;

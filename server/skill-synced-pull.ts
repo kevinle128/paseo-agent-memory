@@ -3,9 +3,20 @@
  * replaced when it is as the last sync, or the pull, left it, and a backup of it is made first. The files that a sync
  * never sends stay in it. The folder is then reported to the hub.
  */
-import { cp, mkdir, mkdtemp, readdir, rm, rmdir, stat, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { access, cp, lstat, mkdir, mkdtemp, readdir, readFile, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join, posix } from "node:path";
-import type { SyncedFolder, SyncedPull, SyncedPullInput, SyncedRestore, SyncedRestoreInput } from "../shared/skill-synced";
+import type {
+  ImprovementApply,
+  ImprovementApplyInput,
+  ImprovementFolderResult,
+  SyncedFolder,
+  SyncedFolderKey,
+  SyncedPull,
+  SyncedPullInput,
+  SyncedRestore,
+  SyncedRestoreInput,
+} from "../shared/skill-synced";
 import { replaceWithCopy } from "./replace-folder";
 import type { LocalFolder, OwnCopy, SyncedContext } from "./skill-synced";
 import { syncPaths } from "./skill-sync-read";
@@ -16,6 +27,13 @@ interface Found {
   row: SyncedFolder;
   /** Null: the folder is not on this machine any more. */
   place: LocalFolder | null;
+}
+
+/** What an approval did with one folder. `hash`: what the folder holds now, when it has the suggested text. */
+interface Applied {
+  folder: SyncedFolderKey;
+  result: ImprovementFolderResult;
+  hash?: string;
 }
 
 /** The backups of one folder that are kept. */
@@ -83,6 +101,22 @@ export function createSyncedPull(context: SyncedContext) {
     }
   }
 
+  /**
+   * Builds the new folder with `fill`, backs the present one up and exchanges the two, unless the folder is not as
+   * `before` any more: then it stays, and the answer is null.
+   */
+  function exchange(folder: SyncedPullInput["folder"], place: LocalFolder, before: string, fill: (staged: string) => Promise<void>) {
+    return scratch(async (staged) => {
+      await fill(staged);
+      const where = backupPlace(folder);
+      const backup = await backUp(place.dir, where);
+      if ((await place.hash()) !== before) return null;
+      await replaceWithCopy(staged, place.dir, { keepLinks: true });
+      await prune(where);
+      return { backup };
+    });
+  }
+
   /** The owner's copy and the folder of this machine that the call names. */
   async function folderOf({ teamId, skillId, folder }: SyncedPullInput, workspaces: readonly string[]): Promise<Found | { code: "not_owner" | "read_failed" }> {
     const copy = await context.owned(teamId, skillId);
@@ -143,22 +177,17 @@ export function createSyncedPull(context: SyncedContext) {
     try {
       // Before any write: a file that exists nowhere else must not leave, so it is not replaced by one of the version.
       if (meets((await syncPaths(place.dir)).unsent, files.map((file) => file.path))) return { state: "error", code: "write_failed" };
-      return await scratch(async (staged) => {
+      // An edit made while the version was read keeps the folder as it is.
+      const swapped = await exchange(input.folder, place, last, async (staged) => {
         await mkdir(staged);
         for (const file of files) {
           const path = join(staged, ...file.path.split("/"));
           await mkdir(dirname(path), { recursive: true });
           await writeFile(path, file.bytes, { mode: file.executable ? 0o755 : 0o644 });
         }
-        const where = backupPlace(input.folder);
-        const backup = await backUp(place.dir, where);
         await carry(place.dir, staged);
-        // An edit made while the version was read keeps the folder as it is.
-        if ((await place.hash()) !== last) return changed;
-        await replaceWithCopy(staged, place.dir, { keepLinks: true });
-        await prune(where);
-        return done((await place.hash()) ?? hashTeamCatalogFiles(files), backup);
       });
+      return swapped ? done((await place.hash()) ?? hashTeamCatalogFiles(files), swapped.backup) : changed;
     } catch (error) {
       return failed(error, place, last);
     }
@@ -173,7 +202,6 @@ export function createSyncedPull(context: SyncedContext) {
     if (!place || (await place.hash()) !== input.pulledHash) return changed;
     try {
       const where = backupPlace(input.folder);
-      // Chosen before the present folder is backed up, which makes a newer one.
       const last = (await backupsOf(where)).at(-1);
       if (!last) throw new Error("no backup");
       const kept = join(backupsDir(), last, where.label, where.inside);
@@ -181,20 +209,99 @@ export function createSyncedPull(context: SyncedContext) {
       const { sent } = await syncPaths(kept);
       // Before any write, as for a pull.
       if (meets((await syncPaths(place.dir)).unsent, sent)) return { state: "error", code: "write_failed" };
-      return await scratch<SyncedRestore>(async (staged) => {
+      // `last` was chosen before the present folder is backed up, which makes a newer one.
+      const swapped = await exchange(input.folder, place, input.pulledHash, async (staged) => {
         await mkdir(staged);
-        await backUp(place.dir, where);
         for (const path of sent) await copyPath(kept, staged, path);
         await carry(place.dir, staged);
-        if ((await place.hash()) !== input.pulledHash) return changed;
-        await replaceWithCopy(staged, place.dir, { keepLinks: true });
-        await prune(where);
-        report(copy);
-        return { state: "ok" };
       });
+      if (!swapped) return changed;
+      report(copy);
+      return { state: "ok" };
     } catch (error) {
       return failed(error, place, input.pulledHash);
     }
+  }
+
+  /**
+   * Writes the suggested SKILL.md into one folder that is still as the last sync left it. Every other file stays byte
+   * for byte, as the new folder is a copy of the present one.
+   */
+  async function applyTo(row: SyncedFolder, judged: Buffer, text: Buffer, workspaces: readonly string[]): Promise<Applied> {
+    const folder = { harness: row.harness, rootKind: row.root_kind, relativePath: row.relative_path };
+    const answer = (result: ImprovementFolderResult, hash?: string | null): Applied => ({ folder, result, ...(hash ? { hash } : {}) });
+    const place = await context.locate(folder, workspaces);
+    if (await context.linked(folder, workspaces, place)) return answer("link");
+    if (!place) return answer("missing");
+    const file = join(place.dir, "SKILL.md");
+    const info = await lstat(file).catch(() => null);
+    // A write through a linked SKILL.md would change a file outside the folder.
+    if (info?.isSymbolicLink()) return answer("link");
+    const present = await place.hash();
+    const current = await readFile(file).catch(() => null);
+    // A second press finds the suggested text: nothing is written, and the folder is only reported again.
+    if (current?.equals(text)) return answer("already", present);
+    const last = row.folder_hashes.at(-1);
+    // The folder is as the last sync left it, and SKILL.md is the very text that the suggestion was made from.
+    if (present === null || present !== last || !current?.equals(judged)) return answer("changed");
+    // The exchange would also replace a read-only folder, so its bits are asked for first.
+    try {
+      await Promise.all([access(place.dir, constants.W_OK), access(file, constants.W_OK)]);
+    } catch {
+      return answer("read_only");
+    }
+    try {
+      const swapped = await exchange(folder, place, last, async (staged) => {
+        await cp(place.dir, staged, { recursive: true, verbatimSymlinks: true });
+        await writeFile(join(staged, "SKILL.md"), text);
+      });
+      return swapped ? answer("written", await place.hash()) : answer("changed");
+    } catch (error) {
+      return answer((await failed(error, place, last)).code);
+    }
+  }
+
+  /** The suggestion is read from the server again, so only its own text is written and only the owner can write it. */
+  async function decideApply({ teamId, skillId, proposalId }: ImprovementApplyInput, workspaces: readonly string[]) {
+    const refused = (code: Extract<ImprovementApply, { state: "error" }>["code"]) => ({ state: "error" as const, code });
+    const copy = await context.owned(teamId, skillId);
+    if ("code" in copy) return refused(copy.code);
+    const rows = await context.improvements(copy.account, teamId, copy.account.userId);
+    if (!rows) return refused("read_failed");
+    const found = rows.find((row) => row.proposal_id === proposalId && row.skill_id === skillId && row.can_decide);
+    if (!found || found.base_version !== copy.item.version) return refused("gone");
+    const here = copy.item.folders.filter((row) => row.machine_id === copy.machineId && row.present && row.synced_version === found.base_version);
+    if (here.length === 0) return refused("not_here");
+    const judged = Buffer.from(found.old_content, "utf8");
+    const text = Buffer.from(found.new_content, "utf8");
+    const folders: Applied[] = [];
+    for (const row of here) folders.push(await applyTo(row, judged, text, workspaces));
+    return { state: "ok" as const, copy, base: found.base_version, folders };
+  }
+
+  async function applyImprovement(input: ImprovementApplyInput, workspaces: readonly string[]): Promise<ImprovementApply> {
+    // All folders are written in one turn: a report in between would make the next folder look behind.
+    const done = await context.enqueue(() => decideApply(input, workspaces));
+    if (done.state === "error") return done;
+    const { copy, base, folders } = done;
+    const sent = folders.filter((row) => row.hash !== undefined);
+    for (const { folder } of sent) await context.report(copy, input.teamId, folder, workspaces);
+    // A report never fails, so only the list of the server tells whether it took the folders.
+    const after = sent.length > 0 ? await context.owned(input.teamId, input.skillId) : null;
+    const versions = sent.map(({ folder, hash }) => {
+      const row = after && !("code" in after)
+        ? after.item.folders.find(
+            (item) => item.machine_id === after.machineId && item.harness === folder.harness && item.root_kind === folder.rootKind && item.relative_path === folder.relativePath,
+          )
+        : undefined;
+      return row && row.folder_hashes.at(-1) === hash && row.synced_version !== null && row.synced_version > base ? row.synced_version : null;
+    });
+    const taken = versions.length > 0 && versions.every((version) => version !== null);
+    return {
+      state: "ok",
+      folders: folders.map(({ folder, result, hash }) => ({ folder, result, ...(result === "written" && hash ? { pulledHash: hash } : {}) })),
+      version: taken ? Math.max(...(versions as number[])) : null,
+    };
   }
 
   /** One write at a time, with the other writers of the skill folders. The report comes after, so a send holds none. */
@@ -206,6 +313,7 @@ export function createSyncedPull(context: SyncedContext) {
   }
 
   return {
+    applyImprovement,
     pull: (input: SyncedPullInput, workspaces: readonly string[]) => write(input, workspaces, (report) => pull(input, workspaces, report)),
     restore: (input: SyncedRestoreInput, workspaces: readonly string[]) => write(input, workspaces, (report) => restore(input, workspaces, report)),
   };

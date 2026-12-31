@@ -25,6 +25,7 @@ import {
   TEAM_SKILLS_QUERY_KEY,
 } from "./query-keys";
 import { CopySkillDialog } from "./copy-skill-dialog";
+import { ImprovementDialog } from "./improvement-dialog";
 import { SkillInbox } from "./skill-inbox";
 import { useSkillCopies } from "./skill-notices";
 import { SyncedDialog, type SyncedDialogTarget } from "./synced-dialog";
@@ -58,6 +59,7 @@ import {
   teamSkillRows,
   skillHistory,
   skillHubLocation,
+  type ImprovementTarget,
   type InboxFilter,
   type PeriodDays,
   type ScopeFilter,
@@ -339,6 +341,8 @@ export function SkillHubScreen({
   // The merge of two lines that is open over the compare, and the last push of one.
   const [syncedMerge, setSyncedMerge] = useState<(SyncedMergeTarget & { session: string }) | null>(null);
   const [pushedMerge, setPushedMerge] = useState<(PushedMerge & { session: string }) | null>(null);
+  // The suggestion that is open, from a row or from a card; `fromInbox` brings the Inbox back.
+  const [improving, setImproving] = useState<{ target: ImprovementTarget; owner: string; fromInbox: boolean; session: string } | null>(null);
   // The folder whose pull is asked or shown, from a row or from a card; `fromInbox` brings the Inbox back.
   const [pulling, setPulling] = useState<(PullTarget & { teamId: string; fromInbox: boolean; session: string }) | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -402,6 +406,7 @@ export function SkillHubScreen({
     setHistoryTarget(null);
     setDiscardFailed({});
     setPullFailedKey((current) => (current === sessionKey ? current : null));
+    setImproving((current) => (current?.session === sessionKey ? current : null));
     setSyncedDialog((current) => (current?.session === sessionKey ? current : null));
     setSyncedMerge((current) => (current?.session === sessionKey ? current : null));
     setPushedMerge((current) => (current?.session === sessionKey ? current : null));
@@ -1448,6 +1453,7 @@ export function SkillHubScreen({
             onCompare={(teamId, pair) => setSyncedDialog({ view: "compare", teamId, pair, fromInbox: false, session: sessionKey })}
             pushed={pushedMerge?.session === sessionKey && chosenPerson === selfId ? pushedMerge : null}
             onPull={(teamId, target) => setPulling({ ...target, teamId, fromInbox: false, session: sessionKey })}
+            onImprove={(target) => setImproving({ target, owner: chosenName ?? "", fromInbox: false, session: sessionKey })}
           />
         ) : null}
       </View>
@@ -1666,6 +1672,11 @@ export function SkillHubScreen({
               setInboxOpen(false);
               setSyncedDialog({ view, teamId: card.teamId, pair: card.pair, fromInbox: true, session: sessionKey });
             }}
+            onImprove={(card) => {
+              setInboxOpen(false);
+              // A card of the Inbox is of the person who is signed in.
+              setImproving({ target: card.target, owner: self!.username, fromInbox: true, session: sessionKey });
+            }}
             onPull={(card) => {
               setInboxOpen(false);
               setPulling({ ...card.pull, teamId: card.teamId, fromInbox: true, session: sessionKey });
@@ -1683,6 +1694,16 @@ export function SkillHubScreen({
           if (syncedDialog?.fromInbox) setInboxOpen(true);
           setSyncedDialog(null);
         }}
+      />
+      <ImprovementDialog
+        target={improving?.session === sessionKey ? improving.target : null}
+        owner={improving?.owner ?? ""}
+        styles={styles}
+        onClose={() => {
+          if (improving?.fromInbox) setInboxOpen(true);
+          setImproving(null);
+        }}
+        onChanged={() => queryClient.invalidateQueries({ queryKey: [...hubKey, "synced"] })}
       />
       <SyncedPullDialog
         target={pulling?.session === sessionKey ? pulling : null}

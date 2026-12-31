@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.25.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.24.0...v0.25.0) (2026-12-31)
+
+
+### Features
+
+* approve, reject and undo a suggested change of a personal skill ([#135](https://github.com/kevinle128/paseo-agent-memory/issues/135)) ([fb5631f](https://github.com/kevinle128/paseo-agent-memory/commit/fb5631feca304e5ea21ab201b478ab6bca11916b))
+
 ## [0.24.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.23.0...v0.24.0) (2026-12-31)
 
 

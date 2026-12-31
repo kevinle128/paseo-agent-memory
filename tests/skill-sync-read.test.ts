@@ -60,6 +60,13 @@ describe("the folder that is sent", () => {
     expect(h.lastEvents()[0]?.folder_hash).toBe(expected);
   });
 
+  it("keeps compiled Python files, unlike a team plugin upload", async () => {
+    const files = { "SKILL.md": "# alpha\n", "__pycache__/helper.cpython-313.pyc": "generated", "loose.pyc": "generated" };
+    await h.use(await h.skill("alpha", files));
+    expect(sentPaths()).toEqual(["SKILL.md", "__pycache__/helper.cpython-313.pyc", "loose.pyc"]);
+    expect(sent().folder_hash).toBe(hashTeamCatalogFiles(Object.entries(files).map(([path, text]) => ({ path, bytes: Buffer.from(text), executable: false }))));
+  });
+
   it("has the server's hash for names whose order differs by case or folder", async () => {
     const files = { "B.md": "B", "SKILL.md": "# alpha\n", "a.md": "a", "a/z.md": "z" };
     await h.use(await h.skill("alpha", files));

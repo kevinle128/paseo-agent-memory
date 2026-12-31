@@ -1,5 +1,5 @@
 import { lstat, realpath } from "node:fs/promises";
-import { FILE_MANAGER_JUNK } from "./local-tree";
+import { FILE_MANAGER_JUNK, PYTHON_GENERATED } from "./local-tree";
 import { decodePayload, readPublishFiles, walkPublishFiles } from "./publish-local";
 import { collectInstalledTree, hashDiskTree, hashTeamCatalogFiles, type PreparedCatalogFile } from "./team-catalog";
 import type { ManagedCatalogItem } from "./store";
@@ -17,7 +17,8 @@ export interface LocalTeamTree {
 
 /**
  * The state of the folder of an installed team plugin, read the way a request reads it, minus file-manager
- * junk. `null` when the folder is missing, is a link, or cannot be read: the caller then leaves it alone.
+ * junk and, when the copy differs from the install, the files Python generates. `null` when the folder is
+ * missing, is a link, or cannot be read: the caller then leaves it alone.
  * win32 keeps no executable bit on disk, so the bit comes from the install record there. A record from an older
  * build has no executable paths: it is compared without the bit, and the next download records them.
  */
@@ -50,11 +51,17 @@ export async function readLocalTeamTree(
       bytes: decodePayload(file),
       executable: platform === "win32" ? executables.has(file.path) : file.is_executable,
     }));
-    const unsendable = walked.filter((file) => file.skipped).map((file) => file.path);
-    const hash = hashTeamCatalogFiles(files);
     const withoutBit = platform === "win32" && record.executables === undefined && record.diskHash !== undefined;
-    const same = withoutBit ? hashDiskTree(files) === record.diskHash : hash === record.contentHash;
-    return { files, hash, changed: unsendable.length > 0 || !same, unsendable };
+    const compare = (counts: (path: string) => boolean): LocalTeamTree => {
+      const counted = files.filter((file) => counts(file.path));
+      const unsendable = walked.filter((file) => file.skipped && counts(file.path)).map((file) => file.path);
+      const hash = hashTeamCatalogFiles(counted);
+      const same = withoutBit ? hashDiskTree(counted) === record.diskHash : hash === record.contentHash;
+      return { files: counted, hash, changed: unsendable.length > 0 || !same, unsendable };
+    };
+    // First with all of them: an installed package can hold generated files itself. Else they are no change.
+    const all = compare(() => true);
+    return all.changed ? compare((path) => !PYTHON_GENERATED.test(path)) : all;
   } catch {
     // Unreadable is not "unchanged": the caller keeps the folder.
     return null;

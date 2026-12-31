@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -546,6 +546,68 @@ describe("skill.hub read", () => {
     } finally {
       lifetime.abort();
     }
+  });
+});
+
+describe("skill.hub read of a copy that equals the catalog version", () => {
+  const skill = (text: string) => [{ path: "skills/a/SKILL.md", bytes: Buffer.from(text), executable: false }];
+  const EQUAL = hashTeamCatalogFiles(skill("new"));
+  const catalogRow = (contentHash: string, teamId = "team-1") => ({
+    item_id: "i1", team_id: teamId, kind: "plugin", name: "pack", description: "", version: 9, content_hash: contentHash,
+    file_count: 1, total_bytes: 3, updated_by: "ada", created_at_ms: NOW, updated_at_ms: NOW,
+  });
+
+  /** The record says version 8; the folder holds `text` and the `extra` files. */
+  async function read(list: () => Promise<unknown[]>, text = "new", extra: string[] = []) {
+    const home = join(tmp, "home");
+    const storeDir = join(tmp, "store-equal");
+    const plugin = join(home, ".agent-memory", "plugins", "pack");
+    await mkdir(join(plugin, "skills", "a"), { recursive: true });
+    await mkdir(storeDir, { recursive: true });
+    await writeFile(join(plugin, "skills", "a", "SKILL.md"), text);
+    for (const path of extra) await writeFile(join(plugin, path), "x");
+    const store = createStore(storeDir);
+    await store.writeCredential(credential());
+    await store.writeManaged({
+      version: 1, symlinks: [], agyPlugins: [], cursorPlugins: [], claudePlugins: [], codexPlugins: [],
+      catalogItems: [{ kind: "plugin", name: "pack", teamId: "team-1", itemId: "i1", version: 8, contentHash: hashTeamCatalogFiles(skill("old")), updatedFrom: 7, backup: "~/data/skill-backups/pack-1" }],
+    });
+    const saved = async () => Promise.all((await readdir(storeDir)).sort().map((name) => readFile(join(storeDir, name), "utf8")));
+    const before = await saved();
+    const hub = createSkillHub({
+      store,
+      paths: resolvePaths({ SHELL: "/bin/zsh" }, home),
+      readSettings: async () => ({ origin: "https://panel.example", deviceName: "laptop", instanceId: "inst-1" }),
+      api: { listTeamCatalog: list, listUsage: async () => [] } as never,
+      readMcpEnabled: async () => true,
+      detectHarnesses: async () => ["claude"],
+      now: () => NOW,
+    });
+    const snapshot = await hub.read();
+    if (snapshot.state !== "connected") throw new Error("expected connected");
+    expect(await saved()).toEqual(before);
+    return snapshot.managed[0]!;
+  }
+
+  const item = { kind: "plugin", name: "pack", teamId: "team-1", itemId: "i1", skills: ["a"] };
+  const held = { ...item, version: 8, local: "changed", updatedFrom: 7, backup: "~/data/skill-backups/pack-1" };
+
+  it.each([
+    ["as it is", EQUAL],
+    ["in upper case", EQUAL.toUpperCase()],
+  ])("gives the catalog version with no change, for a catalog hash %s, and writes nothing", async (_label, hash) => {
+    expect(await read(async () => [catalogRow(hash)])).toEqual({ ...item, version: 9 });
+  });
+
+  const secret = [".", "env"].join("");
+  it.each([
+    ["a real difference", async () => [catalogRow(EQUAL)], "mine", []],
+    ["a file that a request cannot carry", async () => [catalogRow(EQUAL)], "new", [secret]],
+    ["an equal hash in another team", async () => [catalogRow(EQUAL, "team-2")], "new", []],
+    ["a catalog that cannot be read", async () => Promise.reject(new Error("down")), "new", []],
+  ] as const)("keeps the recorded version and the change for %s", async (_label, list, text, extra) => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    expect(await read(list, text, [...extra])).toMatchObject(held);
   });
 });
 

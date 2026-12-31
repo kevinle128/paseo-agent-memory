@@ -5,7 +5,7 @@ import { TeamRequestAct, type TeamRequestErrorCode, type TeamRequestResult } fro
 import { credentialMatchesOrigin } from "../shared/view";
 import { agentMemoryPluginsDir, type Paths } from "./harness-paths";
 import { CatalogRequestRefused, InventoryApiError, type InventoryApi, type TeamCatalogRequestSummary } from "./inventory-api";
-import { FILE_MANAGER_JUNK, isStrictlyInside } from "./local-tree";
+import { FILE_MANAGER_JUNK, isStrictlyInside, PYTHON_GENERATED } from "./local-tree";
 import type { MachineSettings } from "./login-machine";
 import { diffFolders, resolveSourceDir, walkPublishFiles } from "./publish-local";
 import { deletePersonalCopy } from "./skill-publish";
@@ -77,7 +77,10 @@ export function createTeamRequests(deps: TeamRequestsDeps) {
     }
   }
 
-  /** Both folders hold the same files, and the personal one holds nothing that a package would leave out. */
+  /**
+   * Both folders hold the same files, and the personal one holds nothing that a package would leave out. File-manager
+   * junk and the files Python generates do not count.
+   */
   async function sameAsInstalled(upload: PendingUpload & { personal: NonNullable<PendingUpload["personal"]> }): Promise<boolean> {
     try {
       // A link is not the folder itself: the member's entry must be a real folder.
@@ -94,9 +97,9 @@ export function createTeamRequests(deps: TeamRequestsDeps) {
       // A secret, a link or a file that is too large was not sent, so deleting the folder would lose it. A file the
       // file manager adds to every folder is not worth keeping it for.
       const files = await walkPublishFiles(personal);
-      if (files.some((file) => file.skipped && !FILE_MANAGER_JUNK.test(file.path)) || !files.some((file) => file.path === "SKILL.md")) return false;
+      if (files.some((file) => file.skipped && !FILE_MANAGER_JUNK.test(file.path) && !PYTHON_GENERATED.test(file.path)) || !files.some((file) => file.path === "SKILL.md")) return false;
       const diff = await diffFolders(installed, personal);
-      return diff.added.length + diff.changed.length + diff.removed.length === 0;
+      return [...diff.added, ...diff.changed, ...diff.removed].every((path) => PYTHON_GENERATED.test(path));
     } catch {
       return false;
     }

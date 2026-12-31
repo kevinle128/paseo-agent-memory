@@ -26,6 +26,9 @@ const INSTALLED_NAME_ORDER = [
 /** Entries a file manager adds to a folder: never part of a package, so they are not a change. */
 export const FILE_MANAGER_JUNK = /(^|\/)(\.ds_store|thumbs\.db)$/i;
 
+/** Files that Python writes when a script runs: everything in a `__pycache__` folder, and compiled `.pyc` files. */
+export const PYTHON_GENERATED = /(^|\/)__pycache__\/|\.pyc$/i;
+
 export function isStrictlyInside(parentReal: string, targetReal: string): boolean {
   const prefix = parentReal.endsWith(sep) ? parentReal : parentReal + sep;
   return targetReal.startsWith(prefix);

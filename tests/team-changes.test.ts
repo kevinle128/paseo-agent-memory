@@ -337,6 +337,45 @@ describe("team changes: history", () => {
 
 describe("team changes: send", () => {
   const input = { teamId: "team-a", name: "pack", note: " why " };
+  const CACHED = "skills/a/__pycache__/helper.cpython-313.pyc";
+
+  it("leaves compiled Python files out of the difference and of the request", async () => {
+    const { svc, dest, api } = await fixture();
+    await writeTree(dest, [file(CACHED, "generated"), file("skills/a/SKILL.md", "mine\n")]);
+    const looked = await svc.changes({ source: "local", teamId: "team-a", name: "pack" });
+    if (looked.state !== "ok") throw new Error(looked.code);
+    expect(looked.changes.files.map((item) => item.path)).toEqual(["skills/a/SKILL.md"]);
+    expect((await svc.send(input)).state).toBe("ok");
+    expect(api.submitTeamCatalogRequest.mock.calls[0]![3].files.map((item) => item.path).sort()).toEqual(["plugin.json", "skills/a/SKILL.md"]);
+  });
+
+  it("deletes the compiled Python files that the base version holds", async () => {
+    const bodies: CatalogChangesInput[] = [];
+    const { svc, dest } = await fixture({
+      installed: [...V1, file(CACHED, "packed")],
+      catalog: { files: [...V1, file(CACHED, "packed")], version: 1 },
+      submitChanges: async (body) => (bodies.push(body), { requestId: "tcreq-000000000001", fileCount: 2 }),
+    });
+    await writeFile(join(dest, "skills", "a", "SKILL.md"), "mine\n");
+    expect((await svc.send(input)).state).toBe("ok");
+    expect(bodies[0]!.deleted).toEqual([CACHED]);
+    expect(bodies[0]!.files.map((item) => item.path)).toEqual(["skills/a/SKILL.md"]);
+  });
+
+  it("solves a copy of a version with compiled Python files by one discard to a version without them", async () => {
+    const { svc, dest, store } = await fixture({ installed: [...V1, file(CACHED, "packed")], catalog: { files: V2, version: 2 } });
+    await writeFile(join(dest, CACHED), "generated");
+    const looked = await svc.changes({ source: "local", teamId: "team-a", name: "pack" });
+    if (looked.state !== "ok") throw new Error(looked.code);
+    // The copy counts as changed, so the card must have a name to show.
+    expect(looked.changes.files.map((item) => [item.path, item.status])).toEqual([[CACHED, "D"]]);
+    expect(await svc.discard({ teamId: "team-a", name: "pack", treeHash: looked.treeHash })).toEqual({ state: "ok" });
+    await expect(readFile(join(dest, CACHED))).rejects.toThrow();
+    expect((await store.readManaged())!.catalogItems[0]).toMatchObject({ version: 2, contentHash: hashTeamCatalogFiles(V2) });
+    // The copy saved before the replace is the whole folder.
+    const saved = await readdir(join(root, "data", "skill-backups"), { recursive: true });
+    expect(saved.some((path) => path.endsWith("helper.cpython-313.pyc"))).toBe(true);
+  });
 
   it("refuses a copy with no changes, and a file a request cannot carry", async () => {
     const { svc, dest } = await fixture();

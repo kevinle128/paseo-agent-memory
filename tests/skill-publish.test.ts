@@ -191,6 +191,22 @@ describe("publish", () => {
     expect(JSON.stringify(sent)).not.toContain(SECRET);
   });
 
+  it("lists compiled Python files as left out and does not send them", async () => {
+    await mkdir(join(dir, "scripts", "__pycache__"));
+    await writeFile(join(dir, "scripts", "__pycache__", "build.cpython-313.pyc"), "generated");
+    await writeFile(join(dir, "loose.pyc"), "generated");
+    const { svc, submit } = setup();
+    const preview = await svc.preview({ kind: "plugin", source: source() });
+    if (preview.state !== "ok") throw new Error("expected ok");
+    expect(preview.files.filter((file) => file.path.endsWith(".pyc")).map((file) => [file.path, file.skipped])).toEqual([
+      ["loose.pyc", "system"],
+      ["scripts/__pycache__/build.cpython-313.pyc", "system"],
+    ]);
+    expect((await svc.publish(input())).state).toBe("requested");
+    const sent = (submit.mock.calls[0] as unknown as [string, string, string, { files: { path: string }[] }])[3];
+    expect(sent.files.map((file) => file.path).sort()).toEqual(["SKILL.md", "plugin.json", "scripts/build.sh"]);
+  });
+
   it("sends only the files the admin left ticked, and refuses to drop the manifest", async () => {
     const { svc, submit } = setup();
     await svc.publish(input({ includePaths: ["plugin.json"] }));
@@ -529,6 +545,22 @@ describe("adding a skill to a team plugin", () => {
     expect(submit).not.toHaveBeenCalled();
   });
 
+  it("adds a skill after a script run left compiled Python files in the team copy and the skill", async () => {
+    for (const folder of [join(pluginDir, "skills", "keep"), dir]) {
+      await mkdir(join(folder, "__pycache__"), { recursive: true });
+      await writeFile(join(folder, "__pycache__", "helper.cpython-313.pyc"), "generated");
+    }
+    const { svc, submit } = team();
+    const preview = await svc.preview({ kind: "plugin", source: addSource });
+    if (preview.state !== "ok") throw new Error(preview.code);
+    expect(preview.files.filter((file) => file.path.endsWith(".pyc")).map((file) => [file.path, file.skipped])).toEqual([
+      ["skills/cocos-build-ios/__pycache__/helper.cpython-313.pyc", "system"],
+    ]);
+    expect((await svc.publish(input())).state).toBe("requested");
+    const sent = (submit.mock.calls[0] as unknown as [string, string, string, { files: { path: string }[] }])[3];
+    expect(sent.files.map((file) => file.path).sort()).toEqual(merged);
+  });
+
   it("sends the version of the team copy as the base, and keeps the user's folder when Core refuses the request", async () => {
     const { svc, submit } = team();
     await svc.publish(input());
@@ -668,6 +700,20 @@ describe("adding a skill to a team plugin", () => {
       await writeFile(abs, content);
       if (mode !== undefined) await chmod(abs, mode);
     }
+
+    it("deletes the compiled Python files that an untouched team package holds", async () => {
+      const packed = ["loose.pyc", "skills/keep/__pycache__/helper.cpython-313.pyc"];
+      for (const path of packed) await teamFile(path, "packed");
+      await seal();
+      const { body, full } = await bothRoutes(await everyFile());
+      expect([...body.deleted].sort()).toEqual(packed);
+      for (const path of packed) {
+        expect(paths(body.files)).not.toContain(path);
+        expect(paths(full)).not.toContain(path);
+      }
+      await teamFile(packed[0]!, "generated");
+      expect(await team().svc.preview({ kind: "plugin", source: addSource })).toEqual({ state: "error", code: "team_copy_modified" });
+    });
 
     it("sends the skill files of a new skill, and no team file", async () => {
       for (let n = 0; n < 18; n++) await teamFile(`skills/keep/notes/${n}.md`, `note ${n}`);

@@ -16,7 +16,7 @@ import {
 } from "../shared/skill-hub";
 import { credentialMatchesOrigin } from "../shared/view";
 import { agentMemoryPluginsDir, type Paths } from "./harness-paths";
-import { CatalogRequestRefused, InventoryApiError, UsageListUnsupported, type InventoryApi, type TeamCatalogRequestSummary } from "./inventory-api";
+import { CatalogRequestRefused, InventoryApiError, UsageListUnsupported, type InventoryApi, type TeamCatalogItemSummary, type TeamCatalogRequestSummary } from "./inventory-api";
 import { isStrictlyInside, listContainedSkills } from "./local-tree";
 import type { MachineSettings } from "./login-machine";
 import type { ManagedReport } from "./managed-home";
@@ -179,6 +179,7 @@ async function acceptManaged(
   file: Awaited<ReturnType<Store["readManaged"]>>,
   secret: string,
   paths?: Paths,
+  catalog: readonly TeamCatalogItemSummary[] = [],
 ): Promise<HubManagedItem[]> {
   if (!file) return [];
   const pluginsRoot = paths ? await realpath(agentMemoryPluginsDir(paths)).catch(() => null) : null;
@@ -187,6 +188,7 @@ async function acceptManaged(
     if (localSkillNameError(item.name) || !safeLabel(item.teamId, secret) || !safeLabel(item.itemId, secret) || hasSecret(item.name, secret)) continue;
     let skills: string[] | undefined;
     let changed: { hash: string } | undefined;
+    let version = item.version;
     if (pluginsRoot && item.kind === "plugin") {
       try {
         const pluginReal = await realpath(join(pluginsRoot, item.name));
@@ -194,7 +196,15 @@ async function acceptManaged(
           const contained = await listContainedSkills(pluginReal, join(pluginReal, "skills"));
           skills = contained.map((skill) => skill.name).filter((name) => !localSkillNameError(name) && !hasSecret(name, secret));
           const local = await readLocalTeamTree(pluginReal, item, process.platform);
-          if (local?.changed) changed = { hash: local.hash };
+          if (local?.changed) {
+            // The rule of the sync, which records it a moment later: a copy that equals the server version is that version.
+            const equal =
+              local.unsendable.length === 0
+                ? catalog.find((row) => row.team_id === item.teamId && row.kind === item.kind && row.name === item.name && row.content_hash.toLowerCase() === local.hash)
+                : undefined;
+            if (equal) version = equal.version;
+            else changed = { hash: local.hash };
+          }
         }
       } catch {
         // Missing or unreadable plugin directory leaves skills unset.
@@ -205,11 +215,12 @@ async function acceptManaged(
       name: item.name,
       teamId: item.teamId,
       itemId: item.itemId,
-      version: item.version,
+      version,
       ...(skills !== undefined ? { skills } : {}),
       ...(changed ? { local: "changed" as const, localHash: changed.hash } : {}),
-      ...(item.updatedFrom !== undefined ? { updatedFrom: item.updatedFrom } : {}),
-      ...(item.backup !== undefined && !hasSecret(item.backup, secret) ? { backup: item.backup } : {}),
+      // Both belong to the recorded version.
+      ...(version === item.version && item.updatedFrom !== undefined ? { updatedFrom: item.updatedFrom } : {}),
+      ...(version === item.version && item.backup !== undefined && !hasSecret(item.backup, secret) ? { backup: item.backup } : {}),
     });
   }
   return out;
@@ -280,7 +291,7 @@ export function createSkillHub(deps: SkillHubDeps) {
       ...(usage.error ? { usageError: usage.error } : {}),
       ...(requests.value ? { requests: acceptRequests(requests.value, secret, teamNames) } : {}),
       ...(requests.error ? { requestsError: requests.error } : {}),
-      managed: await acceptManaged(managed.error ? null : managed.value, secret, deps.paths),
+      managed: await acceptManaged(managed.error ? null : managed.value, secret, deps.paths, catalog.value ?? []),
       ...(managed.error ? { managedError: managed.error } : {}),
       ...(managed.value
         ? {

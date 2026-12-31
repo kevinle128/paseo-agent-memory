@@ -246,6 +246,95 @@ async function heldAlpha(skills = ["a", "b", "c"]) {
 
 const removalHeld = (...removedSkills: string[]) => ({ kind: "plugin", name: "alpha", teamId: "team-a", code: "removal_held", removedSkills });
 
+const CACHED = "scripts/__pycache__/helper.cpython-313.pyc";
+
+/** One version of `alpha` with these skill and cache file texts, with the answers the fake panel gives for it. */
+function alphaScripts(version: number, skill: string, cached?: string) {
+  const files = [MANIFEST, textFile("SKILL.md", skill), textFile("scripts/helper.py", "V = 1\n"), ...(cached === undefined ? [] : [textFile(CACHED, cached)])];
+  const item = summary(files.map((file) => file.prepared), { kind: "plugin", name: "alpha", team_id: "team-a", version });
+  return { item, list: envelope({ items: [item] }), get: envelope({ item, files: files.map((file) => file.wire) }) };
+}
+
+/** `first` installed, then one sync per call against the version given. */
+async function installedAlpha(first: ReturnType<typeof alphaScripts>) {
+  const context = await fixture();
+  const plugin = join(context.home, ".agent-memory", "plugins", "alpha");
+  const sync = async (next: ReturnType<typeof alphaScripts>) => {
+    panel.queue("team-catalog-list", next.list);
+    panel.queue("team-catalog-get", next.get);
+    const before = panel.count("team-catalog-get");
+    await context.catalog.sync();
+    return panel.count("team-catalog-get") - before;
+  };
+  await sync(first);
+  const write = async (path: string, text: string) => {
+    await mkdir(join(plugin, path, ".."), { recursive: true });
+    await writeFile(join(plugin, path), text);
+  };
+  const record = async () => (await context.store.readManaged())!.catalogItems[0]!;
+  const trusted = async () => {
+    const row = await record();
+    return installedTreeMatches(plugin, "plugin", { diskHash: row.diskHash!, contentHash: row.contentHash }, "darwin");
+  };
+  const listing = async () => (await readdir(plugin, { recursive: true })).sort();
+  return { ...context, plugin, sync, write, record, trusted, listing };
+}
+
+describe("team catalog sync and the files that Python generates", () => {
+  it("repairs a copy that differs only by such files with one download", async () => {
+    const v1 = alphaScripts(1, "v1");
+    const { sync, write, record, trusted, listing } = await installedAlpha(v1);
+    const exact = await listing();
+    await write(CACHED, "generated");
+    await write("scripts/__pycache__/notes.md", "generated");
+    expect(await sync(v1)).toBe(1);
+    expect(await listing()).toEqual(exact);
+    expect(await trusted()).toBe(true);
+    expect((await record()).version).toBe(1);
+    expect(await sync(v1)).toBe(0);
+  });
+
+  it("keeps an edit that was made beside such files", async () => {
+    const v1 = alphaScripts(1, "v1");
+    const { plugin, sync, write } = await installedAlpha(v1);
+    await write(CACHED, "generated");
+    await write("SKILL.md", "mine");
+    expect(await sync(v1)).toBe(0);
+    expect(await readFile(join(plugin, "SKILL.md"), "utf8")).toBe("mine");
+    expect(await readFile(join(plugin, CACHED), "utf8")).toBe("generated");
+  });
+
+  it("records a version that only drops such files without a press, and the next sync makes the folder exact", async () => {
+    const { sync, write, record, trusted, listing } = await installedAlpha(alphaScripts(1, "v1", "packed"));
+    await write(CACHED, "generated");
+    const v2 = alphaScripts(2, "v1");
+    await sync(v2);
+    expect(await record()).toMatchObject({ version: 2, contentHash: v2.item.content_hash });
+    expect(await trusted()).toBe(false);
+    expect(await sync(v2)).toBe(1);
+    expect(await trusted()).toBe(true);
+    expect(await listing()).not.toContain(CACHED);
+  });
+
+  it("keeps the copy when the version that drops such files has other changes too", async () => {
+    const { plugin, sync, write, record } = await installedAlpha(alphaScripts(1, "v1", "packed"));
+    await write(CACHED, "generated");
+    await sync(alphaScripts(2, "v2"));
+    expect((await record()).version).toBe(1);
+    expect(await readFile(join(plugin, "SKILL.md"), "utf8")).toBe("v1");
+  });
+
+  it("does not trust a copy with a changed or an extra file of this kind", async () => {
+    const { write, trusted } = await installedAlpha(alphaScripts(1, "v1", "packed"));
+    expect(await trusted()).toBe(true);
+    await write(CACHED, "generated");
+    expect(await trusted()).toBe(false);
+    await write(CACHED, "packed");
+    await write("scripts/extra.pyc", "generated");
+    expect(await trusted()).toBe(false);
+  });
+});
+
 describe("team catalog sync", () => {
   it("installs a plugin, ignores a skill item, reconciles, skips an unchanged hash, and keeps a manual skill", async () => {
     const { home, store, catalog, managed, calls } = await fixture();

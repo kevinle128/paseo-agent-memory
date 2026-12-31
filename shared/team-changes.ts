@@ -105,7 +105,8 @@ export const TeamChangesInput = z.discriminatedUnion("source", [
 export type TeamChangesInput = z.infer<typeof TeamChangesInput>;
 
 export const TeamChangesResult = z.discriminatedUnion("state", [
-  z.object({ state: z.literal("ok"), changes: ChangeSet, treeHash: z.string().optional() }).strict(),
+  /** `unsendable`: paths of the copy that a request cannot carry, set only when there are some. */
+  z.object({ state: z.literal("ok"), changes: ChangeSet, treeHash: z.string().optional(), unsendable: z.array(z.string()).optional() }).strict(),
   z.object({ state: z.literal("error"), code: TeamChangeErrorCode }).strict(),
 ]);
 export type TeamChangesResult = z.infer<typeof TeamChangesResult>;
@@ -129,12 +130,27 @@ export const TeamSendResult = z.discriminatedUnion("state", [
 ]);
 export type TeamSendResult = z.infer<typeof TeamSendResult>;
 
-export const TeamDiscardInput = z.object({ ...TeamPluginRef, treeHash: z.string().regex(/^[0-9a-f]{64}$/) }).strict();
+export const TeamDiscardInput = z
+  .object({
+    ...TeamPluginRef,
+    treeHash: z.string().regex(/^[0-9a-f]{64}$/),
+    /** The version the member was shown; when the server has another one, nothing is replaced. */
+    serverVersion: z.number().int().positive().optional(),
+  })
+  .strict();
 export type TeamDiscardInput = z.infer<typeof TeamDiscardInput>;
 
 export const TeamDiscardResult = z.discriminatedUnion("state", [
   z.object({ state: z.literal("ok") }).strict(),
-  z.object({ state: z.literal("error"), code: TeamChangeErrorCode, paths: z.array(z.string()).optional() }).strict(),
+  z
+    .object({
+      state: z.literal("error"),
+      code: TeamChangeErrorCode,
+      paths: z.array(z.string()).optional(),
+      /** The folder with the saved copy of this call, when it stays on disk. */
+      backup: z.string().optional(),
+    })
+    .strict(),
 ]);
 export type TeamDiscardResult = z.infer<typeof TeamDiscardResult>;
 

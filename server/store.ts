@@ -140,6 +140,8 @@ const ManagedCatalogItem = z.object({
   executables: z.array(z.string()).optional(),
   /** The version this copy replaced, set when sync updated an unchanged copy to a newer version. */
   updatedFrom: z.number().optional(),
+  /** The folder that holds the copy the member replaced with this version. */
+  backup: z.string().optional(),
 });
 export type ManagedCatalogItem = z.infer<typeof ManagedCatalogItem>;
 

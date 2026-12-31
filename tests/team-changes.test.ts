@@ -1,6 +1,6 @@
-import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { inboxMessages } from "../client/skill-hub-view";
 import { resolvePaths } from "../server/harness-paths";
@@ -19,6 +19,19 @@ import { createTeamCatalogSync, hashDiskTree, hashTeamCatalogFiles, type Prepare
 import { createTeamChanges, type TeamChangesDeps } from "../server/team-changes";
 import { createWorkQueue } from "../server/work-queue";
 import { GIT } from "./support/git-binary";
+
+// One step of a replace can fail or change the folder, so each order of events is fixed. Empty: the real calls.
+type Fs = typeof import("node:fs/promises");
+const fsHooks = vi.hoisted(() => ({}) as { cp?: (real: Fs, ...args: Parameters<Fs["cp"]>) => Promise<void>; rename?: (real: Fs, from: string, to: string) => Promise<void>; rm?: (real: Fs, path: string, options?: object) => Promise<void> });
+vi.mock("node:fs/promises", async (original) => {
+  const real = await original<Fs>();
+  return {
+    ...real,
+    cp: (...args: Parameters<Fs["cp"]>) => (fsHooks.cp ? fsHooks.cp(real, ...args) : real.cp(...args)),
+    rename: (from: string, to: string) => (fsHooks.rename ? fsHooks.rename(real, from, to) : real.rename(from, to)),
+    rm: (path: string, options?: object) => (fsHooks.rm ? fsHooks.rm(real, path, options) : real.rm(path, options)),
+  };
+});
 
 const NOW = Date.parse("2026-06-01T00:00:00.000Z");
 
@@ -74,6 +87,9 @@ beforeEach(async () => {
   calls = [];
 });
 afterEach(async () => {
+  delete fsHooks.cp;
+  delete fsHooks.rename;
+  delete fsHooks.rm;
   vi.restoreAllMocks();
   await rm(root, { recursive: true, force: true });
 });
@@ -90,6 +106,7 @@ interface Options {
   signedIn?: boolean;
   /** The files the copy on disk and its install record start as; V1 when left out. */
   installed?: PreparedCatalogFile[];
+  now?: () => number;
 }
 
 async function fixture(options: Options = {}) {
@@ -156,7 +173,7 @@ async function fixture(options: Options = {}) {
     findGit: async () => GIT,
     enqueue,
     reconcile,
-    now: () => NOW,
+    now: options.now ?? (() => NOW),
   });
   return {
     svc,
@@ -1058,5 +1075,318 @@ describe("team changes: use the server version", () => {
     expect(await ctx.svc.discard({ teamId: "team-a", name: "pack", treeHash: looked.treeHash })).toEqual({ state: "ok" });
     expect(await readFile(join(ctx.dest, "skills/a/SKILL.md"), "utf8")).toBe(lines("a1", "S2", "a3", "a4", "a5"));
     expect((await ctx.store.readManaged())!.catalogItems[0]!.version).toBe(2);
+  });
+});
+
+describe("team changes: the old copy is saved before it is replaced", () => {
+  const MINE = "mine\n";
+  const SKILL = ["skills", "a", "SKILL.md"] as const;
+  const secret = [".", "env"].join("");
+  const STAMP = "2026-06-01T00-00-00-000Z";
+  const backups = () => join(root, "data", "skill-backups");
+  const kept = () => join(backups(), `pack-${STAMP}`);
+  const savedCopy = () => join(kept(), "team-plugin", "pack");
+  const BACKUP = `~/data/skill-backups/pack-${STAMP}`;
+
+  /** A changed copy (an edit and an added script) while the server has version 2, and the look that names it. */
+  async function changed(extra: Options = {}) {
+    const ctx = await fixture({ catalog: { files: V2, version: 2 }, ...extra });
+    await writeFile(join(ctx.dest, ...SKILL), MINE);
+    await writeFile(join(ctx.dest, "run.sh"), "#!/bin/sh\n");
+    await chmod(join(ctx.dest, "run.sh"), 0o755);
+    const looked = await ctx.svc.changes({ source: "local", teamId: "team-a", name: "pack" });
+    if (looked.state !== "ok") throw new Error(looked.code);
+    const before = (await ctx.store.readManaged())!;
+    const use = (more: { serverVersion?: number } = {}) => ctx.svc.discard({ teamId: "team-a", name: "pack", treeHash: looked.treeHash!, ...more });
+    return { ...ctx, looked, before, use };
+  }
+
+  const skill = (folder: string) => readFile(join(folder, ...SKILL), "utf8");
+  const entries = (folder: string) => readdir(folder).catch(() => [] as string[]);
+  const nothingSaved = async () => expect(await entries(backups())).toEqual([]);
+  const asideFolders = async (dest: string) => (await entries(dirname(dest))).filter((name) => name.endsWith(".old"));
+
+  async function oldBytes(folder: string) {
+    expect(await skill(folder)).toBe(MINE);
+    expect(await readFile(join(folder, "plugin.json"), "utf8")).toBe("{}");
+    expect(await readFile(join(folder, "run.sh"), "utf8")).toBe("#!/bin/sh\n");
+    expect((await stat(join(folder, "run.sh"))).mode & 0o111).toBe(0o111);
+  }
+
+  async function untouched(ctx: Awaited<ReturnType<typeof changed>>) {
+    await oldBytes(ctx.dest);
+    expect(await ctx.store.readManaged()).toEqual(ctx.before);
+    expect(ctx.reconcile).not.toHaveBeenCalled();
+  }
+
+  it.each([["names the version", { serverVersion: 2 }], ["names no version", {}]])("saves the old files and then installs the server version, when the call %s", async (_label, more) => {
+    const ctx = await changed();
+    expect(await ctx.use(more)).toEqual({ state: "ok" });
+    await oldBytes(savedCopy());
+    expect(await skill(ctx.dest)).toBe("one\ntwo\nthree\n");
+    expect((await ctx.store.readManaged())!.catalogItems[0]).toMatchObject({ version: 2, backup: BACKUP });
+    expect(ctx.reconcile).toHaveBeenCalledTimes(1);
+  });
+
+  it("replaces nothing when the copy cannot be saved", async () => {
+    const ctx = await changed();
+    await writeFile(backups(), "a file, not a folder");
+    expect(await ctx.use()).toEqual({ state: "error", code: "write_failed" });
+    await untouched(ctx);
+  });
+
+  it("saves nothing for an edit made after the look and before the call", async () => {
+    const ctx = await changed();
+    await writeFile(join(ctx.dest, ...SKILL), "later\n");
+    expect(await ctx.use()).toEqual({ state: "error", code: "changed_again" });
+    expect(await skill(ctx.dest)).toBe("later\n");
+    await nothingSaved();
+  });
+
+  it("keeps an edit made during the download and leaves no saved copy", async () => {
+    const ctx = await changed();
+    ctx.api.getTeamCatalogItem.mockImplementationOnce(async () => {
+      await writeFile(join(ctx.dest, ...SKILL), "during\n");
+      return { item: summary(V2, 2), files: wire(V2) };
+    });
+    expect(await ctx.use()).toEqual({ state: "error", code: "changed_again" });
+    expect(await skill(ctx.dest)).toBe("during\n");
+    await nothingSaved();
+  });
+
+  it("keeps an edit made after the save and before the swap", async () => {
+    const ctx = await changed();
+    fsHooks.rename = async (real, from, to) => {
+      if (from === ctx.dest && to.endsWith(".old")) await real.writeFile(join(ctx.dest, ...SKILL), "late\n");
+      return real.rename(from, to);
+    };
+    expect(await ctx.use()).toEqual({ state: "error", code: "changed_again" });
+    expect(await skill(ctx.dest)).toBe("late\n");
+    expect(await ctx.store.readManaged()).toEqual(ctx.before);
+    await nothingSaved();
+  });
+
+  it("refuses when the server moved from the version the call names", async () => {
+    const ctx = await changed();
+    expect(await ctx.use({ serverVersion: 1 })).toEqual({ state: "error", code: "server_moved" });
+    await untouched(ctx);
+    await nothingSaved();
+  });
+
+  it("saves nothing for a folder that holds a file a request cannot carry", async () => {
+    const ctx = await changed();
+    await writeFile(join(ctx.dest, secret), "KEY=1");
+    expect(await ctx.use()).toEqual({ state: "error", code: "unsendable_files", paths: [secret] });
+    await untouched(ctx);
+    await nothingSaved();
+  });
+
+  it("replaces nothing and keeps no saved copy when such a file appears before the save", async () => {
+    const ctx = await changed();
+    fsHooks.cp = async (real, from, to, options) => {
+      if (from === ctx.dest) await real.writeFile(join(ctx.dest, secret), "KEY=1");
+      return real.cp(from, to, options);
+    };
+    expect(await ctx.use()).toEqual({ state: "error", code: "unsendable_files", paths: [secret] });
+    await untouched(ctx);
+    await nothingSaved();
+  });
+
+  it("names no saved copy when the folder of its time holds only the backup of something else", async () => {
+    const ctx = await changed();
+    await writeTree(join(kept(), "synced-claude-user"), [file("SKILL.md", "other")]);
+    fsHooks.cp = async (real, from, to, options) => {
+      if (from === ctx.dest) await real.writeFile(join(ctx.dest, secret), "KEY=1");
+      return real.cp(from, to, options);
+    };
+    expect(await ctx.use()).toEqual({ state: "error", code: "unsendable_files", paths: [secret] });
+    expect(await readFile(join(kept(), "synced-claude-user", "SKILL.md"), "utf8")).toBe("other");
+  });
+
+  it("names the paths a request cannot carry in the local read", async () => {
+    const ctx = await fixture();
+    await writeFile(join(ctx.dest, secret), "KEY=1");
+    expect(await ctx.svc.changes({ source: "local", teamId: "team-a", name: "pack" })).toMatchObject({ state: "ok", unsendable: [secret], changes: { files: [] } });
+  });
+
+  it("reports the saved copy when the record cannot be written after the swap", async () => {
+    const ctx = await changed();
+    vi.spyOn(ctx.store, "writeManaged").mockRejectedValueOnce(new Error("disk full"));
+    expect(await ctx.use()).toEqual({ state: "error", code: "write_failed", backup: BACKUP });
+    expect(await skill(ctx.dest)).toBe("one\ntwo\nthree\n");
+    expect(await ctx.store.readManaged()).toEqual(ctx.before);
+    await oldBytes(savedCopy());
+    expect(ctx.reconcile).not.toHaveBeenCalled();
+    await createTeamCatalogSync({
+      store: ctx.store,
+      paths: resolvePaths({ SHELL: "/bin/zsh" }, root),
+      api: ctx.api,
+      readSettings: async () => ({ origin: "https://panel.example", instanceId: "inst-1" }) as never,
+      now: () => NOW,
+    }).syncOnce();
+    expect((await ctx.store.readManaged())!.catalogItems[0]!.version).toBe(2);
+  });
+
+  it("keeps an edit that arrives while the copy is saved", async () => {
+    const ctx = await changed();
+    fsHooks.cp = async (real, from, to, options) => {
+      if (from === ctx.dest) await real.writeFile(join(ctx.dest, ...SKILL), "while copying\n");
+      return real.cp(from, to, options);
+    };
+    expect(await ctx.use()).toEqual({ state: "error", code: "changed_again" });
+    expect(await skill(ctx.dest)).toBe("while copying\n");
+    expect(await ctx.store.readManaged()).toEqual(ctx.before);
+    await nothingSaved();
+  });
+
+  it("keeps the folder and leaves no saved copy when the swap fails", async () => {
+    const ctx = await changed();
+    let refused = false;
+    fsHooks.rename = async (real, from, to) => {
+      if (!refused && to === ctx.dest && !from.endsWith(".old")) {
+        refused = true;
+        throw Object.assign(new Error("busy"), { code: "EBUSY" });
+      }
+      return real.rename(from, to);
+    };
+    expect(await ctx.use()).toEqual({ state: "error", code: "write_failed" });
+    await untouched(ctx);
+    await nothingSaved();
+  });
+
+  it("keeps the saved copy when removing the old folder stops half way", async () => {
+    const ctx = await changed();
+    fsHooks.rm = async (real, path, options) => {
+      if (path.endsWith(".old") && dirname(path) === dirname(ctx.dest)) {
+        await real.rm(join(path, ...SKILL));
+        throw Object.assign(new Error("denied"), { code: "EACCES" });
+      }
+      return real.rm(path, options);
+    };
+    expect(await ctx.use()).toEqual({ state: "error", code: "write_failed", backup: BACKUP });
+    await oldBytes(savedCopy());
+    expect(await ctx.store.readManaged()).toEqual(ctx.before);
+    expect(ctx.reconcile).not.toHaveBeenCalled();
+  });
+
+  it("keeps the saved copy when the swap fails and the old folder cannot go back", async () => {
+    const ctx = await changed();
+    fsHooks.rename = async (real, from, to) => {
+      if (to === ctx.dest) throw Object.assign(new Error("busy"), { code: "EBUSY" });
+      return real.rename(from, to);
+    };
+    expect(await ctx.use()).toEqual({ state: "error", code: "write_failed", backup: BACKUP });
+    await oldBytes(savedCopy());
+    expect(await ctx.store.readManaged()).toEqual(ctx.before);
+    expect(ctx.reconcile).not.toHaveBeenCalled();
+  });
+
+  // The member edits after the save, and the edited folder cannot take its place again.
+  const stuck: [string, (dest: string, from: string, to: string) => boolean, boolean][] = [
+    ["the new folder cannot be moved away", (dest, from, to) => from === dest && to.endsWith(".new"), true],
+    ["the old folder cannot take the empty place", (dest, from, to) => to === dest && from.endsWith(".old"), false],
+    ["the swap itself fails", (dest, _from, to) => to === dest, false],
+  ];
+  it.each(stuck)("moves the edit next to the saved copy when %s", async (_label, fails, serverVersionStays) => {
+    const ctx = await changed();
+    fsHooks.rename = async (real, from, to) => {
+      if (from === ctx.dest && to.endsWith(".old")) await real.writeFile(join(ctx.dest, ...SKILL), "late\n");
+      if (fails(ctx.dest, from, to)) throw Object.assign(new Error("busy"), { code: "EBUSY" });
+      return real.rename(from, to);
+    };
+    expect(await ctx.use()).toEqual({ state: "error", code: "write_failed", backup: BACKUP });
+    await oldBytes(savedCopy());
+    expect(await skill(join(kept(), "team-plugin-edited", "pack"))).toBe("late\n");
+    expect(await asideFolders(ctx.dest)).toEqual([]);
+    expect(await skill(ctx.dest).catch(() => null)).toBe(serverVersionStays ? "one\ntwo\nthree\n" : null);
+    expect(await ctx.store.readManaged()).toEqual(ctx.before);
+    expect(ctx.reconcile).not.toHaveBeenCalled();
+  });
+
+  it("keeps the saved copy when the folder that was moved aside cannot be read", async () => {
+    const ctx = await changed();
+    fsHooks.rename = async (real, from, to) => {
+      await real.rename(from, to);
+      if (from === ctx.dest && to.endsWith(".old")) await real.chmod(join(to, "plugin.json"), 0);
+    };
+    expect(await ctx.use()).toEqual({ state: "error", code: "changed_again", backup: BACKUP });
+    await chmod(join(ctx.dest, "plugin.json"), 0o644);
+    await oldBytes(ctx.dest);
+    await oldBytes(savedCopy());
+    expect(await ctx.store.readManaged()).toEqual(ctx.before);
+    expect(ctx.reconcile).not.toHaveBeenCalled();
+  });
+
+  it("leaves the edited folder where it is when it cannot be moved", async () => {
+    const ctx = await changed();
+    fsHooks.rename = async (real, from, to) => {
+      if (from === ctx.dest && to.endsWith(".old")) await real.writeFile(join(ctx.dest, ...SKILL), "late\n");
+      if (to === ctx.dest || from.endsWith(".old")) throw Object.assign(new Error("busy"), { code: "EBUSY" });
+      return real.rename(from, to);
+    };
+    fsHooks.cp = async (real, from, to, options) => {
+      if (String(from).endsWith(".old")) throw Object.assign(new Error("denied"), { code: "EACCES" });
+      return real.cp(from, to, options);
+    };
+    expect(await ctx.use()).toEqual({ state: "error", code: "write_failed", backup: BACKUP });
+    const [aside] = await asideFolders(ctx.dest);
+    expect(await skill(join(dirname(ctx.dest), aside!))).toBe("late\n");
+    await oldBytes(savedCopy());
+  });
+
+  it("keeps the three newest saved copies of the plugin, and no other copy is touched", async () => {
+    let clock = NOW;
+    const ctx = await fixture({ catalog: { files: V2, version: 2 }, versions: { 1: V1, 2: V2 }, now: () => (clock += 1000) });
+    const others = ["pack-two-2020/team-plugin/pack-two", "pack-2021/synced-claude-user/skills/pack", "pack-2022/claude-user/pack"];
+    for (const other of others) await writeTree(join(backups(), other), [file("SKILL.md", other)]);
+    const replace = async (text: string) => {
+      await writeFile(join(ctx.dest, ...SKILL), text);
+      const looked = await ctx.svc.changes({ source: "local", teamId: "team-a", name: "pack" });
+      if (looked.state !== "ok") throw new Error(looked.code);
+      expect(await ctx.svc.discard({ teamId: "team-a", name: "pack", treeHash: looked.treeHash! })).toEqual({ state: "ok" });
+    };
+    const own = async () => (await entries(backups())).filter((name) => /^pack-2026/.test(name)).sort();
+    for (const n of [1, 2, 3]) await replace(`${n}\n`);
+    const first = (await own())[0]!;
+    await replace("4\n");
+    for (const other of others) expect(await readFile(join(backups(), other, "SKILL.md"), "utf8")).toBe(other);
+    expect(await own()).toHaveLength(3);
+    expect(await own()).not.toContain(first);
+
+    fsHooks.rm = async (real, path, options) => {
+      if (dirname(path) === backups()) throw Object.assign(new Error("denied"), { code: "EACCES" });
+      return real.rm(path, options);
+    };
+    await replace("5\n");
+    expect(await own()).toHaveLength(4);
+  });
+
+  it("keeps the path in the record for the same version and drops it with the next version", async () => {
+    const ctx = await changed();
+    expect(await ctx.use()).toEqual({ state: "ok" });
+    let live = { files: V2, version: 2 };
+    ctx.api.listTeamCatalog.mockImplementation(async () => [summary(live.files, live.version)]);
+    ctx.api.getTeamCatalogItem.mockImplementation(async () => ({ item: summary(live.files, live.version), files: wire(live.files) }));
+    const sync = () =>
+      createTeamCatalogSync({
+        store: ctx.store,
+        paths: resolvePaths({ SHELL: "/bin/zsh" }, root),
+        api: ctx.api,
+        readSettings: async () => ({ origin: "https://panel.example", instanceId: "inst-1" }) as never,
+        now: () => NOW,
+      }).syncOnce();
+    const record = async () => (await ctx.store.readManaged())!.catalogItems[0]!;
+    await sync();
+    expect(await record()).toMatchObject({ version: 2, backup: BACKUP });
+    await writeFile(join(ctx.dest, ...SKILL), "edited again\n");
+    await sync();
+    expect(await record()).toMatchObject({ version: 2, backup: BACKUP });
+    await writeFile(join(ctx.dest, ...SKILL), "one\ntwo\nthree\n");
+    await sync();
+    expect(await record()).toMatchObject({ version: 2, backup: BACKUP });
+    live = { files: [V2[0]!, file("skills/a/SKILL.md", "four\n")], version: 3 };
+    await sync();
+    expect((await record()).version).toBe(3);
+    expect((await record()).backup).toBeUndefined();
   });
 });

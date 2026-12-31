@@ -88,7 +88,10 @@ vi.mock("@tanstack/react-query", () => ({
       return { data, isError: syncedError, isFetching: false, isPending: data === undefined && !syncedError };
     }
     if (root === "skill-hub" && queryKey[1] === "team-skills") return { data: teamSkillsData, isError: false, isFetching: false };
-    if (root === "skill-hub" && queryKey[2] === "change-counts") return { data: { "item-1": { files: 7, skills: 4 } }, isError: false, isFetching: false };
+    if (root === "skill-hub" && queryKey[2] === "change-counts") {
+      countsFn = queryFn;
+      return { data: countsData, isError: false, isFetching: false };
+    }
     if (root === "skill-hub") {
       if (hub.state !== "connected") return { data: hub, isError: false, isFetching: false };
       const usage = hubPhase === "fresh"
@@ -124,6 +127,10 @@ const seenQueryFns = new Map<string, () => Promise<unknown>>();
 const setQueryDataCalls: Array<{ key: readonly unknown[]; value: unknown }> = [];
 const invalidateCalls: boolean[] = [];
 const queryCalls: string[] = [];
+/** What the cards read about the changes of a copy, and the read itself, which a test runs to fill it. */
+const DEFAULT_COUNTS = { "item-1": { files: 7, skills: 4 } };
+let countsData: unknown = DEFAULT_COUNTS;
+let countsFn: (() => Promise<unknown>) | undefined;
 let rescanHandler: (input?: unknown, name?: string) => Promise<unknown> = async () => ({ state: "signed_out" });
 const connectedStatus = {
   state: "connected" as const,
@@ -1421,15 +1428,15 @@ describe("SkillHubScreen own changes on a team plugin card", () => {
 
   it("says a request is not used when a newer version came out", () =>
     withState({ version: 1, local: "changed", localHash: HASH_A }, [request({ status: "stale" })], (surface) => {
-      expect(surface.texts.join("\n")).toContain('changes.cardStale {"version":2}');
-      expect(ids(surface)).toEqual(["hub-change-compare:item-1"]);
-      expect(surface.texts).toContain('changes.compareWith {"version":2}');
+      expect(surface.texts.join("\n")).toContain('changes.newVersion {"version":2}');
+      expect(ids(surface)).toEqual(["hub-change-compare:item-1", "hub-change-use:item-1"]);
+      expect(surface.texts).toContain("changes.seeDifferences");
     }));
 
-  it("says the server is ahead of a changed copy, and offers the comparison only", () =>
+  it("says a new version is there for a changed copy, and offers the comparison and the new version", () =>
     withState({ version: 1, local: "changed", localHash: HASH_A }, [], (surface) => {
-      expect(surface.texts.join("\n")).toContain('changes.cardConflict {"version":2}');
-      expect(ids(surface)).toEqual(["hub-change-compare:item-1"]);
+      expect(surface.texts.join("\n")).toContain('changes.newVersion {"version":2}');
+      expect(ids(surface)).toEqual(["hub-change-compare:item-1", "hub-change-use:item-1"]);
     }));
 
   it("returns to the changed state once a merge based the copy on the server version, whatever the old request says", () =>
@@ -1463,6 +1470,328 @@ describe("SkillHubScreen own changes on a team plugin card", () => {
       expect(ids(surface)).toEqual([]);
       expect(surface.texts.join("\n")).not.toContain("changes.card");
     }));
+});
+
+describe("SkillHubScreen card of a new version for a changed plugin", () => {
+  const HUB_HASH = "a".repeat(64);
+  const READ_HASH = "d".repeat(64);
+  const SENT_AT = NOW - 60_000;
+  const TIME = new Date(SENT_AT).toLocaleTimeString("en", { hour: "2-digit", minute: "2-digit" });
+  const named = { colors: new Proxy({}, { get: (_target, key) => String(key) }) };
+  const paths = (count: number) => Array.from({ length: count }, (_, index) => `skills/pack/file-${String(index + 1).padStart(2, "0")}.md`);
+  const read = (files: string[], extra: Record<string, unknown> = {}, baseVersion: number | null = 1) => ({
+    state: "ok",
+    treeHash: READ_HASH,
+    changes: {
+      baseVersion,
+      files: files.map((path) => ({ path, skill: null, status: "M", added: 1, removed: 0, binary: false, hunks: [] })),
+      totals: { files: files.length, skills: 0, added: files.length, removed: 0 },
+    },
+    ...extra,
+  });
+  const request = (extra: Partial<HubRequest> = {}): HubRequest => ({
+    requestId: "tcreq-AbCdEf123456", teamId: "team-1", name: "alpha-plugin", description: "d", fileCount: 1, totalBytes: 1, submittedBy: "ada", submittedAtMs: SENT_AT, status: "pending", baseVersion: 1, contentHash: HUB_HASH, ...extra,
+  });
+  const calls: Array<[string | undefined, unknown]> = [];
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+  const say = (messages: object) => {
+    translation.current = (key, vars = {}) => {
+      const text = key.split(".").reduce<unknown>((node, part) => (node as Record<string, unknown> | undefined)?.[part], messages);
+      return typeof text === "string" ? text.replace(/{{(\w+)}}/g, (_match, name: string) => String(vars[name])) : key;
+    };
+  };
+
+  interface Setup {
+    managed?: Record<string, unknown>;
+    mine?: HubRequest[];
+    /** The answer of the read of the copy; `"pending"` leaves it unread. */
+    local?: unknown;
+    discard?: unknown;
+  }
+  afterEach(() => {
+    (hub as { managed: unknown }).managed = [{ kind: "plugin", name: "alpha-plugin", teamId: "team-1", version: 2 }];
+    (hub as { requests?: unknown }).requests = undefined;
+    countsData = DEFAULT_COUNTS;
+    statusData = connectedStatus;
+    translation.current = null;
+    calls.length = 0;
+    queryCalls.length = 0;
+    rescanHandler = async () => ({ state: "signed_out" });
+  });
+  async function show(setup: Setup = {}) {
+    (hub as { managed: unknown }).managed = [{ kind: "plugin", name: "alpha-plugin", teamId: "team-1", version: 1, local: "changed", localHash: HUB_HASH, ...setup.managed }];
+    (hub as { requests?: unknown }).requests = { review: [], mine: setup.mine ?? [] };
+    countsData = undefined;
+    rescanHandler = async (input, name) => {
+      calls.push([name, input]);
+      if (name === "team.changes") return (input as { source: string }).source === "local" ? (setup.local === "pending" ? read([]) : (setup.local ?? read(paths(1)))) : read(paths(1), {}, 2);
+      return setup.discard ?? { state: "ok" };
+    };
+    const view = renderSurface(createElement(SkillHubScreen, { ...screenProps, theme: named, params: { tab: "team" } } as unknown as PluginScreenProps));
+    if (setup.local !== "pending") countsData = await countsFn!();
+    view.styles.length = 0;
+    view.rerender();
+    return view;
+  }
+  type View = Awaited<ReturnType<typeof show>>;
+  const control = (view: View, id: string) => view.press.find((item) => item.testID === id);
+  const text = (view: View) => view.texts.join("\n");
+  const ids = (view: View) => view.press.map((item) => item.testID).filter((id) => id?.startsWith("hub-change-"));
+  const press = async (view: View, id: string) => {
+    control(view, id)!.onPress?.();
+    await settle();
+    view.rerender();
+  };
+  const discards = () => calls.filter(([name]) => name === "team.discard").map(([, input]) => input);
+  /** How often the version is named outside the controls. */
+  const namings = (view: View, needle: string) => {
+    const inControls = view.press.flatMap((item) => [item.label, ...item.text]).filter((entry) => entry?.includes(needle)).length;
+    return view.texts.filter((entry) => entry.includes(needle)).length - inControls;
+  };
+
+  it("shows the new version once, the real file names and two actions in the warning color", async () => {
+    say(vietnamese);
+    const view = await show({ local: read(["skills/pengi/SKILL.md"]) });
+    expect(view.texts).toContain("Có bản mới: version 2.");
+    expect(view.texts).toContain("skills/pengi/SKILL.md");
+    expect(namings(view, "version 2")).toBe(1);
+    expect(ids(view)).toEqual(["hub-change-compare:item-1", "hub-change-use:item-1"]);
+    expect(control(view, "hub-change-compare:item-1")?.label).toBe("Xem khác nhau");
+    expect(control(view, "hub-change-use:item-1")?.label).toBe("Dùng version 2");
+    expect(view.styles.some((style) => style.color === "statusDanger" || style.backgroundColor === "statusDanger26")).toBe(false);
+    expect(view.styles.some((style) => style.backgroundColor === "statusWarning26")).toBe(true);
+    // The second action has an outline of the warning color, which shows on the block in both themes.
+    expect(view.styles.filter((style) => style.borderColor === "statusWarning")).toHaveLength(1);
+    expect(view.styles.some((style) => style.fontFamily === "Menlo")).toBe(true);
+    expect(view.texts).toContain(vietnamese.hub.synced.replace("{{version}}", "1"));
+    expect(view.texts).not.toContain(vietnamese.hub.version.replace("{{version}}", "2"));
+  });
+
+  it.each([
+    ["vi", vietnamese, "App chưa tự cập nhật vì file này trên máy bạn khác bản gốc:", "App chưa tự cập nhật vì các file này trên máy bạn khác bản gốc:"],
+    ["en", english, "The app did not update by itself because this file on your machine differs from the original:", "The app did not update by itself because these files on your machine differ from the original:"],
+  ])("says the reason for one file and for more files in %s", async (_language, messages, one, many) => {
+    say(messages);
+    expect((await show({ local: read(paths(1)) })).texts).toContain(one);
+    expect((await show({ local: read(paths(2)) })).texts).toContain(many);
+  });
+
+  it("names a file that a request cannot carry when it is the only difference", async () => {
+    const view = await show({ local: read([], { unsendable: ["x.env"] }) });
+    expect(view.texts).toContain("x.env");
+    expect(view.texts).toContain("changes.reasonOne");
+  });
+
+  it.each([
+    ["a changed copy", []],
+    ["a request that a newer version overtook", [request({ status: "stale" })]],
+  ])("sends the hash of the read that gave the names, and the version it names, for %s", async (_label, mine) => {
+    const view = await show({ mine });
+    await press(view, "hub-change-use:item-1");
+    expect(discards()).toEqual([{ teamId: "team-1", name: "alpha-plugin", treeHash: READ_HASH, serverVersion: 2 }]);
+  });
+
+  it("keeps the new version off while the names load, while it runs, and when signed out", async () => {
+    const loading = await show({ local: "pending" });
+    expect(control(loading, "hub-change-use:item-1")?.disabled).toBe(true);
+    expect(loading.texts).not.toContain("changes.reasonOne");
+
+    const running = await show({ discard: new Promise(() => {}) });
+    control(running, "hub-change-use:item-1")!.onPress?.();
+    running.rerender();
+    expect(control(running, "hub-change-use:item-1")?.disabled).toBe(true);
+    expect(control(running, "hub-change-compare:item-1")?.disabled).toBe(true);
+
+    const signedOut = await show();
+    expect(control(signedOut, "hub-change-use:item-1")?.disabled).toBe(false);
+    statusData = { state: "signed_out", origin: "https://panel.example" };
+    signedOut.rerender();
+    expect(control(signedOut, "hub-change-use:item-1")).toBeUndefined();
+  });
+
+  const BACKUP = "~/data/skill-backups/alpha-plugin-1";
+  it.each([
+    ["server_moved", undefined, ["changes.useServerMoved"]],
+    ["changed_again", undefined, ["changeErrors.changed_again"]],
+    ["write_failed", undefined, ["changeErrors.write_failed"]],
+    ["write_failed", BACKUP, ["changes.useUnfinished", BACKUP]],
+    ["changed_again", BACKUP, ["changeErrors.changed_again", "changes.useUnfinished", BACKUP]],
+  ])("says why %s stopped it (saved copy: %s) and reads the hub again", async (code, backup, expected) => {
+    const view = await show({ discard: { state: "error", code, ...(backup ? { backup } : {}) } });
+    await press(view, "hub-change-use:item-1");
+    for (const part of expected) expect(text(view)).toContain(part);
+    if (backup && code === "write_failed") expect(text(view)).not.toContain("changeErrors.write_failed");
+    expect(queryCalls).toContain("invalidate:skill-hub");
+  });
+
+  it("still says where the saved copy is when the plugin folder is gone", async () => {
+    const view = await show({ discard: { state: "error", code: "write_failed", backup: BACKUP } });
+    await press(view, "hub-change-use:item-1");
+    (hub as { managed: unknown }).managed = [{ kind: "plugin", name: "alpha-plugin", teamId: "team-1", version: 1 }];
+    view.rerender();
+    expect(text(view)).toContain(BACKUP);
+  });
+
+  it("says where the saved copy is in the compare view", async () => {
+    const view = await show({ discard: { state: "error", code: "write_failed", backup: BACKUP } });
+    await press(view, "hub-change-compare:item-1");
+    await settle();
+    view.rerender();
+    await press(view, "compare-use-server");
+    expect(text(view)).toContain("changes.useUnfinished");
+    expect(text(view)).toContain(BACKUP);
+    expect(queryCalls).toContain("invalidate:skill-hub");
+  });
+
+  it("drops the failure of the card once the compare view replaced the copy", async () => {
+    const setup: Setup = { discard: { state: "error", code: "write_failed", backup: BACKUP } };
+    const view = await show(setup);
+    await press(view, "hub-change-use:item-1");
+    expect(text(view)).toContain(BACKUP);
+    setup.discard = { state: "ok" };
+    await press(view, "hub-change-compare:item-1");
+    await settle();
+    view.rerender();
+    await press(view, "compare-use-server");
+    (hub as { managed: unknown }).managed = [{ kind: "plugin", name: "alpha-plugin", teamId: "team-1", version: 2 }];
+    view.rerender();
+    expect(discards()).toHaveLength(2);
+    expect(text(view)).not.toContain(BACKUP);
+    expect(text(view)).not.toContain("changes.useUnfinished");
+  });
+
+  const WITHDRAW = "hub-request-withdraw:tcreq-AbCdEf123456";
+  const sentAt = (messages: typeof vietnamese) => messages.hub.requests.sentAt.replace("{{time}}", new Date(SENT_AT).toLocaleString("en"));
+  const merged = { version: 2, local: "changed", localHash: HUB_HASH };
+  it.each([
+    ["vi", vietnamese, `Yêu cầu bạn gửi lúc ${TIME} dựa trên version cũ nên không duyệt được nữa.`],
+    ["en", english, `The request you sent at ${TIME} is based on an older version, so it cannot be approved any more.`],
+  ])("says in %s in the list of the member's requests that an overtaken one cannot be approved", async (_language, messages, sentence) => {
+    say(messages);
+    // The copy is not based on the old version here, so the card does not say it: only the list does.
+    const view = await show({ managed: merged, mine: [request()] });
+    expect(view.texts.filter((entry) => entry === sentence)).toHaveLength(1);
+    expect(view.texts).not.toContain(messages.hub.requests.status.pending);
+    expect(view.texts).toContain(sentAt(messages));
+    expect(control(view, WITHDRAW)).toBeDefined();
+
+    view.inputs.find((input) => input.placeholder === messages.hub.teamSearch)!.onChangeText("nothing matches this");
+    view.rerender();
+    expect(ids(view)).toEqual([]);
+    expect(view.texts).toContain(sentence);
+  });
+
+  it.each([
+    ["on the current version", { baseVersion: 2 }],
+    ["for a plugin that is not in the catalog", { name: "other-plugin" }],
+    ["without a base version", { baseVersion: undefined }],
+  ])("still says in the list that a request %s waits for an admin", async (_label, extra) => {
+    const view = await show({ managed: merged, mine: [request(extra)] });
+    expect(view.texts).toContain("hub.requests.status.pending");
+    expect(text(view)).not.toContain("changes.cardOvertaken");
+  });
+
+  it("leaves a copy that is only behind as it was", async () => {
+    const view = await show({ managed: { local: undefined, localHash: undefined } });
+    expect(text(view)).toContain('hub.outdated {"local":1,"version":2}');
+    expect(text(view)).toContain('hub.version {"version":2}');
+    expect(ids(view)).toEqual([]);
+  });
+
+  it.each([
+    ["vi", vietnamese, `Yêu cầu thay đổi bạn gửi lúc ${TIME} dựa trên version cũ nên không duyệt được nữa. Thay đổi của bạn vẫn còn trên máy này, ở file:`, "Muốn gửi lại: bấm Xem khác nhau, gộp, rồi gửi.", "Dùng version 2"],
+    ["en", english, `The change request you sent at ${TIME} is based on an older version, so it cannot be approved any more. Your changes are still on this machine, in the file:`, "To send again: press See the differences, merge, then send.", "Use version 2"],
+  ])("tells a member in %s that the sent request cannot be approved any more", async (_language, messages, sentence, again, use) => {
+    say(messages);
+    const view = await show({ mine: [request()] });
+    expect(view.texts).toContain(sentence);
+    expect(view.texts).toContain(again);
+    expect(control(view, "hub-change-use:item-1")?.label).toBe(use);
+    expect(namings(view, "version 2")).toBe(1);
+    expect(text(view)).not.toContain(messages.hub.version.replace("{{version}}", "2"));
+  });
+
+  it.each([
+    ["vi", vietnamese, `Yêu cầu bạn gửi lúc ${TIME} dựa trên version cũ nên không duyệt được nữa.`, "đang chờ admin"],
+    ["en", english, `The request you sent at ${TIME} is based on an older version, so it cannot be approved any more.`, "waiting for a team admin"],
+  ])("says in %s the same of an overtaken request on an unchanged copy, with view and withdraw", async (_language, messages, sentence, waiting) => {
+    say(messages);
+    const view = await show({ managed: { version: 2, local: undefined, localHash: undefined }, mine: [request()] });
+    expect(view.texts).toContain(sentence);
+    expect(text(view)).not.toContain(waiting);
+    expect(ids(view)).toEqual(["hub-change-view:item-1", "hub-change-withdraw:item-1"]);
+  });
+
+  it("leaves a request on the current version as it was", async () => {
+    const view = await show({ managed: { version: 2, local: undefined, localHash: undefined }, mine: [request({ baseVersion: 2 })] });
+    expect(text(view)).toContain("changes.cardPending");
+  });
+
+  it.each([
+    [5, null],
+    [6, 'and {{count}} more file'],
+    [17, 'and {{count}} more files'],
+  ])("shows the first five of %i names", async (count, more) => {
+    say(english);
+    const view = await show({ local: read(paths(count)) });
+    for (const path of paths(count).slice(0, 5)) expect(view.texts).toContain(path);
+    for (const path of paths(count).slice(5)) expect(view.texts).not.toContain(path);
+    if (more === null) expect(text(view)).not.toContain("more file");
+    else expect(view.texts).toContain(more.replace("{{count}}", String(count - 5)));
+  });
+
+  it("names the old copy while its version is installed, and not after a newer one came out", async () => {
+    say(vietnamese);
+    const after = { version: 2, local: undefined, localHash: undefined, backup: BACKUP };
+    const view = await show({ managed: after });
+    expect(view.texts).toContain("Đã dùng version 2. Bản cũ ở:");
+    expect(view.texts).toContain(BACKUP);
+    expect((await show({ managed: after })).texts).toContain(BACKUP);
+    expect((await show({ managed: { ...after, version: 1 } })).texts).not.toContain(BACKUP);
+    expect((await show({ managed: { ...after, local: "changed", localHash: HUB_HASH } })).texts).toContain(BACKUP);
+  });
+
+  it("shows no names when the base version is not known, and both actions stay", async () => {
+    say(vietnamese);
+    const view = await show({ local: read(paths(3), {}, null) });
+    expect(view.texts).toContain("App chưa tự cập nhật vì bản trên máy bạn khác bản gốc.");
+    expect(view.texts).not.toContain(paths(3)[0]);
+    expect(control(view, "hub-change-use:item-1")?.disabled).toBe(false);
+    expect(control(view, "hub-change-compare:item-1")?.disabled).toBe(false);
+  });
+
+  it("says why the names are not read, and keeps the new version off", async () => {
+    const view = await show({ local: { state: "error", code: "git_missing" } });
+    expect(text(view)).toContain('changes.newVersion {"version":2}');
+    expect(view.texts).toContain("changeErrors.git_missing");
+    expect(control(view, "hub-change-use:item-1")?.disabled).toBe(true);
+    expect(control(view, "hub-change-compare:item-1")?.disabled).toBe(false);
+  });
+
+  const REFUSED = { state: "error", code: "unsendable_files", paths: Array.from({ length: 6 }, (_, index) => `f${index}.env`) };
+  it("names the files that stopped the press, in the card and in the compare view", async () => {
+    say(vietnamese);
+    const view = await show({ discard: REFUSED });
+    await press(view, "hub-change-use:item-1");
+    const expected = ["Chưa thay gì. Hãy chuyển các file này ra khỏi thư mục plugin rồi bấm lại:", "f0.env", "f4.env", "và 1 file khác"];
+    for (const part of expected) expect(view.texts).toContain(part);
+    expect(view.texts).not.toContain("f5.env");
+
+    const other = await show({ discard: REFUSED });
+    await press(other, "hub-change-compare:item-1");
+    await settle();
+    other.rerender();
+    await press(other, "compare-use-server");
+    for (const part of expected) expect(other.texts).toContain(part);
+  });
+
+  it("names the files when the older discard button is refused", async () => {
+    say(vietnamese);
+    const view = await show({ managed: { version: 2 }, discard: REFUSED });
+    await press(view, "hub-change-discard:item-1");
+    expect(view.texts).toContain("Chưa thay gì. Hãy chuyển các file này ra khỏi thư mục plugin rồi bấm lại:");
+    expect(view.texts).toContain("f0.env");
+  });
 });
 
 describe("SkillHubScreen compare and merge of a changed copy", () => {
@@ -1606,7 +1935,7 @@ describe("SkillHubScreen compare and merge of a changed copy", () => {
       press(team, "compare-use-server");
       await settle();
       team.rerender();
-      expect(calls.filter(([name]) => name === "team.discard")).toEqual([["team.discard", { teamId: "team-1", name: "alpha-plugin", treeHash: HASH_A }]]);
+      expect(calls.filter(([name]) => name === "team.discard")).toEqual([["team.discard", { teamId: "team-1", name: "alpha-plugin", treeHash: HASH_A, serverVersion: 2 }]]);
       expect(queryCalls).toContain("invalidate:skill-hub");
       expect(team.press.some((item) => item.testID === "compare-merge")).toBe(false);
     } finally {
@@ -1620,7 +1949,7 @@ describe("SkillHubScreen compare and merge of a changed copy", () => {
       press(team, "compare-use-server");
       await settle();
       team.rerender();
-      expect(team.texts.join("\n")).toContain("changeErrors.unsendable_files");
+      expect(team.texts.join("\n")).toContain("changes.useMoveOut");
       expect(team.press.some((item) => item.testID === "compare-merge")).toBe(true);
     } finally {
       finish();

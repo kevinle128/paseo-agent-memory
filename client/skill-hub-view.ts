@@ -204,6 +204,8 @@ export interface TeamCard {
   localChange: "none" | "changed" | "conflict";
   /** The version an unchanged copy was updated from, or null. */
   updatedFrom: number | null;
+  /** Where the copy that the installed version replaced was saved, or null. */
+  backup: string | null;
   /** The note of the request behind the catalog version. */
   note: string;
   /** The newest request of this account for this plugin, in any status. */
@@ -212,14 +214,21 @@ export interface TeamCard {
   localHash: string | null;
 }
 
+/** A request on an older version than the catalog's: the server refuses its approval, so no admin can take it. */
+export function overtaken(request: Pick<HubRequest, "baseVersion">, catalogVersion: number): boolean {
+  return request.baseVersion !== undefined && request.baseVersion < catalogVersion;
+}
+
 /** What the plugin card says about the edits of the member, with the buttons that go with it. */
 export type ChangeCardState =
   | { kind: "local" }
   | { kind: "pending"; request: HubRequest; canUpdate: boolean }
   | { kind: "approved"; version: number }
   | { kind: "rejected"; by: string; reason: string }
-  | { kind: "stale"; version: number }
-  | { kind: "conflict"; version: number };
+  | { kind: "stale"; version: number; request: HubRequest }
+  | { kind: "conflict"; version: number }
+  /** A pending request on an older version than the catalog's, with no change left on this machine: no admin can approve it. */
+  | { kind: "overtaken"; request: HubRequest };
 
 export function changeCardState(card: Pick<TeamCard, "localChange" | "localVersion" | "version" | "myRequest" | "localHash">): ChangeCardState | null {
   const request = card.myRequest;
@@ -227,16 +236,23 @@ export function changeCardState(card: Pick<TeamCard, "localChange" | "localVersi
   // The server is ahead of a changed copy. After a merge the copy is based on the server version, so this ends.
   const behind = card.localChange === "conflict";
   if (request?.status === "pending") {
-    if (behind && request.baseVersion !== undefined && request.baseVersion < card.version) return { kind: "stale", version: card.version };
+    const old = overtaken(request, card.version);
+    if (behind && old) return { kind: "stale", version: card.version, request };
+    if (!changed && old) return { kind: "overtaken", request };
     return { kind: "pending", request, canUpdate: changed && card.localHash !== null && card.localHash !== request.contentHash };
   }
-  if (request?.status === "stale" && behind) return { kind: "stale", version: card.version };
+  if (request?.status === "stale" && behind) return { kind: "stale", version: card.version, request };
   if (behind) return { kind: "conflict", version: card.version };
   if (request?.status === "approved" && !changed && request.resultVersion !== undefined && card.localVersion === request.resultVersion) {
     return { kind: "approved", version: request.resultVersion };
   }
   if (request?.status === "rejected" && changed) return { kind: "rejected", by: request.decidedBy ?? "", reason: request.rejectReason ?? "" };
   return card.localChange === "changed" ? { kind: "local" } : null;
+}
+
+/** Where the copy that the member replaced is, while the version that replaced it is still the newest. */
+export function savedCopy(card: Pick<TeamCard, "backup" | "localVersion" | "version">): string | null {
+  return card.localVersion === card.version ? card.backup : null;
 }
 
 /** The line on a card whose unchanged copy was updated to the catalog version; it stays until the next version replaces it. */
@@ -767,6 +783,7 @@ export function buildHubScreen(input: HubScreenInput): HubScreenModel {
         issues,
         localChange: entry?.local !== "changed" ? ("none" as const) : item.version > entry.version ? ("conflict" as const) : ("changed" as const),
         updatedFrom: entry?.updatedFrom ?? null,
+        backup: entry?.backup ?? null,
         note: item.note ?? "",
         myRequest: newestRequest(hub?.requests?.mine, item),
         localHash: entry?.local === "changed" ? (entry.localHash ?? null) : null,

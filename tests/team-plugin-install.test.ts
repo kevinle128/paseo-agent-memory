@@ -8,6 +8,8 @@ import { hashTree } from "../server/local-tree";
 import { createManagedHome, type AgyRunner } from "../server/managed-home";
 import { createStore, type CredentialFile } from "../server/store";
 import { createTeamCatalogSync, hashTeamCatalogFiles, type PreparedCatalogFile } from "../server/team-catalog";
+import { createTeamChanges } from "../server/team-changes";
+import { readLocalTeamTree } from "../server/team-local";
 import { createTeamUpdateCheck, passSettled } from "../server/team-update-check";
 import { createWorkQueue } from "../server/work-queue";
 import { fakeClaude, fakeCodex } from "./fake-tools";
@@ -419,6 +421,42 @@ describe("a team plugin is installed only on request, kept up to date, and remov
     await w.sync();
     expect(await w.state()).toEqual(nothing);
     expect(await exists(join(w.home, ".agent-memory", "backups"))).toBe(false);
+    w.close();
+  });
+
+  it("puts the new version in all four tools when a member replaces an edited copy that is behind", async () => {
+    const w = await world();
+    await w.catalog.changeOptIn({ teamId: "team-a", name: "pengi" }, true);
+    w.serve(w.publish(1, "body-1"));
+    await w.sync();
+    await writeAt(w.plugin, "skills/child/SKILL.md", "mine");
+    w.serve(w.publish(2, "body-2"));
+    await w.sync();
+    // Sync keeps the edited copy, so no tool gets the new version by itself.
+    for (const tool of ALL) expect((await skillsIn(w.copies[tool]).catch((): Skills => ({}))).child, tool).not.toBe("body-2");
+
+    const controller = new AbortController();
+    const changes = createTeamChanges({
+      store: w.store,
+      readSettings: async () => ({ origin: panel!.origin, deviceName: "laptop", instanceId: "inst-1" }),
+      api: createInventoryApi({ signal: controller.signal }),
+      paths: w.paths,
+      dataDir: join(tmp, "data"),
+      findGit: async () => null,
+      enqueue: w.enqueue,
+      reconcile: w.sync,
+    });
+    const record = (await w.store.readManaged())!.catalogItems[0]!;
+    const local = (await readLocalTeamTree(w.plugin, record, process.platform))!;
+    // Once for the call, once for the sync that follows it.
+    w.serve(w.publish(2, "body-2"));
+    w.serve(w.publish(2, "body-2"));
+
+    expect(await changes.discard({ teamId: "team-a", name: "pengi", treeHash: local.hash, serverVersion: 2 })).toEqual({ state: "ok" });
+
+    for (const tool of ALL) expect(await skillsIn(w.copies[tool]), tool).toEqual({ child: "body-2" });
+    expect((await w.store.readManaged())!.catalogItems[0]!).toMatchObject({ version: 2, backup: expect.any(String) });
+    controller.abort();
     w.close();
   });
 

@@ -209,6 +209,7 @@ async function acceptManaged(
       ...(skills !== undefined ? { skills } : {}),
       ...(changed ? { local: "changed" as const, localHash: changed.hash } : {}),
       ...(item.updatedFrom !== undefined ? { updatedFrom: item.updatedFrom } : {}),
+      ...(item.backup !== undefined && !hasSecret(item.backup, secret) ? { backup: item.backup } : {}),
     });
   }
   return out;

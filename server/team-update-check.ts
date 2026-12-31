@@ -17,6 +17,7 @@ const RETRY_LIMITATIONS = new Set([
   "codex_plugin_command_failed",
   "agy_plugin_command_failed",
   "cursor_plugin_copy_failed",
+  "plugin_hooks_off",
 ]);
 
 export function passSettled(

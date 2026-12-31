@@ -37,6 +37,9 @@ import { createManagedHome, type AgyRunner } from "../server/managed-home";
 import { resolvePaths, type ManagedTargetId, type Paths } from "../server/harness-paths";
 import { createStore } from "../server/store";
 import { sealTree } from "./seal-tree";
+import { fakeCodex } from "./fake-tools";
+import type { HooksList } from "../server/codex-hooks";
+import type { ManagedReport } from "../server/managed-home";
 
 const targets: ManagedTargetId[] = ["claude", "codex", "agy", "cursor"];
 
@@ -1092,5 +1095,80 @@ describe("the hooks of a team plugin in Antigravity and Cursor", () => {
     const cursor = await readFile(join(home, ".cursor", "plugins", "local", "pack", ".cursor-plugin", "plugin.json"), "utf8");
     expect(cursor).toContain('node \\"${CURSOR_PLUGIN_ROOT}/hooks/start.js\\"');
     for (const file of members) expect(await readFile(file, "utf8")).toBe('{ "hooks": {} }\n\n');
+  });
+});
+
+describe("a tool whose hooks are not on", () => {
+  /** A team plugin with hooks for Codex and Cursor, the two tools of the pass. */
+  async function world() {
+    const { home, codexHome, store, paths } = await fixture();
+    await mkdir(codexHome, { recursive: true });
+    const codex = fakeCodex(join(codexHome, "config.toml"), [], join(codexHome, "plugins", "cache"));
+    const hooks: { list: HooksList } = { list: codex.listHooks };
+    const app = createManagedHome({
+      store,
+      paths,
+      env: { PATH: join(tmp, "no-such-bin") },
+      systemDirs: [],
+      detect: async () => ["codex", "cursor"],
+      runCodex: codex.run,
+      listCodexHooks: () => hooks.list(),
+    });
+    const plugin = join(home, ".agent-memory", "plugins", "pack");
+    // Hooks as a list: Cursor ignores them, so the app writes the file of Cursor.
+    await writeJson(plugin, "plugin.json", { name: "pack", version: "1.0.0", hooks: ["./hooks/hooks.json"] });
+    await writeJson(plugin, ".codex-plugin/plugin.json", { name: "pack", version: "1.0.0" });
+    await writeJson(plugin, "hooks/hooks.json", { hooks: { SessionStart: [{ hooks: [{ type: "command", command: "node a" }] }] } });
+    await writeJson(plugin, "hooks/cursor-hooks.json", { version: 1, hooks: { sessionStart: [{ command: 'node "pack_DIR/hooks/start.js"' }] } });
+    await writeFile(join(plugin, "hooks", "start.js"), "start");
+    await ownByTeam(store, home, "pack");
+    const cursorFile = join(home, ".cursor", "plugins", "local", "pack", ".cursor-plugin", "plugin.json");
+    const codexCopy = join(codexHome, "plugins", "cache", "agent-memory-team", "pack", "1.0.0");
+    /** Records the folder as it is now as the install of the team. */
+    const sealed = () => ownByTeam(store, home, "pack");
+    return { plugin, codex, hooks, cursorFile, codexCopy, sealed, pass: () => app.reconcile() };
+  }
+
+  const off = (report: ManagedReport) => report.limitations.filter((row) => row.code === "plugin_hooks_off").map((row) => `${row.targetId} ${row.name}`);
+  const noAnswer: HooksList = async () => "no_answer";
+
+  it("is named alone in the report: Codex does not answer, and Cursor has its hooks on", async () => {
+    const w = await world();
+    w.hooks.list = noAnswer;
+    const report = await w.pass();
+    expect(off(report)).toEqual(["codex pack"]);
+    // The plugin is there in both tools, so the install is done and the card keeps both.
+    expect(report.tools.map((row) => `${row.targetId} ${row.state}`)).toEqual(["codex done", "cursor done"]);
+    expect(report.delivered.map((row) => row.targetId)).toEqual(["codex", "cursor"]);
+    expect(await readFile(w.cursorFile, "utf8")).toContain("sessionStart");
+  });
+
+  it("is not reported any more after a pass that turned the hooks on", async () => {
+    const w = await world();
+    w.hooks.list = noAnswer;
+    expect(off(await w.pass())).toEqual(["codex pack"]);
+    w.hooks.list = w.codex.listHooks;
+    expect(off(await w.pass())).toEqual([]);
+  });
+
+  it("gives one message for one cause: a plugin whose second install failed is a failed command only", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const w = await world();
+    expect(off(await w.pass())).toEqual([]);
+    // Codex stops the hooks for this file, and the install that would put the team copy back fails.
+    await writeFile(join(w.codexCopy, ".DS_Store"), "finder");
+    w.codex.fail.when = (argv) => argv[1] === "add";
+    const report = await w.pass();
+    expect(report.limitations.filter((row) => row.targetId === "codex").map((row) => row.code)).toEqual(["codex_plugin_command_failed"]);
+    vi.restoreAllMocks();
+  });
+
+  it("is not reported for a plugin with an edit of the member, which the hook step does not get", async () => {
+    const w = await world();
+    await writeFile(join(w.plugin, "hooks", "cursor-hooks.json"), "{");
+    await w.sealed();
+    expect(off(await w.pass())).toEqual(["cursor pack"]);
+    await writeFile(join(w.plugin, "notes.md"), "mine");
+    expect(off(await w.pass())).toEqual([]);
   });
 });

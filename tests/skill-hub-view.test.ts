@@ -547,6 +547,32 @@ function homeInput(snapshot: SkillHubSnapshot) {
   };
 }
 
+describe("a team plugin card with hooks that are not on", () => {
+  const item = { itemId: "item-1", teamId: "team-1", kind: "plugin" as const, name: "alpha-plugin", description: "ships alpha", version: 4, updatedBy: "ada", updatedAtMs: NOW };
+  const row = { kind: "plugin" as const, name: "alpha-plugin", teamId: "team-1" };
+  const card = (...tools: ("claude" | "codex" | "agy" | "cursor")[]) =>
+    buildHubScreen({
+      ...homeInput(
+        hub({
+          catalog: [item],
+          managed: [{ ...row, itemId: "item-1", version: 4 }],
+          requested: [{ teamId: "team-1", name: "alpha-plugin" }],
+          sync: {
+            listFailed: false,
+            delivered: tools.map((targetId) => ({ ...row, targetId })),
+            issues: tools.map((targetId) => ({ ...row, code: "plugin_hooks_off" as const, targetId })),
+          },
+        }),
+      ),
+      tab: "team",
+    }).team[0]!;
+
+  it("names the tools in their order and keeps the plugin installed", () => {
+    expect(card("cursor", "codex")).toMatchObject({ hooksOff: ["codex", "cursor"], installed: true, tools: ["codex", "cursor"] });
+    expect(card().hooksOff).toEqual([]);
+  });
+});
+
 describe("installed Claude Code plugins in the hub", () => {
   const plugin = (name: string, skills: string[], extra: Partial<InstalledPlugin> = {}): InstalledPlugin => ({
     key: `${name}@market`,

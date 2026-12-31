@@ -683,6 +683,8 @@ describe.skipIf(process.platform === "win32")("the claude and codex processes", 
   it("run with a minimal environment, an absolute binary, CODEX_HOME and no shell", async () => {
     const f = await fixture();
     await teamPlugin(f, "pengi");
+    // A plugin with hooks, so that Codex is asked which ones it loads.
+    await writeJson(join(f.home, ".agent-memory", "plugins", "pengi"), "hooks/hooks.json", { hooks: {} });
     await ownByTeam(f, "pengi");
     const bin = join(tmp, "bin");
     const log = join(tmp, "calls.log");
@@ -695,6 +697,7 @@ describe.skipIf(process.platform === "win32")("the claude and codex processes", 
         'case "$*" in',
         '  "plugin marketplace list --json") echo \'{"marketplaces":[]}\' ;;',
         `  "plugin list --json") ${tool === "claude" ? "echo '[]'" : 'echo \'{"installed":[],"available":[]}\''} ;;`,
+        `  "app-server") echo '{"id":2,"result":{"data":[{"errors":[],"hooks":[]}]}}'; /bin/sleep 1 ;;`,
         '  *) echo "{}" ;;',
         "esac",
       ].join("\n");
@@ -1764,6 +1767,63 @@ describe("trust of the hooks of a team plugin in Codex", () => {
     expect(await w.config()).toBe(ADDED);
     expect([...result.hooksOff]).toEqual(["pengi"]);
     expect([...result.installed]).toEqual(["pengi"]);
+  });
+
+  it("asks Codex nothing for a plugin with only skills, which has no line when Codex gives no answer, next to one with hooks that has", async () => {
+    const f = await fixture({ seedConfig: 'model = "x"\n' });
+    const codex = fakeCodex(f.configFile, [], join(f.codexHome, "plugins", "cache"));
+    let asked = 0;
+    const listCodexHooks: HooksList = async () => (asked++, "no_answer");
+    const sync = () => f.homeApi({ runCodex: codex.run, listCodexHooks, detect: async () => ["codex"] }).reconcile();
+    await teamPlugin(f, "notes");
+    await ownByTeam(f, "notes");
+
+    expect((await sync()).limitations).toEqual([]);
+    expect(asked).toBe(0);
+    expect((await f.store.readManaged())?.providerFingerprints?.codex).toBeTruthy();
+
+    await putPlugin(f, "run-1");
+    await ownByTeam(f, "notes", "pengi");
+    expect((await sync()).limitations.map((row) => `${row.code} ${row.name}`)).toEqual(["plugin_hooks_off pengi"]);
+    expect(asked).toBeGreaterThan(0);
+  });
+
+  /** The questions to Codex that the hook step asks for one plugin whose folder holds these files. */
+  async function questionsFor(files: Record<string, string>, folder = "plugin-case") {
+    const w = await world();
+    const dir = join(tmp, folder);
+    for (const [rel, body] of Object.entries(files)) {
+      await mkdir(join(dir, rel, ".."), { recursive: true });
+      await writeFile(join(dir, rel), body);
+    }
+    const catalog = await loadLocalCatalog(agentMemorySkillsDir(w.f.paths), agentMemoryPluginsDir(w.f.paths));
+    const off = await w.adapter.turnOnHooks!([{ ...catalog.plugins[0]!, team: true, name: "plugin-case", real: dir }]);
+    expect([...off]).toEqual([]);
+    return w.lists.count;
+  }
+
+  const MANIFEST = JSON.stringify({ name: "plugin-case", version: "1.0.0" });
+  const WITH_KEY = JSON.stringify({ name: "plugin-case", version: "1.0.0", hooks: [] });
+
+  it.each([
+    ["a hooks key in the Claude manifest only", { ".claude-plugin/plugin.json": WITH_KEY, ".codex-plugin/plugin.json": MANIFEST }],
+    ["a hooks key in a root manifest only", { "plugin.json": WITH_KEY }],
+    ["a hooks folder only", { "plugin.json": MANIFEST, "hooks/start.js": "x" }],
+    ["a folder of that name in capitals", { "plugin.json": MANIFEST, "Hooks/start.js": "x" }],
+    ["a hooks.json at the root only", { "plugin.json": MANIFEST, "hooks.json": "{}" }],
+    ["that file in capitals", { "plugin.json": MANIFEST, "HOOKS.JSON": "{}" }],
+    ["a manifest that is not JSON", { "plugin.json": MANIFEST, ".cursor-plugin/plugin.json": "{" }],
+    ["a manifest that cannot be read", { "plugin.json/inside": "a folder where the manifest is expected" }],
+  ])("asks Codex about a plugin with %s", async (_what, files) => {
+    expect(await questionsFor(files)).toBe(1);
+  });
+
+  it("asks Codex about a plugin whose folder cannot be listed", async () => {
+    expect(await questionsFor({}, "not-there")).toBe(1);
+  });
+
+  it("asks Codex nothing when no plugin has anything hook-like", async () => {
+    expect(await questionsFor({ ".codex-plugin/plugin.json": MANIFEST, "skills/a/SKILL.md": "a", "docs/hooks.md": "about hooks", "hooks-notes/a.md": "a" })).toBe(0);
   });
 
   it("replaces the values in the same tables after an update with a changed script", async () => {

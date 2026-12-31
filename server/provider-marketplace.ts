@@ -7,7 +7,7 @@ import { gitSource } from "./claude-plugins";
 import { codexUnavailableFrom, describeCodexSource, repairFailure, type BrokenCodexSource, type ConfiguredCodexSource } from "./codex-source-problems";
 import { changeCodexConfig, dropTrust, headerName, setTrust, splitSections, unescapeToml, type HooksList, type HooksListAnswer } from "./codex-hooks";
 import { MARKETPLACE_NAME } from "./harness-paths";
-import { CODEX_MANIFEST, copyDifference, hashTree, installedVersion, isStrictlyInside, PYTHON_GENERATED, readVersions } from "./local-tree";
+import { CODEX_MANIFEST, copyDifference, hashTree, installedVersion, isStrictlyInside, MANIFEST_FILES, PYTHON_GENERATED, readVersions } from "./local-tree";
 import { replaceWithCopy } from "./replace-folder";
 import type { HooksOffReason, ToolAdapter, ToolCopy, ToolPlugin } from "./tool-flow";
 import type { WorkQueue } from "./work-queue";
@@ -645,6 +645,23 @@ async function installedCopy(codexHome: string, name: string, hooks: Listed["hoo
   }
 }
 
+/**
+ * False only for a plugin with nothing hook-like: no manifest has a `hooks` key, and no entry at the root is named
+ * `hooks` or `hooks.json`. This is wider than the two places that Codex reads. What cannot be read counts as hook-like.
+ */
+async function hookLike(root: string): Promise<boolean> {
+  try {
+    if ((await readdir(root)).some((name) => /^hooks(\.json)?$/i.test(name))) return true;
+    for (const rel of MANIFEST_FILES) {
+      const text = await readIfExists(join(root, rel));
+      if (text !== null && field(JSON.parse(text), "hooks") !== undefined) return true;
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 /** Writes the trust of the hooks that `answer` lists for `id`, then asks Codex whether it runs them. If not, it is taken back. */
 async function writeTrust(list: HooksList, config: string, id: string, answer: Listed): Promise<HooksOffReason | null> {
   const values = new Map(hooksOf(answer, id).map((hook) => [hook.key, hook.hash]));
@@ -830,8 +847,12 @@ function createMarketplaceAdapter(tool: ProviderTool, deps: MarketplaceAdapterDe
       ? {
           async turnOnHooks(plugins: readonly ToolPlugin[]) {
             const off = new Map<string, HooksOffReason>();
+            // Codex is not asked about a plugin without hooks: its missing answer would call the hooks of that one off.
+            const hooked: ToolPlugin[] = [];
+            for (const plugin of plugins) if (await hookLike(plugin.real)) hooked.push(plugin);
+            if (hooked.length === 0) return off;
             const first = await trust.list();
-            for (const plugin of plugins) {
+            for (const plugin of hooked) {
               const reason = typeof first === "string" ? "failed" : await trustPlugin(trust, plugin, first);
               if (reason) off.set(plugin.name, reason);
             }

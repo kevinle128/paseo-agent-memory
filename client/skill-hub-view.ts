@@ -200,6 +200,8 @@ export interface TeamCard {
   tools: HubSyncTarget[];
   /** Why the item is missing, behind, or only partly set up, from the last pull. */
   issues: TeamIssue[];
+  /** The tools that hold the plugin but do not run the parts of it that start by themselves, in tool order. */
+  hooksOff: HubSyncTarget[];
   /** `conflict`: the copy on this machine has changes and the catalog has a newer version. */
   localChange: "none" | "changed" | "conflict";
   /** The version an unchanged copy was updated from, or null. */
@@ -781,6 +783,7 @@ export function buildHubScreen(input: HubScreenInput): HubScreenModel {
         status,
         tools,
         issues,
+        hooksOff: HUB_HARNESS_ORDER.filter((id): id is HubSyncTarget => issues.some((issue) => issue.code === "plugin_hooks_off" && issue.targetId === id)),
         localChange: entry?.local !== "changed" ? ("none" as const) : item.version > entry.version ? ("conflict" as const) : ("changed" as const),
         updatedFrom: entry?.updatedFrom ?? null,
         backup: entry?.backup ?? null,

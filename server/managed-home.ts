@@ -82,7 +82,8 @@ export interface ManagedLimitation {
     | "codex_cli_missing"
     | "codex_plugin_command_failed"
     | "codex_manifest_missing"
-    | "cursor_plugin_copy_failed";
+    | "cursor_plugin_copy_failed"
+    | "plugin_hooks_off";
   targetId: ManagedTargetId;
   name: string;
   cause?: HubCommandFailure;
@@ -669,6 +670,9 @@ export function createManagedHome(deps: ManagedHomeDeps) {
         pushLimitation(limitations, { code: TOOL_LIMITATION[tool][reason], targetId: tool, name, ...(cause ? { cause } : {}) });
       }
       for (const [name, code] of pass.unsupported) if (code) pushLimitation(limitations, { code, targetId: tool, name });
+      // A plugin whose command failed here is reported by that: one message for one cause. One with a conflict never
+      // reaches the hook step.
+      for (const name of pass.hooksOff) if (!pass.failed.has(name)) pushLimitation(limitations, { code: "plugin_hooks_off", targetId: tool, name });
     }
 
     for (const targetId of targets) {

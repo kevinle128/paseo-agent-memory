@@ -1,4 +1,4 @@
-import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createElement } from "react";
@@ -13,6 +13,7 @@ import { createManagedHome, type ManagedHomeDeps } from "../server/managed-home"
 import { buildSyncReport, createSkillHub } from "../server/skill-hub";
 import { createStore } from "../server/store";
 import { sealTree } from "./seal-tree";
+import { fakeCodex } from "./fake-tools";
 import { createSkillSynced } from "../server/skill-synced";
 import type { InstalledPlugin } from "../shared/plugins";
 import { HubSyncReport, type HubRequest, type SkillHubSnapshot } from "../shared/skill-hub";
@@ -4148,5 +4149,175 @@ describe("why a plugin command failed, on the team plugin card", () => {
       });
       expect(card(sync, vietnamese).detail).toContain((vietnamese.hub.issue as Record<string, string>)[`${tool}_plugin_command_failed`]);
     }
+  });
+});
+
+describe("hooks that are not on, on the team plugin card", () => {
+  const row = { kind: "plugin" as const, name: "alpha-plugin", teamId: "team-1" };
+  type Tool = "claude" | "codex" | "agy" | "cursor";
+  const report = (off: Tool[], more: { code: "claude_plugin_command_failed"; targetId: Tool }[] = []) =>
+    HubSyncReport.parse({
+      listFailed: false,
+      delivered: ["claude", "codex", "cursor"].map((targetId) => ({ ...row, targetId })),
+      issues: [...off.map((targetId) => ({ ...row, code: "plugin_hooks_off", targetId })), ...more.map((issue) => ({ ...row, ...issue }))],
+    });
+  const setSync = (sync: HubSyncReport) => ((hub as { sync?: unknown }).sync = sync);
+  const readIn = (locale: unknown) =>
+    (translation.current = (key, vars = {}) => {
+      const text = key.split(".").reduce<unknown>((node, part) => (node as Record<string, unknown> | undefined)?.[part], locale);
+      return typeof text === "string" ? text.replace(/{{(\w+)}}/g, (_match, name: string) => String(vars[name])) : key;
+    });
+  const draw = () => renderSurface(createElement(SkillHubScreen, { ...screenProps, params: { tab: "team" } } as unknown as PluginScreenProps));
+  const line = (tool: string) => `The parts of this plugin that start by themselves are not on in ${tool}.`;
+  const retries = (surface: ReturnType<typeof draw>) => surface.press.filter((item) => item.testID === "hub-hooks-retry:item-1");
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+  let root = "";
+
+  beforeEach(() => {
+    readIn(english);
+    statusData = connectedStatus;
+    countsData = DEFAULT_COUNTS;
+  });
+  afterEach(async () => {
+    translation.current = null;
+    delete (hub as { sync?: unknown }).sync;
+    rescanHandler = async () => ({ state: "signed_out" });
+    statusData = connectedStatus;
+    vi.restoreAllMocks();
+    if (root) await rm(root, { recursive: true, force: true });
+    root = "";
+  });
+
+  it("names Codex only after a real pass in which Codex did not answer and Cursor turned its hooks on", async () => {
+    root = await realpath(await mkdtemp(join(tmpdir(), "hooks-card-")));
+    const home = join(root, "home");
+    const codexHome = join(home, "codex-home");
+    await mkdir(codexHome, { recursive: true });
+    await mkdir(join(root, "store"), { recursive: true });
+    const store = createStore(join(root, "store"));
+    const dir = join(home, ".agent-memory", "plugins", "alpha-plugin");
+    const files: [string, unknown][] = [
+      ["plugin.json", { name: "alpha-plugin", version: "1.0.0" }],
+      [".codex-plugin/plugin.json", { name: "alpha-plugin", version: "1.0.0" }],
+      ["hooks/cursor-hooks.json", { version: 1, hooks: { sessionStart: [{ command: 'node "alpha-plugin_DIR/hooks/start.js"' }] } }],
+    ];
+    for (const [rel, value] of files) {
+      await mkdir(join(dir, rel, ".."), { recursive: true });
+      await writeFile(join(dir, rel), JSON.stringify(value));
+    }
+    await store.writeManaged({
+      version: 1,
+      symlinks: [],
+      agyPlugins: [],
+      cursorPlugins: [],
+      claudePlugins: [],
+      codexPlugins: [],
+      catalogItems: [{ ...row, itemId: "item-1", version: 2, ...(await sealTree(dir)) }],
+    });
+    const codex = fakeCodex(join(codexHome, "config.toml"), [], join(codexHome, "plugins", "cache"));
+    const managed = await createManagedHome({
+      store,
+      paths: resolvePaths({ SHELL: "/bin/zsh", CODEX_HOME: codexHome }, home),
+      env: { PATH: join(root, "no-such-bin") },
+      systemDirs: [],
+      detect: async () => ["codex", "cursor"],
+      runCodex: codex.run,
+      listCodexHooks: async () => "no_answer",
+    }).reconcile();
+    const sync = buildSyncReport({
+      pulled: { userId: "u-1", listFailed: false, issues: [] } as unknown as Parameters<typeof buildSyncReport>[0]["pulled"],
+      report: managed,
+      owners: new Map([["plugin\0alpha-plugin", "team-1"]]),
+      previous: undefined,
+    });
+    setSync(HubSyncReport.parse(sync));
+    expect(await readFile(join(home, ".cursor", "plugins", "local", "alpha-plugin", ".cursor-plugin", "plugin.json"), "utf8")).toContain("sessionStart");
+
+    const surface = draw();
+    const text = surface.texts.join("\n");
+    expect(surface.texts).toContain(line("Codex"));
+    expect(text).not.toContain(line("Cursor"));
+    expect(text).not.toContain("problem(s)");
+    expect(retries(surface)).toHaveLength(1);
+  });
+
+  it("draws one line for each tool in the order of the tools, one button, and no count for them", () => {
+    setSync(report(["cursor", "codex"]));
+    const surface = draw();
+    const lines = surface.texts.filter((text) => text.startsWith("The parts of this plugin"));
+    expect(lines).toEqual([line("Codex"), line("Cursor")]);
+    expect(retries(surface).map((item) => [item.label, item.disabled])).toEqual([["Try again", false]]);
+    expect(surface.texts.join("\n")).not.toContain("problem(s)");
+
+    setSync(report(["cursor", "codex"], [{ code: "claude_plugin_command_failed", targetId: "claude" }]));
+    surface.rerender();
+    expect(surface.texts).toContain("1 problem(s): open for details");
+  });
+
+  it("lists each tool once in the detail, with the text that names it", () => {
+    setSync(report(["codex", "cursor"]));
+    const surface = draw();
+    const grid = surface.texts.length;
+    surface.press.find((item) => item.label === "alpha-plugin")?.onPress?.();
+    surface.rerender();
+    const detail = surface.texts.slice(grid);
+    expect(detail.filter((text) => text.includes("start by themselves"))).toEqual([line("Codex"), line("Cursor")]);
+    expect(detail.join("")).not.toContain("Codex: ");
+  });
+
+  it("asks for one install at a press, waits with the button off, and goes when the next report has no hooks off", async () => {
+    setSync(report(["codex"]));
+    let release!: (value: unknown) => void;
+    const calls: unknown[][] = [];
+    rescanHandler = (input, name) => {
+      calls.push([name, input]);
+      return new Promise((resolve) => (release = resolve));
+    };
+    const surface = draw();
+    retries(surface)[0]!.onPress!();
+    await settle();
+    surface.rerender();
+    expect(calls).toEqual([["team.install", { teamId: "team-1", name: "alpha-plugin" }]]);
+    expect(retries(surface)[0]!.disabled).toBe(true);
+    expect(surface.texts).toContain("Installing…");
+
+    // It still fails: the line and the button stay, and the button works again.
+    release({ ok: true });
+    await settle();
+    surface.rerender();
+    expect(surface.texts).toContain(line("Codex"));
+    expect(retries(surface)[0]!.disabled).toBe(false);
+
+    retries(surface)[0]!.onPress!();
+    await settle();
+    setSync(report([]));
+    release({ ok: true });
+    await settle();
+    surface.rerender();
+    expect(calls).toHaveLength(2);
+    expect(surface.texts.join("\n")).not.toContain("start by themselves");
+    expect(retries(surface)).toEqual([]);
+  });
+
+  it("has the button off while another change of the plugin runs, and no button without a connection", async () => {
+    setSync(report(["codex"]));
+    rescanHandler = () => new Promise(() => {});
+    const surface = draw();
+    surface.press.find((item) => item.testID === "hub-team-action:item-1")!.onPress!();
+    await settle();
+    surface.rerender();
+    expect(retries(surface)[0]!.disabled).toBe(true);
+
+    statusData = { state: "signed_out", origin: "https://panel.example" };
+    surface.rerender();
+    expect(retries(surface)).toEqual([]);
+  });
+
+  it("says the same in Vietnamese", () => {
+    readIn(vietnamese);
+    setSync(report(["agy"]));
+    const surface = draw();
+    expect(surface.texts).toContain("Phần tự chạy của plugin chưa bật được ở Antigravity.");
+    expect(retries(surface).map((item) => item.label)).toEqual(["Thử lại"]);
   });
 });

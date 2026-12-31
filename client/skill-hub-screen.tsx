@@ -226,9 +226,9 @@ type CardRead =
 /** A replaced local copy, and removed skills that an edited copy still holds, only inform the member. */
 const isNote = (issue: TeamCard["issues"][number]) => issue.code === "replaced_local_copy" || issue.code === "removal_held";
 
-/** The issues that need action. */
+/** The issues that need action and that the card only counts. Hooks that are off have their own lines on it. */
 function problems(item: Pick<TeamCard, "issues">): TeamCard["issues"] {
-  return item.issues.filter((issue) => !isNote(issue));
+  return item.issues.filter((issue) => !isNote(issue) && issue.code !== "plugin_hooks_off");
 }
 
 type CauseKey =
@@ -832,6 +832,25 @@ export function SkillHubScreen({
     const tools = [...new Set(failed.problems.flatMap((problem) => (problem.targetId ? [harnessLabel(problem.targetId)] : [])))];
     const text = t(failed.action === "install" ? "hub.installFailed" : "hub.uninstallFailed");
     return <Text style={styles.error}>{tools.length > 0 ? `${text} ${t("hub.failedTools", { tools: tools.join(", ") })}` : text}</Text>;
+  };
+  // A tool that holds the plugin and does not run its hooks: a line for each, and one button that installs again.
+  const hooksBlock = (item: TeamCard) => {
+    if (item.hooksOff.length === 0) return null;
+    const disabled = !isConnected || changing[item.itemId] !== undefined;
+    return (
+      <View testID={`hub-hooks-off:${item.itemId}`} style={{ gap: 8 }}>
+        {item.hooksOff.map((tool) => (
+          <Text key={tool} style={styles.error}>
+            {t("hub.issue.plugin_hooks_off", { tool: harnessLabel(tool) })}
+          </Text>
+        ))}
+        <View style={styles.row}>
+          <Pressable testID={`hub-hooks-retry:${item.itemId}`} accessibilityRole="button" accessibilityLabel={t("hub.retryHooks")} disabled={disabled} onPress={() => void onChange(item, "install")} style={styles.primary}>
+            <Text style={styles.primaryText}>{t("hub.retryHooks")}</Text>
+          </Pressable>
+        </View>
+      </View>
+    );
   };
   // What the member's own edits of a plugin copy are doing: the line, and the buttons that go with it.
   const changeBlock = (item: TeamCard) => {
@@ -1493,6 +1512,7 @@ export function SkillHubScreen({
               )}
             </Pressable>
             {teamFailure(item)}
+            {hooksBlock(item)}
             {changeBlock(item)}
             <View style={styles.row}>
               {item.kind === "plugin" ? (
@@ -1792,12 +1812,15 @@ export function SkillHubScreen({
               ) : null}
               {selectedTeam.issues.map((issue) => (
                 <Text key={`${issue.code}:${issue.targetId ?? ""}`} style={isNote(issue) ? styles.muted : styles.error}>
-                  {issue.targetId ? `${harnessLabel(issue.targetId)}: ` : ""}
+                  {/* The text of hooks that are off names its tool itself. */}
+                  {issue.targetId && issue.code !== "plugin_hooks_off" ? `${harnessLabel(issue.targetId)}: ` : ""}
                   {issue.removedSkills
                     ? t(`hub.issue.${issue.code}`, { skills: issue.removedSkills.join(", "), plugin: selectedTeam.name })
                     : issue.cause
                       ? causeText(t, issue.cause, issue.targetId)
-                      : t(`hub.issue.${issue.code}`)}
+                      : issue.code === "plugin_hooks_off" && issue.targetId
+                        ? t(`hub.issue.${issue.code}`, { tool: harnessLabel(issue.targetId) })
+                        : t(`hub.issue.${issue.code}`)}
                 </Text>
               ))}
               {teamFailure(selectedTeam)}

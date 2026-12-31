@@ -302,6 +302,7 @@
     "installPlugin": "Cài đặt",
     "installingPlugin": "Đang cài…",
     "retryPlugin": "Thử cài lại",
+    "retryHooks": "Thử lại",
     "cancelPlugin": "Hủy cài đặt",
     "uninstallPlugin": "Gỡ cài đặt",
     "uninstallingPlugin": "Đang gỡ…",
@@ -333,6 +334,7 @@
       "codex_plugin_command_failed_settings_line": "Codex không đọc được file cấu hình ({{file}}, dòng {{line}}), nên không lệnh codex plugin nào chạy được. Sửa file rồi bấm Quét lại.",
       "codex_manifest_missing": "Plugin này không có manifest cho Codex (.codex-plugin/plugin.json) nên chỉ link được các skill vào Codex. Hãy nhờ chủ plugin thêm manifest.",
       "cursor_plugin_copy_failed": "Copy vào Cursor thất bại, hoặc không xóa được bản cũ ở đó.",
+      "plugin_hooks_off": "Phần tự chạy của plugin chưa bật được ở {{tool}}.",
       "other_team": "Máy này đã có một plugin cùng tên của team khác.",
       "replaced_local_copy": "Bản riêng của bạn đã được thay bằng bản của team.",
       "removal_held": "Admin đã xoá skill {{skills}} khỏi plugin {{plugin}}; máy này còn giữ vì bạn đang sửa plugin."

@@ -198,7 +198,7 @@ describe("a settled pass", () => {
     expect(passSettled(issue(code), null, team)).toBe(false);
   });
 
-  it.each(["claude_plugin_command_failed", "codex_plugin_command_failed", "agy_plugin_command_failed", "cursor_plugin_copy_failed"])(
+  it.each(["claude_plugin_command_failed", "codex_plugin_command_failed", "agy_plugin_command_failed", "cursor_plugin_copy_failed", "plugin_hooks_off"])(
     "is not a pass with %s for a team plugin",
     (code) => {
       expect(passSettled(clean, limited(code), team)).toBe(false);

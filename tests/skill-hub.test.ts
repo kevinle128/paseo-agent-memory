@@ -752,6 +752,17 @@ describe("buildSyncReport", () => {
   const pulled = { userId: "u1", listFailed: false, issues: [] };
   const empty = { targets: [], tools: [], conflicts: [], limitations: [], delivered: [], replaced: [] };
 
+  it("names the team and the tool of hooks that are not on", () => {
+    const report = buildSyncReport({
+      pulled,
+      report: { ...empty, limitations: [{ code: "plugin_hooks_off", targetId: "codex", name: "pack" }, { code: "plugin_hooks_off", targetId: "agy", name: "stranger" }] },
+      owners,
+      previous: undefined,
+    });
+    expect(report.issues).toEqual([{ kind: "plugin", name: "pack", teamId: "team-a", code: "plugin_hooks_off", targetId: "codex" }]);
+    expect(HubSyncIssue.parse(report.issues[0])).toEqual(report.issues[0]);
+  });
+
   it("reports a replaced copy per tool, and keeps the note on later pulls of the same user", () => {
     const first = buildSyncReport({
       pulled: { ...pulled, issues: [{ kind: "plugin", name: "pack", teamId: "team-a", code: "replaced_local_copy" }] },

@@ -5,7 +5,7 @@ import type { CopyChoice } from "../shared/skill-copies";
 import { useMachineInSentence } from "./machine-in-sentence";
 import { messages } from "./messages";
 import type { useStyles } from "./skill-hub-screen";
-import { copyReasonKey, type InboxEntry, type MergedCard, type SameNameCard } from "./skill-hub-view";
+import { changedLines, copyReasonKey, fromCorrection, type ImprovementCard, type InboxEntry, type MergedCard, type SameNameCard } from "./skill-hub-view";
 import { NoticeCard, type NoticeTone } from "./skill-notice-card";
 
 export interface SkillInboxProps {
@@ -17,13 +17,15 @@ export interface SkillInboxProps {
   onSameName?: (view: "compare" | "rename", card: SameNameCard) => void;
   /** Asks before the folder of a card takes the newer version. */
   onPull?: (card: MergedCard) => void;
+  /** Opens the suggestion of a card. */
+  onImprove?: (card: ImprovementCard) => void;
 }
 
 /**
- * The notices of the Inbox: a removed server copy, a merged new version, two skills of one name, a held removal of team skills, or a skill
- * copy to choose, arrived, waiting, failed or taken from you.
+ * The notices of the Inbox: a suggestion for a skill, a removed server copy, a merged new version, two skills of one name,
+ * a held removal of team skills, or a skill copy to choose, arrived, waiting, failed or taken from you.
  */
-export function SkillInbox({ entries, styles, onChoose, onSameName, onPull }: SkillInboxProps) {
+export function SkillInbox({ entries, styles, onChoose, onSameName, onPull, onImprove }: SkillInboxProps) {
   const { t } = useTranslation(messages);
   const inSentence = useMachineInSentence();
   const [busy, setBusy] = useState<string | null>(null);
@@ -89,7 +91,30 @@ export function SkillInbox({ entries, styles, onChoose, onSameName, onPull }: Sk
       </View>
     </NoticeCard>
   );
-  const lines = (entry: Exclude<InboxEntry, { kind: "same_name" | "merged" }>): { tone: NoticeTone; heading: string; name: string; note: string } => {
+  const suggestion = (card: ImprovementCard) => {
+    const { improvement } = card.target;
+    const { numbers, changes } = improvement;
+    const corrected = fromCorrection(improvement);
+    // With no session left to count, no line says a count.
+    const counted = numbers.sessions > 0;
+    const body = [
+      improvement.reason,
+      ...(!counted ? [] : [corrected ? t(numbers.sessions === 1 ? "improve.card.correctedOne" : "improve.card.corrected", { count: numbers.sessions }) : t("improve.card.repeats", { count: numbers.sessions })]),
+      ...(changes ? [t("improve.card.lines", { count: changedLines(changes) })] : []),
+    ].join(" ");
+    return (
+      <NoticeCard key={card.key} testID="inbox-improvement" tone="warn" heading={t("improve.tag")} name={card.name} styles={styles}>
+        <Text style={styles.text}>{body}</Text>
+        {counted && !corrected ? <Text style={styles.muted}>{t("improve.card.rate", { uses: numbers.uses, judged: numbers.judged })}</Text> : null}
+        <View style={styles.row}>
+          <Pressable testID={`inbox-open:${card.key}`} accessibilityRole="button" accessibilityLabel={t("improve.open")} onPress={() => onImprove?.(card)} style={styles.primary}>
+            <Text style={styles.primaryText}>{t("improve.open")}</Text>
+          </Pressable>
+        </View>
+      </NoticeCard>
+    );
+  };
+  const lines = (entry: Exclude<InboxEntry, { kind: "same_name" | "merged" | "improvement" }>): { tone: NoticeTone; heading: string; name: string; note: string } => {
     if (entry.kind === "sync_stopped") {
       return { tone: "bad", heading: t("synced.inboxTag"), name: entry.name ?? t("synced.deletedName"), note: t("synced.inboxBody") };
     }
@@ -119,6 +144,7 @@ export function SkillInbox({ entries, styles, onChoose, onSameName, onPull }: Sk
       {entries.map((entry) => {
         if (entry.kind === "same_name") return sameName(entry);
         if (entry.kind === "merged") return merged(entry);
+        if (entry.kind === "improvement") return suggestion(entry);
         const { tone, heading, name, note } = lines(entry);
         return (
           <NoticeCard key={entry.key} testID={`inbox-${entry.kind}`} tone={tone} heading={heading} name={name} styles={styles}>

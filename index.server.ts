@@ -28,6 +28,8 @@ import {
   publishUploadCancelRpc,
   statusRpc,
   skillCopiesRpc,
+  skillsImprovementApplyRpc,
+  skillsImprovementRejectRpc,
   skillsSyncedAllowRpc,
   skillsSyncedCompareRpc,
   skillsSyncedListRpc,
@@ -807,6 +809,14 @@ export default function contribute(server: PluginServerContext) {
   server.handle(skillsSyncedMergeAcceptRpc, async (input) => {
     await ready();
     return skillSynced.mergeAccept(input);
+  });
+  server.handle(skillsImprovementApplyRpc, async (input, context) => {
+    await ready();
+    return skillSynced.applyImprovement(input, (await workspaceDirs(context.paseo)) ?? []);
+  });
+  server.handle(skillsImprovementRejectRpc, async (input) => {
+    await ready();
+    return skillSynced.rejectImprovement(input);
   });
   server.handle(skillsSyncedPullRpc, async (input, context) => {
     await ready();

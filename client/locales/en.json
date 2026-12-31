@@ -896,5 +896,101 @@
       "body": "Version {{n}} merges version {{a}} (this machine) and version {{b}} ({{machine}}). This machine still uses version {{a}}. Press “Get the new version” to use version {{n}}; a copy of the present folder is kept first.",
       "changed": "If you changed the skill on this machine after version {{a}}, nothing is replaced and you are asked to “Compare the 2 versions” again."
     }
+  },
+  "improve": {
+    "tag": "Suggestion for a skill",
+    "open": "See the suggestion",
+    "mark": "{{count}} suggestion(s)",
+    "adminNote": "You look at the skills of {{name}}. An admin can read a suggestion, but only {{name}} can approve or reject it.",
+    "card": {
+      "repeats": "This problem repeated in {{count}} of your sessions.",
+      "correctedOne": "In one session, you corrected the agent.",
+      "corrected": "In {{count}} sessions, you corrected the agent.",
+      "lines": "The system suggests to change {{count}} line(s).",
+      "rate": "{{uses}} of {{judged}} uses had this problem"
+    },
+    "title": "Suggestion for {{name}}",
+    "versionTag": "version {{n}}",
+    "waitsYou": "Waits for your decision",
+    "waitsOwner": "Waits for {{name}}",
+    "whose": "Personal skill of {{name}}",
+    "what": "What changes",
+    "change": "Version {{from}} → version {{to}} · {{count}} line(s) changed",
+    "permission": "This change alters the rights of the skill: the skill may run commands on your machine. Be sure that you want this.",
+    "fields": "This change alters sensitive settings of the skill: {{fields}}. Be sure that you want this.",
+    "why": "Why",
+    "kind": {
+      "outdated_command": "A command in the skill is out of date",
+      "missing_step": "A step is missing in the skill",
+      "wrong_order": "The steps of the skill are in the wrong order",
+      "unclear_text": "A text in the skill is not clear"
+    },
+    "rate": "{{uses}} of {{judged}} uses of version {{n}} had this problem.",
+    "usesTitle": "Sessions with this problem",
+    "correctedTitle": "Sessions where you corrected the agent",
+    "usesGone": "These sessions were deleted, so they cannot be opened again. You can still read the change above and decide.",
+    "goal": "Was the task done?",
+    "goalValue": {
+      "yes": "Yes",
+      "no": "No"
+    },
+    "follow": "Did the agent follow the skill?",
+    "followValue": {
+      "full": "Followed it fully",
+      "broken": "Skipped or broke a required step",
+      "not_used": "Hardly used it"
+    },
+    "goodTitle": "Uses where the skill worked",
+    "readOnly": "You can only read. This is a personal skill of {{name}}, so only {{name}} can approve or reject.",
+    "untested": "The system has not tried this change yet. Read it with care before you approve.",
+    "kit": "If a kit installed this skill on the machine, after the change it may not take updates of that kit any more, or an update may write over it.",
+    "elsewhere": "This skill is on the machine {{machine}}. Open the Skill Hub on that machine to approve.",
+    "notHere": "This machine does not have version {{n}} of the skill. Take the newer version in “Manage skills”, then approve.",
+    "plan": "When you approve: the system keeps the old version, changes the skill for {{tools}} on this machine, then sends the new version to the server.",
+    "and": "and",
+    "approve": "Approve",
+    "reject": "Reject",
+    "rejectWhy": "Why do you reject it?",
+    "rejectExample": "Example: the new command is on the dev branch only",
+    "rejectSend": "Reject the suggestion",
+    "cancel": "Cancel",
+    "reasonNeeded": "A reason is needed.",
+    "rejected": "Rejected. The skill stays as it is.",
+    "yourReason": "Your reason: “{{reason}}”.",
+    "rejectedNext": "The system writes another suggestion for this version only after 3 more sessions with a new problem, and it reads this reason.",
+    "rejectFailed": "The rejection was not sent. Try again.",
+    "done": "{{name}} is changed",
+    "folderDone": "{{tool}} on this machine: uses the new version.",
+    "folder": {
+      "changed": "{{tool}} on this machine: not changed, because the folder changed after the suggestion. The present version stays.",
+      "link": "{{tool}} on this machine: not changed, because the skill folder is a link.",
+      "missing": "{{tool}} on this machine: not changed, because the skill folder was not found.",
+      "read_only": "{{tool}} on this machine: not changed, because the skill folder is read-only.",
+      "write_failed": "{{tool}} on this machine: not changed, because the write failed.",
+      "unknown": "{{tool}} on this machine: it is not known whether it changed. Look at the skill folder."
+    },
+    "none": {
+      "changed": "The skill changed on this machine after the suggestion. Nothing was written.",
+      "changedNext": "This suggestion ends at the next sync. The version that you have stays.",
+      "link": "Cannot write, because the skill folder is a link. Nothing was written.",
+      "missing": "The skill folder was not found on this machine. Nothing was written.",
+      "read_only": "The skill folder is read-only. Nothing was written.",
+      "write_failed": "The write to the skill folder failed. Nothing was written.",
+      "unknown": "It is not known whether the skill changed. Look at the skill folder, then try again."
+    },
+    "error": {
+      "gone": "This suggestion does not wait any more. Nothing was written.",
+      "not_here": "This machine does not have the version of the suggestion. Nothing was written.",
+      "not_owner": "Only the owner can approve. Nothing was written.",
+      "not_sendable": "The change has text that looks like a password or a key, or is too large, so it cannot be sent to the server. Nothing was written.",
+      "read_failed": "The server cannot be read. Nothing was written."
+    },
+    "sent": "The server has version {{n}}.",
+    "notSent": "Changed on this machine. It goes to the server at the next sync.",
+    "nextOpen": "It counts from the next time the skill is opened.",
+    "kept": "The old version is kept on this machine.",
+    "back": "Go back to the previous version",
+    "wentBack": "This machine is back on version {{n}}.",
+    "stillOnServer": "Version {{n}} stays on the server."
   }
 }

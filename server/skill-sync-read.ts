@@ -33,7 +33,7 @@ export async function syncPaths(folder: string): Promise<{ sent: string[]; unsen
 }
 
 /** The files of the folder with their hash, or why the folder cannot be sent. */
-export async function readSyncFolder(located: LocatedSkill): Promise<FolderRead> {
+export async function readSyncFolder(located: Pick<LocatedSkill, "openedFile">): Promise<FolderRead> {
   try {
     const folder = await realpath(dirname(located.openedFile));
     // The walk leaves a large file out, so a large SKILL.md would read as a folder that is no skill.

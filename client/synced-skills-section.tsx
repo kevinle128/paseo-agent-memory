@@ -8,7 +8,7 @@ import type { SyncedList, SyncedPeople } from "../shared/skill-synced";
 import { useMachineInSentence } from "./machine-in-sentence";
 import { messages } from "./messages";
 import type { useStyles } from "./skill-hub-screen";
-import { personOptions, shortDate, shortMachineName, syncedRows, type ComparePair, type PullTarget, type SyncedMachine, type SyncedRow } from "./skill-hub-view";
+import { improvementTarget, personOptions, shortDate, shortMachineName, syncedRows, type ComparePair, type ImprovementTarget, type PullTarget, type SyncedMachine, type SyncedRow } from "./skill-hub-view";
 
 type Styles = ReturnType<typeof useStyles>;
 
@@ -63,6 +63,7 @@ export function SyncedSkillsSection({
   onChanged,
   onCompare,
   onPull,
+  onImprove,
   pushed,
 }: {
   person: string;
@@ -76,6 +77,7 @@ export function SyncedSkillsSection({
   onChanged: () => Promise<unknown>;
   onCompare: (teamId: string, pair: ComparePair) => void;
   onPull: (teamId: string, target: PullTarget) => void;
+  onImprove: (target: ImprovementTarget) => void;
   pushed: PushedMerge | null;
 }) {
   const { t } = useTranslation(messages);
@@ -163,7 +165,15 @@ export function SyncedSkillsSection({
         const failure = failures[team.teamId];
         const title = t("synced.title", { person });
         // Only the owner compares and pulls, so an admin who reads another person gets no button for them.
-        const actions = team.isAdmin || (own && rows.some((row) => row.pair !== null || row.state.kind === "old"));
+        const waiting = team.improvements ?? [];
+        const actions = team.isAdmin || waiting.length > 0 || (own && rows.some((row) => row.pair !== null || row.state.kind === "old"));
+        // One mark for each skill, on its first row.
+        const marked = new Set<string>();
+        const suggestionsOf = ({ skillId }: SyncedRow) => {
+          if (skillId === null || marked.has(skillId)) return [];
+          marked.add(skillId);
+          return waiting.filter((improvement) => improvement.skill_id === skillId);
+        };
         return (
           <View key={team.teamId} style={{ gap: 12 }}>
           {pushed?.teamId === team.teamId ? (
@@ -189,7 +199,9 @@ export function SyncedSkillsSection({
                     {actions ? <View style={COLUMN.action} /> : null}
                   </View>
                   {rows.length === 0 ? <Text style={[styles.muted, { padding: 12 }]}>{t("synced.empty")}</Text> : null}
-                  {rows.map((row) => (
+                  {rows.map((row) => {
+                    const suggestions = suggestionsOf(row);
+                    return (
                     <View key={row.key} style={[styles.listRow, { flexWrap: "nowrap" }]}>
                       <Text style={[styles.strong, COLUMN.skill]}>{row.name ?? t("synced.deletedName")}</Text>
                       <Text style={[styles.text, COLUMN.machine]}>
@@ -199,6 +211,17 @@ export function SyncedSkillsSection({
                       <Text style={[tone(row), COLUMN.local]}>{stateText(row)}</Text>
                       {actions ? (
                         <View style={[COLUMN.action, { gap: 6 }]}>
+                          {suggestions.length > 0 ? (
+                            <Pressable
+                              testID={`synced-improvement:${team.teamId}:${row.skillId}`}
+                              accessibilityRole="button"
+                              accessibilityLabel={t("improve.mark", { count: suggestions.length })}
+                              onPress={() => onImprove(improvementTarget(team.teamId, suggestions[0]!, team.items ?? [], list.machineId, own))}
+                              style={styles.ghost}
+                            >
+                              <Text style={styles.text}>{t("improve.mark", { count: suggestions.length })}</Text>
+                            </Pressable>
+                          ) : null}
                           {own && row.pull ? (
                             <Pressable
                               testID={`synced-pull:${team.teamId}:${row.key}`}
@@ -242,10 +265,12 @@ export function SyncedSkillsSection({
                         </View>
                       ) : null}
                     </View>
-                  ))}
+                    );
+                  })}
                 </View>
               </ScrollView>
             )}
+            {!own && waiting.length > 0 ? <Text style={styles.muted}>{t("improve.adminNote", { name: person })}</Text> : null}
           </View>
           </View>
         );

@@ -27,8 +27,8 @@ import {
   type HubUsageOutcome,
   type SkillHubSnapshot,
 } from "../shared/skill-hub";
-import type { TeamHistoryVersion } from "../shared/team-changes";
-import { divergedFrom, mergedInto, namesakes, type LocalMark, type SyncedFolder, type SyncedFolderKey, type SyncedItem, type SyncedList, type SyncedPeople } from "../shared/skill-synced";
+import type { ChangeSet, TeamHistoryVersion } from "../shared/team-changes";
+import { divergedFrom, mergedInto, namesakes, type Improvement, type LocalMark, type SyncedFolder, type SyncedFolderKey, type SyncedItem, type SyncedList, type SyncedPeople } from "../shared/skill-synced";
 
 export { SKILL_HUB_SCREEN_ID };
 /** The tab bar. The tab `manage` has no address of its own: each of its parts is a screen tab. */
@@ -856,6 +856,43 @@ export function buildHubScreen(input: HubScreenInput): HubScreenModel {
   };
 }
 
+/** A waiting suggestion with what the screens need to draw it and to offer "Duyệt". */
+export interface ImprovementTarget {
+  teamId: string;
+  improvement: Improvement;
+  /** The person who is signed in owns the copy, so the dialog has the two buttons. */
+  canDecide: boolean;
+  /** The tools whose folder on this machine has the version of the suggestion: what "Duyệt" writes. */
+  tools: string[];
+  /** A machine that has that version, when this one does not; null when no machine is known to have it. */
+  elsewhere: SyncedMachine | null;
+}
+
+export interface ImprovementCard {
+  key: string;
+  /** The skill, as each card of a synced copy names it. */
+  name: string;
+  target: ImprovementTarget;
+}
+
+export function improvementTarget(teamId: string, improvement: Improvement, items: readonly SyncedItem[], machineId: string, own: boolean): ImprovementTarget {
+  const folders = (items.find((item) => item.skill_id === improvement.skill_id)?.folders ?? []).filter(
+    (folder) => folder.present && folder.synced_version === improvement.base_version,
+  );
+  const tools = [...new Set(folders.filter((folder) => folder.machine_id === machineId).map((folder) => folder.harness))];
+  const away = tools.length === 0 ? folders.find((folder) => folder.machine_id !== machineId) : undefined;
+  return { teamId, improvement, canDecide: own && improvement.can_decide, tools, elsewhere: away ? machineOf(away, machineId) : null };
+}
+
+/**
+ * The suggestion comes from a correction by the person: few sessions, and a shown use with one. The counts alone do not
+ * say it, because a deleted session lowers them.
+ */
+export const fromCorrection = ({ numbers, uses }: Improvement) => numbers.sessions < 3 && uses.some((use) => use.corrected);
+
+/** How many lines of SKILL.md change: one changed line is one removed and one added. */
+export const changedLines = ({ totals }: ChangeSet) => Math.max(totals.added, totals.removed);
+
 export type InboxEntry =
   | { kind: "choice" | "arrived" | "waiting" | "failed"; key: string; at: number; copy: CopyView }
   | { kind: "given"; key: string; at: number; given: SkillCopiesState["given"][number] }
@@ -866,7 +903,9 @@ export type InboxEntry =
   /** Two different skills of the person have one name. */
   | ({ kind: "same_name" } & SameNameCard)
   /** A merge made a new version of a skill that this machine still has an older one of. */
-  | ({ kind: "merged" } & MergedCard);
+  | ({ kind: "merged" } & MergedCard)
+  /** The system suggests a change of a personal skill. */
+  | ({ kind: "improvement" } & ImprovementCard);
 
 /**
  * "Needs action" holds the cards of the synced copies (removed by an admin, two skills of one name), the held removals of
@@ -875,9 +914,10 @@ export type InboxEntry =
  */
 export function inboxMessages(filter: InboxFilter, state: SkillCopiesState | undefined, sync?: HubSyncReport, synced: readonly SyncedCard[] = []): InboxEntry[] {
   const held: InboxEntry[] = [
-    ...synced.map((card) =>
-      "pair" in card ? { kind: "same_name" as const, ...card } : "version" in card ? { kind: "merged" as const, ...card } : { kind: "sync_stopped" as const, ...card },
-    ),
+    ...synced.map((card) => {
+      if ("target" in card) return { kind: "improvement" as const, ...card };
+      return "pair" in card ? { kind: "same_name" as const, ...card } : "version" in card ? { kind: "merged" as const, ...card } : { kind: "sync_stopped" as const, ...card };
+    }),
     ...(sync?.issues ?? []).flatMap((issue) =>
       issue.removedSkills ? [{ kind: "removal_held" as const, key: `removal_held:${issue.teamId}:${issue.name}`, plugin: issue.name, skills: issue.removedSkills }] : [],
     ),
@@ -1196,9 +1236,9 @@ function folderState(item: SyncedItem, folder: SyncedFolder, toSync: boolean, na
   const mine = folder.folder_hashes;
   const last = mine.at(-1);
   if (last !== undefined) {
-    if (item.version !== null && folder.synced_version < item.version && others.some((other) => other.folder_hashes.includes(last))) {
-      return { kind: "old", n: folder.synced_version };
-    }
+    // It had this content before a newer one, as after a way back; or another folder had it and went on.
+    const hadBefore = mine.indexOf(last) < mine.length - 1 || others.some((other) => other.folder_hashes.includes(last));
+    if (item.version !== null && folder.synced_version < item.version && hadBefore) return { kind: "old", n: folder.synced_version };
     if (others.some((other) => otherWay(item, folder, other))) return { kind: "diverged" };
   }
   return { kind: toSync ? "waiting" : "same" };
@@ -1308,7 +1348,7 @@ export interface MergedCard {
   machine: SyncedMachine;
 }
 
-export type SyncedCard = RemovedCopyCard | SameNameCard | MergedCard;
+export type SyncedCard = RemovedCopyCard | SameNameCard | MergedCard | ImprovementCard;
 
 /** One card for each copy of the team whose newest version is a merge of what a folder of this machine holds. */
 function mergedCards(teamId: string, items: readonly SyncedItem[], machineId: string): MergedCard[] {
@@ -1370,7 +1410,14 @@ export function syncedInboxCards(list: SyncedList | undefined): SyncedCard[] {
         ),
     );
   const local = new Set(list.stopped.filter((mark) => !listed(mark)).flatMap((mark) => folderName(mark.relativePath) ?? []));
+  // The list is the person's own, so each suggestion that they can decide is a card.
+  const suggestions = list.teams.flatMap((team) =>
+    (team.improvements ?? [])
+      .filter((row) => row.can_decide)
+      .map((row) => ({ key: `improvement:${team.teamId}:${row.proposal_id}`, name: row.name, target: improvementTarget(team.teamId, row, team.items ?? [], list.machineId, true) })),
+  );
   return [
+    ...suggestions,
     ...cards,
     ...[...local].map((name) => ({ key: `sync_stopped:local:${name}`, name })),
     ...list.teams.flatMap((team) => sameNameCards(team.teamId, team.items ?? [], list.machineId)),

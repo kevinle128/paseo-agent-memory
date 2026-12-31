@@ -3906,6 +3906,77 @@ describe("the synced skills of a person in the Skill part", () => {
     rowsOf(copy);
     expect(inbox().texts.join("\n")).not.toContain("có bản mới trên hub");
   });
+
+  const suggested = {
+    proposal_id: "p1",
+    skill_id: "skl-1",
+    name: "deploy-notes",
+    base_version: 2,
+    can_decide: true,
+    reason: "Lệnh build cũ không còn nữa.",
+    kind: "outdated_command",
+    numbers: { sessions: 3, uses: 3, judged: 7 },
+    uses: [],
+    good_uses: [],
+    protected_fields: [],
+    changes: { baseVersion: 2, files: [], totals: { files: 1, skills: 0, added: 1, removed: 1 } },
+  };
+  const withSuggestion = (isAdmin: boolean, canDecide = true) =>
+    listOf([{ teamId: "T1", name: "Một", isAdmin, items: [item()], improvements: [{ ...suggested, can_decide: canDecide }] } as never]);
+  const APPROVED = { state: "ok", version: 3, folders: [{ folder: { harness: "claude", rootKind: "claude_user", relativePath: "deploy-notes/SKILL.md" }, result: "written", pulledHash: "a".repeat(64) }] };
+  const answerApply = () => {
+    const calls: [string, unknown][] = [];
+    rescanHandler = async (input, name) => {
+      if (name !== "skills.improvements.apply") return { state: "signed_out" };
+      calls.push([name, input]);
+      return APPROVED;
+    };
+    return calls;
+  };
+
+  it("opens a suggestion from its Inbox card, approves it, and brings the Inbox back when it closes", async () => {
+    useVietnamese();
+    syncedPeople = people(false);
+    syncedLists = { "u-an": withSuggestion(false) };
+    const calls = answerApply();
+    const home = inbox();
+    expect(home.texts).toContain("Gợi ý sửa skill");
+    tap(home, "Xem gợi ý");
+    expect(modal.title).toBe("Gợi ý sửa deploy-notes");
+    expect(home.texts).toContain("Skill riêng của An");
+    // The Inbox is closed while the dialog is open.
+    expect(home.texts).not.toContain("Cần xử lý");
+    tap(home, "Duyệt");
+    await settle();
+    home.rerender();
+    expect(calls).toEqual([["skills.improvements.apply", { teamId: "T1", skillId: "skl-1", proposalId: "p1" }]]);
+    expect(queryCalls).toContain("invalidate:skill-hub");
+    expect(home.texts).toContain("Claude Code trên máy này: đã dùng bản mới.");
+    modal.askToClose!();
+    home.rerender();
+    expect(home.texts).toContain("Cần xử lý");
+  });
+
+  it("opens a suggestion from the mark on the row, and an admin who reads another person cannot decide", () => {
+    useVietnamese();
+    syncedPeople = people(true);
+    syncedLists = { "u-an": withSuggestion(true), "u-binh": withSuggestion(true, false) };
+    const own = open();
+    tap(own, "1 gợi ý sửa");
+    expect(modal.title).toBe("Gợi ý sửa deploy-notes");
+    expect(button(own, "Duyệt")).toBeDefined();
+    modal.askToClose!();
+    own.rerender();
+    expect(button(own, "Duyệt")).toBeUndefined();
+
+    const other = open();
+    other.selects.find((hit) => hit.label === "Người dùng")!.onValueChange?.("u-binh");
+    other.rerender();
+    tap(other, "1 gợi ý sửa");
+    expect(other.texts).toContain("Chờ Bình quyết định");
+    expect(button(other, "Duyệt")).toBeUndefined();
+    expect(button(other, "Từ chối")).toBeUndefined();
+  });
 });
 
 describe("why a plugin command failed, on the team plugin card", () => {

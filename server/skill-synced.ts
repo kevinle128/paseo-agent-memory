@@ -8,7 +8,7 @@ import { lstat, mkdir, realpath } from "node:fs/promises";
 import { dirname, join, posix } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { canonicalOrigin } from "../shared/base-url";
-import { namesakes, type LocalMark, type SyncedAction, type SyncedCompare, type SyncedCompareInput, type SyncedFolder, type SyncedFolderKey, type SyncedItem, type SyncedList, type SyncedPeople } from "../shared/skill-synced";
+import { namesakes, type Improvement, type ImprovementRejectInput, type ImprovementRow, type LocalMark, type SyncedAction, type SyncedCompare, type SyncedCompareInput, type SyncedFolder, type SyncedFolderKey, type SyncedItem, type SyncedList, type SyncedPeople } from "../shared/skill-synced";
 import { summarizeChanges } from "../shared/team-changes";
 import { credentialMatchesOrigin } from "../shared/view";
 import type { Paths } from "./harness-paths";
@@ -30,7 +30,7 @@ export interface SkillSyncedDeps {
   readSettings(): Promise<MachineSettings>;
   api: Pick<
     InventoryApi,
-    "listTeams" | "listTeamMembers" | "listSyncedSkills" | "stopSkillSync" | "allowSkillSync" | "readSyncedFiles" | "readSyncedFirstAt" | "readSyncedVersions" | "mergeSyncedSkill"
+    "listTeams" | "listTeamMembers" | "listSyncedSkills" | "stopSkillSync" | "allowSkillSync" | "readSyncedFiles" | "readSyncedFirstAt" | "readSyncedVersions" | "mergeSyncedSkill" | "listSkillImprovements" | "rejectSkillImprovement"
   >;
   findGit(): Promise<string | null>;
   /** Where the diff may keep its temporary folder. */
@@ -78,6 +78,8 @@ export interface SyncedContext {
   /** The copy, only when it is on the caller's own list; no other read of it comes before. */
   owned(teamId: string, skillId: string): Promise<OwnCopy | { code: "not_owner" | "read_failed" }>;
   marks(account: Session, machineId: string): Promise<{ toSync: LocalMark[] }>;
+  /** The waiting suggestions for the copies of one person in one team, or null when they cannot be read. */
+  improvements(account: Session, teamId: string, ownerUserId: string): Promise<ImprovementRow[] | null>;
   locate(folder: SyncedFolderKey, workspaces: readonly string[]): Promise<LocalFolder | null>;
   /**
    * True when the folder is a link or is reached through one. A write there would change another folder, which can
@@ -193,6 +195,41 @@ export function createSkillSynced(deps: SkillSyncedDeps) {
     return { items: result.items.filter((item) => !sharedOnly(item) && !hasSecret(JSON.stringify(item), account.key)) };
   }
 
+  async function improvements(account: Session, teamId: string, ownerUserId: string): Promise<ImprovementRow[] | null> {
+    const rows = await deps.api.listSkillImprovements(account.origin, account.instanceId, account.key, teamId, ownerUserId);
+    // Server text goes to the screen only when it does not hold the login key.
+    return rows?.filter((row) => !hasSecret(JSON.stringify(row), account.key)) ?? null;
+  }
+
+  /** A suggestion as the screens get it, with its change as a diff. */
+  async function drawn({ old_content, new_content, ...row }: ImprovementRow): Promise<Improvement> {
+    const side = (text: string): TreeMap => new Map([["SKILL.md", { bytes: Buffer.from(text, "utf8"), executable: false }]]);
+    try {
+      await mkdir(deps.dataDir, { recursive: true });
+      const files = await diffTrees(side(old_content), side(new_content), { git: await deps.findGit(), workDir: deps.dataDir });
+      return { ...row, changes: summarizeChanges(files.map((file) => ({ ...file, skill: null })), row.base_version) };
+    } catch (error) {
+      return { ...row, diff_error: error instanceof GitMissingError ? "git_missing" : "diff_failed" };
+    }
+  }
+
+  /** The suggestions for the copies of one team; a list that cannot be read shows none. */
+  async function improvementsOf(account: Session, teamId: string, ownerUserId: string, items: readonly SyncedItem[]): Promise<{ improvements?: Improvement[] }> {
+    const ids = new Set(items.flatMap((item) => item.skill_id ?? []));
+    if (ids.size === 0) return {};
+    // The list of the skills never fails because of their suggestions.
+    const rows = (await improvements(account, teamId, ownerUserId).catch(() => null)) ?? [];
+    const found = await Promise.all(rows.filter((row) => ids.has(row.skill_id)).map(drawn));
+    return found.length > 0 ? { improvements: found } : {};
+  }
+
+  async function rejectImprovement({ teamId, skillId, proposalId, reason }: ImprovementRejectInput): Promise<{ ok: boolean }> {
+    const copy = await owned(teamId, skillId);
+    if ("code" in copy) return { ok: false };
+    const { origin, instanceId, key, userId } = copy.account;
+    return { ok: await deps.api.rejectSkillImprovement(origin, instanceId, key, { team_id: teamId, proposal_id: proposalId, user_id: userId, reason }) };
+  }
+
   async function owned(teamId: string, skillId: string): Promise<OwnCopy | { code: "not_owner" | "read_failed" }> {
     const account = await session();
     if (!account) return { code: "read_failed" };
@@ -248,7 +285,10 @@ export function createSkillSynced(deps: SkillSyncedDeps) {
     const readable = own ? all : all.filter((row) => row.members.some((member) => member.userId === ownerUserId));
     if (!own && readable.length === 0) return { state: "refused" };
     const sections = await Promise.all(
-      readable.map(async ({ teamId, name, isAdmin }) => ({ teamId, name, isAdmin, ...(await read(account, teamId, ownerUserId)) })),
+      readable.map(async ({ teamId, name, isAdmin }) => {
+        const got = await read(account, teamId, ownerUserId);
+        return { teamId, name, isAdmin, ...got, ...("items" in got ? await improvementsOf(account, teamId, ownerUserId, got.items) : {}) };
+      }),
     );
     if (!own) return { state: "connected", machineId, teams: sections, ...local };
     const teamsWithFolders = await Promise.all(
@@ -364,7 +404,7 @@ export function createSkillSynced(deps: SkillSyncedDeps) {
     return deps.api[kind](account.origin, account.instanceId, account.key, teamId, skillId);
   }
 
-  const context: SyncedContext = { deps, enqueue: deps.enqueue ?? createWorkQueue(), owned, marks, locate, linked, report };
+  const context: SyncedContext = { deps, enqueue: deps.enqueue ?? createWorkQueue(), owned, marks, improvements, locate, linked, report };
 
   return {
     ...createSyncedMerge(context),
@@ -372,6 +412,7 @@ export function createSkillSynced(deps: SkillSyncedDeps) {
     people,
     list,
     compare,
+    rejectImprovement,
     stop: (input: { teamId: string; skillId: string }) => act("stopSkillSync", input),
     allow: (input: { teamId: string; skillId: string }) => act("allowSkillSync", input),
   };

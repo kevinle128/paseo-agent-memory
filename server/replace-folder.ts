@@ -2,8 +2,8 @@ import { randomBytes } from "node:crypto";
 import { cp, mkdir, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
-/** The name of a folder that a replace makes next to its target: the staged copy, or the old folder put aside. */
-const besideName = (token: string, kind: "tmp" | "old") => `.${token}.${kind}`;
+/** The name of what a replace makes next to its target: the staged copy, or the old folder put aside. */
+export const besideName = (token: string, kind: "tmp" | "old") => `.${token}.${kind}`;
 
 /** True for such a name. A folder that a replace could not remove keeps it, so it is never read as a skill. */
 export const isReplaceLeftover = (name: string): boolean => /^\.[0-9a-f]{12}\.(tmp|old)$/.test(name);

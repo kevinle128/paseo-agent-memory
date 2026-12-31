@@ -982,6 +982,7 @@
       "gone": "This suggestion does not wait any more. Nothing was written.",
       "not_here": "This machine does not have the version of the suggestion. Nothing was written.",
       "not_owner": "Only the owner can approve. Nothing was written.",
+      "not_sendable": "The change has text that looks like a password or a key, or is too large, so it cannot be sent to the server. Nothing was written.",
       "read_failed": "The server cannot be read. Nothing was written."
     },
     "sent": "The server has version {{n}}.",

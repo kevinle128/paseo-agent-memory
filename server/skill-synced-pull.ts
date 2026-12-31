@@ -3,8 +3,9 @@
  * replaced when it is as the last sync, or the pull, left it, and a backup of it is made first. The files that a sync
  * never sends stay in it. The folder is then reported to the hub.
  */
+import { randomBytes } from "node:crypto";
 import { constants } from "node:fs";
-import { access, cp, lstat, mkdir, mkdtemp, readdir, readFile, rm, rmdir, stat, writeFile } from "node:fs/promises";
+import { access, chmod, cp, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join, posix } from "node:path";
 import type {
   ImprovementApply,
@@ -17,9 +18,12 @@ import type {
   SyncedRestore,
   SyncedRestoreInput,
 } from "../shared/skill-synced";
-import { replaceWithCopy } from "./replace-folder";
+import { SYNC_MAX_FILE_BYTES } from "../shared/skill-sync";
+import { decodePayload } from "./publish-local";
+import { besideName, replaceWithCopy } from "./replace-folder";
+import { bytesHoldSecret } from "./skill-secrets";
 import type { LocalFolder, OwnCopy, SyncedContext } from "./skill-synced";
-import { syncPaths } from "./skill-sync-read";
+import { readSyncFolder, syncPaths } from "./skill-sync-read";
 import { catalogPathError, hashTeamCatalogFiles } from "./team-catalog";
 
 interface Found {
@@ -29,11 +33,15 @@ interface Found {
   place: LocalFolder | null;
 }
 
-/** What an approval did with one folder. `hash`: what the folder holds now, when it has the suggested text. */
+/**
+ * What an approval did with one folder. `hash`: what the folder holds now, when it has the suggested text.
+ * `pulledHash`: the same, only when the way back would lose no edit.
+ */
 interface Applied {
   folder: SyncedFolderKey;
   result: ImprovementFolderResult;
   hash?: string;
+  pulledHash?: string;
 }
 
 /** The backups of one folder that are kept. */
@@ -223,13 +231,25 @@ export function createSyncedPull(context: SyncedContext) {
     }
   }
 
+  /** The hash that the folder of a backup has with `text` as its SKILL.md. */
+  async function hashWith(kept: string, text: Buffer): Promise<string | null> {
+    const read = await readSyncFolder({ openedFile: join(kept, "SKILL.md") });
+    if (!("files" in read)) return null;
+    return hashTeamCatalogFiles(read.files.map((file) => ({ path: file.path, bytes: file.path === "SKILL.md" ? text : decodePayload(file), executable: file.is_executable })));
+  }
+
   /**
-   * Writes the suggested SKILL.md into one folder that is still as the last sync left it. Every other file stays byte
-   * for byte, as the new folder is a copy of the present one.
+   * Writes the suggested SKILL.md into one folder that is still as the last sync left it. Only that file is replaced,
+   * by one rename, so it is the old or the new text at each moment and no other file is touched.
    */
   async function applyTo(row: SyncedFolder, judged: Buffer, text: Buffer, workspaces: readonly string[]): Promise<Applied> {
     const folder = { harness: row.harness, rootKind: row.root_kind, relativePath: row.relative_path };
-    const answer = (result: ImprovementFolderResult, hash?: string | null): Applied => ({ folder, result, ...(hash ? { hash } : {}) });
+    const answer = (result: ImprovementFolderResult, hash?: string | null, pulledHash?: string | null): Applied => ({
+      folder,
+      result,
+      ...(hash ? { hash } : {}),
+      ...(pulledHash ? { pulledHash } : {}),
+    });
     const place = await context.locate(folder, workspaces);
     if (await context.linked(folder, workspaces, place)) return answer("link");
     if (!place) return answer("missing");
@@ -238,24 +258,41 @@ export function createSyncedPull(context: SyncedContext) {
     // A write through a linked SKILL.md would change a file outside the folder.
     if (info?.isSymbolicLink()) return answer("link");
     const present = await place.hash();
-    const current = await readFile(file).catch(() => null);
+    const read = () => readFile(file).catch(() => null);
+    const current = await read();
     // A second press finds the suggested text: nothing is written, and the folder is only reported again.
     if (current?.equals(text)) return answer("already", present);
     const last = row.folder_hashes.at(-1);
     // The folder is as the last sync left it, and SKILL.md is the very text that the suggestion was made from.
-    if (present === null || present !== last || !current?.equals(judged)) return answer("changed");
-    // The exchange would also replace a read-only folder, so its bits are asked for first.
+    if (!info || present === null || present !== last || !current?.equals(judged)) return answer("changed");
+    // The rename would also replace a read-only file, so its bits are asked for first.
     try {
       await Promise.all([access(place.dir, constants.W_OK), access(file, constants.W_OK)]);
     } catch {
       return answer("read_only");
     }
     try {
-      const swapped = await exchange(folder, place, last, async (staged) => {
-        await cp(place.dir, staged, { recursive: true, verbatimSymlinks: true });
-        await writeFile(join(staged, "SKILL.md"), text);
-      });
-      return swapped ? answer("written", await place.hash()) : answer("changed");
+      // The new file waits beside the folder, on the same disk.
+      await access(dirname(place.dir), constants.W_OK);
+      const where = backupPlace(folder);
+      const backup = await backUp(place.dir, where);
+      const beside = join(dirname(place.dir), besideName(randomBytes(6).toString("hex"), "tmp"));
+      try {
+        // Private until the bits are set, so the new text of a private SKILL.md is at no moment more open.
+        await writeFile(beside, text, { mode: 0o600, flag: "wx" });
+        // Set after the write, so that the mask of the process takes no bit away.
+        await chmod(beside, info.mode & 0o7777);
+        if ((await place.hash()) !== last || !(await read())?.equals(judged)) return answer("changed");
+        await rename(beside, file);
+      } finally {
+        await rm(beside, { force: true }).catch(() => console.error("an approval left a temporary file"));
+      }
+      await prune(where);
+      const now = await place.hash();
+      if (now === null) return answer("unknown");
+      // Else a file was edited during the approval: the way back would put the old one over it, so none is offered.
+      const only = now === (await hashWith(join(backupsDir(), backup, where.label, where.inside), text));
+      return answer("written", now, only ? now : null);
     } catch (error) {
       return answer((await failed(error, place, last)).code);
     }
@@ -274,6 +311,8 @@ export function createSyncedPull(context: SyncedContext) {
     if (here.length === 0) return refused("not_here");
     const judged = Buffer.from(found.old_content, "utf8");
     const text = Buffer.from(found.new_content, "utf8");
+    // The sync would refuse such a text: the file would be changed, never sent, and have no way back.
+    if (text.byteLength > SYNC_MAX_FILE_BYTES || bytesHoldSecret(text)) return refused("not_sendable");
     const folders: Applied[] = [];
     for (const row of here) folders.push(await applyTo(row, judged, text, workspaces));
     return { state: "ok" as const, copy, base: found.base_version, folders };
@@ -299,7 +338,7 @@ export function createSyncedPull(context: SyncedContext) {
     const taken = versions.length > 0 && versions.every((version) => version !== null);
     return {
       state: "ok",
-      folders: folders.map(({ folder, result, hash }) => ({ folder, result, ...(result === "written" && hash ? { pulledHash: hash } : {}) })),
+      folders: folders.map(({ folder, result, pulledHash }) => ({ folder, result, ...(pulledHash ? { pulledHash } : {}) })),
       version: taken ? Math.max(...(versions as number[])) : null,
     };
   }

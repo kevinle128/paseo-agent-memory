@@ -298,12 +298,15 @@ export type ImprovementFolderResult = z.infer<typeof ImprovementFolderResult>;
 export const ImprovementApply = z.discriminatedUnion("state", [
   z.object({
     state: z.literal("ok"),
-    /** `pulledHash`: a written folder as the approval left it; the way back checks that it is still so. */
+    /** `pulledHash`: a written folder as the approval left it, when the way back loses no edit; it checks that the folder is still so. */
     folders: z.array(z.object({ folder: SyncedFolderKey, result: ImprovementFolderResult, pulledHash: TreeHash.optional() })),
     /** The version that the server made of these folders; null while it does not have them. */
     version: z.number().nullable(),
   }),
-  /** `gone`: the suggestion does not wait any more. `not_here`: no folder of this machine has its version. */
-  z.object({ state: z.literal("error"), code: z.enum(["gone", "not_here", "not_owner", "read_failed"]) }),
+  /**
+   * `gone`: the suggestion does not wait any more. `not_here`: no folder of this machine has its version.
+   * `not_sendable`: the sync would refuse the new text.
+   */
+  z.object({ state: z.literal("error"), code: z.enum(["gone", "not_here", "not_owner", "read_failed", "not_sendable"]) }),
 ]);
 export type ImprovementApply = z.infer<typeof ImprovementApply>;

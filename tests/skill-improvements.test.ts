@@ -13,13 +13,40 @@ import { createSkillSynced } from "../server/skill-synced";
 import { createStore, type CredentialFile } from "../server/store";
 import { hashTeamCatalogFiles } from "../server/team-catalog";
 import { ImprovementApply, ImprovementRejectInput, SyncedList, type SyncedItem } from "../shared/skill-synced";
+import { SYNC_MAX_FILE_BYTES } from "../shared/skill-sync";
 
-/** While set, runs once just after a folder is copied into the backups: an edit made while the approval runs. */
-const during = vi.hoisted(() => ({ backup: null as null | (() => Promise<unknown>) }));
+/**
+ * Each hook runs once, while set, at one moment of an approval: `backup` just after a folder is copied into the
+ * backups, `rename` directly before a file takes the place of SKILL.md, `renamed` directly after it, and `checked`
+ * just after the hash of the folder was taken with the new file already written beside it.
+ */
+const during = vi.hoisted(() => ({
+  backup: null as null | (() => Promise<unknown>),
+  rename: null as null | (() => Promise<unknown>),
+  renamed: null as null | (() => Promise<unknown>),
+  checked: null as null | (() => Promise<unknown>),
+}));
 vi.mock("node:fs/promises", async (original) => {
   const real = await original<typeof import("node:fs/promises")>();
+  const run = async (name: keyof typeof during) => {
+    const job = during[name];
+    during[name] = null;
+    await job?.();
+  };
   return {
     ...real,
+    rename: async (...args: Parameters<typeof real.rename>) => {
+      const skill = String(args[1]).endsWith("SKILL.md");
+      if (skill) await run("rename");
+      await real.rename(...args);
+      if (skill) await run("renamed");
+    },
+    readFile: (async (...args: Parameters<typeof real.readFile>) => {
+      const out = await real.readFile(...args);
+      const path = String(args[0]);
+      if (during.checked && path.endsWith("SKILL.md") && (await real.readdir(dirname(dirname(path)))).some((name) => name.endsWith(".tmp"))) await run("checked");
+      return out;
+    }) as typeof real.readFile,
     cp: async (...args: Parameters<typeof real.cp>) => {
       await real.cp(...args);
       const edit = during.backup;
@@ -243,7 +270,7 @@ async function unlock(root: string) {
 }
 
 afterEach(async () => {
-  during.backup = null;
+  during.backup = during.rename = during.renamed = during.checked = null;
   vi.restoreAllMocks();
   await unlock(dir);
   await rm(dir, { recursive: true, force: true });
@@ -526,6 +553,107 @@ describe("Duyệt", () => {
     arrange();
     expect(await approve()).toEqual({ state: "error", code });
     expect(await readFile(join(folderPath(), "SKILL.md"), "utf8")).toBe(OLD_TEXT);
+  });
+});
+
+describe("the write of SKILL.md", () => {
+  /** Built at run time, so that no key form stands in the source. */
+  const token = ["gh", "p_", "a1".repeat(18)].join("");
+  const scanned = async () => {
+    const { scanLocatedSkills } = await import("../server/skill-scanner");
+    const found = await scanLocatedSkills({ paths: { home, shell: "" }, workspaces: [], env: {}, systemDirs: [] });
+    return found.filter(({ skill }) => skill.root_kind === "claude_user").map(({ skill }) => skill.name);
+  };
+
+  it("keeps the old SKILL.md and leaves nothing behind when the rename fails", async () => {
+    const before = await readTree(folderPath());
+    during.rename = async () => {
+      throw Object.assign(new Error("busy"), { code: "EBUSY" });
+    };
+    expect(written(await approve())).toEqual([{ folder: FOLDER, result: "write_failed" }]);
+    expect(await readTree(folderPath())).toEqual(before);
+    expect(await readdir(skillsDir())).toEqual(["release-notes"]);
+    expect(await scanned()).toEqual(["release-notes"]);
+  });
+
+  it("still has the whole skill when the process stops at the rename", async () => {
+    const before = await readTree(folderPath());
+    let reached = false;
+    during.rename = () => {
+      reached = true;
+      return new Promise(() => undefined);
+    };
+    void approve();
+    await vi.waitFor(() => expect(reached).toBe(true), { timeout: 8000 });
+    expect(await readTree(folderPath())).toEqual(before);
+    expect(await scanned()).toEqual(["release-notes"]);
+  });
+
+  it("keeps an edit of another file made at the last moment, and then offers no way back", async () => {
+    const notes = join(folderPath(), "templates", "notes.md");
+    during.rename = () => writeFile(notes, "edited meanwhile\n");
+    const result = await approve();
+    expect(written(result)).toEqual([{ folder: FOLDER, result: "written" }]);
+    expect(await readFile(notes, "utf8")).toBe("edited meanwhile\n");
+    expect(await readFile(join(folderPath(), "SKILL.md"), "utf8")).toBe(NEW_TEXT);
+    // The folder is still sent, with the hash that it has now.
+    expect(panel.bodies("sync/send")).toHaveLength(1);
+    expect(result).toMatchObject({ version: 3 });
+  });
+
+  it("writes nothing when SKILL.md changes after the hash of the folder was checked", async () => {
+    const skill = join(folderPath(), "SKILL.md");
+    during.checked = () => writeFile(skill, "edited meanwhile\n");
+    expect(written(await approve())).toEqual([{ folder: FOLDER, result: "changed" }]);
+    expect(await readFile(skill, "utf8")).toBe("edited meanwhile\n");
+    expect(await readdir(skillsDir())).toEqual(["release-notes"]);
+    expect(panel.routes()).not.toContain("sync/send");
+  });
+
+  it.each([
+    ["holds something like a key", () => `${NEW_TEXT}token: ${token}\n`],
+    ["is over the size limit of a file", () => `${NEW_TEXT}${"x".repeat(SYNC_MAX_FILE_BYTES)}`],
+  ])("writes nothing in any folder, and keeps no backup, when the new text %s", async (_name, text) => {
+    await writeTree(codexPath(), FOLDER_FILES);
+    panel.folders = [panel.folder(), panel.folder({ harness: "codex", root_kind: "codex_user" })];
+    panel.suggestions = [suggestion({ new_content: text() })];
+    const before = await readTree(folderPath());
+    expect(await approve()).toEqual({ state: "error", code: "not_sendable" });
+    expect(await readTree(folderPath())).toEqual(before);
+    expect(await readTree(codexPath())).toEqual(before);
+    expect(await backups()).toEqual([]);
+    expect(panel.routes()).not.toContain("sync/send");
+  });
+
+  it("says that it cannot tell, when the hash cannot be read after the write", async () => {
+    during.renamed = () => writeFile(join(folderPath(), "templates", "notes.md"), `token: ${token}\n`);
+    expect(await approve()).toEqual({ state: "ok", folders: [{ folder: FOLDER, result: "unknown" }], version: null });
+    expect(await readFile(join(folderPath(), "SKILL.md"), "utf8")).toBe(NEW_TEXT);
+    expect(panel.routes()).not.toContain("sync/send");
+  });
+
+  it("leaves nothing beside a project skill when the write fails", async () => {
+    const work = join(dir, "work");
+    const inside = join(work, ".claude", "skills", "release-notes");
+    await writeTree(inside, FOLDER_FILES);
+    const { scanLocatedSkills } = await import("../server/skill-scanner");
+    const located = await scanLocatedSkills({ paths: { home, shell: "" }, workspaces: [work], env: {}, systemDirs: [] });
+    const project = located.find(({ skill }) => skill.root_kind === "claude_project")!.skill;
+    panel.folders = [panel.folder({ root_kind: "claude_project", relative_path: project.relative_path })];
+    during.rename = async () => {
+      throw new Error("busy");
+    };
+    expect(written(await service().applyImprovement(INPUT, [work]))[0]!.result).toBe("write_failed");
+    expect(await readdir(join(work, ".claude", "skills"))).toEqual(["release-notes"]);
+    expect(await readFile(join(inside, "SKILL.md"), "utf8")).toBe(OLD_TEXT);
+  });
+
+  it.skipIf(process.platform === "win32")("keeps the mode bits of SKILL.md, whatever the mask of the process is", async () => {
+    const skill = join(folderPath(), "SKILL.md");
+    await chmod(skill, 0o666);
+    written(await approve());
+    expect((await stat(skill)).mode & 0o777).toBe(0o666);
+    expect(await readdir(skillsDir())).toEqual(["release-notes"]);
   });
 });
 

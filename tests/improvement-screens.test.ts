@@ -201,6 +201,7 @@ const TEXTS = {
     changed: ["Skill đã đổi trên máy từ lúc có gợi ý. Chưa ghi gì.", "Gợi ý này sẽ hết hiệu lực ở lần đồng bộ sau. Bản bạn đang có được giữ nguyên."],
     link: "Không ghi được vì thư mục skill là một đường dẫn tắt. Chưa ghi gì.",
     half: "Codex trên máy này: chưa sửa, vì thư mục đã đổi từ lúc có gợi ý. Bản đang có được giữ nguyên.",
+    notSendable: "Bản sửa có chữ giống mật khẩu hoặc khoá, hoặc quá lớn, nên không gửi lên server được. Chưa ghi gì.",
     elsewhere: "Skill này nằm ở máy DESK-02. Mở Skill Hub trên máy đó để duyệt.",
     why: "Vì sao bạn từ chối?",
     placeholder: "Ví dụ: lệnh mới chỉ có ở nhánh dev",
@@ -262,6 +263,7 @@ const TEXTS = {
     changed: ["The skill changed on this machine after the suggestion. Nothing was written.", "This suggestion ends at the next sync. The version that you have stays."],
     link: "Cannot write, because the skill folder is a link. Nothing was written.",
     half: "Codex on this machine: not changed, because the folder changed after the suggestion. The present version stays.",
+    notSendable: "The change has text that looks like a password or a key, or is too large, so it cannot be sent to the server. Nothing was written.",
     elsewhere: "This skill is on the machine DESK-02. Open the Skill Hub on that machine to approve.",
     why: "Why do you reject it?",
     placeholder: "Example: the new command is on the dev branch only",
@@ -354,6 +356,32 @@ describe.each(Object.entries(TEXTS))("a suggestion in %s", (_code, words) => {
     await dialog.press(words.approve);
     has(dialog, ...texts);
     expect(dialog.button(words.approve)).toBeUndefined();
+  });
+
+  it("says why nothing was written for a text that cannot be sent", async () => {
+    speak();
+    const dialog = open(targetOf(), { "skills.improvements.apply": { state: "error", code: "not_sendable" } });
+    await dialog.press(words.approve);
+    has(dialog, words.notSendable);
+    expect(dialog.view.texts).not.toContain(words.done[0]);
+  });
+
+  it("offers no way back for a folder that changed while it was written", async () => {
+    speak();
+    const { pulledHash: _none, ...changedToo } = WRITTEN.folders[1]!;
+    const only = open(targetOf(), { "skills.improvements.apply": { ...WRITTEN, folders: [changedToo] } });
+    await only.press(words.approve);
+    has(only, words.done[2]!, words.done[4]!);
+    expect(only.button(words.back)).toBeUndefined();
+
+    // The other folder can go back; this one still says that it has the new version.
+    const both = open(targetOf(), { "skills.improvements.apply": { ...WRITTEN, folders: [WRITTEN.folders[0]!, changedToo] } });
+    rpc.calls.length = 0;
+    await both.press(words.approve);
+    await both.press(words.back);
+    has(both, words.wentBack, words.done[2]!);
+    expect(both.view.texts).not.toContain(words.done[1]);
+    expect(rpc.calls.filter(([name]) => name === "skills.synced.restore")).toHaveLength(1);
   });
 
   it("has Duyệt off and names the machine when the skill is not on this one", () => {

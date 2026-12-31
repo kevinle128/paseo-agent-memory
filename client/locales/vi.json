@@ -982,6 +982,7 @@
       "gone": "Gợi ý này không còn chờ nữa. Chưa ghi gì.",
       "not_here": "Máy này không có bản của gợi ý. Chưa ghi gì.",
       "not_owner": "Chỉ chủ skill duyệt được. Chưa ghi gì.",
+      "not_sendable": "Bản sửa có chữ giống mật khẩu hoặc khoá, hoặc quá lớn, nên không gửi lên server được. Chưa ghi gì.",
       "read_failed": "Không đọc được từ server. Chưa ghi gì."
     },
     "sent": "Server đã có bản {{n}}.",

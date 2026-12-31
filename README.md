@@ -106,8 +106,8 @@ Manage skills > Plugin also lists **Skills of teammates**: the personal skills o
 
 When the server suggests a change of the `SKILL.md` of one of your synced skills, the Inbox of the Skill Hub shows a card, and the row of the skill under Manage skills has a mark. The suggestion shows the change (this needs `git` on the daemon search path), the reason and the sessions behind it. The system does not try the change first.
 
-- **Approve** writes the suggested text into each folder of this machine (Claude Code, Codex and so on) that is still as the last sync left it. The plugin keeps a backup in `<plugin data>/skill-backups/` first, and changes only `SKILL.md`. It writes nothing into a folder that changed, is a link, is missing or is read-only. The folder is then synced, and the server takes it as the new version.
-- **Go back to the previous version** puts the folder back from the backup, while the folder is still as the approval left it.
+- **Approve** writes the suggested text into each folder of this machine (Claude Code, Codex and so on) that is still as the last sync left it. The plugin keeps a backup in `<plugin data>/skill-backups/` first, and replaces only `SKILL.md`, by one rename. It writes nothing into a folder that changed, is a link, is missing or is read-only, and nothing at all when the sync would refuse the new text (too large, or it looks like it holds a key or a password). The folder is then synced, and the server takes it as the new version.
+- **Go back to the previous version** puts the folder back from the backup, while the folder is still as the approval left it. It is not offered for a folder where a file was edited during the approval, so that the edit is not lost.
 - **Reject** needs a reason.
 - A team admin can read the suggestions of another person under Manage skills, but only the owner decides.
 - A server without suggestions shows none of this.

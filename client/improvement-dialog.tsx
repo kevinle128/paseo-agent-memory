@@ -70,6 +70,8 @@ function Suggestion({ target, owner, styles, onClose, onChanged }: DialogProps &
   const left = written.filter((row) => !restored.includes(folderId(row.folder)));
   const changedHere = applied?.folders.some((row) => row.result === "written" || row.result === "already") === true;
   const back = written.length > 0 && left.length === 0;
+  // Written with no way back: a file of the folder was edited while it was written.
+  const stays = applied?.folders.filter((row) => row.result === "written" && row.pulledHash === undefined) ?? [];
   const next = applied?.version ?? base + 1;
   const open = applied === null && rejected === null;
 
@@ -174,6 +176,7 @@ function Suggestion({ target, owner, styles, onClose, onChanged }: DialogProps &
           <Text style={styles.tagGood}>
             {[t("improve.wentBack", { n: base }), ...(applied.version === null ? [] : [t("improve.stillOnServer", { n: applied.version })])].join(" ")}
           </Text>
+          {stays.map(folderLine)}
         </View>
       );
     }
@@ -196,7 +199,7 @@ function Suggestion({ target, owner, styles, onClose, onChanged }: DialogProps &
             {[applied.version === null ? t("improve.notSent") : t("improve.sent", { n: applied.version }), t("improve.nextOpen")].join(" ")}
           </Text>
         ) : null}
-        {written.length > 0 ? <Text style={styles.muted}>{t("improve.kept")}</Text> : null}
+        {applied.folders.some((row) => row.result === "written") ? <Text style={styles.muted}>{t("improve.kept")}</Text> : null}
         {backFailures.map((row) => (
           <Text key={row.id} style={styles.error}>{`${row.tool}: ${backText(row.code)}`}</Text>
         ))}

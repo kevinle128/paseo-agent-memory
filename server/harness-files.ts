@@ -77,9 +77,10 @@ async function resolveTarget(file: string): Promise<string> {
 /**
  * Writes through a temporary file in the same directory, so a crash never leaves a half-written file.
  * A symlink is resolved first, because a rename over the link would replace the link itself. The file keeps
- * its mode; a new file gets 0600 because it holds a key.
+ * its mode; a new file gets 0600 because it holds a key. `beforeRename` runs when the new text is complete on
+ * disk, just before it takes the file's place; when it throws, the file is left as it is.
  */
-export async function writeAtomic(file: string, content: string, ownerOnly = false): Promise<void> {
+export async function writeAtomic(file: string, content: string, ownerOnly = false, beforeRename?: () => Promise<void>): Promise<void> {
   const target = await resolveTarget(file);
   let mode = 0o600;
   try {
@@ -99,6 +100,7 @@ export async function writeAtomic(file: string, content: string, ownerOnly = fal
     await handle.sync();
     await handle.close();
     handle = undefined;
+    await beforeRename?.();
     await rename(temp, target);
   } catch (error) {
     await handle?.close().catch(() => undefined);

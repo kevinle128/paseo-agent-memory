@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
+import { writeFileSync } from "node:fs";
 import { mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { codexHookCommand, createHooksList, migrateCodexHooks, removeMovedHooks, settleCodexHooks, stripConfig, type HooksList, type HooksListAnswer } from "../server/codex-hooks";
+import { changeCodexConfig, codexHookCommand, createHooksList, dropTrust, migrateCodexHooks, removeMovedHooks, setTrust, settleCodexHooks, stripConfig, type HooksList, type HooksListAnswer } from "../server/codex-hooks";
 
 const SNAKE: Record<string, string> = { SessionStart: "session_start", UserPromptSubmit: "user_prompt_submit" };
 
@@ -800,5 +801,139 @@ describe("removeMovedHooks", () => {
     await writeFile(join(broken.codexDir, "hooks.json"), "{ not json");
     await expect(removeMovedHooks({ codexDir: broken.codexDir, command: broken.command, now: 1 })).rejects.toThrow();
     expect(await readFile(join(broken.codexDir, "hooks.json"), "utf8")).toBe("{ not json");
+  });
+});
+
+describe("the trust values of a hook state table", () => {
+  const KEY = "pack@team:hooks/hooks.json:session_start:0:0";
+  const HEADER = `[hooks.state."${KEY}"]`;
+
+  it("keeps the two parts of a hash in two values, and one value for a hash of one part", () => {
+    expect(setTrust('model = "x"\n', KEY, "sha256:aa/sha256:bb")).toBe(`model = "x"\n\n${HEADER}\ntrusted_hash = "sha256:aa"\ntrusted_content_hash = "sha256:bb"\n`);
+    expect(setTrust('model = "x"\n', KEY, "sha256:aa")).toBe(`model = "x"\n\n${HEADER}\ntrusted_hash = "sha256:aa"\n`);
+  });
+
+  it("replaces both values in the table that is there, and keeps its other settings and the line ends", () => {
+    const before = `${HEADER}\r\nenabled = false\r\ntrusted_hash = "sha256:old"\r\ntrusted_content_hash = "sha256:older"\r\n\r\n[next]\r\nk = 1\r\n`;
+    expect(setTrust(before, KEY, "sha256:aa/sha256:bb")).toBe(`${HEADER}\r\nenabled = false\r\ntrusted_hash = "sha256:aa"\r\ntrusted_content_hash = "sha256:bb"\r\n\r\n[next]\r\nk = 1\r\n`);
+  });
+
+  it("takes out the values it is asked for, and the table only when nothing is left in it", () => {
+    const mine = `${HEADER}\ntrusted_hash = "sha256:aa"\ntrusted_content_hash = "sha256:bb"\n`;
+    const off = `[hooks.state."pack@team:hooks/hooks.json:stop:0:0"]\nenabled = false\ntrusted_hash = "sha256:cc"\n`;
+    const other = `[hooks.state."pack@local:hooks/hooks.json:session_start:0:0"]\ntrusted_hash = "sha256:dd"\n`;
+    const text = `model = "x"\n\n${other}\n${off}\n${mine}`;
+    expect(dropTrust(text, (key) => key.startsWith("pack@team:"))).toBe(`model = "x"\n\n${other}\n[hooks.state."pack@team:hooks/hooks.json:stop:0:0"]\nenabled = false\n`);
+    expect(dropTrust(text, (_key, value) => value === "sha256:nothing")).toBe(text);
+  });
+
+  it("removes a table it added and leaves a CRLF file as it was, and finds a key written with escapes", () => {
+    const key = 'pack@team:hooks/a "b"\\c.json:session_start:0:0';
+    for (const original of ['model = "x"\r\n', 'model = "x"\n']) {
+      const trusted = setTrust(original, key, "sha256:aa/sha256:bb");
+      expect(dropTrust(trusted, (found) => found === key)).toBe(original);
+    }
+  });
+});
+
+describe("a change of config.toml that other programs write too", () => {
+  async function file(text: string) {
+    const { codexDir } = await setup({ config: text });
+    return join(codexDir, "config.toml");
+  }
+
+  it("starts again from the new text when the file moved, so the other change stays", async () => {
+    const config = await file("a = 1\n");
+    let calls = 0;
+    await changeCodexConfig(config, (text) => {
+      if (++calls === 1) writeFileSync(config, `${text}b = 2\n`);
+      return `${text}mine = 3\n`;
+    });
+    expect(await readFile(config, "utf8")).toBe("a = 1\nb = 2\nmine = 3\n");
+  });
+
+  it("gives up after three tries without a write of its own, and leaves no temporary file", async () => {
+    const config = await file("a = 1\n");
+    let calls = 0;
+    await expect(
+      changeCodexConfig(config, (text) => {
+        writeFileSync(config, `other = ${++calls}\n`);
+        return `${text}mine = 3\n`;
+      }),
+    ).rejects.toThrow();
+    expect(calls).toBe(3);
+    expect(await readFile(config, "utf8")).toBe("other = 3\n");
+    expect(await readdir(join(config, ".."))).toEqual(["config.toml"]);
+  });
+
+  it("writes nothing when the change makes no difference", async () => {
+    const config = await file("a = 1\n");
+    const before = (await stat(config)).mtimeMs;
+    await changeCodexConfig(config, (text) => text);
+    expect((await stat(config)).mtimeMs).toBe(before);
+  });
+});
+
+describe("the hooks list for the hooks of a plugin", () => {
+  const listed = { key: "pack@team:h.json:session_start:0:0", currentHash: "sha256:aa/sha256:bb", trustStatus: "modified", enabled: false, pluginId: "pack@team", sourcePath: "/cache/pack/1/h.json", command: "node x" };
+
+  /** A spawn that answers hooks/list with `answer`. */
+  const answering = (answer: object, starts: string[] = []) =>
+    ((file: string) => {
+      starts.push(file);
+      const child = Object.assign(new EventEmitter(), { pid: 7, stdin: Object.assign(new EventEmitter(), { write() { queueMicrotask(() => child.stdout.emit("data", Buffer.from(`${JSON.stringify({ id: 2, ...answer })}\n`))); }, end() {} }), stdout: new EventEmitter(), kill: vi.fn() });
+      return child;
+    }) as never;
+
+  it("gives every hook with its plugin, source and state when no command is named, also through a .cmd shim", async () => {
+    const answer = { result: { data: [{ errors: [{ path: "h.json", message: "bad" }], hooks: [listed] }] } };
+    for (const [binary, platform] of [["/usr/bin/codex", "linux"], ["C:\\a\\codex.cmd", "win32"]] as const) {
+      const starts: string[] = [];
+      const list = createHooksList({ codexBinary: async () => binary, env: { SystemRoot: "C:\\Windows" }, cwd: "/w", platform, spawn: answering(answer, starts) });
+      expect(await list()).toEqual({
+        errors: 1,
+        errorMessages: [JSON.stringify({ path: "h.json", message: "bad" })],
+        hooks: [{ key: listed.key, hash: listed.currentHash, status: "modified", enabled: false, pluginId: "pack@team", sourcePath: listed.sourcePath, command: "node x" }],
+      });
+      expect(starts[0]).toContain("codex");
+    }
+  });
+
+  it("is no answer when Codex answers with an error", async () => {
+    const list = createHooksList({ codexBinary: async () => "/usr/bin/codex", env: {}, cwd: "/w", platform: "linux", spawn: answering({ error: { code: -1, message: "no" } }) });
+    expect(await list()).toBe("no_answer");
+  });
+});
+
+describe("a key or a hash from Codex that could end its TOML string", () => {
+  const KEY = "pack@team:hooks/hooks.json:session_start:0:0";
+
+  it.each([
+    ["a quote", 'sha256:aa"'],
+    ["a line end", "sha256:aa\n[projects]"],
+    ["a carriage return", "sha256:aa\r"],
+    ["no text", ""],
+    ["an empty second part", "sha256:aa/"],
+    ["an empty first part", "/sha256:bb"],
+    ["three parts", "sha256:aa/sha256:bb/sha256:cc"],
+  ])("is refused: a hash with %s", (_what, hash) => {
+    expect(() => setTrust('model = "x"\n', KEY, hash)).toThrow();
+  });
+
+  it("is refused: a key with a line end", () => {
+    expect(() => setTrust('model = "x"\n', `${KEY}\n[projects]`, "sha256:aa")).toThrow();
+  });
+
+  it("stops the move of the Agent-Memory hooks, which leaves both files as they were", async () => {
+    const { home, codexDir, command } = await setup({ hooks: userHooksJson() });
+    await writeFile(join(codexDir, "config.toml"), oldConfig(codexDir, command));
+    const before = await Promise.all(["config.toml", "hooks.json"].map((name) => readFile(join(codexDir, name), "utf8")));
+    const good = fakeList(codexDir, command);
+    const list: HooksList = async () => {
+      const answer = await good();
+      return typeof answer === "string" ? answer : { ...answer, hooks: answer.hooks.map((hook) => ({ ...hook, hash: 'sha256:aa"\n[projects."/x"]' })) };
+    };
+    expect(await migrateCodexHooks({ home, codexDir, command, list, now: 1 })).toBe("failed");
+    expect(await Promise.all(["config.toml", "hooks.json"].map((name) => readFile(join(codexDir, name), "utf8")))).toEqual(before);
   });
 });

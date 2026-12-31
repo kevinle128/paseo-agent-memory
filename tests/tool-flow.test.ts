@@ -1,6 +1,11 @@
+import { createHash } from "node:crypto";
+import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { copyDifference, hashTree } from "../server/local-tree";
 import type { ManagedToolPlugin } from "../server/store";
-import { syncTool, type ToolAdapter, type ToolCopy, type ToolPassInput, type ToolPlugin } from "../server/tool-flow";
+import { syncTool, type HooksOffReason, type ToolAdapter, type ToolCopy, type ToolPassInput, type ToolPlugin } from "../server/tool-flow";
 
 const HASH = (letter: string) => letter.repeat(64);
 
@@ -434,6 +439,246 @@ describe("the one flow every tool goes through", () => {
     expect(result.failed.get("pack")).toBe("command_failed");
     expect(result.records.map((row) => row.pluginName)).toEqual(["pack"]);
     expect(result.installed.has("pack")).toBe(false);
+  });
+
+  describe("the hooks of installed team plugins", () => {
+    afterEach(() => vi.restoreAllMocks());
+
+    /** Gives the tool the hook step. `answers` holds what each call returns, the last one for every call after it. */
+    function withHooks(tool: ReturnType<typeof fakeTool>, ...answers: [string, HooksOffReason][][]) {
+      tool.adapter.turnOnHooks = async (plugins) => {
+        tool.calls.push(`hooks ${plugins.map((p) => p.name).join(",")}`);
+        return new Map(answers.length > 1 ? answers.shift() : answers[0]);
+      };
+      return tool;
+    }
+    const installed = () => fakeTool([{ slot: "pack", name: "pack", ours: true }]);
+    const current = { plugins: [plugin("pack")], records: [record("pack")] };
+
+    it("gives an installed plugin with a current record to the hook step, with no new install", async () => {
+      const tool = withHooks(installed(), []);
+      const result = await pass(tool, current);
+      expect(tool.calls).toEqual(["open", "hooks pack"]);
+      expect(result.hooksOff.size).toBe(0);
+    });
+
+    it("does not give the hook step a plugin that is not from the team", async () => {
+      const tool = withHooks(fakeTool(), []);
+      await pass(tool, { plugins: [plugin("pack", { team: false })] });
+      expect(tool.calls).toEqual(["open", "install pack new"]);
+    });
+
+    it("does not give the hook step a plugin whose update failed, whose old copy stays", async () => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const tool = withHooks(installed(), []);
+      tool.refuse.install.add("pack");
+      const result = await pass(tool, { plugins: [plugin("pack", { contentHash: HASH("c") })], records: [record("pack")] });
+      expect([...result.installed]).toEqual(["pack"]);
+      expect(tool.calls).toEqual(["open", "install pack update"]);
+    });
+
+    it("does not give the hook step a plugin with a conflict", async () => {
+      const tool = withHooks(installed(), []);
+      tool.refuse.guard.add("pack");
+      const result = await pass(tool, current);
+      expect([...result.installed]).toEqual(["pack"]);
+      expect(tool.calls).toEqual(["open"]);
+    });
+
+    it("does not call the hook step when the tool cannot be opened or listed, or is not active", async () => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const closed = withHooks(installed(), []);
+      closed.refuse.open = "throws";
+      await pass(closed, { ...current, force: true });
+      expect(closed.calls).toEqual(["open"]);
+
+      const unread = withHooks(installed(), []);
+      unread.refuse.unexpected = true;
+      await pass(unread, { ...current, force: true });
+      expect(unread.calls).toEqual(["open"]);
+
+      const away = withHooks(installed(), []);
+      await pass(away, { ...current, active: false, force: true });
+      expect(away.calls).toEqual([]);
+    });
+
+    it("keeps the plugin installed when the hook step throws, reports its hooks as off and stores no fingerprint", async () => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const tool = installed();
+      tool.adapter.stamp = async () => "state";
+      tool.adapter.turnOnHooks = async () => {
+        throw new Error("no answer");
+      };
+      const result = await pass(tool, { ...current, force: true });
+      expect([...result.installed]).toEqual(["pack"]);
+      expect([...result.hooksOff]).toEqual(["pack"]);
+      expect(result.failed.size).toBe(0);
+      expect(result.fingerprint).toBeUndefined();
+      // A failure of the step itself is no reason to install again.
+      expect(tool.calls).toEqual(["open"]);
+    });
+
+    it("stores the fingerprint when all hooks are on, and the next pass makes no call", async () => {
+      const tool = withHooks(installed(), []);
+      tool.adapter.stamp = async () => "state";
+      const first = await pass(tool, current);
+      expect(first.fingerprint).toBeTruthy();
+      await pass(tool, { ...current, fingerprint: first.fingerprint });
+      expect(tool.calls).toEqual(["open", "hooks pack"]);
+    });
+
+    it("runs one full pass over a fingerprint that an app without the hook step stored", async () => {
+      const tool = withHooks(installed(), []);
+      tool.adapter.stamp = async () => "state";
+      const older = createHash("sha256")
+        .update(JSON.stringify([tool.adapter.id, [["pack", HASH("a"), HASH("b")]], [record("pack")], "state"]))
+        .digest("hex");
+      const first = await pass(tool, { ...current, fingerprint: older });
+      expect(tool.calls).toEqual(["open", "hooks pack"]);
+      await pass(tool, { ...current, fingerprint: first.fingerprint });
+      expect(tool.calls).toEqual(["open", "hooks pack"]);
+    });
+
+    it("installs once more in a forced pass when the copy differs, and asks once more", async () => {
+      const tool = withHooks(installed(), [["pack", "copy_differs"]]);
+      const result = await pass(tool, { ...current, force: true });
+      expect(tool.calls).toEqual(["open", "hooks pack", "install pack update", "hooks pack"]);
+      expect([...result.hooksOff]).toEqual(["pack"]);
+
+      const repaired = withHooks(installed(), [["pack", "copy_differs"]], []);
+      expect((await pass(repaired, { ...current, force: true })).hooksOff.size).toBe(0);
+    });
+
+    it("does not install again for a failed step, or for a changed copy in a pass that is not forced", async () => {
+      const failed = withHooks(installed(), [["pack", "failed"]]);
+      await pass(failed, { ...current, force: true });
+      await pass(failed, current);
+      expect(failed.calls).toEqual(["open", "hooks pack", "open", "hooks pack"]);
+
+      const changed = withHooks(installed(), [["pack", "copy_differs"]]);
+      const result = await pass(changed, current);
+      expect(changed.calls).toEqual(["open", "hooks pack"]);
+      expect([...result.hooksOff]).toEqual(["pack"]);
+    });
+
+    it("installs once more for machine-made files in a pass that is not forced, and tries no third time", async () => {
+      const tool = withHooks(installed(), [["pack", "generated_files"]], []);
+      const result = await pass(tool, current);
+      expect(tool.calls).toEqual(["open", "hooks pack", "install pack update", "hooks pack"]);
+      expect(result.hooksOff.size).toBe(0);
+
+      const stuck = withHooks(installed(), [["pack", "generated_files"]]);
+      stuck.adapter.stamp = async () => "state";
+      for (let round = 0; round < 2; round++) {
+        const again = await pass(stuck, current);
+        expect([...again.hooksOff]).toEqual(["pack"]);
+        expect(again.fingerprint).toBeUndefined();
+      }
+      const one = ["open", "hooks pack", "install pack update", "hooks pack"];
+      expect(stuck.calls).toEqual([...one, ...one]);
+    });
+
+    it("reports a failed second install as a failed command, and asks no second time", async () => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const tool = withHooks(installed(), [["pack", "generated_files"]]);
+      tool.refuse.install.add("pack");
+      const result = await pass(tool, current);
+      expect(tool.calls).toEqual(["open", "hooks pack", "install pack update"]);
+      expect(result.failed.get("pack")).toBe("command_failed");
+      expect([...result.hooksOff]).toEqual(["pack"]);
+    });
+
+    describe("with a copy on disk", () => {
+      const roots: string[] = [];
+      afterEach(async () => {
+        for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true });
+      });
+
+      async function write(dir: string, rel: string, text: string) {
+        await mkdir(join(dir, rel, ".."), { recursive: true });
+        await writeFile(join(dir, rel), text);
+      }
+
+      /** A team plugin on disk and a tool that holds a copy of it. The hooks go on only for an exact copy. */
+      async function onDisk(extra: Record<string, string> = {}) {
+        const root = await realpath(await mkdtemp(join(tmpdir(), "hooks-pass-")));
+        roots.push(root);
+        const team = join(root, "team");
+        const copy = join(root, "copy");
+        for (const [rel, text] of Object.entries({ "plugin.json": "{}", "hooks/start.js": "start", ...extra })) await write(team, rel, text);
+        await cp(team, copy, { recursive: true });
+        const hashed = await hashTree(team);
+        if (!hashed.ok) throw new Error("unreadable");
+        const pack = plugin("pack", { real: team, contentHash: hashed.hash, modeHash: hashed.modeHash });
+        const tool = installed();
+        const state = { on: false, afterInstall: async () => {} };
+        tool.adapter.install = async () => {
+          tool.calls.push("install");
+          await rm(copy, { recursive: true, force: true });
+          await cp(team, copy, { recursive: true });
+          await state.afterInstall();
+        };
+        tool.adapter.turnOnHooks = async () => {
+          tool.calls.push("hooks");
+          if (state.on) return new Map();
+          const reason = await copyDifference(copy, pack, process.platform);
+          state.on = reason === null;
+          return new Map(reason ? [["pack", reason]] : []);
+        };
+        const run = (input: Partial<ToolPassInput> = {}) =>
+          pass(tool, { plugins: [pack], records: [record("pack", { contentHash: pack.contentHash, treeHash: pack.modeHash })], ...input });
+        return { tool, state, copy, run, compiled: () => write(copy, "scripts/cached.pyc", "compiled") };
+      }
+
+      it("puts the team copy back once while the hooks are off, and not when they are on", async () => {
+        const disk = await onDisk();
+        disk.tool.adapter.stamp = async () => "state";
+        await disk.compiled();
+        const first = await disk.run();
+        expect(disk.tool.calls).toEqual(["open", "hooks", "install", "hooks"]);
+        expect(first.hooksOff.size).toBe(0);
+
+        await disk.compiled();
+        const second = await disk.run();
+        expect(disk.tool.calls.slice(4)).toEqual(["open", "hooks"]);
+        await disk.run({ fingerprint: second.fingerprint });
+        expect(disk.tool.calls.slice(6)).toEqual([]);
+      });
+
+      it("installs one time per pass when the file is written again right after each install", async () => {
+        const disk = await onDisk();
+        disk.tool.adapter.stamp = async () => "state";
+        disk.state.afterInstall = disk.compiled;
+        await disk.compiled();
+        for (let round = 0; round < 2; round++) {
+          const result = await disk.run();
+          expect([...result.hooksOff]).toEqual(["pack"]);
+          expect(result.fingerprint).toBeUndefined();
+        }
+        const one = ["open", "hooks", "install", "hooks"];
+        expect(disk.tool.calls).toEqual([...one, ...one]);
+      });
+
+      it("never turns the hooks on for a changed or added compiled file without the new install", async () => {
+        for (const rel of ["cached.pyc", "lib/added.pyc"]) {
+          const disk = await onDisk({ "cached.pyc": "shipped" });
+          await write(disk.copy, rel, "other code");
+          await disk.run();
+          expect(disk.tool.calls).toEqual(["open", "hooks", "install", "hooks"]);
+          expect(await readFile(join(disk.copy, "cached.pyc"), "utf8")).toBe("shipped");
+        }
+      });
+
+      it("keeps a copy with a changed script, also next to a compiled file, in a pass that is not forced", async () => {
+        const disk = await onDisk();
+        await disk.compiled();
+        await write(disk.copy, "hooks/start.js", "edited");
+        const result = await disk.run();
+        expect(disk.tool.calls).toEqual(["open", "hooks"]);
+        expect([...result.hooksOff]).toEqual(["pack"]);
+        expect(await readFile(join(disk.copy, "hooks", "start.js"), "utf8")).toBe("edited");
+      });
+    });
   });
 
   describe("the log of a failed step", () => {

@@ -18,6 +18,7 @@ import {
   findAgyBinary,
   findClaudeBinary,
   findCodexBinary,
+  MARKETPLACE_NAME,
   providerMarketplaceDir,
   searchDirs,
   type ManagedTargetId,
@@ -26,13 +27,14 @@ import {
 import { ownParentInside } from "./own-parent";
 import type { CodexRepair, CodexRepairResult } from "../shared/plugins";
 import { createClaudeAdapter, createCodexAdapter, repairCodexSource, type ProviderRun, type ProviderTool } from "./provider-marketplace";
+import { createHooksList, type HooksList } from "./codex-hooks";
 import { isStrictlyInside, loadLocalCatalog, type LocalSkill } from "./local-tree";
 import { installedTreeMatches } from "./team-catalog";
 import type { ManagedFile, Store } from "./store";
 import { createAgyAdapter, createCursorAdapter } from "./tool-adapters";
 import type { HubCommandFailure } from "../shared/skill-hub";
 import { syncTool, type ToolAdapter, type ToolFailure, type ToolPassResult, type ToolPlugin } from "./tool-flow";
-import type { WorkQueue } from "./work-queue";
+import { createWorkQueue, type WorkQueue } from "./work-queue";
 
 const AGY_TIMEOUT_MS = 60_000;
 /** A plugin list is small. Output past this is not one. */
@@ -119,6 +121,10 @@ export interface ManagedHomeDeps {
   runCodex?: ProviderCliRunner;
   findClaude?: typeof findClaudeBinary;
   findCodex?: typeof findCodexBinary;
+  /** Replaces the hooks list of `codex app-server`. */
+  listCodexHooks?: HooksList;
+  /** Shared with the other writers of the Codex config.toml. */
+  codexConfigQueue?: WorkQueue;
   agyTimeoutMs?: number;
   platform?: NodeJS.Platform;
   /** Passed to binary search. Production leaves this unset so the usual system directories stay. */
@@ -490,6 +496,7 @@ export function createManagedHome(deps: ManagedHomeDeps) {
   }
 
   const enqueue = deps.enqueue ?? localEnqueue;
+  const codexConfig = deps.codexConfigQueue ?? createWorkQueue();
 
   /** The runner for `claude` or `codex`, or null when its binary is not on the search path. */
   async function providerRunner(tool: ProviderTool): Promise<ProviderRun | null> {
@@ -506,6 +513,18 @@ export function createManagedHome(deps: ManagedHomeDeps) {
     // Codex reads its home from this variable, so the child must see the folder this plugin writes to.
     const extra = tool === "codex" ? { CODEX_HOME: codexDir(deps.paths) } : {};
     return (argv) => spawnCli(binary, argv, env, deps.paths, signal, timeoutMs, platform, deps.systemDirs, extra, true, tool === "codex");
+  }
+
+  /** Asks Codex for the hooks it loads, from the home folder that this plugin writes to. */
+  async function listCodexHooks(): ReturnType<HooksList> {
+    if (deps.listCodexHooks) return deps.listCodexHooks();
+    if (signal.aborted) return "no_answer";
+    return createHooksList({
+      codexBinary: () => (deps.findCodex ?? findCodexBinary)(env, deps.paths, searchOptions),
+      env: { ...agyProcessEnv(env, deps.paths, platform, deps.systemDirs), CODEX_HOME: codexDir(deps.paths) },
+      cwd: deps.paths.home,
+      platform,
+    })();
   }
 
   /** True when the folder in which the tool's own commands write plugin state is not reached through a link. */
@@ -525,11 +544,12 @@ export function createManagedHome(deps: ManagedHomeDeps) {
 
   async function adapterFor(tool: ManagedTargetId): Promise<ToolAdapter> {
     const paths = deps.paths;
-    if (tool === "cursor") return createCursorAdapter({ paths });
+    if (tool === "cursor") return createCursorAdapter({ paths, platform });
     if (tool === "agy") {
       const binary = deps.runAgy ? null : await findAgy(env, paths, searchOptions);
       return createAgyAdapter({
         paths,
+        platform,
         available: deps.runAgy !== undefined || binary !== null,
         run: async (argv) => {
           if (signal.aborted) throw new ManagedCommandError("aborted");
@@ -552,7 +572,17 @@ export function createManagedHome(deps: ManagedHomeDeps) {
           ...marketplace,
           stateFiles: ["settings.json", join("plugins", "installed_plugins.json"), join("plugins", "known_marketplaces.json")].map((name) => join(claudeDir(paths), name)),
         })
-      : createCodexAdapter({ ...marketplace, codexHome: codexDir(paths), home: paths.home, stateFiles: [codexConfigFile(paths)] });
+      : createCodexAdapter({
+          ...marketplace,
+          codexHome: codexDir(paths),
+          home: paths.home,
+          stateFiles: [codexConfigFile(paths)],
+          codexHooks: {
+            list: listCodexHooks,
+            queue: codexConfig,
+            guard: (target) => ownParentInside(target, join(codexDir(paths), "plugins", "cache", MARKETPLACE_NAME), false, paths),
+          },
+        });
   }
 
   async function reconcileOnce(options: { force?: boolean } = {}): Promise<ManagedReport> {

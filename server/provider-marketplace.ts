@@ -1,15 +1,16 @@
 import { randomBytes } from "node:crypto";
 import { lstat, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import nativePath, { dirname, isAbsolute, join, resolve, type PlatformPath } from "node:path";
 import { z } from "zod";
 import type { CodexRepair, CodexRepairResult, CodexSourceProblem, CodexUnavailable, PluginBlock, PluginSource } from "../shared/plugins";
 import { gitSource } from "./claude-plugins";
 import { codexUnavailableFrom, describeCodexSource, repairFailure, type BrokenCodexSource, type ConfiguredCodexSource } from "./codex-source-problems";
-import { headerName, splitSections, unescapeToml } from "./codex-hooks";
+import { changeCodexConfig, dropTrust, headerName, setTrust, splitSections, unescapeToml, type HooksList, type HooksListAnswer } from "./codex-hooks";
 import { MARKETPLACE_NAME } from "./harness-paths";
-import { CODEX_MANIFEST, hashTree, installedVersion, isStrictlyInside, readVersions } from "./local-tree";
+import { CODEX_MANIFEST, copyDifference, hashTree, installedVersion, isStrictlyInside, PYTHON_GENERATED, readVersions } from "./local-tree";
 import { replaceWithCopy } from "./replace-folder";
-import type { ToolAdapter, ToolCopy, ToolPlugin } from "./tool-flow";
+import type { HooksOffReason, ToolAdapter, ToolCopy, ToolPlugin } from "./tool-flow";
+import type { WorkQueue } from "./work-queue";
 
 export type ProviderTool = "claude" | "codex";
 
@@ -603,6 +604,104 @@ async function listInstalled(tool: ProviderTool, run: ProviderRun, folders: Code
   return { rows: found, incomplete };
 }
 
+/** What the Codex adapter needs to trust the hooks of its team plugins. */
+export interface CodexHooksDeps {
+  /** Every hook that Codex loads. */
+  list: HooksList;
+  /** Held for each read-change-write of config.toml that the app makes. */
+  queue: WorkQueue;
+  /** True when a folder of the team plugin cache is not reached through a link. */
+  guard: (target: string) => Promise<boolean>;
+}
+
+type CodexTrust = CodexHooksDeps & { codexHome: string; platform: NodeJS.Platform };
+type Listed = Exclude<HooksListAnswer, string>;
+
+/** Where Codex keeps its copies of the plugins of our marketplace: `<name>/<version>`. */
+const teamCache = (codexHome: string) => join(codexHome, "plugins", "cache", MARKETPLACE_NAME);
+
+/** The hooks of one plugin that the person did not switch off. */
+const hooksOf = (answer: Listed, id: string) => answer.hooks.filter((hook) => hook.pluginId === id && hook.enabled !== false);
+const allTrusted = (hooks: Listed["hooks"]) => hooks.every((hook) => hook.status === "trusted");
+
+/** The first folder below `pluginDir` on the way to `file`, or null when the file is not in such a folder. */
+export function versionFolder(pluginDir: string, file: string, path: PlatformPath = nativePath): string | null {
+  const inside = path.relative(pluginDir, file);
+  const parts = inside.split(path.sep);
+  return parts.length > 1 && parts[0] !== ".." && !path.isAbsolute(inside) ? parts[0]! : null;
+}
+
+/** The installed copy that holds every hook file that Codex names for the plugin, or null when they name no one copy. */
+async function installedCopy(codexHome: string, name: string, hooks: Listed["hooks"]): Promise<string | null> {
+  const pluginDir = join(teamCache(codexHome), name);
+  try {
+    const base = await realpath(pluginDir);
+    const found = new Set<string | null>();
+    for (const hook of hooks) found.add(hook.sourcePath ? versionFolder(base, await realpath(hook.sourcePath)) : null);
+    const [version] = found;
+    return found.size === 1 && version ? join(pluginDir, version) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Writes the trust of the hooks that `answer` lists for `id`, then asks Codex whether it runs them. If not, it is taken back. */
+async function writeTrust(list: HooksList, config: string, id: string, answer: Listed): Promise<HooksOffReason | null> {
+  const values = new Map(hooksOf(answer, id).map((hook) => [hook.key, hook.hash]));
+  const written = await changeCodexConfig(config, (text) => [...values].reduce((out, [key, hash]) => setTrust(out, key, hash), text));
+  const check = await list().catch(() => "no_answer" as const);
+  if (typeof check !== "string") {
+    const newError = check.errors > answer.errors || (check.errorMessages ?? []).some((message) => !(answer.errorMessages ?? []).includes(message));
+    const hooks = hooksOf(check, id);
+    if (!newError && hooks.length === values.size && hooks.every((hook) => hook.status === "trusted" && hook.hash === values.get(hook.key))) return null;
+  }
+  // The former text goes back only over our own write: what another program wrote since stays.
+  await changeCodexConfig(config, (text) => (text === written.after ? written.before : dropTrust(text, (key, value) => values.get(key)?.split("/").includes(value) === true)));
+  return "failed";
+}
+
+/**
+ * Trusts the hooks of one team plugin, or says why not. A trust value names the exact content that Codex will run, so
+ * it is written only for a copy that holds the team content both before and after Codex is asked for the hashes. A
+ * copy that changes later gets no hook run, because the value no longer fits it.
+ */
+async function trustPlugin(trust: CodexTrust, plugin: ToolPlugin, first: Listed): Promise<HooksOffReason | null> {
+  const id = pluginId(plugin.name);
+  const listed = hooksOf(first, id);
+  if (allTrusted(listed)) return null;
+  const copy = await installedCopy(trust.codexHome, plugin.name, listed);
+  const difference = async () => (copy !== null && (await trust.guard(join(copy, "probe"))) ? copyDifference(copy, plugin, trust.platform) : "copy_differs");
+  const before = await difference();
+  if (before) return before;
+  const second = await trust.list();
+  if (typeof second === "string") return "failed";
+  const after = await difference();
+  if (after) return after;
+  const hooks = hooksOf(second, id);
+  if (hooks.length > 0 && allTrusted(hooks)) return null;
+  // The hashes count only for the copy that was compared.
+  if ((await installedCopy(trust.codexHome, plugin.name, hooks)) !== copy) return "copy_differs";
+  return trust.queue(() => writeTrust(trust.list, join(trust.codexHome, "config.toml"), id, second));
+}
+
+/**
+ * What each installed team copy holds. Codex stops a hook for a change of any file except a Python cache file, and
+ * config.toml does not move then.
+ */
+async function copiesStamp(cache: string, platform: NodeJS.Platform): Promise<string> {
+  const names = (dir: string) => readdir(dir).then((entries) => entries.sort(), () => [] as string[]);
+  const seen: string[] = [];
+  for (const name of await names(cache)) {
+    for (const version of await names(join(cache, name))) {
+      const hashed = await realpath(join(cache, name, version))
+        .then((dir) => hashTree(dir, platform, (rel) => PYTHON_GENERATED.test(rel)))
+        .catch(() => null);
+      seen.push(`${name}/${version}:${hashed?.ok ? hashed.modeHash : (hashed?.reason ?? "gone")}`);
+    }
+  }
+  return seen.join("|");
+}
+
 export interface MarketplaceAdapterDeps {
   /** Null when the command was not found. */
   run: ProviderRun | null;
@@ -617,6 +716,8 @@ export interface MarketplaceAdapterDeps {
   stateFiles: readonly string[];
   /** True when the folders the tool keeps its plugin state in are real folders, not reached through a link. */
   stateGuard: () => Promise<boolean>;
+  /** Codex only: left out, the hooks of a plugin are not trusted. */
+  codexHooks?: CodexHooksDeps;
 }
 
 async function stateStamp(files: readonly string[]): Promise<string> {
@@ -640,6 +741,10 @@ function createMarketplaceAdapter(tool: ProviderTool, deps: MarketplaceAdapterDe
     return run;
   };
   let incomplete = false;
+  /** The plugins that `open` wrote into the marketplace file. */
+  let written = new Set<string>();
+  const codexHome = tool === "codex" ? deps.codexHome : undefined;
+  const trust: CodexTrust | undefined = codexHome && deps.codexHooks ? { ...deps.codexHooks, codexHome, platform: deps.platform } : undefined;
   return {
     id: tool,
     // Only a team plugin goes through the marketplace: a plugin of ~/.agent-memory that the user wrote is not published to the tool.
@@ -652,6 +757,7 @@ function createMarketplaceAdapter(tool: ProviderTool, deps: MarketplaceAdapterDe
       // The commands below write the tool's own folders: they do not run when those lie behind a link.
       if (!(await deps.stateGuard())) throw new Error("tool folder is reached through a link");
       await writeMarketplace({ tool, root: deps.root, eligible: wanted, guard: deps.guard, platform: deps.platform });
+      written = new Set(wanted.map((plugin) => plugin.name));
       await register({ tool, root: deps.root }, run, deps);
       return "ready";
     },
@@ -665,6 +771,15 @@ function createMarketplaceAdapter(tool: ProviderTool, deps: MarketplaceAdapterDe
         if (row.marketplace === MARKETPLACE_NAME) out.push({ slot: row.id, name: row.name, ours: true, ...(row.enabled ? {} : { disabled: true }), ...version });
         // A copy that is switched off is still an install of the plugin: it would run next to the team copy once it is switched on.
         else if (row.marketplace !== "skills-dir") out.push({ slot: row.id, name: row.name, foreign: true });
+      }
+      if (codexHome) {
+        // Codex leaves out an installed plugin that the marketplace file does not name, as an uninstalled one is not.
+        // Its table is still there, so it is listed from that and can be removed. A wanted plugin is never added here:
+        // one that Codex leaves out has lost its copy and is installed again. A file that cannot be read fails the list.
+        for (const name of installedNames((await readIfExists(join(codexHome, "config.toml"))) ?? "", MARKETPLACE_NAME)) {
+          const slot = pluginId(name);
+          if (!written.has(name) && !out.some((copy) => copy.slot === slot)) out.push({ slot, name, ours: true });
+        }
       }
       return out;
     },
@@ -686,6 +801,11 @@ function createMarketplaceAdapter(tool: ProviderTool, deps: MarketplaceAdapterDe
       else await need()(["plugin", "add", "--json", copy.slot]);
     },
     async remove(copy) {
+      // The trust goes first: when it cannot, the remove fails and is tried again. A hook switched off stays off.
+      if (trust && splitId(copy.slot).marketplace === MARKETPLACE_NAME) {
+        const prefix = `${copy.slot}:`;
+        await trust.queue(() => changeCodexConfig(join(trust.codexHome, "config.toml"), (text) => dropTrust(text, (key) => key.startsWith(prefix))));
+      }
       // Claude Code deletes the plugin's data folder on uninstall unless told to keep it. Codex keeps its data folder.
       if (tool === "claude") await need()(["plugin", "uninstall", "--json", "-s", "user", "--keep-data", copy.slot]);
       else await need()(["plugin", "remove", "--json", copy.slot]);
@@ -703,7 +823,22 @@ function createMarketplaceAdapter(tool: ProviderTool, deps: MarketplaceAdapterDe
       return code === "spawn" || code === "timeout" ? { reason: code } : undefined;
     },
     where: (slot) => slot,
-    stamp: () => stateStamp(deps.stateFiles),
+    stamp: codexHome
+      ? async () => `${await stateStamp(deps.stateFiles)}|${await copiesStamp(teamCache(codexHome), deps.platform)}`
+      : () => stateStamp(deps.stateFiles),
+    ...(trust
+      ? {
+          async turnOnHooks(plugins: readonly ToolPlugin[]) {
+            const off = new Map<string, HooksOffReason>();
+            const first = await trust.list();
+            for (const plugin of plugins) {
+              const reason = typeof first === "string" ? "failed" : await trustPlugin(trust, plugin, first);
+              if (reason) off.set(plugin.name, reason);
+            }
+            return off;
+          },
+        }
+      : {}),
     // The skills stand in for a plugin the tool cannot install: Claude Code takes the whole folder when it has a manifest.
     fallbackLinks: (plugin) =>
       tool === "claude" && plugin.hasClaudeManifest ? [{ name: plugin.name, source: plugin.real }] : plugin.skills.map((skill) => ({ name: skill.name, source: skill.real })),

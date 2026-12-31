@@ -294,15 +294,18 @@ async function walkTree(
 /**
  * `hash` covers paths and bytes. `modeHash` also covers the executable bit (POSIX only; win32 keeps no such
  * bit, so there it equals the bit-less case). A stored record without `modeHash` was written before the bit
- * counted, and is compared by `hash` alone.
+ * counted, and is compared by `hash` alone. A file whose path `leftOut` names does not count; its folder is walked
+ * all the same, so a link that leaves the tree is refused there too.
  */
 export async function hashTree(
   rootReal: string,
   platform: NodeJS.Platform = process.platform,
+  leftOut?: (rel: string) => boolean,
 ): Promise<{ ok: true; hash: string; modeHash: string } | { ok: false; reason: "escape" | "unreadable" }> {
-  const files: { rel: string; abs: string }[] = [];
-  const walked = await walkTree(rootReal, rootReal, "", files, new Set());
+  const walkedFiles: { rel: string; abs: string }[] = [];
+  const walked = await walkTree(rootReal, rootReal, "", walkedFiles, new Set());
   if (walked !== "ok") return { ok: false, reason: walked };
+  const files = leftOut ? walkedFiles.filter((file) => !leftOut(file.rel)) : walkedFiles;
   files.sort((left, right) => (left.rel < right.rel ? -1 : left.rel > right.rel ? 1 : 0));
   const hash = createHash("sha256");
   const modeHash = createHash("sha256");
@@ -322,6 +325,34 @@ export async function hashTree(
     }
   }
   return { ok: true, hash: hash.digest("hex"), modeHash: modeHash.digest("hex") };
+}
+
+/**
+ * How the folder `copy` differs from the team plugin. Null: it holds exactly the team content, apart from `generated`,
+ * the one file that the app writes itself. `generated_files`: only files that programs write make the difference.
+ * That answer chooses what to do next and is never a reason to trust the copy. The caller checks that no part of the
+ * way to `copy` is a link.
+ */
+export async function copyDifference(
+  copy: string,
+  plugin: { real: string; contentHash: string; modeHash: string },
+  platform: NodeJS.Platform,
+  generated?: string,
+): Promise<"generated_files" | "copy_differs" | null> {
+  let copyReal: string;
+  try {
+    if (!(await lstat(copy)).isDirectory()) return "copy_differs";
+    copyReal = await realpath(copy);
+  } catch {
+    return "copy_differs";
+  }
+  const complete = await hashTree(copyReal, platform, (rel) => rel === generated);
+  if (!complete.ok) return "copy_differs";
+  if (complete.hash === plugin.contentHash && complete.modeHash === plugin.modeHash) return null;
+  const machineMade = (rel: string) => rel === generated || PYTHON_GENERATED.test(rel) || FILE_MANAGER_JUNK.test(rel);
+  const held = await hashTree(copyReal, platform, machineMade);
+  const team = await hashTree(plugin.real, platform, machineMade);
+  return held.ok && team.ok && held.modeHash === team.modeHash ? "generated_files" : "copy_differs";
 }
 
 function hasCodexParts(names: ReadonlySet<string>, manifests: readonly ManifestHit[]): boolean {

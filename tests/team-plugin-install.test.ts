@@ -92,6 +92,7 @@ async function toolWorld() {
     runAgy,
     runClaude: claude.run,
     runCodex: codex.run,
+    listCodexHooks: codex.listHooks,
   });
   const plugin = join(home, ".agent-memory", "plugins", "pengi");
   const put = async (body: string) => {
@@ -336,6 +337,7 @@ describe("a team plugin is installed only on request, kept up to date, and remov
       },
       runClaude: w.claude.run,
       runCodex: w.codex.run,
+      listCodexHooks: w.codex.listHooks,
       enqueue,
     });
     const catalog = createTeamCatalogSync({

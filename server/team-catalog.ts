@@ -392,6 +392,7 @@ export function ownedRecord(
   diskHash: string,
   executables?: readonly string[],
   updatedFrom?: number,
+  backup?: string,
 ): ManagedCatalogItem {
   return {
     kind: item.kind,
@@ -403,6 +404,7 @@ export function ownedRecord(
     diskHash,
     ...(executables ? { executables: [...executables] } : {}),
     ...(updatedFrom !== undefined ? { updatedFrom } : {}),
+    ...(backup !== undefined ? { backup } : {}),
   };
 }
 
@@ -653,6 +655,8 @@ export function createTeamCatalogSync(deps: TeamCatalogDeps) {
       const hash = item.content_hash.toLowerCase();
       // The version that an unchanged copy had before this sync replaces it, for the "updated" line of the hub.
       let updatedFrom: number | undefined;
+      // The saved copy that the member's last replace made belongs to one version.
+      const backup = prior?.version === item.version ? prior.backup : undefined;
       if (prior && exists) {
         const local = await readLocalTeamTree(dest, prior, platform);
         if (!local) {
@@ -664,7 +668,7 @@ export function createTeamCatalogSync(deps: TeamCatalogDeps) {
         if (local.changed) {
           // A copy that equals the server version is taken over without a write; any other edit stays, whatever the server has.
           const equal = local.unsendable.length === 0 && local.hash === hash;
-          next.push(equal ? ownedRecord(item, hashDiskTree(local.files), local.files.filter((file) => file.executable).map((file) => file.path).sort()) : prior);
+          next.push(equal ? ownedRecord(item, hashDiskTree(local.files), local.files.filter((file) => file.executable).map((file) => file.path).sort(), undefined, backup) : prior);
           // A held copy keeps the skills that a newer version removed, so the member is told which ones.
           if (!equal && prior.itemId === item.item_id && item.version > prior.version) {
             const removed = await removedSkills(current, item, prior.version);
@@ -682,7 +686,7 @@ export function createTeamCatalogSync(deps: TeamCatalogDeps) {
           (prior.executables !== undefined || platform !== "win32") &&
           (await installedTreeMatches(dest, item.kind, { diskHash: prior.diskHash, contentHash: prior.contentHash }, platform))
         ) {
-          next.push(ownedRecord(item, prior.diskHash, prior.executables, prior.updatedFrom));
+          next.push(ownedRecord(item, prior.diskHash, prior.executables, prior.updatedFrom, backup));
           continue;
         }
         updatedFrom = item.version > prior.version ? prior.version : item.version === prior.version ? prior.updatedFrom : undefined;
@@ -731,6 +735,7 @@ export function createTeamCatalogSync(deps: TeamCatalogDeps) {
             hashDiskTree(files),
             files.filter((file) => file.executable).map((file) => file.path).sort(),
             updatedFrom,
+            backup,
           ),
         );
         if (old === "replaced_local") issue("replaced_local_copy");

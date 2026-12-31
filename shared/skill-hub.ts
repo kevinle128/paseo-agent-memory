@@ -68,6 +68,8 @@ export const HubManagedItem = z
     localHash: z.string().optional(),
     /** The version an unchanged copy was updated from. */
     updatedFrom: z.number().optional(),
+    /** Where the copy that the installed version replaced was saved. */
+    backup: z.string().optional(),
   })
   .strict();
 export type HubManagedItem = z.infer<typeof HubManagedItem>;

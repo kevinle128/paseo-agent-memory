@@ -520,7 +520,7 @@ describe("skill.hub read", () => {
       agyPlugins: [],
       cursorPlugins: [],
       claudePlugins: [], codexPlugins: [], catalogItems: [
-        { kind: "plugin", name: "with-skill", teamId: "team-1", itemId: "i1", version: 2, contentHash: INSTALLED_HASH, updatedFrom: 1 },
+        { kind: "plugin", name: "with-skill", teamId: "team-1", itemId: "i1", version: 2, contentHash: INSTALLED_HASH, updatedFrom: 1, backup: "~/data/skill-backups/with-skill-1" },
         { kind: "plugin", name: "empty-plugin", teamId: "team-1", itemId: "i2", version: 1, contentHash: "b".repeat(64) },
         { kind: "plugin", name: "escaped", teamId: "team-1", itemId: "i3", version: 1, contentHash: "c".repeat(64) },
       ],
@@ -539,7 +539,7 @@ describe("skill.hub read", () => {
       const snapshot = await hub.read();
       if (snapshot.state !== "connected") throw new Error("expected connected");
       expect(snapshot.managed).toEqual([
-        { kind: "plugin", name: "with-skill", teamId: "team-1", itemId: "i1", version: 2, skills: ["alpha"], updatedFrom: 1 },
+        { kind: "plugin", name: "with-skill", teamId: "team-1", itemId: "i1", version: 2, skills: ["alpha"], updatedFrom: 1, backup: "~/data/skill-backups/with-skill-1" },
         { kind: "plugin", name: "empty-plugin", teamId: "team-1", itemId: "i2", version: 1, skills: [], local: "changed", localHash: hashTeamCatalogFiles([]) },
         { kind: "plugin", name: "escaped", teamId: "team-1", itemId: "i3", version: 1 },
       ]);

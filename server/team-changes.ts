@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { mkdir, rm } from "node:fs/promises";
+import { cp, lstat, mkdir, readdir, rename, rm, rmdir, stat } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { localSkillNameError } from "../shared/inventory";
 import {
   skillOfPath,
@@ -23,6 +24,7 @@ import {
 import { credentialMatchesOrigin } from "../shared/view";
 import type { Paths } from "./harness-paths";
 import { CatalogRequestRefused, InventoryApiError, type InventoryApi, type TeamCatalogFile, type TeamCatalogItemSummary } from "./inventory-api";
+import { isStrictlyInside } from "./local-tree";
 import type { MachineSettings } from "./login-machine";
 import { ownParentInside } from "./own-parent";
 import { checkSendableTree } from "./publish-local";
@@ -63,11 +65,17 @@ export interface TeamChangesDeps {
 /** Most plugin versions the base cache holds: a version never changes, so a hit is always right. */
 const BASE_CACHE_MAX = 8;
 
+/** The saved copies of one plugin that are kept. */
+const KEPT_COPIES = 3;
+/** The folder of a saved copy that tells it apart from the backups of a skill of the same name. */
+const SAVED = "team-plugin";
+
 class Refused extends Error {
   constructor(
     readonly code: TeamChangeErrorCode,
     readonly paths?: string[],
     readonly serverVersion?: number,
+    readonly backup?: string,
   ) {
     super(`team change refused ${code}`);
   }
@@ -198,9 +206,78 @@ export function createTeamChanges(deps: TeamChangesDeps) {
     return { record, dest, local };
   }
 
+  const backupsDir = () => join(deps.dataDir, "skill-backups");
+
+  /** A path as the member reads it, with the home folder as `~`. */
+  const shown = (path: string) => (isStrictlyInside(deps.paths.home, path) ? `~${path.slice(deps.paths.home.length)}` : path);
+
+  const exists = (path: string) =>
+    lstat(path).then(
+      () => true,
+      () => false,
+    );
+
+  /** Removes the copy that this call made, and its folder when nothing else is in it. */
+  async function dropCopy(entry: string) {
+    await rm(join(entry, SAVED), { recursive: true, force: true }).catch(() => console.error("team change left a saved copy"));
+    await rmdir(entry).catch(() => undefined);
+  }
+
+  /** Saves the member's copy before it is replaced, and reads it back. Returns the folder `<name>-<time>`. */
+  async function saveCopy(name: string, held: Awaited<ReturnType<typeof lookedAt>>, treeHash: string): Promise<string> {
+    const entry = join(backupsDir(), `${name}-${new Date(now()).toISOString().replace(/[:.]/g, "-")}`);
+    try {
+      await mkdir(entry, { recursive: true });
+      // Fails when a copy is there already, so that one is never merged into or removed.
+      await mkdir(join(entry, SAVED));
+    } catch {
+      throw new Refused("write_failed");
+    }
+    try {
+      const copy = join(entry, SAVED, name);
+      await cp(held.dest, copy, { recursive: true, verbatimSymlinks: true });
+      const read = await readLocalTeamTree(copy, held.record, platform);
+      if (!read) throw new Refused("write_failed");
+      if (read.hash !== treeHash) throw new Refused("changed_again");
+      if (read.unsendable.length > 0) throw new Refused("unsendable_files", read.unsendable);
+      return entry;
+    } catch (error) {
+      await dropCopy(entry);
+      const refused = error instanceof Refused ? error : new Refused("write_failed");
+      throw new Refused(refused.code, refused.paths, undefined, (await exists(join(entry, SAVED))) ? shown(entry) : undefined);
+    }
+  }
+
+  async function moveFolder(from: string, to: string) {
+    try {
+      await mkdir(dirname(to), { recursive: true });
+      await rename(from, to).catch(async () => {
+        await cp(from, to, { recursive: true, verbatimSymlinks: true });
+        await rm(from, { recursive: true, force: true });
+      });
+    } catch {
+      console.error(`team change could not move an edited folder; it stays next to the plugin as ${basename(from)}`);
+    }
+  }
+
+  /** Keeps the newest copies of one plugin. Runs after the record is written, so it never fails the call. */
+  async function prune(name: string) {
+    try {
+      const found = await Promise.all(
+        (await readdir(backupsDir()))
+          .filter((entry) => entry.startsWith(`${name}-`))
+          .map((entry) => stat(join(backupsDir(), entry, SAVED, name)).then(() => entry, () => null)),
+      );
+      for (const entry of found.flatMap((item) => item ?? []).sort().slice(0, -KEPT_COPIES)) await rm(join(backupsDir(), entry), { recursive: true, force: true });
+    } catch (error) {
+      console.error(`team copy removal failed (${error instanceof Error ? error.name : "unknown"})`);
+    }
+  }
+
   /**
    * Puts `files` in the folder and records the server version as its base. The folder is read again after it was
-   * moved aside: an edit made during the download keeps the folder as it was.
+   * moved aside: an edit made during the download keeps the folder as it was. `saved` is the folder of the copy
+   * that was saved first. After a failure it stays unless the member's files are proved to be in the plugin folder.
    */
   async function replaceFolder(
     teamId: string,
@@ -210,10 +287,14 @@ export function createTeamChanges(deps: TeamChangesDeps) {
     files: readonly PreparedCatalogFile[],
     live: TeamCatalogItemSummary,
     serverFiles: readonly PreparedCatalogFile[],
+    saved?: string,
   ) {
+    let movedAside: { path: string; hash?: string; edited: boolean } | undefined;
     const settle = async (aside: string): Promise<OldTree> => {
       const again = await readLocalTeamTree(aside, held.record, platform);
-      if (!again || again.hash !== treeHash || again.unsendable.length > 0) return "changed";
+      const edited = !again || again.hash !== treeHash || again.unsendable.length > 0;
+      movedAside = { path: aside, hash: again?.hash, edited };
+      if (edited) return "changed";
       try {
         await rm(aside, { recursive: true, force: true });
       } catch {
@@ -222,16 +303,29 @@ export function createTeamChanges(deps: TeamChangesDeps) {
       return "removed";
     };
     const root = catalogRoot(deps.paths, "plugin");
-    const old = await installTree(held.dest, files, settle, () => ownParentInside(held.dest, root, false, deps.paths));
-    if (old === "changed") throw new Refused("changed_again");
-    if (old === "kept" || old === "refused") throw new Refused("write_failed");
-    const latest = await deps.store.readManaged();
-    if (!latest) throw new Refused("write_failed");
-    const renewed = ownedRecord(live, hashDiskTree(serverFiles), serverFiles.filter((file) => file.executable).map((file) => file.path).sort());
-    await deps.store.writeManaged({
-      ...latest,
-      catalogItems: latest.catalogItems.map((row) => (row.kind === "plugin" && row.teamId === teamId && row.name === name ? renewed : row)),
-    });
+    try {
+      const old = await installTree(held.dest, files, settle, () => ownParentInside(held.dest, root, false, deps.paths));
+      if (old === "changed") throw new Refused("changed_again");
+      if (old === "kept" || old === "refused") throw new Refused("write_failed");
+      const latest = await deps.store.readManaged();
+      if (!latest) throw new Refused("write_failed");
+      const executables = serverFiles.filter((file) => file.executable).map((file) => file.path).sort();
+      const renewed = ownedRecord(live, hashDiskTree(serverFiles), executables, undefined, saved === undefined ? undefined : shown(saved));
+      await deps.store.writeManaged({
+        ...latest,
+        catalogItems: latest.catalogItems.map((row) => (row.kind === "plugin" && row.teamId === teamId && row.name === name ? renewed : row)),
+      });
+    } catch (error) {
+      if (saved === undefined) throw error;
+      const present = await readLocalTeamTree(held.dest, held.record, platform);
+      // The edited folder could not go back: it holds the newest edit, so it goes next to the saved copy.
+      const stuck = movedAside?.edited === true && (await exists(movedAside.path));
+      if (stuck) await moveFolder(movedAside!.path, join(saved, `${SAVED}-edited`, name));
+      else if (present && (present.hash === treeHash || present.hash === movedAside?.hash)) await dropCopy(saved);
+      const code = !stuck && error instanceof Refused && error.code === "changed_again" ? "changed_again" : "write_failed";
+      throw new Refused(code, undefined, undefined, (await exists(join(saved, SAVED))) ? shown(saved) : undefined);
+    }
+    if (saved !== undefined) await prune(name);
   }
 
   async function localChanges(teamId: string, name: string): Promise<TeamChangesResult> {
@@ -242,7 +336,8 @@ export function createTeamChanges(deps: TeamChangesDeps) {
       if (!local) throw new Refused("not_installed");
       const base = await basePackage(s, teamId, name, record.version);
       const tree: TreeMap = new Map(local.files.map((file) => [file.path, { bytes: file.bytes, executable: file.executable }]));
-      return { state: "ok", changes: await diffAgainst(base, tree, record.version), treeHash: local.hash };
+      const changes = await diffAgainst(base, tree, record.version);
+      return { state: "ok", changes, treeHash: local.hash, ...(local.unsendable.length > 0 ? { unsendable: local.unsendable } : {}) };
     } catch (error) {
       return { state: "error", code: codeOf(error) };
     }
@@ -385,21 +480,31 @@ export function createTeamChanges(deps: TeamChangesDeps) {
     });
   }
 
-  /** The folder goes back to the version on the server. A newer edit than the one the member looked at is never lost. */
+  /**
+   * The folder goes back to the version on the server, after the member's copy is saved. A newer edit than the one
+   * the member looked at is never lost.
+   */
   async function discard(raw: unknown): Promise<TeamDiscardResult> {
     const parsed = TeamDiscardInput.safeParse(raw);
     if (!parsed.success) return { state: "error", code: "bad_response" };
-    const { teamId, name, treeHash } = parsed.data;
+    const { teamId, name, treeHash, serverVersion } = parsed.data;
     const result = await deps.enqueue(async (): Promise<TeamDiscardResult> => {
       try {
         const s = await signedIn();
         const held = await lookedAt(teamId, name, treeHash);
         const live = await liveItem(s, teamId, name);
+        if (serverVersion !== undefined && live.version !== serverVersion) throw new Refused("server_moved");
         const files = await liveFiles(s, live);
-        await replaceFolder(teamId, name, held, treeHash, files, live, files);
+        const saved = await saveCopy(name, held, treeHash);
+        await replaceFolder(teamId, name, held, treeHash, files, live, files, saved);
         return { state: "ok" };
       } catch (error) {
-        return { state: "error", code: codeOf(error), ...(error instanceof Refused && error.paths ? { paths: error.paths } : {}) };
+        return {
+          state: "error",
+          code: codeOf(error),
+          ...(error instanceof Refused && error.paths ? { paths: error.paths } : {}),
+          ...(error instanceof Refused && error.backup ? { backup: error.backup } : {}),
+        };
       }
     });
     // Outside the queued part: the reconcile takes the same queue, so inside it would wait for itself.

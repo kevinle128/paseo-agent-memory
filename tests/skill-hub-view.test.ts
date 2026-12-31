@@ -5,6 +5,8 @@ import type { HubRequest, HubUsageEvent, SkillHubSnapshot } from "../shared/skil
 import type { SyncedFolder, SyncedItem, SyncedList } from "../shared/skill-synced";
 import en from "../client/locales/en.json";
 import {
+  changeCardState,
+  savedCopy,
   HUB_PARTS,
   HUB_TABS,
   hubBarTab,
@@ -364,6 +366,19 @@ describe("Skill Hub view", () => {
     expect(card([], []).localChange).toBe("none");
     const mine = [request("tcreq-AAAAAAAAAAAA", 10), request("tcreq-BBBBBBBBBBBB", 30), request("tcreq-CCCCCCCCCCCC", 20), request("tcreq-DDDDDDDDDDDD", 99, "other-plugin")];
     expect(card([{ ...base, version: 4 }], mine).myRequest?.requestId).toBe("tcreq-BBBBBBBBBBBB");
+  });
+
+  it("knows a pending request that no admin can approve any more, and where the replaced copy is", () => {
+    const request = { requestId: "tcreq-AAAAAAAAAAAA", teamId: "team-1", name: "alpha-plugin", description: "d", fileCount: 1, totalBytes: 1, submittedBy: "ada", submittedAtMs: 1, status: "pending" as const, baseVersion: 1 };
+    const state = (localChange: "none" | "changed" | "conflict", baseVersion: number) =>
+      changeCardState({ localChange, localVersion: localChange === "conflict" ? 1 : 2, version: 2, myRequest: { ...request, baseVersion }, localHash: localChange === "none" ? null : HASH })?.kind;
+    expect(state("none", 1)).toBe("overtaken");
+    expect(state("none", 2)).toBe("pending");
+    expect(state("changed", 1)).toBe("pending");
+    expect(state("conflict", 1)).toBe("stale");
+    expect(savedCopy({ backup: "~/copy", localVersion: 2, version: 2 })).toBe("~/copy");
+    expect(savedCopy({ backup: "~/copy", localVersion: 2, version: 3 })).toBeNull();
+    expect(savedCopy({ backup: null, localVersion: 2, version: 2 })).toBeNull();
   });
 
   it("scores only judged uses and keeps unjudged uses in the count", () => {

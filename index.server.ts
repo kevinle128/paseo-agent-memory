@@ -13,6 +13,7 @@ import {
   inventoryRescanRpc,
   logoutRpc,
   loginKeyRpc,
+  copyKeyRpc,
   loginRpc,
   pluginsDetectedRpc,
   codexSourceRepairRpc,
@@ -566,6 +567,10 @@ export default function contribute(server: PluginServerContext) {
   server.handle(loginKeyRpc, async ({ userKey }) => {
     await ready();
     return machine.loginWithKey(userKey);
+  });
+  server.handle(copyKeyRpc, async () => {
+    await ready();
+    return { key: await machine.deviceKey() };
   });
   server.handle(logoutRpc, async ({ force }) => {
     await ready();

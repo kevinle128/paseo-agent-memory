@@ -94,6 +94,7 @@ function build(harness?: HarnessSetup, onLoggedOut?: () => void | Promise<void>)
     poll: () => record(machine.poll()),
     login: () => record(machine.login()),
     loginWithKey: (userKey: string) => record(machine.loginWithKey(userKey)),
+    deviceKey: () => machine.deviceKey(),
     logout: (force = false) => record(machine.logout(force)),
     installHook: async (id: HarnessId) => {
       const reply = await machine.installHook(id);
@@ -387,6 +388,17 @@ describe("login with a personal key", () => {
     // A later good key clears the reason.
     panel.queue("key-login", { body: grantBody() });
     expect((await machine.loginWithKey(PERSONAL_KEY)).state).toBe("connected");
+  });
+
+  it("keeps the expired login and shows why a pasted key was refused", async () => {
+    const machine = await fresh();
+    expect(await machine.deviceKey()).toBeNull();
+    panel.queue("key-login", { body: grantBody() });
+    await machine.loginWithKey(PERSONAL_KEY);
+    advance(8 * DAY);
+    panel.queue("key-login", protocol("invalid_key", 401));
+    expect(await machine.loginWithKey(PERSONAL_KEY)).toMatchObject({ state: "expired", reason: "invalid_key" });
+    expect(await machine.deviceKey()).toBe(KEY);
   });
 
   it("shows invalid_key when a refused key replaces a waiting browser login", async () => {

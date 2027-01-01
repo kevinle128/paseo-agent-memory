@@ -85,6 +85,8 @@ export const AccountStatus = z.discriminatedUnion("state", [
     account: Account,
     deviceName: z.string(),
     expiredAt: z.string(),
+    /** Why the last login attempt was refused. */
+    reason: SignedOutReason.optional(),
     lastError,
     setup,
     removal,

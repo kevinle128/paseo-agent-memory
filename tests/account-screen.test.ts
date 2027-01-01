@@ -26,7 +26,7 @@ vi.mock("@getpaseo/plugin/client/ui", () => ({
   SettingsSection: "SettingsSection",
   SettingsSwitch: "SettingsSwitch",
   TextInput: "TextInput",
-  copyText: async (text: string) => void ops.push(`copy:${text}`),
+  copyText: async () => undefined,
   useToast: () => ({ show() {}, error: (message: string) => void ops.push(`toast:${message}`) }),
 }));
 
@@ -163,25 +163,6 @@ describe("AccountScreen", () => {
     expect(rpcInputs).toEqual([{ userKey: "personal-key-xyz" }]);
     closed.rerender();
     expect(field()?.value).toBe("");
-  });
-
-  it("copies the device key without rendering it", async () => {
-    statusMode = "connected";
-    ops.length = 0;
-    rpcReply = { key: "device-key-xyz" };
-    try {
-      const rendered = renderSurface(createElement(AccountScreen, props));
-      await rendered.press.find((item) => item.label === "keyCopyBtn")?.onPress?.();
-      expect(ops).toEqual(["rpc:account.copy-key", "copy:device-key-xyz"]);
-      rendered.rerender();
-      expect(rendered.texts.join("\n")).not.toContain("device-key-xyz");
-      rpcReply = { key: null };
-      ops.length = 0;
-      await rendered.press.find((item) => item.label === "keyCopyBtn")?.onPress?.();
-      expect(ops).toEqual(["rpc:account.copy-key", "toast:keyCopyNone"]);
-    } finally {
-      rpcReply = undefined;
-    }
   });
 
   it("shows Codex hooks that Codex does not trust with their own message and a Try again button that runs the installer", async () => {

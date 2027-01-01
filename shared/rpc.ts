@@ -53,12 +53,6 @@ export const loginKeyRpc = defineRpc({
   input: z.object({ userKey: z.string().min(1).max(1024) }),
   output: AccountStatus,
 });
-/** The key this device was issued, for the copy button. Null when no key is stored for the current server. */
-export const copyKeyRpc = defineRpc({
-  name: "account.copy-key",
-  input: empty,
-  output: z.object({ key: z.string().nullable() }),
-});
 export const logoutRpc = defineRpc({
   name: "account.logout",
   input: z.object({ force: z.boolean().optional() }),

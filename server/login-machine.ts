@@ -567,14 +567,6 @@ export function createLoginMachine(deps: MachineDeps) {
       });
     },
 
-    /** The stored device key, expired or not: the server decides whether it still works. */
-    deviceKey(): Promise<string | null> {
-      return serialize(async () => {
-        const settings = await deps.readSettings();
-        return credential && credentialMatchesOrigin(settings.origin, credential.origin) ? credential.key : null;
-      });
-    },
-
     installHook(id: HarnessId): Promise<{ accepted: boolean; status: AccountStatus }> {
       return serialize(async () => {
         const settings = await deps.readSettings();

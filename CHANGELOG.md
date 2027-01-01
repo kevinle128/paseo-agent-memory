@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.27.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.26.0...v0.27.0) (2027-01-01)
+
+
+### Features
+
+* **login:** copy the API key of this device and show why a key was refused ([#140](https://github.com/kevinle128/paseo-agent-memory/issues/140)) ([660f46d](https://github.com/kevinle128/paseo-agent-memory/commit/660f46d833990ef8f8353045c8af9807975e01b6))
+
 ## [0.26.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.25.0...v0.26.0) (2027-01-01)
 
 

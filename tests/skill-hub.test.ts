@@ -558,7 +558,7 @@ describe("skill.hub read of a copy that equals the catalog version", () => {
   });
 
   /** The record says version 8; the folder holds `text` and the `extra` files. */
-  async function read(list: () => Promise<unknown[]>, text = "new", extra: string[] = []) {
+  async function read(list: () => Promise<unknown[]>, text = "new", extra: string[] = [], heldVersion?: number) {
     const home = join(tmp, "home");
     const storeDir = join(tmp, "store-equal");
     const plugin = join(home, ".agent-memory", "plugins", "pack");
@@ -570,7 +570,7 @@ describe("skill.hub read of a copy that equals the catalog version", () => {
     await store.writeCredential(credential());
     await store.writeManaged({
       version: 1, symlinks: [], agyPlugins: [], cursorPlugins: [], claudePlugins: [], codexPlugins: [],
-      catalogItems: [{ kind: "plugin", name: "pack", teamId: "team-1", itemId: "i1", version: 8, contentHash: hashTeamCatalogFiles(skill("old")), updatedFrom: 7, backup: "~/data/skill-backups/pack-1" }],
+      catalogItems: [{ kind: "plugin", name: "pack", teamId: "team-1", itemId: "i1", version: 8, contentHash: hashTeamCatalogFiles(skill("old")), updatedFrom: 7, backup: "~/data/skill-backups/pack-1", ...(heldVersion === undefined ? {} : { held: { version: heldVersion, contentHash: EQUAL, diskHash: EQUAL, executables: [] } }) }],
     });
     const saved = async () => Promise.all((await readdir(storeDir)).sort().map((name) => readFile(join(storeDir, name), "utf8")));
     const before = await saved();
@@ -591,6 +591,18 @@ describe("skill.hub read of a copy that equals the catalog version", () => {
 
   const item = { kind: "plugin", name: "pack", teamId: "team-1", itemId: "i1", skills: ["a"] };
   const held = { ...item, version: 8, local: "changed", updatedFrom: 7, backup: "~/data/skill-backups/pack-1" };
+
+  it.each([
+    ["the catalog is read", async () => [catalogRow(EQUAL)], "mine"],
+    ["the catalog cannot be read", async () => Promise.reject(new Error("down")), "mine"],
+  ] as const)("says which team version the tools run while the copy has changes and %s", async (_label, list, text) => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    expect(await read(list, text, [], 9)).toMatchObject({ local: "changed", version: 8, toolsVersion: 9 });
+  });
+
+  it("names no version for the tools once the copy equals the catalog version", async () => {
+    expect(await read(async () => [catalogRow(EQUAL)], "new", [], 9)).toEqual({ ...item, version: 9 });
+  });
 
   it.each([
     ["as it is", EQUAL],

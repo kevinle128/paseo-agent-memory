@@ -30,7 +30,7 @@ import { ownParentInside } from "./own-parent";
 import { checkSendableTree } from "./publish-local";
 import { hasSecret, publicText } from "./skill-hub";
 import type { ManagedCatalogItem, Store } from "./store";
-import { catalogDest, catalogRoot, hashDiskTree, hashTeamCatalogFiles, installTree, ownedRecord, teamCatalogChanges, verifyTeamPackage, type OldTree, type PreparedCatalogFile } from "./team-catalog";
+import { catalogDest, catalogRoot, hashDiskTree, hashTeamCatalogFiles, installTree, keepHeld, ownedRecord, teamCatalogChanges, verifyTeamPackage, type OldTree, type PreparedCatalogFile } from "./team-catalog";
 import { errorFor } from "./team-requests";
 import { readLocalTeamTree } from "./team-local";
 import { applyMerge, classify, hasManifest, MergeFailedError, MergeUnresolvedError, planMerge, summarizePlan } from "./team-merge";
@@ -313,7 +313,7 @@ export function createTeamChanges(deps: TeamChangesDeps) {
       const renewed = ownedRecord(live, hashDiskTree(serverFiles), executables, undefined, saved === undefined ? undefined : shown(saved));
       await deps.store.writeManaged({
         ...latest,
-        catalogItems: latest.catalogItems.map((row) => (row.kind === "plugin" && row.teamId === teamId && row.name === name ? renewed : row)),
+        catalogItems: latest.catalogItems.map((row) => (row.kind === "plugin" && row.teamId === teamId && row.name === name ? keepHeld(row, renewed) : row)),
       });
     } catch (error) {
       if (saved === undefined) throw error;

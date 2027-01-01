@@ -217,7 +217,7 @@ async function acceptManaged(
       itemId: item.itemId,
       version,
       ...(skills !== undefined ? { skills } : {}),
-      ...(changed ? { local: "changed" as const, localHash: changed.hash } : {}),
+      ...(changed ? { local: "changed" as const, localHash: changed.hash, ...(item.held ? { toolsVersion: item.held.version } : {}) } : {}),
       // Both belong to the recorded version.
       ...(version === item.version && item.updatedFrom !== undefined ? { updatedFrom: item.updatedFrom } : {}),
       ...(version === item.version && item.backup !== undefined && !hasSecret(item.backup, secret) ? { backup: item.backup } : {}),

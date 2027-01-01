@@ -394,7 +394,7 @@ async function loadSkill(rootReal: string, name: string, skillPath: string): Pro
   return { name, real: skillReal };
 }
 
-async function loadPlugin(rootReal: string, name: string, pluginPath: string, platform: NodeJS.Platform): Promise<LocalPlugin | "unreadable" | null> {
+export async function loadPlugin(rootReal: string, name: string, pluginPath: string, platform: NodeJS.Platform): Promise<LocalPlugin | "unreadable" | null> {
   if (localSkillNameError(name)) return null;
   let pluginReal: string;
   try {

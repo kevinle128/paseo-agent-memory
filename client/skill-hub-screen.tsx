@@ -878,7 +878,16 @@ export function SkillHubScreen({
         {button(`hub-change-discard:${item.itemId}`, working ? t("changes.discarding") : t("changes.discard"), () => void onDiscard(item, item.localHash), false, !isConnected || working || item.localHash === null)}
       </>
     );
+    const requestButtons = (request: HubRequest) => (
+      <>
+        {button(`hub-change-view:${item.itemId}`, t("changes.viewChanges"), () => setChangeTarget({ mode: "view", requestId: request.requestId, name: item.name }))}
+        {button(`hub-change-withdraw:${item.itemId}`, t("hub.requests.withdraw"), () => void onRequest(request, "withdraw"), false, !isConnected || acting[request.requestId] === true)}
+      </>
+    );
+    // Only while the copy has changes: the tools then run the team version that the app holds for them.
+    const toolsLine = item.toolsVersion === null ? null : <Text style={styles.muted}>{t("changes.toolsRun", { version: item.toolsVersion })}</Text>;
     let line: string;
+    let next: string | null = null;
     let tone: "muted" | "error" = "muted";
     let buttons: React.ReactNode = null;
     switch (state.kind) {
@@ -909,10 +918,15 @@ export function SkillHubScreen({
         break;
       case "overtaken":
         line = t("changes.cardOvertaken", { time: clock(state.request.submittedAtMs) });
+        buttons = requestButtons(state.request);
+        break;
+      case "resend":
+        line = t("changes.cardOvertaken", { time: clock(state.request.submittedAtMs) });
+        next = t("changes.resendMerged", { version: state.version });
         buttons = (
           <>
-            {button(`hub-change-view:${item.itemId}`, t("changes.viewChanges"), () => setChangeTarget({ mode: "view", requestId: state.request.requestId, name: item.name }))}
-            {button(`hub-change-withdraw:${item.itemId}`, t("hub.requests.withdraw"), () => void onRequest(state.request, "withdraw"), false, !isConnected || acting[state.request.requestId] === true)}
+            {button(`hub-change-review:${item.itemId}`, t("changes.review"), () => send("send"), true)}
+            {requestButtons(state.request)}
           </>
         );
         break;
@@ -922,14 +936,18 @@ export function SkillHubScreen({
         // Without the version the copy started from, every file would count as changed, so none is named.
         const names = known && known.baseVersion !== null ? known.names : [];
         const count = names.length === 0 ? "NoNames" : names.length === 1 ? "One" : "Many";
+        // The tools have the server version already: one line says that and what the folder holds.
+        const ahead = state.kind === "conflict" && item.toolsVersion === state.version && known !== undefined;
         const reason =
           read && "error" in read ? t(changeErrorKey(read.error))
           : !known ? null
           : state.kind === "stale" ? t(`changes.stale${count}`, { time: clock(state.request.submittedAtMs) })
+          : ahead ? t(`changes.toolsAhead${count}`, { version: state.version, base: item.localVersion ?? "" })
           : t(`changes.reason${count}`);
         const treeHash = known?.treeHash;
         return (
           <View testID={`hub-change:${item.itemId}`} style={[styles.warning, { gap: 8 }]}>
+            {ahead ? null : toolsLine}
             <Text style={[styles.warnNote, { fontWeight: "700" }]}>{t("changes.newVersion", { version: state.version })}</Text>
             {reason ? <Text style={styles.warnNote}>{reason}</Text> : null}
             {names.length > 0 ? fileNames(t, names, styles.warnNote) : null}
@@ -952,7 +970,9 @@ export function SkillHubScreen({
     }
     return (
       <View testID={`hub-change:${item.itemId}`} style={{ gap: 8 }}>
+        {toolsLine}
         <Text style={tone === "error" ? styles.error : styles.muted}>{line}</Text>
+        {next ? <Text style={styles.muted}>{next}</Text> : null}
         {failed ? discardRefusal(t, styles, failed) : null}
         {buttons ? <View style={styles.row}>{buttons}</View> : null}
       </View>

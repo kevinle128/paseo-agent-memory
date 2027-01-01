@@ -1,4 +1,4 @@
-import { appendFile, chmod, lstat, mkdir, mkdtemp, readFile, readlink, readdir, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { appendFile, chmod, cp, lstat, mkdir, mkdtemp, readFile, readlink, readdir, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, win32 } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -298,7 +298,9 @@ describe("provider marketplaces", () => {
     await ownByTeam(f, "pengi");
     await f.reconcile();
 
+    // The sync takes the folder and its record together.
     await rm(dir, { recursive: true });
+    await f.store.writeManaged({ ...(await f.store.readManaged())!, catalogItems: [] });
     await f.reconcile();
 
     expect(claude.plugins).toEqual([]);
@@ -368,6 +370,7 @@ describe("provider marketplaces", () => {
 
     // Removing the team plugin removes the team copy only. The user's removed copy does not come back.
     await rm(dir, { recursive: true });
+    await f.store.writeManaged({ ...(await f.store.readManaged())!, catalogItems: [] });
     await f2.reconcile();
     expect(ids()).toEqual(["other@pengi/user", "pengi@project-market/project", "pengi@skills-dir/user"].sort());
     expect(claude.verbs("enable")).toHaveLength(0);
@@ -2045,4 +2048,278 @@ it("finds the version folder of a Windows path that Codex gives with backslashes
   expect(versionFolder(plugin, `${plugin}\\5.3.7\\hooks\\hooks.json`, win32)).toBe("5.3.7");
   expect(versionFolder(plugin, "c:\\users\\an\\.codex\\plugins\\cache\\agent-memory-team\\pengi\\5.3.7\\hooks.json", win32)).toBe("5.3.7");
   for (const outside of ["D:\\pengi\\5.3.7\\hooks.json", `${plugin}-old\\5.3.7\\hooks.json`, `${plugin}\\hooks.json`, plugin]) expect(versionFolder(plugin, outside, win32), outside).toBeNull();
+});
+
+describe("a plugin that a pass may not touch", () => {
+  const roots = (f: Fixture) => ["claude", "codex"].map((tool) => join(f.home, ".agent-memory", "marketplaces", tool));
+  /** Every file of each folder as one hash, or null when the folder is not there. */
+  const bytesOf = async (dirs: string[]) => Promise.all(dirs.map((dir) => sealTree(dir).then((sealed) => sealed.contentHash, () => null)));
+  const listedNames = async (f: Fixture) =>
+    Promise.all(
+      [join(roots(f)[0]!, ".claude-plugin", "marketplace.json"), join(roots(f)[1]!, ".agents", "plugins", "marketplace.json")].map(async (file) =>
+        (JSON.parse(await readFile(file, "utf8")) as { plugins: { name: string }[] }).plugins.map((row) => row.name),
+      ),
+    );
+  const skillFile = (dir: string) => join(dir, "skills", "child", "SKILL.md");
+
+  async function installed(...names: string[]) {
+    const claude = fakeClaude();
+    // With the config file, as the real command: it keeps a table there for an installed plugin.
+    let codex!: ReturnType<typeof fakeCodex>;
+    const f = await fixture({ claude, codexFor: (configFile) => (codex = fakeCodex(configFile)) });
+    const dirs: string[] = [];
+    for (const name of names) dirs.push(await teamPlugin(f, name));
+    await ownByTeam(f, ...names);
+    await f.reconcile();
+    claude.calls.length = 0;
+    codex.calls.length = 0;
+    const removals = () => [...claude.verbs("uninstall", "install", "update"), ...codex.calls.filter((argv) => argv[1] === "remove" || argv[1] === "add")];
+    return { f, claude, codex, dirs, removals };
+  }
+
+  it("leaves the folder, the list entry and the installed copy of a plugin that has no team rights", async () => {
+    const { f, claude, codex, dirs, removals } = await installed("pengi");
+    await writeFile(skillFile(dirs[0]!), "edited");
+    const before = await bytesOf(roots(f));
+    const records = await f.store.readManaged();
+
+    await f.homeApi().reconcileOnce({ force: true });
+
+    expect(await bytesOf(roots(f))).toEqual(before);
+    expect(await listedNames(f)).toEqual([["pengi"], ["pengi"]]);
+    expect(removals()).toEqual([]);
+    expect(claude.plugins.map((row) => row.id)).toEqual([ID]);
+    expect([...codex.installed]).toEqual([ID]);
+    expect((await f.store.readManaged())?.claudePlugins).toEqual(records?.claudePlugins);
+    expect((await f.store.readManaged())?.codexPlugins).toEqual(records?.codexPlugins);
+    expect(await readFile(skillFile(dirs[0]!), "utf8")).toBe("edited");
+  });
+
+  it("leaves them for a plugin whose folder cannot be read", async ({ skip }) => {
+    const { f, dirs, removals } = await installed("pengi");
+    await chmod(skillFile(dirs[0]!), 0o000);
+    try {
+      if (await readFile(skillFile(dirs[0]!)).then(() => true, () => false)) skip("chmod 000 does not make the file unreadable here (root?)");
+      const before = await bytesOf(roots(f));
+
+      await f.homeApi().reconcileOnce({ force: true });
+
+      expect(await bytesOf(roots(f))).toEqual(before);
+      expect(await listedNames(f)).toEqual([["pengi"], ["pengi"]]);
+      expect(removals()).toEqual([]);
+    } finally {
+      await chmod(skillFile(dirs[0]!), 0o644);
+    }
+  });
+
+  it("lists a kept plugin next to a wanted one that is updated", async () => {
+    const { f, dirs } = await installed("pack", "pengi");
+    await writeFile(skillFile(dirs[1]!), "edited");
+    await writeFile(skillFile(dirs[0]!), "body-2");
+    const managed = (await f.store.readManaged())!;
+    const renewed = await sealTree(dirs[0]!);
+    await f.store.writeManaged({ ...managed, catalogItems: managed.catalogItems.map((row) => (row.name === "pack" ? { ...row, version: 2, ...renewed } : row)) });
+
+    await f.homeApi().reconcileOnce({ force: true });
+
+    expect(await listedNames(f)).toEqual([["pack", "pengi"], ["pack", "pengi"]]);
+    for (const root of roots(f)) {
+      expect(await readFile(skillFile(join(root, "plugins", "pack")), "utf8")).toBe("body-2");
+      expect(await readFile(skillFile(join(root, "plugins", "pengi")), "utf8")).toBe("body-1");
+    }
+  });
+
+  it("removes the folder, the entry and the tool copy of a kept plugin that was uninstalled", async () => {
+    const { f, claude, codex, dirs } = await installed("pengi");
+    await writeFile(skillFile(dirs[0]!), "edited");
+    await f.homeApi().reconcileOnce({ force: true });
+    await rm(dirs[0]!, { recursive: true, force: true });
+    await f.store.writeManaged({ ...(await f.store.readManaged())!, catalogItems: [] });
+
+    await f.homeApi().reconcileOnce({ force: true });
+
+    expect(await listedNames(f)).toEqual([[], []]);
+    for (const root of roots(f)) expect(await readdir(join(root, "plugins"))).toEqual([]);
+    expect(claude.plugins).toEqual([]);
+    expect([...codex.installed]).toEqual([]);
+  });
+
+  it("removes a kept plugin that was uninstalled in a pass that is not forced", async () => {
+    const { f, claude, codex, dirs } = await installed("pengi");
+    await writeFile(skillFile(dirs[0]!), "edited");
+    await f.homeApi().reconcileOnce();
+    await f.homeApi().reconcileOnce();
+    await rm(dirs[0]!, { recursive: true, force: true });
+    await f.store.writeManaged({ ...(await f.store.readManaged())!, catalogItems: [] });
+
+    await f.homeApi().reconcileOnce();
+
+    expect(claude.plugins).toEqual([]);
+    expect([...codex.installed]).toEqual([]);
+    expect(await listedNames(f)).toEqual([[], []]);
+  });
+
+  it("runs no command in a second pass when nothing about the kept plugin changed", async () => {
+    const { f, claude, codex, dirs } = await installed("pengi");
+    await writeFile(skillFile(dirs[0]!), "edited");
+    await f.homeApi().reconcileOnce();
+    claude.calls.length = 0;
+    codex.calls.length = 0;
+
+    await f.homeApi().reconcileOnce();
+
+    expect([...claude.calls, ...codex.calls]).toEqual([]);
+  });
+
+  it("lists no entry and reports no failure for a kept plugin whose marketplace folder is gone", async () => {
+    const { f, dirs, removals } = await installed("pengi");
+    await writeFile(skillFile(dirs[0]!), "edited");
+    for (const root of roots(f)) await rm(join(root, "plugins", "pengi"), { recursive: true, force: true });
+
+    const report = await f.homeApi().reconcileOnce({ force: true });
+
+    expect(await listedNames(f)).toEqual([[], []]);
+    expect(report.limitations).toEqual([]);
+    expect(removals()).toEqual([]);
+  });
+
+  it("keeps the copies in all four tools of a plugin whose folder is edited and cannot be read", async ({ skip }) => {
+    const claude = fakeClaude();
+    const codex = fakeCodex();
+    const f = await fixture({ claude, codex });
+    const agyRoot = join(f.home, ".gemini", "config", "plugins");
+    const agyCalls: string[][] = [];
+    const homeApi = () =>
+      f.homeApi({
+        detect: async () => ["claude", "codex", "agy", "cursor"],
+        runAgy: async ({ argv }) => {
+          agyCalls.push([...argv]);
+          if (argv[1] === "install") await cp(argv[2], join(agyRoot, "pengi"), { recursive: true });
+          else await rm(join(agyRoot, argv[2]), { recursive: true, force: true });
+        },
+      });
+    const dir = await teamPlugin(f, "pengi");
+    await ownByTeam(f, "pengi");
+    await homeApi().reconcile();
+    await writeFile(skillFile(dir), "edited");
+    const unreadable = join(dir, ".claude-plugin", "plugin.json");
+    await chmod(unreadable, 0o000);
+    try {
+      if (await readFile(unreadable).then(() => true, () => false)) skip("chmod 000 does not make the file unreadable here (root?)");
+      const copies = [...roots(f), join(f.home, ".cursor", "plugins", "local"), agyRoot];
+      const before = await bytesOf(copies);
+      const records = await f.store.readManaged();
+      claude.calls.length = 0;
+      codex.calls.length = 0;
+      agyCalls.length = 0;
+
+      await homeApi().reconcile();
+      await homeApi().reconcileOnce({ force: true });
+
+      expect(before).not.toContain(null);
+      expect(await bytesOf(copies)).toEqual(before);
+      expect(agyCalls).toEqual([]);
+      expect(claude.verbs("install", "update", "uninstall")).toEqual([]);
+      expect(codex.calls.filter((argv) => argv[1] === "add" || argv[1] === "remove")).toEqual([]);
+      const after = (await f.store.readManaged())!;
+      for (const key of ["claudePlugins", "codexPlugins", "agyPlugins", "cursorPlugins"] as const) expect(after[key]).toEqual(records![key]);
+    } finally {
+      await chmod(unreadable, 0o644);
+    }
+  });
+
+  it("keeps the copies that a tool records under another spelling than the catalog, where both are one folder", async () => {
+    const claude = fakeClaude();
+    const codex = fakeCodex();
+    const f = await fixture({ claude, codex });
+    const agyRoot = join(f.home, ".gemini", "config", "plugins");
+    const agyCalls: string[][] = [];
+    const homeApi = () =>
+      f.homeApi({
+        detect: async () => ["claude", "codex", "agy", "cursor"],
+        runAgy: async ({ argv }) => {
+          agyCalls.push([...argv]);
+          if (argv[1] === "install") await cp(argv[2], join(agyRoot, "Pack"), { recursive: true });
+          else await rm(join(agyRoot, argv[2]), { recursive: true, force: true });
+        },
+      });
+    const dir = await teamPlugin(f, "Pack");
+    await ownByTeam(f, "Pack");
+    await homeApi().reconcile();
+    // The team respelled the plugin, the member then edited it, and no pass has renamed the copies yet.
+    const renamed = join(dirname(dir), "pack");
+    await rename(dir, join(dirname(dir), "respelling"));
+    await rename(join(dirname(dir), "respelling"), renamed);
+    const ignoresCase = await exists(dir);
+    const managed = (await f.store.readManaged())!;
+    await f.store.writeManaged({ ...managed, catalogItems: managed.catalogItems.map((row) => ({ ...row, name: "pack" })) });
+    await writeFile(skillFile(renamed), "edited");
+    const copies = [...roots(f), join(f.home, ".cursor", "plugins", "local"), agyRoot];
+    const before = await bytesOf(copies);
+    claude.calls.length = 0;
+    codex.calls.length = 0;
+    agyCalls.length = 0;
+
+    await homeApi().reconcileOnce({ force: true });
+
+    if (ignoresCase) {
+      expect(before).not.toContain(null);
+      expect(await bytesOf(copies)).toEqual(before);
+      expect(await listedNames(f)).toEqual([["Pack"], ["Pack"]]);
+      expect(agyCalls).toEqual([]);
+      expect(claude.verbs("uninstall")).toEqual([]);
+      expect(codex.calls.filter((argv) => argv[1] === "remove")).toEqual([]);
+    } else {
+      // Two folders on this disk: the one that the tools record is not the plugin of the catalog any more.
+      expect(await listedNames(f)).toEqual([[], []]);
+      expect(claude.verbs("uninstall")).toHaveLength(1);
+    }
+    expect(await readFile(skillFile(renamed), "utf8")).toBe("edited");
+  });
+
+  it("keeps the copies of a record whose folder the member respelled and that cannot be read", async ({ skip }) => {
+    const claude = fakeClaude();
+    const codex = fakeCodex();
+    const f = await fixture({ claude, codex });
+    const agyRoot = join(f.home, ".gemini", "config", "plugins");
+    const agyCalls: string[][] = [];
+    const homeApi = () =>
+      f.homeApi({
+        detect: async () => ["claude", "codex", "agy", "cursor"],
+        runAgy: async ({ argv }) => {
+          agyCalls.push([...argv]);
+          if (argv[1] === "install") await cp(argv[2], join(agyRoot, "Pack"), { recursive: true });
+          else await rm(join(agyRoot, argv[2]), { recursive: true, force: true });
+        },
+      });
+    const dir = await teamPlugin(f, "Pack");
+    await ownByTeam(f, "Pack");
+    await homeApi().reconcile();
+    // The member respells the folder, and a file in it cannot be read.
+    const renamed = join(dirname(dir), "pack");
+    await rename(dir, join(dirname(dir), "respelling"));
+    await rename(join(dirname(dir), "respelling"), renamed);
+    const unreadable = join(renamed, ".claude-plugin", "plugin.json");
+    await chmod(unreadable, 0o000);
+    try {
+      if (await readFile(unreadable).then(() => true, () => false)) skip("chmod 000 does not make the file unreadable here (root?)");
+      const copies = [...roots(f), join(f.home, ".cursor", "plugins", "local"), agyRoot];
+      const before = await bytesOf(copies);
+      claude.calls.length = 0;
+      codex.calls.length = 0;
+      agyCalls.length = 0;
+
+      await homeApi().reconcileOnce({ force: true });
+
+      // The same on each disk. Where the two spellings are one folder, the record is that of the unreadable folder.
+      // Where they are two, its own folder is gone, and a record without a folder is kept as well.
+      expect(await bytesOf(copies)).toEqual(before);
+      expect(await listedNames(f)).toEqual([["Pack"], ["Pack"]]);
+      expect(agyCalls).toEqual([]);
+      expect(claude.verbs("uninstall")).toEqual([]);
+      expect(codex.calls.filter((argv) => argv[1] === "remove")).toEqual([]);
+    } finally {
+      await chmod(unreadable, 0o644);
+    }
+  });
 });

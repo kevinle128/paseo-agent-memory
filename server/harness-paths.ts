@@ -45,6 +45,8 @@ export const agyUrlFile = (p: Paths) => join(p.home, ".agent-memory", "antigravi
 export const agentMemoryDir = (p: Paths) => join(p.home, ".agent-memory");
 export const agentMemorySkillsDir = (p: Paths) => join(agentMemoryDir(p), "skills");
 export const agentMemoryPluginsDir = (p: Paths) => join(agentMemoryDir(p), "plugins");
+/** The team versions that the app keeps for the tools while a member edits a plugin. No catalog is read from here. */
+export const agentMemoryHeldPluginsDir = (p: Paths) => join(agentMemoryDir(p), "team-versions", "plugins");
 /** The name the Agent-Memory marketplace has in Claude Code and in Codex. It is reserved for Agent-Memory. */
 export const MARKETPLACE_NAME = "agent-memory-team";
 /** The local marketplace Agent-Memory keeps for Claude Code or Codex. */

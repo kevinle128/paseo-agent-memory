@@ -666,7 +666,7 @@ exit 0
   });
 
   it("does not displace a tool copy for a team plugin whose catalog folder was edited", async () => {
-    const { home, store, reconcile } = await fixture();
+    const { home, store, calls, reconcile } = await fixture();
     const plugin = join(home, ".agent-memory", "plugins", "pack");
     await writeJson(plugin, "plugin.json", { name: "pack" });
     await ownByTeam(store, home, "pack");
@@ -677,7 +677,9 @@ exit 0
     const report = await reconcile();
     expect(await readFile(join(userDir, "mine.txt"), "utf8")).toBe("user-copy");
     expect(report.replaced).toEqual([]);
-    expect(report.conflicts.some((row) => row.targetId === "cursor")).toBe(true);
+    // The edited folder is offered to no tool, so there is no copy of it that could be in the way of the user's.
+    expect(report.conflicts).toEqual([]);
+    expect(calls).toEqual([]);
   });
 
     it("leaves the user's Cursor copy whole when the team copy cannot be written", async () => {
@@ -766,7 +768,10 @@ exit 0
     const report = await reconcile();
     expect(await readFile(join(userDir, "mine.txt"), "utf8")).toBe("user-copy");
     expect(report.replaced).toEqual([]);
-    expect(report.conflicts.some((row) => row.targetId === "cursor")).toBe(true);
+    // Where the two names are one folder, it is the edited folder of the record, which no tool gets. Else it is a
+    // personal plugin next to the record, and it may not take the place of the user's copy.
+    const ignoresCase = await lstat(join(home, ".agent-memory", "plugins", "PACK")).then(() => true, () => false);
+    expect(report.conflicts.some((row) => row.targetId === "cursor")).toBe(!ignoresCase);
     expect(await lstat(join(home, ".agent-memory", "backups")).catch(() => null)).toBeNull();
   });
 

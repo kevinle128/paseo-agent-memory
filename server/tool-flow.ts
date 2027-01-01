@@ -42,8 +42,11 @@ export interface ToolAdapter {
   supports(plugin: ToolPlugin): boolean;
   /** Why `supports` is false, when the user can fix it. */
   unsupportedCode?(plugin: ToolPlugin): ToolIssueCode | null;
-  /** Makes the tool ready for these plugins. `cli_missing`: no plugin can be installed at all. Throws when the tool fails. */
-  open(wanted: readonly ToolPlugin[]): Promise<"ready" | "cli_missing">;
+  /**
+   * Makes the tool ready for these plugins. `kept` names the plugins with a record that the pass may not touch: what
+   * the tool holds of them stays. `cli_missing`: no plugin can be installed at all. Throws when the tool fails.
+   */
+  open(wanted: readonly ToolPlugin[], kept: readonly string[]): Promise<"ready" | "cli_missing">;
   list(): Promise<ToolCopy[]>;
   /** True when the last `list` could not read every other source, so a copy of another source may be unseen. */
   listIncomplete?(): boolean;
@@ -93,6 +96,8 @@ export interface ToolPassInput {
   records: readonly ManagedToolPlugin[];
   /** Names that are in the catalog folder but unreadable now: a record of one stays and nothing is removed. */
   unreadable: ReadonlySet<string>;
+  /** True when two spellings of a plugin name are one folder of the catalog on this disk. Left out: only equal names are one. */
+  sameName?: (left: string, right: string) => Promise<boolean>;
   /** What the last complete pass measured, and whether this pass must run its commands anyway. */
   fingerprint?: string;
   force: boolean;
@@ -147,7 +152,7 @@ export async function syncTool(input: ToolPassInput): Promise<ToolPassResult> {
     else result.unsupported.set(plugin.name, adapter.unsupportedCode?.(plugin) ?? null);
   }
   // A plugin the tool cannot take in full any more stays where it is.
-  const keep = new Set([...input.unreadable, ...result.unsupported.keys()]);
+  const keep = await keptOf(input, [...input.unreadable, ...result.unsupported.keys()]);
 
   const unreachable = (reason: ToolFailure, error?: unknown): ToolPassResult => {
     for (const plugin of wanted) {
@@ -155,7 +160,7 @@ export async function syncTool(input: ToolPassInput): Promise<ToolPassResult> {
       else result.failed.set(plugin.name, reason);
       if (records.some((record) => record.pluginName === plugin.name)) result.installed.add(plugin.name);
     }
-    for (const name of keep) if (records.some((record) => record.pluginName === name)) result.installed.add(name);
+    for (const record of keep.records) result.installed.add(record.pluginName);
     result.records = [...records];
     return result;
   };
@@ -170,6 +175,28 @@ export async function syncTool(input: ToolPassInput): Promise<ToolPassResult> {
     logStep(adapter.id, "pass", error);
     return unreachable("command_failed");
   }
+}
+
+/** The plugins that a pass may not touch: the records it keeps, and the names that have one. */
+interface Kept {
+  records: ReadonlySet<ManagedToolPlugin>;
+  names: readonly string[];
+}
+
+/** A record belongs to a kept name when both are the same folder of the catalog, so on some disks `Pack` is `pack`. */
+async function keptOf({ records, sameName }: ToolPassInput, kept: readonly string[]): Promise<Kept> {
+  const found = new Set<ManagedToolPlugin>();
+  const names: string[] = [];
+  for (const name of new Set(kept)) {
+    let held = false;
+    for (const record of records) {
+      if (record.pluginName !== name && !(await sameName?.(record.pluginName, name))) continue;
+      found.add(record);
+      held = true;
+    }
+    if (held) names.push(name);
+  }
+  return { records: found, names };
 }
 
 /**
@@ -211,7 +238,7 @@ async function turnOnHooks({ adapter, force }: ToolPassInput, wanted: readonly T
 async function pass(
   input: ToolPassInput,
   wanted: readonly ToolPlugin[],
-  keep: ReadonlySet<string>,
+  keep: Kept,
   result: ToolPassResult,
   unreachable: (reason: ToolFailure, error?: unknown) => ToolPassResult,
 ): Promise<ToolPassResult> {
@@ -221,7 +248,8 @@ async function pass(
     if (!adapter.stamp) return undefined;
     const listed = wanted.map((plugin) => [plugin.name, plugin.contentHash, plugin.modeHash]);
     // The fixed word makes a fingerprint that was stored without the hook step differ, so that one full pass runs.
-    return createHash("sha256").update(JSON.stringify([adapter.id, "hooks", listed, kept, await adapter.stamp()])).digest("hex");
+    // The kept names count: when one stops being kept, neither the wanted plugins nor the records change.
+    return createHash("sha256").update(JSON.stringify([adapter.id, "hooks", listed, [...keep.names].sort(), kept, await adapter.stamp()])).digest("hex");
   };
 
   // Nothing the last complete pass left has moved: no command is needed. A forced pass repairs what was changed by hand.
@@ -229,7 +257,7 @@ async function pass(
     const known = input.fingerprint;
     if ((await measure(records)) === known) {
       result.records = [...records];
-      for (const record of records) if (wanted.some((plugin) => plugin.name === record.pluginName) || keep.has(record.pluginName)) result.installed.add(record.pluginName);
+      for (const record of records) if (wanted.some((plugin) => plugin.name === record.pluginName) || keep.records.has(record)) result.installed.add(record.pluginName);
       result.fingerprint = known;
       return result;
     }
@@ -237,7 +265,7 @@ async function pass(
 
   let copies: ToolCopy[];
   try {
-    if ((await adapter.open(wanted)) === "cli_missing") return unreachable("cli_missing");
+    if ((await adapter.open(wanted, keep.names)) === "cli_missing") return unreachable("cli_missing");
     copies = await adapter.list();
   } catch (error) {
     // The card names the tool; the log says which step of it failed, so a pass that fails every time can be traced.
@@ -392,7 +420,7 @@ async function pass(
   // 3. A plugin that left the catalog, or was uninstalled: its copy is removed and nothing is put back.
   for (const old of records) {
     if (handled.has(old)) continue;
-    if (keep.has(old.pluginName)) {
+    if (keep.records.has(old)) {
       result.records.push(old);
       result.installed.add(old.pluginName);
       continue;

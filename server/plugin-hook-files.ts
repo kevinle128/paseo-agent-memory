@@ -1,6 +1,6 @@
 import { lstat, readFile, realpath } from "node:fs/promises";
 import nativePath, { join, type PlatformPath } from "node:path";
-import { cursorDir, type Paths } from "./harness-paths";
+import { agentMemoryPluginsDir, cursorDir, type Paths } from "./harness-paths";
 import { isStrictlyInside, type LocalPlugin } from "./local-tree";
 import type { FolderTool } from "./tool-adapters";
 
@@ -150,7 +150,8 @@ export async function runsScript(
 
 /**
  * The hook file of `tool` for the copy at `copy`, made from the team plugin. A hook that the member's own hooks file
- * already runs, at the same event, from this copy or from the team plugin, is left out: it would run twice.
+ * already runs, at the same event, from this copy, from the team plugin or from its folder in the catalog, is left
+ * out: it would run twice.
  */
 export async function hookFile(tool: FolderTool, plugin: Pick<LocalPlugin, "name" | "real">, copy: string, paths: Paths): Promise<HookFile> {
   if (await toolSetsUpHooks(tool, plugin.real)) return { state: "theirs" };
@@ -158,10 +159,12 @@ export async function hookFile(tool: FolderTool, plugin: Pick<LocalPlugin, "name
   if (template === undefined) return { state: "theirs" };
   const member = await memberCommands(tool, paths);
   const folder = `${plugin.name}_DIR`;
+  // While the member edits the plugin, the team plugin is a held copy, and a hook of the member still names the folder.
+  const roots = [copy, plugin.real, join(agentMemoryPluginsDir(paths), plugin.name)];
   const kept = await changeHooks(tool, template, async (event, command) => {
     const script = wordsOf(command).find((word) => word.startsWith(`${folder}/`))?.slice(folder.length + 1);
     for (const own of script === undefined ? [] : (member.get(event) ?? [])) {
-      if (await runsScript(own, script!, [copy, plugin.real], paths.home)) return null;
+      if (await runsScript(own, script!, roots, paths.home)) return null;
     }
     return command.replaceAll(folder, PLUGIN_DIR[tool]);
   });

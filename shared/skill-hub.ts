@@ -66,6 +66,8 @@ export const HubManagedItem = z
     local: z.literal("changed").optional(),
     /** Catalog hash of the files a request would send, set with `local`. */
     localHash: z.string().optional(),
+    /** The team version that the tools run while the folder has changes. Left out when the app does not know it. */
+    toolsVersion: z.number().optional(),
     /** The version an unchanged copy was updated from. */
     updatedFrom: z.number().optional(),
     /** Where the copy that the installed version replaced was saved. */

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.26.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.25.0...v0.26.0) (2027-01-01)
+
+
+### Features
+
+* run the newest team version in every tool while a member edits a plugin ([#137](https://github.com/kevinle128/paseo-agent-memory/issues/137)) ([efd49fb](https://github.com/kevinle128/paseo-agent-memory/commit/efd49fbc0c9cd9b309f2ca6cefc7d578215afca8))
+
 ## [0.25.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.24.0...v0.25.0) (2026-12-31)
 
 

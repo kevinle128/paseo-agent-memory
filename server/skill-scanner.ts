@@ -25,7 +25,7 @@ import {
 } from "./harness-paths";
 import { listClaudePlugins } from "./claude-plugins";
 import { installDirMatchesPlugin, listContainedSkills, readInstalledName } from "./local-tree";
-import { isReplaceLeftover } from "./replace-folder";
+import { isReplaceLeftover, isSwapLeftover } from "./replace-folder";
 
 /** One skill folder the walker accepted. The payload builder checks it again. */
 export interface ScannedSkill {
@@ -476,7 +476,7 @@ async function scanAgentMemoryPlugins(paths: Paths, push: (item: LocatedSkill) =
   }
   for (const entry of entries) {
     if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
-    if (localSkillNameError(entry.name)) continue;
+    if (localSkillNameError(entry.name) || isSwapLeftover(entry.name)) continue;
     const pluginPath = join(pluginsDir, entry.name);
     let pluginReal: string;
     try {

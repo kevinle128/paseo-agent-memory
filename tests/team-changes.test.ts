@@ -1,4 +1,4 @@
-import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, open, readdir, readFile, realpath, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -107,6 +107,9 @@ interface Options {
   /** The files the copy on disk and its install record start as; V1 when left out. */
   installed?: PreparedCatalogFile[];
   now?: () => number;
+  elapsed?: () => number;
+  findGit?: () => Promise<string | null>;
+  platform?: NodeJS.Platform;
 }
 
 async function fixture(options: Options = {}) {
@@ -164,19 +167,23 @@ async function fixture(options: Options = {}) {
     calls.push("reconcile");
   });
   const enqueue = createWorkQueue();
-  const svc = createTeamChanges({
+  /** The services as a run of the app makes them: a new one is the app after a restart. */
+  const make = () => createTeamChanges({
     store,
     readSettings: async () => ({ origin: "https://panel.example", instanceId: "inst-1" }) as never,
     api: options.client ?? (api as typeof api & Pick<TeamChangesDeps["api"], "submitTeamCatalogChanges">),
     paths,
     dataDir: join(root, "data"),
-    findGit: async () => GIT,
+    findGit: options.findGit ?? (async () => GIT),
     enqueue,
     reconcile,
     now: options.now ?? (() => NOW),
+    elapsed: options.elapsed,
+    platform: options.platform,
   });
   return {
-    svc,
+    svc: make(),
+    make,
     api: api as typeof api & { submitTeamCatalogChanges: ReturnType<typeof vi.fn<TeamChangesDeps["api"]["submitTeamCatalogChanges"]>> },
     reconcile,
     dest,
@@ -1266,6 +1273,17 @@ describe("team changes: the old copy is saved before it is replaced", () => {
     expect((await ctx.store.readManaged())!.catalogItems[0]!.version).toBe(2);
   });
 
+  it("keeps the old folder in the saved entry when the record cannot be written and the server version equals the edit", async () => {
+    const same = [file("plugin.json", "{}"), file("skills/a/SKILL.md", MINE)];
+    const ctx = await fixture({ catalog: { files: same, version: 2 } });
+    await writeFile(join(ctx.dest, ...SKILL), MINE);
+    const looked = await ctx.svc.changes({ source: "local", teamId: "team-a", name: "pack" });
+    if (looked.state !== "ok") throw new Error(looked.code);
+    vi.spyOn(ctx.store, "writeManaged").mockRejectedValueOnce(new Error("disk full"));
+    expect(await ctx.svc.discard({ teamId: "team-a", name: "pack", treeHash: looked.treeHash })).toEqual({ state: "error", code: "write_failed", backup: BACKUP });
+    expect(await skill(savedCopy())).toBe(MINE);
+  });
+
   it("keeps an edit that arrives while the copy is saved", async () => {
     const ctx = await changed();
     fsHooks.cp = async (real, from, to, options) => {
@@ -1293,19 +1311,83 @@ describe("team changes: the old copy is saved before it is replaced", () => {
     await nothingSaved();
   });
 
-  it("keeps the saved copy when removing the old folder stops half way", async () => {
+  it.skipIf(process.platform === "win32")("keeps the old folder itself as the copy, so a program that still has a file open writes into it", async () => {
     const ctx = await changed();
-    fsHooks.rm = async (real, path, options) => {
-      if (path.endsWith(".old") && dirname(path) === dirname(ctx.dest)) {
-        await real.rm(join(path, ...SKILL));
-        throw Object.assign(new Error("denied"), { code: "EACCES" });
-      }
-      return real.rm(path, options);
+    const held = await open(join(ctx.dest, ...SKILL), "r+");
+    expect(await ctx.use()).toEqual({ state: "ok" });
+    await held.truncate();
+    await held.write("written late\n", 0);
+    await held.close();
+    expect(await skill(savedCopy())).toBe("written late\n");
+    expect(await entries(kept())).toEqual(["team-plugin"]);
+    expect(await asideFolders(ctx.dest)).toEqual([]);
+  });
+
+  it("keeps the old folder next to the plugin when it cannot take the place of the saved copy", async () => {
+    const ctx = await changed();
+    fsHooks.rename = async (real, from, to) => {
+      if (from.endsWith(".old") && to === savedCopy()) throw Object.assign(new Error("another disk"), { code: "EXDEV" });
+      return real.rename(from, to);
     };
-    expect(await ctx.use()).toEqual({ state: "error", code: "write_failed", backup: BACKUP });
+    expect(await ctx.use()).toEqual({ state: "ok" });
+    expect(await skill(ctx.dest)).toBe("one\ntwo\nthree\n");
+    expect((await ctx.store.readManaged())!.catalogItems[0]).toMatchObject({ version: 2, backup: BACKUP });
     await oldBytes(savedCopy());
+    expect(await entries(kept())).toEqual(["team-plugin"]);
+    const [aside] = await asideFolders(ctx.dest);
+    await oldBytes(join(dirname(ctx.dest), aside!));
+  });
+
+  it("has a whole copy of the edit in the saved entry or next to the plugin after each step of the replace", async () => {
+    const ctx = await changed();
+    const whole = (folder: string) => oldBytes(folder).then(() => true, () => false);
+    const places = async () => [ctx.dest, savedCopy(), join(kept(), "team-plugin-copy", "pack"), ...(await asideFolders(ctx.dest)).map((name) => join(dirname(ctx.dest), name))];
+    const lost: string[] = [];
+    let swapping = false;
+    const look = async (step: string) => {
+      if (swapping && !(await Promise.all((await places()).map(whole))).includes(true)) lost.push(step);
+    };
+    fsHooks.rename = async (real, from, to) => {
+      swapping ||= from === ctx.dest;
+      await real.rename(from, to);
+      await look(`rename ${from} ${to}`);
+    };
+    fsHooks.rm = async (real, path, options) => {
+      await real.rm(path, options);
+      await look(`rm ${path}`);
+    };
+    expect(await ctx.use()).toEqual({ state: "ok" });
+    expect(swapping).toBe(true);
+    expect(lost).toEqual([]);
+  });
+
+  it("has the newest saves of both sides in the folder when one file is saved before the swap and others after it", async () => {
+    const ctx = await changed();
+    fsHooks.rename = async (real, from, to) => {
+      if (from === ctx.dest && to.endsWith(".old")) await real.writeFile(join(ctx.dest, ...SKILL), "before the swap\n");
+      await real.rename(from, to);
+      if (to === ctx.dest && !from.endsWith(".old")) {
+        await real.writeFile(join(ctx.dest, "plugin.json"), '{"mine":true}');
+        await real.rm(join(ctx.dest, "skills", "a", "SKILL.md"));
+        await real.writeFile(join(ctx.dest, "new.md"), "new\n");
+      }
+    };
+    expect(await ctx.use()).toEqual({ state: "error", code: "changed_again", backup: BACKUP });
+    expect(await readFile(join(ctx.dest, "plugin.json"), "utf8")).toBe('{"mine":true}');
+    expect(await readFile(join(ctx.dest, "new.md"), "utf8")).toBe("new\n");
+    // Deleted in the new folder after the swap: deleted in the folder that went back, although it was saved just before.
+    await expect(readFile(join(ctx.dest, ...SKILL))).rejects.toThrow();
+    expect(await asideFolders(ctx.dest)).toEqual([]);
     expect(await ctx.store.readManaged()).toEqual(ctx.before);
-    expect(ctx.reconcile).not.toHaveBeenCalled();
+  });
+
+  it("counts a saved entry of the plugin that has only a copy put aside, an edited folder or a merged folder", async () => {
+    const ctx = await changed();
+    const older = ["pack-2020-a/team-plugin-copy/pack", "pack-2020-b/team-plugin-edited/pack", "pack-2020-c/team-plugin-merged/pack"];
+    const skillBackup = "pack-2019/synced-claude-user/skills/pack";
+    for (const other of [...older, skillBackup]) await writeTree(join(backups(), other), [file("SKILL.md", other)]);
+    expect(await ctx.use()).toEqual({ state: "ok" });
+    expect((await entries(backups())).sort()).toEqual(["pack-2019", "pack-2020-b", "pack-2020-c", `pack-${STAMP}`]);
   });
 
   it("keeps the saved copy when the swap fails and the old folder cannot go back", async () => {
@@ -1428,4 +1510,680 @@ describe("team changes: the old copy is saved before it is replaced", () => {
     expect((await record()).version).toBe(3);
     expect((await record()).backup).toBeUndefined();
   });
+});
+
+const MINUTE = 60_000;
+
+/**
+ * The merge that the sync runs: a member on version 1 of `BASE_FILES`, version 2 on the server, and the real sync that
+ * holds version 2 for the tools. File times are those of the disk, so the clock of the services runs ahead of it.
+ */
+async function overtaken(server: PreparedCatalogFile[] = SERVER_FILES, extra: Options = {}) {
+  const clock: { ahead: number; elapsed: number; at?: number } = { ahead: 0, elapsed: 0 };
+  const live = { files: server, version: 2 };
+  const versions: Record<number, PreparedCatalogFile[]> = { 1: extra.installed ?? BASE_FILES, 2: server };
+  const options: Options = { installed: BASE_FILES, versions, now: () => clock.at ?? Date.now() + clock.ahead, elapsed: () => clock.elapsed, ...extra };
+  const ctx = await fixture(options);
+  await ctx.store.writeCredential({ ...credential(), expiresAt: "2099-01-01T00:00:00.000Z" });
+  ctx.api.listTeamCatalog.mockImplementation(async () => [summary(live.files, live.version)]);
+  ctx.api.getTeamCatalogItem.mockImplementation(async () => ({ item: summary(live.files, live.version), files: wire(live.files) }));
+  const paths = resolvePaths({ SHELL: "/bin/zsh" }, root);
+  const catalog = createTeamCatalogSync({
+    store: ctx.store,
+    paths,
+    api: ctx.api,
+    readSettings: async () => ({ origin: "https://panel.example", instanceId: "inst-1" }) as never,
+    now: options.now,
+    platform: options.platform,
+  });
+  /** One pass: the sync, then the merges it asks for. */
+  const pass = async (svc = ctx.svc) => svc.mergeOvertaken((await catalog.syncOnce()).overtaken ?? []);
+  const quiet = () => (clock.ahead += 11 * MINUTE);
+  const publish = (files: PreparedCatalogFile[]) => {
+    live.files = files;
+    live.version += 1;
+    versions[live.version] = files;
+  };
+  const record = async () => (await ctx.store.readManaged())!.catalogItems[0]!;
+  const read = (path: string, folder = ctx.dest) => readFile(join(folder, path), "utf8").catch(() => null);
+  const backups = () => join(root, "data", "skill-backups");
+  const entries = async () => (await readdir(backups()).catch(() => [] as string[])).sort();
+  const copy = async (kind = "team-plugin") => join(backups(), (await entries()).at(-1)!, kind, "pack");
+  const beside = async () => (await readdir(dirname(ctx.dest))).filter((name) => name !== "pack");
+  const held = () => join(root, ".agent-memory", "team-versions", "plugins", "pack");
+  /** Every file below `folder`, with its text. */
+  const tree = async (folder = ctx.dest) => {
+    const found: Record<string, string> = {};
+    for (const entry of await readdir(folder, { recursive: true, withFileTypes: true }))
+      if (entry.isFile()) found[join(entry.parentPath, entry.name).slice(folder.length + 1).split("\\").join("/")] = await readFile(join(entry.parentPath, entry.name), "utf8");
+    return found;
+  };
+  return { ...ctx, clock, paths, catalog, pass, quiet, publish, record, read, entries, copy, beside, held, tree };
+}
+
+const outcome = (kind: string, more: Record<string, unknown> = {}) => ({ name: "pack", teamId: "team-a", version: 2, outcome: kind, ...more });
+
+describe("the merge of a newer team version into an edit that the sync runs", () => {
+  const A = "skills/a/SKILL.md";
+  const B = "skills/b/SKILL.md";
+  const OTHER_PLACE = lines("a1", "a2", "a3", "M4", "a5");
+  const MERGED_A = lines("a1", "S2", "a3", "M4", "a5");
+
+  it("puts the edit on the newer version, keeps it open and saves the old folder", async () => {
+    const ctx = await overtaken();
+    await edit(ctx.dest, A, OTHER_PLACE);
+    await edit(ctx.dest, B, "mine\n");
+    const before = await ctx.tree();
+    ctx.quiet();
+
+    expect(await ctx.pass()).toEqual([outcome("merged")]);
+
+    expect(await ctx.tree()).toEqual({ ...before, [A]: MERGED_A, "skills/d/SKILL.md": "d1\n" });
+    // The pass that asked for the merge runs the tools itself.
+    expect(ctx.reconcile).not.toHaveBeenCalled();
+    const record = await ctx.record();
+    expect(record).toMatchObject({ version: 2, contentHash: hashTeamCatalogFiles(SERVER_FILES), updatedFrom: 1, held: { version: 2 } });
+    expect(record.backup).toContain("skill-backups");
+    expect(await ctx.tree(await ctx.copy())).toEqual(before);
+    expect(await ctx.beside()).toEqual([]);
+    expect(await ctx.tree(ctx.held())).toMatchObject({ [B]: "b1\nb2\n" });
+    // The merge asks the server for the old version only: the newer one is the held copy.
+    expect(ctx.api.getTeamCatalogItem).toHaveBeenCalledTimes(1);
+    const sent = await ctx.svc.changes({ source: "local", teamId: "team-a", name: "pack" });
+    if (sent.state !== "ok") throw new Error(sent.code);
+    expect(sent.changes.files.map((item) => item.path)).toEqual([A, B]);
+    // Nothing is left for the next pass.
+    ctx.quiet();
+    expect(await ctx.pass()).toEqual([]);
+    expect(await ctx.entries()).toHaveLength(1);
+  });
+
+  const binary = (text: string) => file("img.bin", `\0${text}`);
+  const without = (path: string) => SERVER_FILES.filter((item) => item.path !== path);
+  const conflicts: [string, PreparedCatalogFile[], PreparedCatalogFile[], (dest: string) => Promise<unknown>, string[]][] = [
+    ["both changed the same lines", BASE_FILES, SERVER_FILES, (dest) => edit(dest, A, lines("a1", "M2", "a3", "a4", "a5")), [A]],
+    ["the member deleted a file that the server changed", BASE_FILES, SERVER_FILES, (dest) => rm(join(dest, A)), [A]],
+    ["the server deleted a file that the member changed", BASE_FILES, without("skills/c/SKILL.md"), (dest) => edit(dest, "skills/c/SKILL.md", "mine\n"), ["skills/c/SKILL.md"]],
+    ["both changed a binary file", [...BASE_FILES, binary("base")], [...SERVER_FILES, binary("server")], (dest) => edit(dest, "img.bin", "\0mine"), ["img.bin"]],
+  ];
+  it.each(conflicts)("writes nothing when %s, and names the file", async (_label, base, server, change, paths) => {
+    const ctx = await overtaken(server, { installed: base });
+    await change(ctx.dest);
+    await edit(ctx.dest, B, "mine\n");
+    const before = await ctx.tree();
+    const record = await ctx.record();
+    ctx.quiet();
+
+    expect(await ctx.pass()).toEqual([outcome("conflict", { paths })]);
+
+    expect(await ctx.tree()).toEqual(before);
+    expect(await ctx.entries()).toEqual([]);
+    expect(await ctx.beside()).toEqual([]);
+    expect(await ctx.record()).toMatchObject({ version: record.version, contentHash: record.contentHash });
+    for (const folder of [ctx.dest, ctx.held()]) expect(JSON.stringify(await ctx.tree(folder))).not.toMatch(/<<<<<<<|>>>>>>>/);
+  });
+
+  describe("only after 10 quiet minutes", () => {
+    it("forgets when it first saw a folder once the file times are right again", async () => {
+      const ctx = await overtaken();
+      await edit(ctx.dest, B, "mine\n");
+      ctx.clock.ahead = -60 * MINUTE;
+      expect(await ctx.pass()).toEqual([outcome("waiting")]);
+      ctx.clock.ahead = 9 * MINUTE;
+      expect(await ctx.pass()).toEqual([outcome("waiting")]);
+      // The clock is wrong once more, long after.
+      ctx.clock.ahead = -60 * MINUTE;
+      ctx.clock.elapsed = 11 * MINUTE;
+      expect(await ctx.pass()).toEqual([outcome("waiting")]);
+    });
+
+    it("waits while a file changed less than 10 minutes ago, and merges after that", async () => {
+      const ctx = await overtaken();
+      await edit(ctx.dest, B, "mine\n");
+      ctx.clock.ahead = 9 * MINUTE;
+      expect(await ctx.pass()).toEqual([outcome("waiting")]);
+      expect(await ctx.read("skills/d/SKILL.md")).toBeNull();
+      expect(await ctx.entries()).toEqual([]);
+      ctx.clock.ahead = 11 * MINUTE;
+      expect(await ctx.pass()).toEqual([outcome("merged")]);
+    });
+
+    it("counts a file that was written with an old modification time", async () => {
+      const ctx = await overtaken();
+      ctx.quiet();
+      await edit(ctx.dest, B, "mine\n");
+      const old = new Date(2020, 0, 1);
+      for (const path of [...(await readdir(ctx.dest, { recursive: true })), "."]) await utimes(join(ctx.dest, path), old, old);
+      ctx.clock.ahead = 0;
+      expect(await ctx.pass()).toEqual([outcome("waiting")]);
+    });
+
+    it("counts a deletion, which changes only the folder that held the file", async () => {
+      const ctx = await overtaken();
+      await edit(ctx.dest, B, "mine\n");
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      await rm(join(ctx.dest, "skills/c/SKILL.md"));
+      // The clock of the pass: 10 minutes after every file was written, and just before 10 minutes after the deletion.
+      ctx.clock.at = (await stat(join(ctx.dest, "skills/c"))).ctimeMs + 10 * MINUTE - 5;
+      expect(await ctx.pass()).toEqual([outcome("waiting")]);
+      ctx.clock.at += 10;
+      expect(await ctx.pass()).toEqual([outcome("merged")]);
+    });
+
+    it("waits 10 minutes of the clock that does not jump when the file times are in the future, and starts again for a new edit", async () => {
+      const ctx = await overtaken();
+      await edit(ctx.dest, B, "mine\n");
+      // The clock of the machine was set back: every file is from the future.
+      ctx.clock.ahead = -60 * MINUTE;
+      expect(await ctx.pass()).toEqual([outcome("waiting")]);
+      ctx.clock.elapsed = 9 * MINUTE;
+      expect(await ctx.pass()).toEqual([outcome("waiting")]);
+      await edit(ctx.dest, B, "mine again\n");
+      ctx.clock.elapsed = 11 * MINUTE;
+      expect(await ctx.pass()).toEqual([outcome("waiting")]);
+      ctx.clock.elapsed = 22 * MINUTE;
+      expect(await ctx.pass()).toEqual([outcome("merged")]);
+      expect(await ctx.read(B)).toBe("mine again\n");
+    });
+  });
+
+  it("takes the edit that is made during the merge back into the folder, and merges it in a later pass", async () => {
+    const ctx = await overtaken();
+    await edit(ctx.dest, A, OTHER_PLACE);
+    const before = await ctx.record();
+    ctx.quiet();
+    fsHooks.rename = async (real, from, to) => {
+      if (from === ctx.dest && to.endsWith(".old")) await real.writeFile(join(ctx.dest, B), "before the swap\n");
+      await real.rename(from, to);
+      if (to === ctx.dest && !from.endsWith(".old")) {
+        delete fsHooks.rename;
+        await real.writeFile(join(ctx.dest, "new.md"), "after the swap\n");
+        await real.rm(join(ctx.dest, "skills/c/SKILL.md"));
+      }
+    };
+
+    expect(await ctx.pass()).toEqual([outcome("not_possible", { code: "changed_again", backup: expect.any(String) })]);
+
+    expect(await ctx.tree()).toEqual({ "plugin.json": "{}", [A]: OTHER_PLACE, [B]: "before the swap\n", "new.md": "after the swap\n" });
+    expect(await ctx.record()).toMatchObject({ version: before.version, contentHash: before.contentHash });
+    // The folder that the merge wrote is kept, so a program that still writes into it loses nothing.
+    expect(await ctx.tree(await ctx.copy("team-plugin-merged"))).toMatchObject({ [A]: MERGED_A });
+    expect(await ctx.beside()).toEqual([]);
+    ctx.quiet();
+    expect(await ctx.pass()).toEqual([outcome("merged")]);
+    expect(await ctx.tree()).toEqual({ "plugin.json": "{}", [A]: MERGED_A, [B]: "before the swap\n", "new.md": "after the swap\n", "skills/d/SKILL.md": "d1\n" });
+  });
+
+  it.skipIf(process.platform === "win32")("keeps what a program writes later into a file of the folder that the merge wrote, when the old one goes back", async () => {
+    const ctx = await overtaken();
+    await edit(ctx.dest, A, OTHER_PLACE);
+    ctx.quiet();
+    let program: Awaited<ReturnType<typeof open>> | undefined;
+    fsHooks.rename = async (real, from, to) => {
+      if (from === ctx.dest && to.endsWith(".old")) await real.writeFile(join(ctx.dest, B), "before the swap\n");
+      await real.rename(from, to);
+      if (to === ctx.dest && !from.endsWith(".old")) program = await real.open(join(ctx.dest, A), "r+");
+    };
+    await ctx.pass();
+    await program!.truncate();
+    await program!.write("written late\n", 0);
+    await program!.close();
+    expect(await ctx.read(A, await ctx.copy("team-plugin-merged"))).toBe("written late\n");
+  });
+
+  it("keeps a save made in the merged folder before the record is written", async () => {
+    const ctx = await overtaken();
+    await edit(ctx.dest, A, OTHER_PLACE);
+    ctx.quiet();
+    const write = ctx.store.writeManaged.bind(ctx.store);
+    const catalogPass = (await ctx.catalog.syncOnce()).overtaken!;
+    vi.spyOn(ctx.store, "writeManaged").mockImplementationOnce(async (next) => {
+      await edit(ctx.dest, B, "after the swap\n");
+      return write(next);
+    });
+    expect(await ctx.svc.mergeOvertaken(catalogPass)).toEqual([outcome("merged")]);
+    expect(await ctx.read(B)).toBe("after the swap\n");
+    expect(await ctx.record()).toMatchObject({ version: 2 });
+  });
+
+  it("does no second merge when the old folder cannot take the place of the saved copy", async () => {
+    const ctx = await overtaken();
+    await edit(ctx.dest, A, OTHER_PLACE);
+    ctx.quiet();
+    fsHooks.rename = async (real, from, to) => {
+      if (from.endsWith(".old") && to.includes("skill-backups")) throw Object.assign(new Error("another disk"), { code: "EXDEV" });
+      return real.rename(from, to);
+    };
+    expect(await ctx.pass()).toEqual([outcome("merged")]);
+    delete fsHooks.rename;
+    expect(await ctx.read(A)).toBe(MERGED_A);
+    expect(await ctx.read(A, await ctx.copy())).toBe(OTHER_PLACE);
+    const [aside] = await ctx.beside();
+    expect(aside).toMatch(/\.old$/);
+    ctx.quiet();
+    expect(await ctx.pass()).toEqual([]);
+    expect(await ctx.entries()).toHaveLength(1);
+  });
+
+  it("writes only the record when the app stopped after the swap", async () => {
+    const ctx = await overtaken();
+    await edit(ctx.dest, A, OTHER_PLACE);
+    ctx.quiet();
+    const due = (await ctx.catalog.syncOnce()).overtaken!;
+    vi.spyOn(ctx.store, "writeManaged").mockRejectedValueOnce(new Error("stop"));
+    expect(await ctx.svc.mergeOvertaken(due)).toEqual([outcome("not_possible", { code: "write_failed", backup: expect.any(String) })]);
+    const folder = await ctx.tree();
+    expect(folder[A]).toBe(MERGED_A);
+    expect((await ctx.record()).version).toBe(1);
+    ctx.quiet();
+    expect(await ctx.pass(ctx.make())).toEqual([outcome("merged")]);
+    expect(await ctx.tree()).toEqual(folder);
+    expect(await ctx.record()).toMatchObject({ version: 2, updatedFrom: 1 });
+    expect(await ctx.entries()).toHaveLength(1);
+  });
+
+  it("closes the edit when the merge gives exactly the newer version", async () => {
+    const ctx = await overtaken();
+    await edit(ctx.dest, A, lines("a1", "S2", "a3", "a4", "a5"));
+    ctx.quiet();
+    expect(await ctx.pass()).toEqual([outcome("merged")]);
+    expect(await ctx.pass()).toEqual([]);
+    await expect(readdir(ctx.held())).rejects.toThrow();
+    expect((await ctx.record()).held).toBeUndefined();
+  });
+
+  it("removes a skill that the server deleted and the member did not touch", async () => {
+    const ctx = await overtaken(SERVER_FILES.filter((item) => item.path !== "skills/c/SKILL.md"));
+    await edit(ctx.dest, B, "mine\n");
+    ctx.quiet();
+    expect(await ctx.pass()).toEqual([outcome("merged")]);
+    expect(await ctx.read("skills/c/SKILL.md")).toBeNull();
+  });
+
+  it("merges each of two versions that come one after the other, and keeps three saved copies", async () => {
+    const ctx = await overtaken();
+    await edit(ctx.dest, B, "mine\n");
+    for (const n of [2, 3, 4, 5]) {
+      if (n > 2) ctx.publish([...SERVER_FILES, file(`v${n}.md`, `${n}\n`)]);
+      ctx.quiet();
+      expect(await ctx.pass()).toEqual([{ ...outcome("merged"), version: n }]);
+    }
+    expect(await ctx.read(B)).toBe("mine\n");
+    expect(await ctx.read("v5.md")).toBe("5\n");
+    expect(await ctx.entries()).toHaveLength(3);
+  });
+
+  it("takes the executable bits of the new version from the record on win32, which keeps none on disk", async () => {
+    const server = [...SERVER_FILES, file("run.sh", "#!/bin/sh\n", true)];
+    const ctx = await overtaken(server, { platform: "win32" });
+    await edit(ctx.dest, B, "mine\n");
+    ctx.quiet();
+    expect(await ctx.pass()).toEqual([outcome("merged")]);
+    expect(await ctx.record()).toMatchObject({ contentHash: hashTeamCatalogFiles(server), executables: ["run.sh"] });
+  });
+
+  it("does not plan again for a merge that would not be a plugin, until the folder changes", async () => {
+    const findGit = vi.fn(async () => GIT);
+    const ctx = await overtaken(SERVER_FILES, { findGit });
+    await edit(ctx.dest, "plugin.json", "not a manifest");
+    await edit(ctx.dest, B, "mine\n");
+    ctx.quiet();
+    const refused = [outcome("not_possible", { code: "not_a_plugin" })];
+    expect(await ctx.pass()).toEqual(refused);
+    const plans = findGit.mock.calls.length;
+    expect(await ctx.pass()).toEqual(refused);
+    expect(findGit.mock.calls.length).toBe(plans);
+    await edit(ctx.dest, "plugin.json", "{}");
+    ctx.quiet();
+    expect(await ctx.pass()).toEqual([outcome("merged")]);
+  });
+
+  it("changes nothing when the first rename of the folder is refused, as for an open file on win32, and merges in a later pass", async () => {
+    const ctx = await overtaken();
+    await edit(ctx.dest, B, "mine\n");
+    const before = await ctx.tree();
+    ctx.quiet();
+    fsHooks.rename = async (real, from, to) => {
+      if (from === ctx.dest) throw Object.assign(new Error("a file is open"), { code: "EPERM" });
+      return real.rename(from, to);
+    };
+    expect(await ctx.pass()).toEqual([outcome("not_possible", { code: "write_failed" })]);
+    expect(await ctx.tree()).toEqual(before);
+    expect(await ctx.entries()).toEqual([]);
+    expect(await ctx.beside()).toEqual([]);
+    delete fsHooks.rename;
+    expect(await ctx.pass()).toEqual([outcome("merged")]);
+  });
+
+  it("keeps the saved copy and the version before in the record over later syncs and a restart", async () => {
+    const ctx = await overtaken();
+    await edit(ctx.dest, B, "mine\n");
+    ctx.quiet();
+    await ctx.pass();
+    const merged = await ctx.record();
+    expect(await ctx.pass()).toEqual([]);
+    expect(await ctx.pass(ctx.make())).toEqual([]);
+    expect(await ctx.record()).toMatchObject({ version: 2, updatedFrom: 1, backup: merged.backup });
+  });
+
+  it("finds the same conflict again after a restart of the app", async () => {
+    const ctx = await overtaken();
+    await edit(ctx.dest, A, lines("a1", "M2", "a3", "a4", "a5"));
+    ctx.quiet();
+    const conflict = await ctx.pass();
+    expect(conflict).toEqual([outcome("conflict", { paths: [A] })]);
+    expect(await ctx.pass(ctx.make())).toEqual(conflict);
+  });
+
+  it("sends the merged edit on the newer version", async () => {
+    const ctx = await overtaken();
+    await edit(ctx.dest, B, "mine\n");
+    ctx.quiet();
+    await ctx.pass();
+    expect(await ctx.svc.send({ teamId: "team-a", name: "pack", note: "" })).toMatchObject({ state: "ok", baseVersion: 2 });
+  });
+
+  it("has nothing to merge for an edit while the server keeps the version", async () => {
+    const ctx = await overtaken(BASE_FILES);
+    await edit(ctx.dest, B, "mine\n");
+    ctx.api.listTeamCatalog.mockImplementation(async () => [summary(BASE_FILES, 1)]);
+    ctx.api.getTeamCatalogItem.mockImplementation(async () => ({ item: summary(BASE_FILES, 1), files: wire(BASE_FILES) }));
+    ctx.quiet();
+    expect(await ctx.pass()).toEqual([]);
+    expect((await ctx.record()).updatedFrom).toBeUndefined();
+  });
+
+  it("does not merge until the sync holds the newest version, and downloads nothing for a merge", async () => {
+    const ctx = await overtaken();
+    await edit(ctx.dest, B, "mine\n");
+    await ctx.pass();
+    ctx.publish([...SERVER_FILES, file("v3.md", "3\n")]);
+    // The sync cannot read version 3: the held copy stays on version 2.
+    ctx.api.getTeamCatalogItem.mockRejectedValue(new InventoryApiError("network"));
+    const downloads = ctx.api.getTeamCatalogItem.mock.calls.length;
+    ctx.quiet();
+    expect(await ctx.pass()).toEqual([]);
+    expect(ctx.api.getTeamCatalogItem.mock.calls.length - downloads).toBe(1);
+    expect(await ctx.read("skills/d/SKILL.md")).toBeNull();
+  });
+
+  it("removes the oldest saved entry at the first pass of a run, also with nothing to merge", async () => {
+    const ctx = await overtaken();
+    const saved = join(root, "data", "skill-backups");
+    const plugin = ["pack-2020-a/team-plugin/pack", "pack-2020-b/team-plugin-copy/pack", "pack-2020-c/team-plugin-edited/pack", "pack-2020-d/team-plugin-merged/pack"];
+    for (const other of [...plugin, "pack-2019/synced-claude-user/skills/pack"]) await writeTree(join(saved, other), [file("SKILL.md", other)]);
+    expect(await ctx.svc.mergeOvertaken([])).toEqual([]);
+    expect(await ctx.entries()).toEqual(["pack-2019", "pack-2020-b", "pack-2020-c", "pack-2020-d"]);
+    await writeTree(join(saved, plugin[0]!), [file("SKILL.md", "again")]);
+    await ctx.svc.mergeOvertaken([]);
+    expect(await ctx.entries()).toHaveLength(5);
+  });
+
+  it("logs nothing at the first pass of a machine with no saved copy yet", async () => {
+    const ctx = await overtaken();
+    expect(await ctx.svc.mergeOvertaken([])).toEqual([]);
+    expect(console.error).not.toHaveBeenCalled();
+  });
+
+  const secretFile = [".", "env"].join("");
+
+  it("names a file that the app never sends, writes nothing, and merges once the file is gone", async () => {
+    const ctx = await overtaken();
+    await edit(ctx.dest, B, "mine\n");
+    await edit(ctx.dest, secretFile, "KEY=1");
+    // Named at once: no quiet time changes that the merge cannot run.
+    expect(await ctx.pass()).toEqual([outcome("not_possible", { code: "unsendable_files", paths: [secretFile] })]);
+    ctx.quiet();
+    expect(await ctx.pass()).toEqual([outcome("not_possible", { code: "unsendable_files", paths: [secretFile] })]);
+    expect(await ctx.entries()).toEqual([]);
+    expect(await ctx.read("skills/d/SKILL.md")).toBeNull();
+    await rm(join(ctx.dest, secretFile));
+    ctx.quiet();
+    expect(await ctx.pass()).toEqual([outcome("merged")]);
+  });
+
+  it("says that Git is missing and writes nothing", async () => {
+    let git: string | null = null;
+    const ctx = await overtaken(SERVER_FILES, { findGit: async () => git });
+    await edit(ctx.dest, A, OTHER_PLACE);
+    ctx.quiet();
+    expect(await ctx.pass()).toEqual([outcome("not_possible", { code: "git_missing" })]);
+    expect(await ctx.read(A)).toBe(OTHER_PLACE);
+    expect(await ctx.entries()).toEqual([]);
+    git = GIT;
+    expect(await ctx.pass()).toEqual([outcome("merged")]);
+  });
+
+  describe("when the server does not keep the version that the edit started from", () => {
+    const manifest = file("plugin.json", "{}");
+    const first = [manifest, file("a.md", "a\n"), file("gone-by-me.md", "x\n"), file("gone-by-server.md", "y\n")];
+    const second = [manifest, file("a.md", "a\n"), file("gone-by-me.md", "x\n")];
+    const deleteMine = (dest: string) => rm(join(dest, "gone-by-me.md"));
+
+    it("merges nothing by itself, because it cannot tell a deletion from an addition", async () => {
+      const findGit = vi.fn(async () => GIT);
+      const ctx = await overtaken(second, { installed: first, versions: {}, findGit });
+      await deleteMine(ctx.dest);
+      const before = await ctx.tree();
+      ctx.quiet();
+      const refused = [outcome("conflict", { paths: [] })];
+
+      expect(await ctx.pass()).toEqual(refused);
+
+      expect(await ctx.tree()).toEqual(before);
+      expect(await ctx.entries()).toEqual([]);
+      expect((await ctx.record()).version).toBe(1);
+      expect(findGit).not.toHaveBeenCalled();
+      // Kept as a conflict is: the server is not asked again for the same folder and version.
+      const asked = ctx.api.getTeamCatalogVersion.mock.calls.length;
+      expect(await ctx.svc.mergeOvertaken((await ctx.catalog.syncOnce()).overtaken!)).toEqual(refused);
+      // The one read is that of the sync, which names the skills that a newer version removes.
+      expect(ctx.api.getTeamCatalogVersion.mock.calls.length - asked).toBe(1);
+    });
+
+    it("keeps both deletions when the server does keep that version", async () => {
+      const ctx = await overtaken(second, { installed: first });
+      await deleteMine(ctx.dest);
+      ctx.quiet();
+      expect(await ctx.pass()).toEqual([outcome("merged")]);
+      expect(await ctx.tree()).toEqual({ "plugin.json": "{}", "a.md": "a\n" });
+    });
+  });
+
+  it("merges nothing when the held copy changed after it was checked", async () => {
+    const ctx = await overtaken();
+    await edit(ctx.dest, B, "mine\n");
+    ctx.quiet();
+    const due = (await ctx.catalog.syncOnce()).overtaken!;
+    const credential = ctx.store.readCredential.bind(ctx.store);
+    // The first read of the merge after its check of the held copy.
+    vi.spyOn(ctx.store, "readCredential").mockImplementationOnce(async () => {
+      await writeFile(join(ctx.held(), "skills", "d", "SKILL.md"), "not what the server has\n");
+      return credential();
+    });
+    expect(await ctx.svc.mergeOvertaken(due)).toEqual([outcome("not_possible", { code: "changed_again" })]);
+    expect(await ctx.read("skills/d/SKILL.md")).toBeNull();
+    expect((await ctx.record()).version).toBe(1);
+    // The next sync makes the held copy again.
+    expect(await ctx.pass()).toEqual([outcome("merged")]);
+    expect(await ctx.read("skills/d/SKILL.md")).toBe("d1\n");
+  });
+
+  it("tries again after a server that did not answer", async () => {
+    const ctx = await overtaken();
+    await edit(ctx.dest, B, "mine\n");
+    ctx.quiet();
+    const due = (await ctx.catalog.syncOnce()).overtaken!;
+    // The sync reads the old version too, so only the read of the merge is made to fail.
+    ctx.api.getTeamCatalogVersion.mockRejectedValueOnce(new InventoryApiError("network"));
+    expect(await ctx.svc.mergeOvertaken(due)).toEqual([outcome("not_possible", { code: "network" })]);
+    expect(await ctx.pass()).toEqual([outcome("merged")]);
+  });
+
+  it("replaces nothing when the copy cannot be saved, and merges when it can", async () => {
+    const ctx = await overtaken();
+    await edit(ctx.dest, B, "mine\n");
+    ctx.quiet();
+    const saved = join(root, "data", "skill-backups");
+    await mkdir(join(root, "data"), { recursive: true });
+    await writeFile(saved, "a file, not a folder");
+    expect(await ctx.pass()).toEqual([outcome("not_possible", { code: "write_failed" })]);
+    expect(await ctx.read("skills/d/SKILL.md")).toBeNull();
+    await rm(saved);
+    expect(await ctx.pass()).toEqual([outcome("merged")]);
+  });
+
+  it("does not plan again for the same folder and version, also for a new plan of the dialog, until one of them changes", async () => {
+    const findGit = vi.fn(async () => GIT);
+    const ctx = await overtaken(SERVER_FILES, { findGit });
+    await edit(ctx.dest, A, lines("a1", "M2", "a3", "a4", "a5"));
+    ctx.quiet();
+    const conflict = [outcome("conflict", { paths: [A] })];
+    expect(await ctx.pass()).toEqual(conflict);
+    const asked = () => [findGit.mock.calls.length, ctx.api.getTeamCatalogItem.mock.calls.length, ctx.api.getTeamCatalogVersion.mock.calls.length];
+    const first = asked();
+    expect(await ctx.pass()).toEqual(conflict);
+    // A write with the same bytes is no change of the folder, so the card does not go back to "waiting".
+    await edit(ctx.dest, A, lines("a1", "M2", "a3", "a4", "a5"));
+    expect(await ctx.pass()).toEqual(conflict);
+    expect(asked()).toEqual(first);
+    await prepared(ctx.svc);
+    expect(findGit.mock.calls.length).toBeGreaterThan(first[0]!);
+
+    ctx.publish([...SERVER_FILES, file("v3.md", "3\n")]);
+    expect(await ctx.pass()).toEqual([{ ...conflict[0], version: 3 }]);
+    await edit(ctx.dest, A, OTHER_PLACE);
+    ctx.quiet();
+    expect(await ctx.pass()).toEqual([{ ...outcome("merged"), version: 3 }]);
+  });
+
+  it("leaves the other plugins and the pass running when one cannot be merged", async () => {
+    const ctx = await overtaken();
+    await edit(ctx.dest, B, "mine\n");
+    ctx.quiet();
+    const due = (await ctx.catalog.syncOnce()).overtaken!;
+    const gone = { record: { ...due[0]!.record, name: "gone" }, item: { ...due[0]!.item, name: "gone" } };
+    expect(await ctx.svc.mergeOvertaken([gone, ...due])).toEqual([{ ...outcome("not_possible", { code: "not_installed" }), name: "gone" }, outcome("merged")]);
+  });
+});
+
+/**
+ * An editor that ends a save of `path` while the old folder goes back. Both ways take two steps: the file is removed
+ * and written again 300 ms later, or a temporary file is written and renamed over it.
+ */
+function editorSaves(dest: string, path: string, way: "removes the file first" | "uses a temporary file") {
+  let done: Promise<unknown> = Promise.resolve();
+  let newer = "";
+  const temp = join(dest, `${path}.swp`);
+  fsHooks.rename = async (real, from, to) => {
+    // A save before the swap makes the app put the old folder back.
+    if (from === dest && to.endsWith(".old")) await real.writeFile(join(dest, "extra.md"), "saved before\n");
+    await real.rename(from, to);
+    if (from === dest && to.endsWith(".new")) {
+      newer = to;
+      if (way === "removes the file first") await real.rm(join(newer, path));
+    }
+    if (way === "uses a temporary file" && to === dest && !from.endsWith(".old") && !newer) await real.writeFile(temp, "newest\n");
+    if (way === "uses a temporary file" && newer && from === join(newer, `${path}.swp`)) await real.rename(temp, join(dest, path));
+    if (way === "removes the file first" && to === dest && from.endsWith(".old"))
+      done = new Promise((resolve) => setTimeout(() => resolve(real.writeFile(join(dest, path), "newest\n")), 300));
+  };
+  return () => done;
+}
+
+describe("a save that an editor ends while the old folder goes back", () => {
+  const ways = ["removes the file first", "uses a temporary file"] as const;
+
+  it.each(ways)("is in the folder after the merge of the sync, when the editor %s", async (way) => {
+    const ctx = await overtaken();
+    await edit(ctx.dest, "skills/b/SKILL.md", "mine\n");
+    ctx.quiet();
+    const saved = editorSaves(ctx.dest, "skills/c/SKILL.md", way);
+    expect(await ctx.pass()).toMatchObject([{ outcome: "not_possible", code: "changed_again" }]);
+    await saved();
+    expect(await ctx.read("skills/c/SKILL.md")).toBe("newest\n");
+    expect(await ctx.read("skills/c/SKILL.md.swp")).toBeNull();
+    expect(await ctx.read("extra.md")).toBe("saved before\n");
+  });
+
+  it.each(ways)("is in the folder after the button that takes the server version, when the editor %s", async (way) => {
+    const ctx = await fixture({ catalog: { files: V2, version: 2 } });
+    await writeFile(join(ctx.dest, "skills", "a", "SKILL.md"), "mine\n");
+    const looked = await ctx.svc.changes({ source: "local", teamId: "team-a", name: "pack" });
+    if (looked.state !== "ok") throw new Error(looked.code);
+    const saved = editorSaves(ctx.dest, "plugin.json", way);
+    expect(await ctx.svc.discard({ teamId: "team-a", name: "pack", treeHash: looked.treeHash })).toMatchObject({ state: "error", code: "changed_again" });
+    await saved();
+    expect(await readFile(join(ctx.dest, "plugin.json"), "utf8")).toBe("newest\n");
+    expect(await readFile(join(ctx.dest, "extra.md"), "utf8")).toBe("saved before\n");
+  });
+});
+
+/**
+ * A program saves one file of the folder again and again while the merge runs with real files and the real Git. The
+ * moment of its first and of its last save differ from run to run, so the last one falls into every step. The last bytes that a save wrote must be in the folder or in the saved
+ * entry. `SAVE_STRESS_RUNS` gives a longer run.
+ */
+describe("a file that is saved again and again while the merge runs", () => {
+  const RUNS = Number(process.env.SAVE_STRESS_RUNS ?? 12);
+
+  it(
+    "keeps the last save, whenever the saves begin",
+    async () => {
+      const seen = { runs: 0, merged: 0, wentBack: 0, noSwap: 0, refusedSaves: 0, saves: 0, lastDuringTheMerge: 0 };
+      const lost: string[] = [];
+      let length = 150;
+      for (let run = 0; run < RUNS; run++) {
+        await rm(root, { recursive: true, force: true });
+        const ctx = await overtaken();
+        await edit(ctx.dest, "skills/a/SKILL.md", lines("a1", "a2", "a3", "M4", "a5"));
+        ctx.quiet();
+        const due = (await ctx.catalog.syncOnce()).overtaken!;
+        // A file that both versions changed, one that the newer version changes, and one that only the member has.
+        const path = ["skills/a/SKILL.md", "skills/d/SKILL.md", "notes.md"][run % 3]!;
+        let last: string | undefined;
+        let lastAt = 0;
+        // The golden ratio and the square root of two spread the two moments over the time of a merge.
+        const first = ((run * 0.618) % 1) * length;
+        const span = 1 + ((run * 0.414) % 1) * length;
+        const save = async () => {
+          await new Promise((resolve) => setTimeout(resolve, first));
+          const until = performance.now() + span;
+          for (let n = 0; n === 0 || performance.now() < until; n++) {
+            const text = `run ${run} save ${n}\n`;
+            try {
+              // As an editor does: the folder of the file is there when the plugin folder is.
+              await writeFile(join(ctx.dest, path), text);
+              last = text;
+              lastAt = performance.now();
+              seen.saves++;
+            } catch {
+              seen.refusedSaves++;
+            }
+            await new Promise((resolve) => setImmediate(resolve));
+          }
+        };
+        const saving = save();
+        const began = performance.now();
+        const [result] = await ctx.svc.mergeOvertaken(due);
+        const ended = performance.now();
+        length = ended - began + 5;
+        await saving;
+        if (last !== undefined && lastAt < ended) seen.lastDuringTheMerge++;
+        seen.runs++;
+        const entries = await ctx.entries();
+        const back = (await Promise.all(entries.map((entry) => readdir(join(root, "data", "skill-backups", entry, "team-plugin-merged")).then(() => true, () => false)))).includes(true);
+        if (back) seen.wentBack++;
+        else if (result?.outcome === "merged") seen.merged++;
+        else seen.noSwap++;
+        if (last === undefined) continue;
+        const places = [ctx.dest, ...entries.flatMap((entry) => ["team-plugin", "team-plugin-copy", "team-plugin-edited", "team-plugin-merged"].map((kind) => join(root, "data", "skill-backups", entry, kind, "pack")))];
+        const found = await Promise.all(places.map((place) => readFile(join(place, path), "utf8").catch(() => null)));
+        if (!found.includes(last)) lost.push(`run ${run} (${result?.outcome}): ${path}`);
+      }
+      if (process.env.SAVE_STRESS_RUNS) process.stdout.write(`save stress: ${JSON.stringify(seen)}\n`);
+      expect(lost).toEqual([]);
+    },
+    600_000,
+  );
 });

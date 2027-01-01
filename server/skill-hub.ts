@@ -20,6 +20,7 @@ import { CatalogRequestRefused, InventoryApiError, UsageListUnsupported, type In
 import { isStrictlyInside, listContainedSkills } from "./local-tree";
 import type { MachineSettings } from "./login-machine";
 import type { ManagedReport } from "./managed-home";
+import type { MergeOutcome } from "./team-changes";
 import { optedInOf, type Store } from "./store";
 import type { CatalogSyncResult } from "./team-catalog";
 import { readLocalTeamTree } from "./team-local";
@@ -318,8 +319,15 @@ function acceptSync(
   const { report } = entry;
   const valid = (row: { name: string; teamId: string }) =>
     !localSkillNameError(row.name) && !hasSecret(row.name, secret) && safeLabel(row.teamId, secret);
+  const merges = (report.merges ?? []).filter(valid).flatMap(({ paths, backup, ...merge }) => {
+    const shown = paths?.filter((path) => !hasSecret(path, secret));
+    // A conflict that lost every name would read as one that the app cannot name, which is another thing.
+    if (merge.outcome === "conflict" && paths?.length && !shown?.length) return [];
+    return [{ ...merge, ...(shown && (shown.length > 0 || merge.outcome === "conflict") ? { paths: shown } : {}), ...(backup && !hasSecret(backup, secret) ? { backup } : {}) }];
+  });
   return {
     sync: {
+      ...(merges.length > 0 ? { merges } : {}),
       listFailed: report.listFailed,
       delivered: report.delivered.filter(valid),
       // A skill name comes from a server file path, so it passes the same checks as any name shown here.
@@ -347,6 +355,7 @@ export function buildSyncReport(args: {
   report: ManagedReport;
   owners: ReadonlyMap<string, string>;
   previous: { userId: string; report: HubSyncReport } | undefined;
+  merges?: readonly MergeOutcome[];
 }): HubSyncReport {
   const { pulled, report, owners } = args;
   const owned = <T extends { kind: "skill" | "plugin"; name: string }>(row: T): (T & { teamId: string })[] => {
@@ -357,9 +366,13 @@ export function buildSyncReport(args: {
     args.previous?.userId === pulled.userId
       ? args.previous.report.issues.filter((row) => row.code === "replaced_local_copy" && owners.get(`${row.kind}\0${row.name}`) === row.teamId)
       : [];
+  // A merged plugin needs no entry: the card reads that from its record.
+  const merges = (args.merges ?? []).flatMap((row) => (row.outcome === "merged" ? [] : [row]));
+  const merged = new Set((args.merges ?? []).flatMap((row) => (row.outcome === "merged" ? [`${row.teamId}\0${row.name}`] : [])));
   const seen = new Set<string>();
   const issues = [
-    ...pulled.issues,
+    // The sync found the removed skills before the merge took them out of the folder.
+    ...pulled.issues.filter((row) => row.code !== "removal_held" || !merged.has(`${row.teamId}\0${row.name}`)),
     ...report.limitations.flatMap((row) => owned({ kind: "plugin" as const, name: row.name, code: row.code, targetId: row.targetId, ...(row.cause ? { cause: row.cause } : {}) })),
     ...report.conflicts.flatMap((row) => owned({ kind: row.kind, name: row.item, code: "tool_folder_taken" as const, targetId: row.targetId })),
     ...report.replaced.flatMap((row) => owned({ kind: row.kind, name: row.name, code: "replaced_local_copy" as const, targetId: row.targetId })),
@@ -370,5 +383,5 @@ export function buildSyncReport(args: {
     seen.add(key);
     return true;
   });
-  return { listFailed: pulled.listFailed, delivered: report.delivered.flatMap(owned), issues };
+  return { listFailed: pulled.listFailed, delivered: report.delivered.flatMap(owned), issues, ...(merges.length > 0 ? { merges } : {}) };
 }

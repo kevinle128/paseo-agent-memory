@@ -20,6 +20,7 @@ import {
   type HubRequest,
   type HubCommandFailure,
   type HubSyncIssueCode,
+  type HubSyncMerge,
   type HubSyncReport,
   type HubSyncTarget,
   HubTab,
@@ -216,6 +217,8 @@ export interface TeamCard {
   localHash: string | null;
   /** The team version that the tools run while the copy has changes, or null when the app does not know it. */
   toolsVersion: number | null;
+  /** What the last sync says of the merge of the server version into the copy, or null. */
+  merge: HubSyncMerge | null;
 }
 
 /** A request on an older version than the catalog's: the server refuses its approval, so no admin can take it. */
@@ -796,6 +799,7 @@ export function buildHubScreen(input: HubScreenInput): HubScreenModel {
         myRequest: newestRequest(hub?.requests?.mine, item),
         localHash: entry?.local === "changed" ? (entry.localHash ?? null) : null,
         toolsVersion: entry?.toolsVersion ?? null,
+        merge: sync?.merges?.find((row) => row.teamId === item.teamId && row.name === item.name && row.version === item.version) ?? null,
       };
     });
   // A managed plugin that Claude Code also installed is one group in the installed section, not two.

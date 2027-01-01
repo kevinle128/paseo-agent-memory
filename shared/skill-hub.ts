@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { InventoryHarnessId, InventorySource } from "./inventory";
+import type { TeamChangeErrorCode } from "./team-changes";
 
 /** Sidebar screen id. Tabs travel in `params.tab`. */
 export const SKILL_HUB_SCREEN_ID = "skill-hub";
@@ -142,12 +143,30 @@ export const HubSyncDelivery = z
   .strict();
 export type HubSyncDelivery = z.infer<typeof HubSyncDelivery>;
 
+/** What the last pull could not merge, or not yet, into an edited plugin. `version` is the newer version. */
+export const HubSyncMerge = z
+  .object({
+    name: z.string(),
+    teamId: z.string(),
+    version: z.number(),
+    outcome: z.enum(["conflict", "waiting", "not_possible"]),
+    /** With `conflict`: the files that both changed, none when the app cannot tell. With `not_possible`: the files of the code. */
+    paths: z.array(z.string()).optional(),
+    /** With `not_possible`. A type only: `team-changes` imports this module. */
+    code: z.custom<TeamChangeErrorCode>((value) => typeof value === "string").optional(),
+    /** With `not_possible`: where a saved copy stayed. */
+    backup: z.string().optional(),
+  })
+  .strict();
+export type HubSyncMerge = z.infer<typeof HubSyncMerge>;
+
 /** The last pull of the team catalog for the signed-in user in this daemon. Absent until one has run. */
 export const HubSyncReport = z
   .object({
     listFailed: z.boolean(),
     delivered: z.array(HubSyncDelivery),
     issues: z.array(HubSyncIssue),
+    merges: z.array(HubSyncMerge).optional(),
   })
   .strict();
 export type HubSyncReport = z.infer<typeof HubSyncReport>;

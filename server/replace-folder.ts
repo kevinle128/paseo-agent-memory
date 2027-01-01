@@ -8,6 +8,9 @@ export const besideName = (token: string, kind: "tmp" | "old") => `.${token}.${k
 /** True for such a name. A folder that a replace could not remove keeps it, so it is never read as a skill. */
 export const isReplaceLeftover = (name: string): boolean => /^\.[0-9a-f]{12}\.(tmp|old)$/.test(name);
 
+/** True for the name of a team plugin tree that is staged or put aside. One that stays is never read as a plugin. */
+export const isSwapLeftover = (name: string): boolean => /^\.tmp-[0-9a-f]{12}(\.old|\.new)?$/.test(name);
+
 /**
  * Replaces `dest` with a copy of `source`. The copy is staged next to it first and swapped in by renames, so the old
  * folder stays whole until the new one is complete, and it is put back when the swap fails. Nothing is kept of it.

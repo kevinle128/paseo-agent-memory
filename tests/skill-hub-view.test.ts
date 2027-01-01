@@ -370,6 +370,17 @@ describe("Skill Hub view", () => {
     expect(card([{ ...base, version: 4 }], mine).myRequest?.requestId).toBe("tcreq-BBBBBBBBBBBB");
   });
 
+  it("gives a card the merge of the last sync only for its own plugin and the version of the server", () => {
+    const item = { itemId: "item-1", teamId: "team-1", kind: "plugin" as const, name: "alpha-plugin", description: "d", version: 4, updatedBy: "ada", updatedAtMs: 1 };
+    const managed = [{ kind: "plugin" as const, name: "alpha-plugin", teamId: "team-1", itemId: "item-1", version: 3, local: "changed" as const, localHash: HASH }];
+    const entry = { name: "alpha-plugin", teamId: "team-1", version: 4, outcome: "waiting" as const };
+    const card = (merges?: (typeof entry)[]) =>
+      buildHubScreen({ ...homeInput(hub({ catalog: [item], managed, sync: { listFailed: false, delivered: [], issues: [], ...(merges ? { merges } : {}) } })), tab: "team" }).team[0]!;
+    expect(card([entry]).merge).toEqual(entry);
+    expect(card([{ ...entry, version: 3 }, { ...entry, teamId: "team-2" }, { ...entry, name: "other" }]).merge).toBeNull();
+    expect(card().merge).toBeNull();
+  });
+
   it("knows a pending request that no admin can approve any more, and where the replaced copy is", () => {
     const request = { requestId: "tcreq-AAAAAAAAAAAA", teamId: "team-1", name: "alpha-plugin", description: "d", fileCount: 1, totalBytes: 1, submittedBy: "ada", submittedAtMs: 1, status: "pending" as const, baseVersion: 1 };
     const state = (localChange: "none" | "changed" | "conflict", baseVersion: number) =>

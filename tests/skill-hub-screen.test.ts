@@ -1509,10 +1509,13 @@ describe("SkillHubScreen card of a new version for a changed plugin", () => {
     /** The answer of the read of the copy; `"pending"` leaves it unread. */
     local?: unknown;
     discard?: unknown;
+    /** What the last sync says of the merge; left out: it says nothing. */
+    merge?: Record<string, unknown>;
   }
   afterEach(() => {
     (hub as { managed: unknown }).managed = [{ kind: "plugin", name: "alpha-plugin", teamId: "team-1", version: 2 }];
     (hub as { requests?: unknown }).requests = undefined;
+    (hub as { sync?: unknown }).sync = undefined;
     countsData = DEFAULT_COUNTS;
     statusData = connectedStatus;
     translation.current = null;
@@ -1523,6 +1526,9 @@ describe("SkillHubScreen card of a new version for a changed plugin", () => {
   async function show(setup: Setup = {}) {
     (hub as { managed: unknown }).managed = [{ kind: "plugin", name: "alpha-plugin", teamId: "team-1", version: 1, local: "changed", localHash: HUB_HASH, ...setup.managed }];
     (hub as { requests?: unknown }).requests = { review: [], mine: setup.mine ?? [] };
+    (hub as { sync?: unknown }).sync = setup.merge
+      ? { listFailed: false, delivered: [], issues: [], merges: [{ name: "alpha-plugin", teamId: "team-1", version: 2, ...setup.merge }] }
+      : undefined;
     countsData = undefined;
     rescanHandler = async (input, name) => {
       calls.push([name, input]);
@@ -1871,6 +1877,111 @@ describe("SkillHubScreen card of a new version for a changed plugin", () => {
     expect((await show({ managed: after })).texts).toContain(BACKUP);
     expect((await show({ managed: { ...after, version: 1 } })).texts).not.toContain(BACKUP);
     expect((await show({ managed: { ...after, local: "changed", localHash: HUB_HASH } })).texts).toContain(BACKUP);
+  });
+
+  describe("the merge that the app runs by itself", () => {
+    const VI = vietnamese.changes as Record<string, string>;
+    const EN = english.changes as Record<string, string>;
+    const at2 = (text: string) => text.replace("{{version}}", "2").replace("{{base}}", "1");
+    const USE = "hub-change-use:item-1";
+    const ahead = { toolsVersion: 2 };
+    const files = (count: number) => paths(count).map((path) => `merge/${path}`);
+
+    it.each([
+      ["one file", 1, "mergeConflictOne"],
+      ["more files", 2, "mergeConflictMany"],
+    ])("names %s that both changed, in place of the line that the tools are ahead", async (_label, count, key) => {
+      for (const messages of [vietnamese, english]) {
+        say(messages);
+        const view = await show({ managed: ahead, merge: { outcome: "conflict", paths: files(count) } });
+        const changes = messages.changes as Record<string, string>;
+        expect(view.texts).toContain(at2(changes[key]!));
+        for (const path of files(count)) expect(view.texts).toContain(path);
+        expect(view.texts).toContain(runs(messages, 2));
+        expect(view.texts).not.toContain(at2(changes.toolsAheadOne!));
+        expect(view.texts).not.toContain(changes.reasonOne);
+        expect(control(view, USE)).toBeDefined();
+      }
+    });
+
+    it("says that it merges when the member stops editing, and keeps the button", async () => {
+      say(vietnamese);
+      const view = await show({ managed: ahead, merge: { outcome: "waiting" } });
+      expect(view.texts).toContain(at2(VI.mergeWaiting!));
+      expect(view.texts).toContain(runs(vietnamese, 2));
+      expect(text(view)).not.toContain("Các công cụ đã chạy version");
+      expect(control(view, USE)!.disabled).toBeFalsy();
+    });
+
+    it("keeps the line that the tools are ahead when it cannot name a conflict, for want of the old version", async () => {
+      say(english);
+      const view = await show({ managed: ahead, merge: { outcome: "conflict", paths: [] } });
+      expect(view.texts).toContain(at2(EN.toolsAheadOne!));
+      expect(text(view)).not.toContain("both changed");
+      const behind = await show({ managed: { toolsVersion: 1 }, merge: { outcome: "conflict", paths: [] } });
+      expect(behind.texts).toContain(EN.reasonOne);
+    });
+
+    it.each([
+      ["a file that the app never sends", { code: "unsendable_files", paths: ["merge/.env"] }, "unsendable_files"],
+      ["no Git", { code: "git_missing" }, "git_missing"],
+    ])("says why it cannot merge: %s", async (_label, entry, code) => {
+      say(english);
+      const view = await show({ managed: ahead, merge: { outcome: "not_possible", ...entry } });
+      expect(view.texts).toContain((english.changeErrors as Record<string, string>)[code]!);
+      for (const path of (entry as { paths?: string[] }).paths ?? []) expect(view.texts).toContain(path);
+      expect(view.texts).not.toContain(at2(EN.toolsAheadOne!));
+      expect(view.texts).not.toContain(EN.useUnfinished);
+    });
+
+    it("names the saved copy that stayed after a write that failed, with no other reason", async () => {
+      say(english);
+      const view = await show({ managed: ahead, merge: { outcome: "not_possible", code: "write_failed", backup: BACKUP } });
+      expect(view.texts).toContain(EN.useUnfinished);
+      expect(view.texts).toContain(BACKUP);
+      expect(view.texts).not.toContain(english.changeErrors.write_failed);
+    });
+
+    it("says after a folder that changed during the merge that the app merges when the member stops, and keeps the saved copy in view", async () => {
+      say(vietnamese);
+      const view = await show({ managed: ahead, merge: { outcome: "not_possible", code: "changed_again", backup: BACKUP } });
+      expect(view.texts).toContain(at2(VI.mergeWaiting!));
+      // Nobody looked at the folder, so the text of the dialogs is not true here.
+      expect(view.texts).not.toContain(vietnamese.changeErrors.changed_again);
+      expect(view.texts).toContain(VI.useUnfinished);
+      expect(view.texts).toContain(BACKUP);
+    });
+
+    it("says of an old request first that it cannot be approved, and then what the merge found", async () => {
+      say(english);
+      const view = await show({ managed: ahead, mine: [request()], merge: { outcome: "conflict", paths: files(1) } });
+      const stale = view.texts.findIndex((entry) => entry.startsWith(EN.staleOne!.split("{{")[0]!));
+      const merge = view.texts.indexOf(at2(EN.mergeConflictOne!));
+      expect(stale).toBeGreaterThan(-1);
+      expect(merge).toBeGreaterThan(stale);
+    });
+
+    it("uses no entry of an older version", async () => {
+      say(english);
+      const view = await show({ managed: ahead, merge: { outcome: "waiting", version: 1 } });
+      expect(view.texts).toContain(at2(EN.toolsAheadOne!));
+      expect(view.texts).not.toContain(at2(EN.mergeWaiting!));
+    });
+
+    it("says after a merge that the changes were merged, and after the button that the version is in use", async () => {
+      say(vietnamese);
+      const merged = { version: 2, backup: BACKUP, updatedFrom: 1 };
+      const view = await show({ managed: merged });
+      expect(view.texts).toContain(at2(VI.merged!));
+      expect(view.texts).toContain(BACKUP);
+      expect(text(view)).not.toContain("Đã dùng version");
+      // The edit is closed now, and the line stays until the next version.
+      expect((await show({ managed: { ...merged, local: undefined, localHash: undefined } })).texts).toContain(at2(VI.merged!));
+      expect((await show({ managed: { ...merged, version: 1 } })).texts).not.toContain(at2(VI.merged!));
+      const used = await show({ managed: { version: 2, backup: BACKUP } });
+      expect(used.texts).toContain(at2(VI.used!));
+      expect(used.texts).not.toContain(at2(VI.merged!));
+    });
   });
 
   it("shows no names when the base version is not known, and both actions stay", async () => {

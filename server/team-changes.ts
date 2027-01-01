@@ -22,7 +22,7 @@ import {
   type TeamSendResult,
 } from "../shared/team-changes";
 import { credentialMatchesOrigin } from "../shared/view";
-import type { Paths } from "./harness-paths";
+import { agentMemoryHeldPluginsDir, type Paths } from "./harness-paths";
 import { CatalogRequestRefused, InventoryApiError, type InventoryApi, type TeamCatalogFile, type TeamCatalogItemSummary } from "./inventory-api";
 import { isStrictlyInside } from "./local-tree";
 import type { MachineSettings } from "./login-machine";
@@ -30,7 +30,22 @@ import { ownParentInside } from "./own-parent";
 import { checkSendableTree } from "./publish-local";
 import { hasSecret, publicText } from "./skill-hub";
 import type { ManagedCatalogItem, Store } from "./store";
-import { catalogDest, catalogRoot, hashDiskTree, hashTeamCatalogFiles, installTree, keepHeld, ownedRecord, teamCatalogChanges, verifyTeamPackage, type OldTree, type PreparedCatalogFile } from "./team-catalog";
+import {
+  catalogDest,
+  catalogRoot,
+  collectInstalledTree,
+  hashDiskTree,
+  hashTeamCatalogFiles,
+  heldIsReady,
+  installTree,
+  keepHeld,
+  ownedRecord,
+  teamCatalogChanges,
+  verifyTeamPackage,
+  type OldTree,
+  type OvertakenPlugin,
+  type PreparedCatalogFile,
+} from "./team-catalog";
 import { errorFor } from "./team-requests";
 import { readLocalTeamTree } from "./team-local";
 import { applyMerge, classify, hasManifest, MergeFailedError, MergeUnresolvedError, planMerge, summarizePlan } from "./team-merge";
@@ -60,7 +75,20 @@ export interface TeamChangesDeps {
   reconcile(): Promise<unknown>;
   platform?: NodeJS.Platform;
   now?: () => number;
+  /** Milliseconds of a clock that never jumps. */
+  elapsed?: () => number;
 }
+
+/** What the merge that the sync runs did for one plugin. `version` is the newer version of the server. */
+export type MergeOutcome = { name: string; teamId: string; version: number } & (
+  | { outcome: "merged" }
+  | { outcome: "waiting" }
+  | { outcome: "conflict"; paths: string[] }
+  | { outcome: "not_possible"; code: TeamChangeErrorCode; paths?: string[]; backup?: string }
+);
+
+/** How long a folder must be unchanged before the app merges into it. */
+const QUIET_MS = 600_000;
 
 /** Most plugin versions the base cache holds: a version never changes, so a hit is always right. */
 const BASE_CACHE_MAX = 8;
@@ -69,6 +97,8 @@ const BASE_CACHE_MAX = 8;
 const KEPT_COPIES = 3;
 /** The folder of a saved copy that tells it apart from the backups of a skill of the same name. */
 const SAVED = "team-plugin";
+/** What a saved entry of a plugin holds its folders under: the copy, the copy put aside, the edit and the merge that could not stay. */
+const SAVED_KINDS = [SAVED, `${SAVED}-copy`, `${SAVED}-edited`, `${SAVED}-merged`];
 
 class Refused extends Error {
   constructor(
@@ -79,6 +109,26 @@ class Refused extends Error {
   ) {
     super(`team change refused ${code}`);
   }
+}
+
+/** A refusal that the content of the two sides alone decides, so the same two give it again. */
+class Unmergeable extends Refused {
+  constructor(
+    code: TeamChangeErrorCode,
+    paths?: string[],
+    /** The files that both sides changed in a way that needs the member. */
+    readonly conflicts?: string[],
+  ) {
+    super(code, paths);
+  }
+}
+
+/** The newest change time in `path`, which is the later of `mtime` and `ctime`: a tool can write with an old `mtime`. */
+async function newestChange(path: string): Promise<number> {
+  const info = await lstat(path);
+  let newest = Math.max(info.mtimeMs, info.ctimeMs);
+  if (info.isDirectory()) for (const name of await readdir(path)) newest = Math.max(newest, await newestChange(join(path, name)));
+  return newest;
 }
 
 function codeOf(error: unknown): TeamChangeErrorCode {
@@ -107,6 +157,7 @@ function wireFile(file: PreparedCatalogFile) {
 export function createTeamChanges(deps: TeamChangesDeps) {
   const platform = deps.platform ?? process.platform;
   const now = deps.now ?? Date.now;
+  const elapsed = deps.elapsed ?? (() => performance.now());
   const baseCache = new Map<string, TreeMap>();
 
   async function session() {
@@ -260,13 +311,37 @@ export function createTeamChanges(deps: TeamChangesDeps) {
     }
   }
 
+  /**
+   * The old folder takes the place of the saved copy, so that a program that still has one of its files open writes
+   * into what is kept. When that cannot be done, the folder stays where it is and the copy stays too.
+   */
+  async function keepAsCopy(aside: string, saved: string, name: string) {
+    const copy = join(saved, SAVED, name);
+    const spare = join(saved, `${SAVED}-copy`);
+    try {
+      await mkdir(spare);
+      await rename(copy, join(spare, name));
+      await rename(aside, copy).catch(async (error: unknown) => {
+        await rename(join(spare, name), copy);
+        throw error;
+      });
+    } catch {
+      console.error(`team change could not keep the old folder as the saved copy; it stays next to the plugin as ${basename(aside)}`);
+      await rmdir(spare).catch(() => undefined);
+      return;
+    }
+    await rm(spare, { recursive: true, force: true }).catch(() => console.error("team change left a saved copy"));
+  }
+
   /** Keeps the newest copies of one plugin. Runs after the record is written, so it never fails the call. */
   async function prune(name: string) {
     try {
+      // No folder yet: nothing was ever saved.
+      if (!(await exists(backupsDir()))) return;
       const found = await Promise.all(
         (await readdir(backupsDir()))
           .filter((entry) => entry.startsWith(`${name}-`))
-          .map((entry) => stat(join(backupsDir(), entry, SAVED, name)).then(() => entry, () => null)),
+          .map((entry) => Promise.any(SAVED_KINDS.map((kind) => stat(join(backupsDir(), entry, kind, name)))).then(() => entry, () => null)),
       );
       for (const entry of found.flatMap((item) => item ?? []).sort().slice(0, -KEPT_COPIES)) await rm(join(backupsDir(), entry), { recursive: true, force: true });
     } catch (error) {
@@ -274,10 +349,23 @@ export function createTeamChanges(deps: TeamChangesDeps) {
     }
   }
 
+  /** Records the server version as the base of the folder. */
+  async function writeRecord(teamId: string, name: string, live: TeamCatalogItemSummary, serverFiles: readonly PreparedCatalogFile[], updatedFrom?: number, backup?: string) {
+    const latest = await deps.store.readManaged();
+    if (!latest) throw new Refused("write_failed");
+    const executables = serverFiles.filter((file) => file.executable).map((file) => file.path).sort();
+    const renewed = ownedRecord(live, hashDiskTree(serverFiles), executables, updatedFrom, backup);
+    await deps.store.writeManaged({
+      ...latest,
+      catalogItems: latest.catalogItems.map((row) => (row.kind === "plugin" && row.teamId === teamId && row.name === name ? keepHeld(row, renewed) : row)),
+    });
+  }
+
   /**
    * Puts `files` in the folder and records the server version as its base. The folder is read again after it was
    * moved aside: an edit made during the download keeps the folder as it was. `saved` is the folder of the copy
    * that was saved first. After a failure it stays unless the member's files are proved to be in the plugin folder.
+   * `mergedFrom` is the version before, set by the merge that the sync runs.
    */
   async function replaceFolder(
     teamId: string,
@@ -288,6 +376,7 @@ export function createTeamChanges(deps: TeamChangesDeps) {
     live: TeamCatalogItemSummary,
     serverFiles: readonly PreparedCatalogFile[],
     saved?: string,
+    mergedFrom?: number,
   ) {
     let movedAside: { path: string; hash?: string; edited: boolean } | undefined;
     const settle = async (aside: string): Promise<OldTree> => {
@@ -295,6 +384,11 @@ export function createTeamChanges(deps: TeamChangesDeps) {
       const edited = !again || again.hash !== treeHash || again.unsendable.length > 0;
       movedAside = { path: aside, hash: again?.hash, edited };
       if (edited) return "changed";
+      // With a saved copy nothing of the old folder is removed.
+      if (saved !== undefined) {
+        await keepAsCopy(aside, saved, name);
+        return "removed";
+      }
       try {
         await rm(aside, { recursive: true, force: true });
       } catch {
@@ -303,25 +397,31 @@ export function createTeamChanges(deps: TeamChangesDeps) {
       return "removed";
     };
     const root = catalogRoot(deps.paths, "plugin");
+    // Nobody looks at a merge of the sync, so the folder that it wrote is kept too when the old one goes back.
+    const keepNew = async (newer: string) => {
+      try {
+        const to = join(saved!, `${SAVED}-merged`, name);
+        await mkdir(dirname(to), { recursive: true });
+        await rename(newer, to);
+        await prune(name);
+      } catch {
+        console.error(`team merge could not keep its folder in the saved entry; it stays next to the plugin as ${basename(newer)}`);
+      }
+    };
     try {
-      const old = await installTree(held.dest, files, settle, () => ownParentInside(held.dest, root, false, deps.paths));
+      const old = await installTree(held.dest, files, settle, () => ownParentInside(held.dest, root, false, deps.paths), mergedFrom === undefined ? {} : { keepNew });
       if (old === "changed") throw new Refused("changed_again");
       if (old === "kept" || old === "refused") throw new Refused("write_failed");
-      const latest = await deps.store.readManaged();
-      if (!latest) throw new Refused("write_failed");
-      const executables = serverFiles.filter((file) => file.executable).map((file) => file.path).sort();
-      const renewed = ownedRecord(live, hashDiskTree(serverFiles), executables, undefined, saved === undefined ? undefined : shown(saved));
-      await deps.store.writeManaged({
-        ...latest,
-        catalogItems: latest.catalogItems.map((row) => (row.kind === "plugin" && row.teamId === teamId && row.name === name ? keepHeld(row, renewed) : row)),
-      });
+      await writeRecord(teamId, name, live, serverFiles, mergedFrom, saved === undefined ? undefined : shown(saved));
     } catch (error) {
       if (saved === undefined) throw error;
       const present = await readLocalTeamTree(held.dest, held.record, platform);
       // The edited folder could not go back: it holds the newest edit, so it goes next to the saved copy.
       const stuck = movedAside?.edited === true && (await exists(movedAside.path));
+      // After a swap that held, the saved copy is the old folder itself, which is never removed here.
+      const swapped = movedAside?.edited === false;
       if (stuck) await moveFolder(movedAside!.path, join(saved, `${SAVED}-edited`, name));
-      else if (present && (present.hash === treeHash || present.hash === movedAside?.hash)) await dropCopy(saved);
+      else if (!swapped && present && (present.hash === treeHash || present.hash === movedAside?.hash)) await dropCopy(saved);
       const code = !stuck && error instanceof Refused && error.code === "changed_again" ? "changed_again" : "write_failed";
       throw new Refused(code, undefined, undefined, (await exists(join(saved, SAVED))) ? shown(saved) : undefined);
     }
@@ -538,29 +638,57 @@ export function createTeamChanges(deps: TeamChangesDeps) {
     }
   }
 
+  /** Where the row and the files of the version to merge into come from. */
+  interface NewVersion {
+    row(s: Session, teamId: string, name: string): Promise<TeamCatalogItemSummary>;
+    files(s: Session, live: TeamCatalogItemSummary): Promise<PreparedCatalogFile[]>;
+    /** Nobody looks at the result, so it is not made without the version that the edit started from. */
+    unattended?: boolean;
+  }
+  const fromServer: NewVersion = { row: liveItem, files: liveFiles };
+
+  /** The version that the sync holds for the tools, so its merge downloads nothing for it. */
+  const fromHeld = (record: ManagedCatalogItem, item: TeamCatalogItemSummary): NewVersion => ({
+    unattended: true,
+    row: async () => item,
+    files: async () => {
+      const files = await collectInstalledTree(join(agentMemoryHeldPluginsDir(deps.paths), record.name), platform);
+      if (!files) throw new Refused("changed_again");
+      // win32 keeps no executable bit on disk, so the bit comes from the record.
+      const executables = new Set(record.held?.executables);
+      const read = platform === "win32" ? files.map((file) => ({ ...file, executable: executables.has(file.path) })) : files;
+      // These files become the recorded version, so what was read is proved, and not only what was looked at before.
+      if (hashTeamCatalogFiles(read) !== item.content_hash.toLowerCase()) throw new Refused("changed_again");
+      return read;
+    },
+  });
+
   /** The merge the member settled, with every check that comes before the folder is written. */
-  async function settledMerge(input: TeamMergeAcceptInput) {
+  async function settledMerge(input: TeamMergeAcceptInput, server: NewVersion = fromServer) {
     const { teamId, name, treeHash, serverVersion, results, takes } = input;
     const s = await signedIn();
     const held = await lookedAt(teamId, name, treeHash);
-    const live = await liveItem(s, teamId, name);
+    const live = await server.row(s, teamId, name);
     if (live.version !== serverVersion) throw new Refused("server_moved");
-    const serverFiles = await liveFiles(s, live);
+    const serverFiles = await server.files(s, live);
     const base = await basePackage(s, teamId, name, held.record.version);
+    // Without it a file that one side deleted reads as one that the other side added, and it would come back.
+    if (!base && server.unattended) throw new Unmergeable("unresolved", undefined, []);
     const mine = treeOfFiles(held.local.files);
     const plan = await planMerge(base, mine, treeOfFiles(serverFiles), await gitOptions());
     let merged: PreparedCatalogFile[];
     try {
       merged = applyMerge(plan, mine, results, takes);
     } catch (error) {
-      if (error instanceof MergeUnresolvedError) throw new Refused(error.known ? "bad_response" : "unresolved");
-      throw error;
+      if (!(error instanceof MergeUnresolvedError)) throw error;
+      if (error.known) throw new Refused("bad_response");
+      throw new Unmergeable("unresolved", undefined, plan.filter((item) => item.kind !== "auto").map((item) => item.path));
     }
-    if (!hasManifest(merged)) throw new Refused("not_a_plugin");
+    if (!hasManifest(merged)) throw new Unmergeable("not_a_plugin");
     // The folder must stay sendable: a request reads it by the same name and size rules.
     const sendable = checkSendableTree(merged);
-    if (sendable.unsendable.length > 0) throw new Refused("unsendable_files", sendable.unsendable);
-    if (sendable.tooLarge) throw new Refused("too_large", sendable.oversize.length > 0 ? sendable.oversize : undefined);
+    if (sendable.unsendable.length > 0) throw new Unmergeable("unsendable_files", sendable.unsendable);
+    if (sendable.tooLarge) throw new Unmergeable("too_large", sendable.oversize.length > 0 ? sendable.oversize : undefined);
     return { held, live, serverFiles, mine, merged };
   }
 
@@ -579,15 +707,111 @@ export function createTeamChanges(deps: TeamChangesDeps) {
     });
   }
 
+  /**
+   * The one merge, for the button and for the sync. The sync gives the version that it holds, and its merge saves
+   * the folder first, because nobody looked at it. The caller holds the queue.
+   */
+  async function acceptMerge(input: TeamMergeAcceptInput, held?: NewVersion) {
+    const { teamId, name, treeHash } = input;
+    const merge = await settledMerge(input, held);
+    const replace = (saved?: string, mergedFrom?: number) => replaceFolder(teamId, name, merge.held, treeHash, merge.merged, merge.live, merge.serverFiles, saved, mergedFrom);
+    if (!held) return replace();
+    const mergedFrom = merge.held.record.version;
+    // Equal to the folder, as after a stop between the swap and the record: only the record is left to write.
+    if (hashTeamCatalogFiles(merge.merged) === treeHash) return writeRecord(teamId, name, merge.live, merge.serverFiles, mergedFrom);
+    await replace(await saveCopy(name, merge.held, treeHash), mergedFrom);
+  }
+
+  /** The refusals of this run that hold until the folder or the server version changes. */
+  const refusals = new Map<string, { pair: string; refusal: Unmergeable }>();
+  /** For a folder with times in the future: when its present content was first seen. */
+  const firstSeen = new Map<string, { hash: string; at: number }>();
+  let pruned = false;
+
+  async function isQuiet(key: string, dest: string, hash: string): Promise<boolean> {
+    let newest: number;
+    try {
+      newest = await newestChange(dest);
+    } catch (error) {
+      // A file that goes while it is looked at is a change of now.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      return false;
+    }
+    if (newest <= now()) {
+      firstSeen.delete(key);
+      return now() - newest >= QUIET_MS;
+    }
+    // The clock of the machine is wrong, so the file times say nothing: the same content must stay for the whole time.
+    const seen = firstSeen.get(key);
+    if (seen?.hash !== hash) {
+      firstSeen.set(key, { hash, at: elapsed() });
+      return false;
+    }
+    return elapsed() - seen.at >= QUIET_MS;
+  }
+
+  function refused(of: { name: string; teamId: string; version: number }, error: unknown): MergeOutcome {
+    const code = codeOf(error);
+    if (error instanceof Unmergeable && error.conflicts) return { ...of, outcome: "conflict", paths: error.conflicts };
+    const { paths, backup } = error instanceof Refused ? error : ({} as Partial<Refused>);
+    return { ...of, outcome: "not_possible", code, ...(paths ? { paths } : {}), ...(backup ? { backup } : {}) };
+  }
+
+  /** One plugin of the sync. Nothing: there is no edit to merge, or no held version to merge into. */
+  async function mergeOne({ record: { teamId, name }, item }: OvertakenPlugin): Promise<MergeOutcome | undefined> {
+    const of = { name, teamId, version: item.version };
+    const key = `${teamId}\0${name}`;
+    try {
+      const record = await installedRecord(teamId, name);
+      const dest = catalogDest(deps.paths, "plugin", name)!;
+      const local = await readLocalTeamTree(dest, record, platform);
+      if (!local) throw new Refused("not_installed");
+      if (!local.changed) return undefined;
+      if (local.unsendable.length > 0) throw new Refused("unsendable_files", local.unsendable);
+      const content = item.content_hash.toLowerCase();
+      if (record.held?.version !== item.version || record.held.contentHash !== content || !(await heldIsReady(deps.paths, record, platform))) return undefined;
+      const pair = `${local.hash}\0${content}`;
+      const known = refusals.get(key);
+      if (known?.pair === pair) return refused(of, known.refusal);
+      if (!(await isQuiet(key, dest, local.hash))) return { ...of, outcome: "waiting" };
+      try {
+        await acceptMerge({ teamId, name, treeHash: local.hash, serverVersion: item.version, results: [], takes: [] }, fromHeld(record, item));
+      } catch (error) {
+        if (error instanceof Unmergeable) refusals.set(key, { pair, refusal: error });
+        throw error;
+      }
+      return { ...of, outcome: "merged" };
+    } catch (error) {
+      return refused(of, error);
+    }
+  }
+
+  /**
+   * Merges the newer version into each edit that it overtook. The caller holds the queue and runs the tool pass
+   * next, so nothing is queued or reconciled here, and no failure of one plugin reaches the others.
+   */
+  async function mergeOvertaken(overtaken: readonly OvertakenPlugin[]): Promise<MergeOutcome[]> {
+    // A stop before a removal of old copies leaves one too many. It goes at the first pass of the next run.
+    if (!pruned) {
+      pruned = true;
+      const managed = await deps.store.readManaged().catch(() => null);
+      for (const row of managed?.catalogItems ?? []) if (row.kind === "plugin") await prune(row.name);
+    }
+    const outcomes: MergeOutcome[] = [];
+    for (const plugin of overtaken) {
+      const outcome = await mergeOne(plugin);
+      if (outcome) outcomes.push(outcome);
+    }
+    return outcomes;
+  }
+
   /** Writes the merge the member settled. The copy is then based on the server version and counts as changed. */
   async function mergeAccept(raw: unknown): Promise<TeamMergeAcceptResult> {
     const parsed = TeamMergeAcceptInput.safeParse(raw);
     if (!parsed.success) return { state: "error", code: "bad_response" };
-    const { teamId, name, treeHash } = parsed.data;
     const result = await deps.enqueue(async (): Promise<TeamMergeAcceptResult> => {
       try {
-        const { held, live, serverFiles, merged } = await settledMerge(parsed.data);
-        await replaceFolder(teamId, name, held, treeHash, merged, live, serverFiles);
+        await acceptMerge(parsed.data);
         return { state: "ok" };
       } catch (error) {
         return { state: "error", code: codeOf(error), ...(error instanceof Refused && error.paths ? { paths: error.paths } : {}) };
@@ -598,7 +822,7 @@ export function createTeamChanges(deps: TeamChangesDeps) {
     return result;
   }
 
-  return { changes, history, send, discard, mergePrepare, mergePreview, mergeAccept };
+  return { changes, history, send, discard, mergePrepare, mergePreview, mergeAccept, mergeOvertaken };
 }
 
 export type TeamChanges = ReturnType<typeof createTeamChanges>;

@@ -324,6 +324,8 @@ describe("a team plugin is installed only on request, kept up to date, and remov
     };
     if (!options.signedOut) await w.store.writeCredential(credential);
     const controller = new AbortController();
+    /** How far the clock of the merge is ahead of the disk. */
+    const clock = { ahead: 0 };
     const services = () => {
       const enqueue = createWorkQueue();
       const home = createManagedHome({
@@ -342,17 +344,31 @@ describe("a team plugin is installed only on request, kept up to date, and remov
         listCodexHooks: w.codex.listHooks,
         enqueue,
       });
+      const api = createInventoryApi({ signal: controller.signal, timeoutMs: options.timeoutMs });
+      const readSettings = async () => ({ origin: panel!.origin, deviceName: "laptop", instanceId: "inst-1" });
+      const teamChanges = createTeamChanges({
+        store: w.store,
+        readSettings,
+        api,
+        paths: w.paths,
+        dataDir: join(tmp, "data"),
+        findGit: async () => GIT,
+        enqueue,
+        reconcile: async () => {},
+        now: () => Date.now() + clock.ahead,
+      });
       const catalog = createTeamCatalogSync({
         store: w.store,
         paths: w.paths,
-        api: createInventoryApi({ signal: controller.signal, timeoutMs: options.timeoutMs }),
+        api,
         readSettings: async () => ({ origin: panel!.origin, deviceName: "laptop", instanceId: "inst-1" }),
         enqueue,
       });
       /** What the daemon runs on a sync: the team catalog first, then the tools. */
       const sync = async (options?: { force?: boolean }) => {
         const pulled = await catalog.syncOnce();
-        return { ...(await home.reconcileOnce(options)), issues: pulled.issues.map((issue) => issue.code) };
+        const merges = await teamChanges.mergeOvertaken(pulled.overtaken ?? []);
+        return { ...(await home.reconcileOnce(options)), issues: pulled.issues.map((issue) => issue.code), merges };
       };
       return { enqueue, home, catalog, sync };
     };
@@ -380,7 +396,7 @@ describe("a team plugin is installed only on request, kept up to date, and remov
       panel!.queue("team-catalog-list", { body: { code: 0, data: { items: listed.map((row) => row.item) } } });
       for (const row of listed) panel!.queue("team-catalog-get", { body: { code: 0, data: { item: row.item, files: row.files } } });
     };
-    return { ...w, catalog, managedHome: home, enqueue, sync, services, publish, serve, close: () => controller.abort() };
+    return { ...w, clock, catalog, managedHome: home, enqueue, sync, services, publish, serve, close: () => controller.abort() };
   }
 
   const nothing = { claude: [], codex: [], agy: [], cursor: [], records: { claude: [], codex: [], agy: [], cursor: [] } };
@@ -658,6 +674,48 @@ describe("a team plugin is installed only on request, kept up to date, and remov
       expect(await bytes(w.plugin)).toBe(mine);
       expect(await bytes(join(held(w), "pengi"))).toBe((await record(w)).held!.contentHash);
       expect(await record(w)).toMatchObject({ version: 1, held: { version: 1 } });
+    });
+
+    it("merges the edit after a quiet time, and gives all four tools the newer version with its hooks in the same sync", async () => {
+      const w = await installed();
+      const first = version(w, 1, "team-1");
+      await writeAt(w.plugin, "notes.md", "my note");
+      // The version that the edit started from, which the merge reads.
+      panel!.always("team-catalog-history-get", {
+        body: {
+          code: 0,
+          data: {
+            version: { version: 1, content_hash: first.item.content_hash, file_count: first.item.file_count, total_bytes: first.item.total_bytes, description: "", note: "", updated_by: "ann", approved_by: null, request_id: null, changes: null, created_at_ms: 1 },
+            files: first.files,
+          },
+        },
+      });
+      live(version(w, 2, "team-2"));
+      /** The newest change time in the folder of the member, which the quiet time is measured from. */
+      const newest = async () => {
+        const paths = [".", ...(await readdir(w.plugin, { recursive: true }))];
+        return Math.max(...(await Promise.all(paths.map((path) => stat(join(w.plugin, path)).then((info) => Math.max(info.mtimeMs, info.ctimeMs))))));
+      };
+      const changed = await newest();
+      expect((await w.sync()).merges).toMatchObject([{ outcome: "waiting", version: 2 }]);
+      // A pass that waits writes nothing into the folder, else the folder would never be quiet.
+      expect(await newest()).toBe(changed);
+      expect(await record(w)).toMatchObject({ version: 1, held: { version: 2 } });
+      w.clock.ahead = 11 * 60_000;
+      const downloads = panel!.count("team-catalog-get");
+      forget(w);
+
+      const report = await w.enqueue(() => w.sync());
+
+      expect(report.merges).toMatchObject([{ outcome: "merged", version: 2 }]);
+      expect(panel!.count("team-catalog-get")).toBe(downloads);
+      expect(await record(w)).toMatchObject({ version: 2, held: { version: 2 }, updatedFrom: 1, backup: expect.any(String) });
+      expect(await readFile(join(w.plugin, "notes.md"), "utf8")).toBe("my note");
+      expect(await readFile(join(w.plugin, "skills", "child", "SKILL.md"), "utf8")).toBe("team-2");
+      expect(await bodies(w)).toEqual(all("team-2"));
+      await hooksOfTheTeam(w, "team-2");
+      // The tools had the newer version before the merge, and the merge itself starts no command in them.
+      expect(commands(w)).toEqual(noCommand);
     });
 
     it.each(["cursor", "agy"] as const)("leaves out of %s a hook that the member already runs from the plugin folder", async (tool) => {

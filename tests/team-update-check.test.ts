@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createTeamUpdateCheck, passSettled, TEAM_UPDATE_CHECK_MS } from "../server/team-update-check";
+import { TeamChangeErrorCode } from "../shared/team-changes";
 
 beforeEach(() => {
   vi.spyOn(console, "error").mockImplementation(() => {});
@@ -208,5 +209,42 @@ describe("a settled pass", () => {
 
   it.each(["folder_taken", "name_conflict", "removal_held", "replaced_local_copy"])("is a pass with %s, which needs the person", (code) => {
     expect(passSettled(issue(code), null, team)).toBe(true);
+  });
+});
+
+describe("the timer and the merge of a newer team version", () => {
+  const pulled = { listFailed: false, issues: [] };
+  const settled = (code: string) => passSettled(pulled, null, new Set(), [{ name: "pack", teamId: "t", version: 2, outcome: "not_possible", code: code as never }]);
+
+  it.each(["write_failed", "changed_again", "network", "server_unavailable", "diff_failed"])("tries again after a merge that failed with %s", (code) => {
+    expect(settled(code)).toBe(false);
+  });
+
+  it.each(TeamChangeErrorCode.options.filter((code) => !["write_failed", "changed_again", "network", "server_unavailable", "diff_failed"].includes(code)))(
+    "is settled after a merge that failed with %s",
+    (code) => {
+      expect(settled(code)).toBe(true);
+    },
+  );
+
+  it("is settled after a merge and after a conflict, and not while one waits", () => {
+    const row = { name: "pack", teamId: "t", version: 2 };
+    expect(passSettled(pulled, null, new Set(), [{ ...row, outcome: "merged" }, { ...row, outcome: "conflict", paths: ["a"] }])).toBe(true);
+    expect(passSettled(pulled, null, new Set(), [{ ...row, outcome: "waiting" }])).toBe(false);
+  });
+
+  it("checks again after the normal time while a merge waits, also after passes that failed", async () => {
+    const r = rig();
+    r.sync.mockImplementation(async () => r.check.passEnded(undefined));
+    r.check.start();
+    await r.fire();
+    await r.fire();
+    expect(r.timers.at(-1)!.ms).toBe(4000);
+    r.sync.mockImplementation(async () => r.check.passEnded(undefined, true));
+    await r.fire();
+    expect(r.timers.at(-1)!.ms).toBe(1000);
+    await r.fire();
+    expect(r.timers.at(-1)!.ms).toBe(1000);
+    expect(r.sync).toHaveBeenCalledTimes(4);
   });
 });

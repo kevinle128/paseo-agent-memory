@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.27.1](https://github.com/kevinle128/paseo-agent-memory/compare/v0.27.0...v0.27.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* **login:** remove the copy key button from the account screen ([#142](https://github.com/kevinle128/paseo-agent-memory/issues/142)) ([c70fc9a](https://github.com/kevinle128/paseo-agent-memory/commit/c70fc9a405c6f2fafb3864fc983abc6a123295c4))
+
 ## [0.27.0](https://github.com/kevinle128/paseo-agent-memory/compare/v0.26.0...v0.27.0) (2027-01-01)
 
 

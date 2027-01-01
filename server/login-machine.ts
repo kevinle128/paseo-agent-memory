@@ -425,6 +425,7 @@ export function createLoginMachine(deps: MachineDeps) {
         expiredAt: Number.isNaN(expiresMs)
           ? credential.expiresAt
           : new Date(expiresMs).toISOString(),
+        ...(lastReason ? { reason: lastReason } : {}),
         ...error,
       };
     }
@@ -563,6 +564,14 @@ export function createLoginMachine(deps: MachineDeps) {
           } else lastError = errorCodeFor(error);
         }
         return derive();
+      });
+    },
+
+    /** The stored device key, expired or not: the server decides whether it still works. */
+    deviceKey(): Promise<string | null> {
+      return serialize(async () => {
+        const settings = await deps.readSettings();
+        return credential && credentialMatchesOrigin(settings.origin, credential.origin) ? credential.key : null;
       });
     },
 

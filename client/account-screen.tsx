@@ -21,7 +21,7 @@ import {
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import type { HarnessId } from "../shared/harness";
-import { accountsRpc, watchdogRpc, installHookRpc, loginRpc, loginKeyRpc, logoutRpc, pollRpc, statusRpc } from "../shared/rpc";
+import { accountsRpc, watchdogRpc, installHookRpc, loginRpc, loginKeyRpc, copyKeyRpc, logoutRpc, pollRpc, statusRpc } from "../shared/rpc";
 import { connection, gitCapture, mcp } from "../shared/settings";
 import type { AccountStatus } from "../shared/status";
 import { switchEnabled, refetchIntervalFor } from "../shared/view";
@@ -331,7 +331,7 @@ function LoginCard({
   styles: Styles;
 }) {
   const { t } = useTranslation(messages);
-  const reason = status.state === "signed_out" ? status.reason : undefined;
+  const reason = status.reason;
   const blocked = reason === "not_configured" || reason === "invalid_base_url";
   return (
     <View style={styles.card}>
@@ -353,6 +353,33 @@ function LoginCard({
       <Text style={styles.muted}>{t("loginNote")}</Text>
       <Text style={styles.muted}>{t("loginOr")}</Text>
       <KeyLogin actions={actions} styles={styles} disabled={blocked} />
+      {status.state === "expired" ? <CopyKey styles={styles} /> : null}
+    </View>
+  );
+}
+
+/** Copies the key of this device. The key goes to the clipboard only and is never rendered. */
+function CopyKey({ styles }: { styles: Styles }) {
+  const { t } = useTranslation(messages);
+  const toast = useToast();
+  const readKey = useRpc(copyKeyRpc);
+  const copy = async () => {
+    try {
+      const { key } = await readKey({});
+      if (!key) {
+        toast.error(t("keyCopyNone"));
+        return;
+      }
+      await copyText(key);
+      toast.show(t("keyCopied"), { variant: "success" });
+    } catch {
+      toast.error(t("keyCopyFailed"));
+    }
+  };
+  return (
+    <View style={styles.section}>
+      <Button label={t("keyCopyBtn")} onPress={copy} styles={styles} kind="secondary" />
+      <Text style={styles.muted}>{t("keyCopyHint")}</Text>
     </View>
   );
 }
@@ -563,6 +590,7 @@ function ConnectedCard({
       <SettingsRow label={t("okExp")}>
         <Text style={styles.text}>{t("okExpVal", { date })}</Text>
       </SettingsRow>
+      <CopyKey styles={styles} />
       {status.lastError === "logout_unreachable" ? (
         <View style={styles.banner}>
           <Text style={styles.text}>{t("logoutUnreachable", { date })}</Text>

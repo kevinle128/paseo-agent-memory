@@ -10,6 +10,7 @@ import { InventoryHarnessId } from "../shared/inventory";
 import { skillsImprovementApplyRpc, skillsImprovementRejectRpc, skillsSyncedRestoreRpc } from "../shared/rpc";
 import { IMPROVEMENT_REASON_MAX, type ImprovementApply, type ImprovementUse, type SyncedRestore } from "../shared/skill-synced";
 import { ChangeViewer } from "./change-viewer";
+import { DISABLED } from "./merge-dialog";
 import { messages } from "./messages";
 import type { useStyles } from "./skill-hub-screen";
 import { changedLines, fromCorrection, shortDate, shortMachineName, type ImprovementTarget } from "./skill-hub-view";
@@ -131,11 +132,14 @@ function Suggestion({ target, owner, styles, onClose, onChanged }: DialogProps &
       () => undefined,
     );
 
-  const button = (testID: string, label: string, onPress: () => void, primary = false, off = false) => (
-    <Pressable testID={testID} accessibilityRole="button" accessibilityLabel={label} disabled={busy || off} onPress={onPress} style={primary ? styles.primary : styles.ghost}>
-      <Text style={primary ? styles.primaryText : styles.text}>{label}</Text>
-    </Pressable>
-  );
+  const button = (testID: string, label: string, onPress: () => void, primary = false, off = false) => {
+    const disabled = busy || off;
+    return (
+      <Pressable testID={testID} accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ disabled }} disabled={disabled} onPress={onPress} style={[primary ? styles.primary : styles.ghost, disabled ? DISABLED : null]}>
+        <Text style={primary ? styles.primaryText : styles.text}>{label}</Text>
+      </Pressable>
+    );
+  };
   const section = (title: string) => <Text style={styles.sectionTitle}>{title}</Text>;
 
   const failureText = (code: Refusal) => {
@@ -275,8 +279,13 @@ function Suggestion({ target, owner, styles, onClose, onChanged }: DialogProps &
             <View style={{ gap: 8 }}>
               <Text style={styles.warnNote}>{t("improve.untested")}</Text>
               <Text style={styles.muted}>{t("improve.kit")}</Text>
-              <Text style={styles.muted}>{tools.length > 0 ? t("improve.plan", { tools: toolList }) : offText}</Text>
+              {tools.length > 0 ? <Text style={styles.muted}>{t("improve.plan", { tools: toolList })}</Text> : null}
               {failure ? <Text style={styles.error}>{failureText(failure)}</Text> : null}
+              {tools.length === 0 ? (
+                <View style={styles.warning}>
+                  <Text style={styles.warnNote}>{offText}</Text>
+                </View>
+              ) : null}
               {rejecting ? (
                 <View style={{ gap: 8 }}>
                   <Text style={styles.label}>{t("improve.rejectWhy")}</Text>

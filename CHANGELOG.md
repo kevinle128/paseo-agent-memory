@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.27.2](https://github.com/kevinle128/paseo-agent-memory/compare/v0.27.1...v0.27.2) (2027-01-02)
+
+
+### Bug Fixes
+
+* **skills:** show that a button of the suggestion dialog is off ([#144](https://github.com/kevinle128/paseo-agent-memory/issues/144)) ([eeb04f0](https://github.com/kevinle128/paseo-agent-memory/commit/eeb04f083d26c9830ceeddadeaec0796e53f0299))
+
 ## [0.27.1](https://github.com/kevinle128/paseo-agent-memory/compare/v0.27.0...v0.27.1) (2027-01-01)
 
 

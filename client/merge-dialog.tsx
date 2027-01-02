@@ -38,7 +38,7 @@ import type {
 
 const MONO = { fontFamily: "Menlo", fontSize: 12.5 } as const;
 /** A button that cannot be pressed yet must look so. */
-const DISABLED = { opacity: 0.5 } as const;
+export const DISABLED = { opacity: 0.5 } as const;
 
 type Prepared = Pick<Extract<TeamMergePrepareResult, { state: "ok" }>, "state" | "treeHash" | "serverVersion" | "files" | "changes">;
 export type MergeRefusal = { code: string; paths?: string[] };

@@ -12,8 +12,16 @@ import { renderSurface } from "./render-surface";
 const shown = vi.hoisted(() => ({ title: undefined as string | undefined }));
 const rpc = vi.hoisted(() => ({ calls: [] as [string, unknown][], answers: {} as Record<string, unknown> }));
 const language = vi.hoisted(() => ({ current: null as object | null }));
+const drawn = vi.hoisted(() => [] as { type: string; props: any }[]);
 
-vi.mock("react-native", () => ({ Pressable: "Pressable", Text: "Text", View: "View" }));
+vi.mock("react-native", async () => {
+  const { createElement } = await import("react");
+  const native = (type: string) => (props: object) => {
+    drawn.push({ type, props });
+    return createElement(`${type}Host`, props);
+  };
+  return { Pressable: native("Pressable"), Text: native("Text"), View: native("View") };
+});
 vi.mock("@getpaseo/plugin/client/ui", () => ({
   Modal: Object.assign(
     function Modal(props: { children?: unknown; open?: boolean; title?: string }) {
@@ -48,7 +56,7 @@ import { SkillInbox } from "../client/skill-inbox";
 import { SyncedSkillsSection } from "../client/synced-skills-section";
 import { improvementTarget, inboxMessages, syncedInboxCards, type ImprovementTarget } from "../client/skill-hub-view";
 
-const styles = new Proxy({}, { get: () => ({}) }) as never;
+const styles = new Proxy({}, { get: (_target, name) => ({ name }) }) as never;
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 const day = (date: number) => new Date(2026, 11, date, 10).getTime();
 
@@ -147,7 +155,24 @@ function open(target: ImprovementTarget = targetOf(), answers: Record<string, un
   return { ...mount(ImprovementDialog, { target, owner: "Binh", styles, onClose: closed, onChanged: changed }), closed, changed };
 }
 
+const look = (label: string) => {
+  const { props } = drawn.findLast((row) => row.type === "Pressable" && row.props.accessibilityLabel === label)!;
+  const opacity = [props.style].flat(Infinity).reduce<number>((last, style: any) => style?.opacity ?? last, 1);
+  return { disabled: props.disabled, state: props.accessibilityState?.disabled ?? false, faded: opacity === 0.5 };
+};
+const OFF = { disabled: true, state: true, faded: true };
+const ON = { disabled: false, state: false, faded: false };
+/** The warning boxes that hold a reason of the place; the dialog can have other warning boxes. */
+const placeWarnings = ({ elsewhere, notHere }: { elsewhere: string; notHere: string }) =>
+  drawn
+    .filter((row) => row.type === "View" && row.props.style?.name === "warning")
+    .flatMap(({ props }) => [props.children].flat())
+    .filter((child) => [elsewhere, notHere].includes(child?.props?.children))
+    .map((child) => [child.props.style.name, child.props.children]);
+const styleOf = (text: string) => drawn.findLast((row) => row.type === "Text" && row.props.children === text)?.props.style.name;
+
 afterEach(() => {
+  drawn.length = 0;
   rpc.calls.length = 0;
   shown.title = undefined;
 });
@@ -203,6 +228,7 @@ const TEXTS = {
     half: "Codex trên máy này: chưa sửa, vì thư mục đã đổi từ lúc có gợi ý. Bản đang có được giữ nguyên.",
     notSendable: "Bản sửa có chữ giống mật khẩu hoặc khoá, hoặc quá lớn, nên không gửi lên server được. Chưa ghi gì.",
     elsewhere: "Skill này nằm ở máy DESK-02. Mở Skill Hub trên máy đó để duyệt.",
+    notHere: "Máy này chưa có bản 2 của skill. Lấy bản mới ở “Quản lý Skill” rồi duyệt.",
     why: "Vì sao bạn từ chối?",
     placeholder: "Ví dụ: lệnh mới chỉ có ở nhánh dev",
     send: "Từ chối gợi ý",
@@ -265,6 +291,7 @@ const TEXTS = {
     half: "Codex on this machine: not changed, because the folder changed after the suggestion. The present version stays.",
     notSendable: "The change has text that looks like a password or a key, or is too large, so it cannot be sent to the server. Nothing was written.",
     elsewhere: "This skill is on the machine DESK-02. Open the Skill Hub on that machine to approve.",
+    notHere: "This machine does not have version 2 of the skill. Take the newer version in “Manage skills”, then approve.",
     why: "Why do you reject it?",
     placeholder: "Example: the new command is on the dev branch only",
     send: "Reject the suggestion",
@@ -384,12 +411,41 @@ describe.each(Object.entries(TEXTS))("a suggestion in %s", (_code, words) => {
     expect(rpc.calls.filter(([name]) => name === "skills.synced.restore")).toHaveLength(1);
   });
 
-  it("has Duyệt off and names the machine when the skill is not on this one", () => {
+  it.each([
+    ["is on another machine", AWAY, words.elsewhere],
+    ["is on no known machine", [folder({ synced_version: 1 })], words.notHere],
+  ])("shows Approve as off, with the reason in a warning box above the buttons, when the skill %s", (_name, places, reason) => {
     speak();
-    const dialog = open(targetOf({}, AWAY));
-    has(dialog, words.elsewhere);
-    expect(dialog.button(words.approve)!.disabled).toBe(true);
-    expect(dialog.button(words.reject)!.disabled).toBeFalsy();
+    const dialog = open(targetOf({}, places));
+    expect(look(words.approve)).toEqual(OFF);
+    expect(look(words.reject)).toEqual(ON);
+    expect(placeWarnings(words)).toEqual([["warnNote", reason]]);
+    expect(dialog.view.texts.filter((text) => text === reason)).toHaveLength(1);
+    expect(dialog.view.texts[dialog.view.texts.indexOf(reason) + 1]).toBe(words.approve);
+  });
+
+  it("shows Approve as on, with the plan as muted text, when the skill is on this machine", () => {
+    speak();
+    open();
+    expect(look(words.approve)).toEqual(ON);
+    expect(look(words.reject)).toEqual(ON);
+    expect(placeWarnings(words)).toEqual([]);
+    expect(styleOf(words.detail.at(-1)!)).toBe("muted");
+  });
+
+  it("shows both buttons as off while a call runs", async () => {
+    speak();
+    let answer!: (result: unknown) => void;
+    const dialog = open(targetOf(), { "skills.improvements.apply": () => new Promise((resolve) => (answer = resolve)) });
+    dialog.button(words.approve)!.onPress!();
+    dialog.view.rerender();
+    expect(look(words.approve)).toEqual(OFF);
+    expect(look(words.reject)).toEqual(OFF);
+    answer({ state: "error", code: "gone" });
+    await settle();
+    dialog.view.rerender();
+    expect(look(words.approve)).toEqual(ON);
+    expect(look(words.reject)).toEqual(ON);
   });
 
   it("asks for the reason of a rejection, which must not be empty", async () => {
@@ -398,7 +454,7 @@ describe.each(Object.entries(TEXTS))("a suggestion in %s", (_code, words) => {
     await dialog.press(words.reject);
     has(dialog, words.why, words.needed);
     expect(dialog.view.inputs[0]!.placeholder).toBe(words.placeholder);
-    expect(dialog.button(words.send)!.disabled).toBe(true);
+    expect(look(words.send)).toEqual(OFF);
     dialog.view.inputs[0]!.onChangeText("   ");
     dialog.view.rerender();
     expect(dialog.button(words.send)!.disabled).toBe(true);
@@ -407,6 +463,7 @@ describe.each(Object.entries(TEXTS))("a suggestion in %s", (_code, words) => {
     await dialog.press(words.reject);
     dialog.view.inputs[0]!.onChangeText(" only on dev ");
     dialog.view.rerender();
+    expect(look(words.send)).toEqual(ON);
     await dialog.press(words.send);
     has(dialog, ...words.rejected);
     expect(dialog.button(words.approve)).toBeUndefined();

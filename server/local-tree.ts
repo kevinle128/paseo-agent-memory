@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { lstat, readFile, readdir, realpath, stat } from "node:fs/promises";
 import { basename, join, sep } from "node:path";
 import { localSkillNameError } from "../shared/inventory";
+import { isSwapLeftover } from "./replace-folder";
 
 /** Manifests a local plugin may use. Claude's file is the marketplace-free plugin link. */
 export const CODEX_MANIFEST = ".codex-plugin/plugin.json";
@@ -464,6 +465,7 @@ export async function loadLocalCatalog(skillsDir: string, pluginsDir: string, pl
     else if (loaded) skills.push(loaded);
   }
   for (const entry of pluginsRoot.entries) {
+    if (isSwapLeftover(entry.name)) continue;
     const loaded = await loadPlugin(pluginsRoot.real, entry.name, entry.path, platform);
     if (loaded === "unreadable") unreadablePlugins.add(entry.name);
     else if (loaded) plugins.push(loaded);

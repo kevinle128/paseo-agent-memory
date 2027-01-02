@@ -68,7 +68,7 @@ import {
   type TeamCard,
   updateNotice,
 } from "./skill-hub-view";
-import { TEAM_REQUEST_REASON_MAX, type HubBranchCode, type HubCommandFailure, type HubRequest, type HubSyncTarget, type HubTab, type TeamRequestErrorCode } from "../shared/skill-hub";
+import { TEAM_REQUEST_REASON_MAX, type HubBranchCode, type HubCommandFailure, type HubRequest, type HubSyncMerge, type HubSyncTarget, type HubTab, type TeamRequestErrorCode } from "../shared/skill-hub";
 import type { InventoryHarnessId } from "../shared/inventory";
 import type { TeamChangeErrorCode, TeamChangesInput } from "../shared/team-changes";
 import type { AccountStatus } from "../shared/status";
@@ -857,6 +857,28 @@ export function SkillHubScreen({
       </View>
     );
   };
+  // Why the app did not merge the server version into the edited copy by itself, or did not yet.
+  const mergeLines = ({ outcome, version, paths = [], code, backup }: HubSyncMerge) => {
+    const line =
+      // The folder changed during the merge, so a later pass merges it. The text of the code speaks of a look of the member.
+      outcome === "waiting" || code === "changed_again" ? t("changes.mergeWaiting", { version })
+      : outcome === "conflict" ? t(`changes.mergeConflict${paths.length === 1 ? "One" : "Many"}`, { version })
+      // With a saved copy, "the folder could not be written. Nothing was lost" says too much.
+      : code && !(code === "write_failed" && backup) ? t(changeErrorKey(code))
+      : null;
+    return (
+      <View style={{ gap: 4 }}>
+        {line ? <Text style={styles.warnNote}>{line}</Text> : null}
+        {paths.length > 0 ? fileNames(t, paths, styles.warnNote) : null}
+        {backup ? (
+          <>
+            <Text style={styles.warnNote}>{t("changes.useUnfinished")}</Text>
+            <Text style={[styles.warnNote, { fontFamily: "Menlo", fontSize: 12.5 }]}>{backup}</Text>
+          </>
+        ) : null}
+      </View>
+    );
+  };
   // What the member's own edits of a plugin copy are doing: the line, and the buttons that go with it.
   const changeBlock = (item: TeamCard) => {
     const state = changeCardState(item);
@@ -936,10 +958,13 @@ export function SkillHubScreen({
         // Without the version the copy started from, every file would count as changed, so none is named.
         const names = known && known.baseVersion !== null ? known.names : [];
         const count = names.length === 0 ? "NoNames" : names.length === 1 ? "One" : "Many";
+        // A conflict with no names has no text of its own: the app lacks the old version and cannot tell who changed what.
+        const merge = item.merge?.outcome === "conflict" && !item.merge.paths?.length ? null : item.merge;
         // The tools have the server version already: one line says that and what the folder holds.
-        const ahead = state.kind === "conflict" && item.toolsVersion === state.version && known !== undefined;
+        const ahead = state.kind === "conflict" && item.toolsVersion === state.version && known !== undefined && !merge;
         const reason =
-          read && "error" in read ? t(changeErrorKey(read.error))
+          merge && state.kind === "conflict" ? null
+          : read && "error" in read ? t(changeErrorKey(read.error))
           : !known ? null
           : state.kind === "stale" ? t(`changes.stale${count}`, { time: clock(state.request.submittedAtMs) })
           : ahead ? t(`changes.toolsAhead${count}`, { version: state.version, base: item.localVersion ?? "" })
@@ -950,8 +975,9 @@ export function SkillHubScreen({
             {ahead ? null : toolsLine}
             <Text style={[styles.warnNote, { fontWeight: "700" }]}>{t("changes.newVersion", { version: state.version })}</Text>
             {reason ? <Text style={styles.warnNote}>{reason}</Text> : null}
-            {names.length > 0 ? fileNames(t, names, styles.warnNote) : null}
+            {names.length > 0 && !(merge && state.kind === "conflict") ? fileNames(t, names, styles.warnNote) : null}
             {known && state.kind === "stale" ? <Text style={styles.warnNote}>{t("changes.sendAgain")}</Text> : null}
+            {merge ? mergeLines(merge) : null}
             {failed ? discardRefusal(t, styles, failed) : null}
             <View style={styles.row}>
               {button(`hub-change-compare:${item.itemId}`, t("changes.seeDifferences"), () => setCompareTarget({ teamId: item.teamId, name: item.name, version: state.version }), true)}
@@ -984,7 +1010,8 @@ export function SkillHubScreen({
     if (at === null) return null;
     return (
       <View style={{ gap: 2 }}>
-        <Text style={styles.muted}>{t("changes.used", { version: item.version })}</Text>
+        {/* Only the merge that the app runs by itself writes a saved copy and the version before. */}
+        <Text style={styles.muted}>{t(item.updatedFrom === null ? "changes.used" : "changes.merged", { version: item.version })}</Text>
         <Text style={[styles.muted, { fontFamily: "Menlo", fontSize: 12.5 }]}>{at}</Text>
       </View>
     );

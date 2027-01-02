@@ -9,13 +9,15 @@ const catalog = vi.hoisted(() => ({ catalogStamp: vi.fn(), syncOnce: vi.fn(), ch
 const home = vi.hoisted(() => ({ reconcileOnce: vi.fn(), reconcile: vi.fn() }));
 const inventory = vi.hoisted(() => ({ startup: vi.fn(async () => {}), noteConnected: vi.fn(async () => {}), list: vi.fn(), rescan: vi.fn() }));
 const init = vi.hoisted(() => vi.fn());
+const changes = vi.hoisted(() => ({ mergeOvertaken: vi.fn(async (): Promise<unknown[]> => []) }));
 const seen = vi.hoisted(() => ({
-  check: undefined as undefined | { deps: TeamUpdateCheckDeps; start: () => void; stop: () => void; passEnded: (stamp: string | undefined) => void },
+  check: undefined as undefined | { deps: TeamUpdateCheckDeps; start: () => void; stop: () => void; passEnded: (stamp: string | undefined, onlyWaits?: boolean) => void },
   timers: [] as (() => void)[],
   readSyncReport: undefined as undefined | (() => unknown),
 }));
 
 vi.mock("../server/team-catalog", async (original) => ({ ...(await original<object>()), createTeamCatalogSync: () => catalog }));
+vi.mock("../server/team-changes", () => ({ createTeamChanges: () => changes }));
 vi.mock("../server/managed-home", async (original) => ({ ...(await original<object>()), createManagedHome: () => home }));
 vi.mock("../server/team-requests", () => ({ createTeamRequests: () => ({ beforeSync: async () => undefined, afterSync: async () => {}, act: async () => {} }) }));
 vi.mock("../server/inventory-sync", () => ({ createInventorySync: () => inventory }));
@@ -97,6 +99,7 @@ beforeEach(async () => {
   catalog.syncOnce.mockReset().mockResolvedValue(pulled());
   home.reconcileOnce.mockReset().mockResolvedValue(report());
   init.mockReset().mockResolvedValue(undefined);
+  changes.mergeOvertaken.mockReset().mockResolvedValue([]);
   Object.values(inventory).forEach((fn) => fn.mockClear());
 });
 afterEach(async () => {
@@ -212,6 +215,42 @@ describe("server wiring of the background catalog check", () => {
     expect(check.passEnded).toHaveBeenLastCalledWith(undefined);
     await check.deps.sync();
     expect(check.passEnded).toHaveBeenLastCalledWith("s1");
+  });
+
+  it("merges what the sync found, between the sync and the tool pass", async () => {
+    const overtaken = [{ record: { name: "pengi" }, item: { version: 2 } }];
+    const steps: unknown[] = [];
+    catalog.syncOnce.mockImplementation(async () => (steps.push("sync"), pulled({ overtaken })));
+    changes.mergeOvertaken.mockImplementation(async (...args: unknown[]) => (steps.push(args[0]), []));
+    home.reconcileOnce.mockImplementation(async () => (steps.push("tools"), report()));
+    const check = await start();
+
+    await check.deps.sync();
+
+    expect(steps).toEqual(["sync", overtaken, "tools"]);
+  });
+
+  const merge = { name: "pengi", teamId: "team-a", version: 2 };
+  it.each([
+    ["waits for a quiet folder", { ...merge, outcome: "waiting" }, [undefined, true]],
+    ["found a conflict", { ...merge, outcome: "conflict", paths: ["a"] }, ["s1"]],
+    ["can work later", { ...merge, outcome: "not_possible", code: "changed_again" }, [undefined]],
+  ])("reports a pass with a merge that %s", async (_what, outcome, reported) => {
+    changes.mergeOvertaken.mockResolvedValue([outcome]);
+    const check = await start();
+
+    await check.deps.sync();
+
+    expect(vi.mocked(check.passEnded).mock.lastCall).toEqual(reported);
+  });
+
+  it("gives the hub what the merge of the pass could not do", async () => {
+    changes.mergeOvertaken.mockResolvedValue([{ ...merge, outcome: "waiting" }]);
+    const check = await start();
+
+    await check.deps.sync();
+
+    expect(seen.readSyncReport!()).toMatchObject({ userId: "u1", report: { merges: [{ ...merge, outcome: "waiting" }] } });
   });
 
   it("reports nothing settled when the pass throws", async () => {

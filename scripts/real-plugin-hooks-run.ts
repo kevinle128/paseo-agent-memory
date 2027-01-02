@@ -2,7 +2,8 @@
  * A manual check, not shipped with the plugin: do the start hooks of a team plugin run in the real `codex`, `agy`,
  * `claude` and Cursor after the app installs and updates it, and is all of it gone after an uninstall? The sync of the
  * app (`createManagedHome`) does each step, with a catalog record that makes the plugin a team plugin. For an edit of
- * the member that stays open, the catalog sync of the app reads the team versions from a server on this machine.
+ * the member that stays open, the catalog sync of the app reads the team versions from a server on this machine, and
+ * the merge of the app puts a newer version into the edited folder by a clock that the script sets 11 minutes ahead.
  *
  * The input is a folder of the pengi plugin, or of one laid out like it: its start hook puts
  * "pengi MODE ACTIVE — level: <level>" (in Codex "pengi CONTROL ... mode=<level>") into the request to the model, and
@@ -48,6 +49,7 @@ const ROWS = [
   "An executable file of the plugin keeps its bit in the copy",
   "Edit open: the team text runs and not the edited text, folder unchanged",
   "Edit open and a newer team version: its text runs, folder unchanged",
+  "Folder quiet for 10 minutes: the edit is merged onto the newer version, the old folder is saved, its text runs",
 ] as const;
 type Row = (typeof ROWS)[number];
 type Cells = Partial<Record<Row, string>>;
@@ -233,20 +235,31 @@ async function modelServer(): Promise<{ port: number; requests: string[]; close:
   return { port: (server.address() as { port: number }).port, requests, close: () => (server.closeAllConnections(), server.close()) };
 }
 
-/** Answers the two catalog reads of the app with the one package that `serve` was last given. */
-async function catalogServer(): Promise<{ origin: string; serve: (held: { item: object; files: object[] }) => void; close: () => void }> {
-  let held: { item: object; files: object[] } | undefined;
+type Served = { item: { version: number; content_hash: string; file_count: number; total_bytes: number }; files: object[] };
+
+/** Answers the catalog reads of the app: the list and the package that `serve` was last given, and each version it was given. */
+async function catalogServer(): Promise<{ origin: string; serve: (held: Served) => void; close: () => void }> {
+  let held: Served | undefined;
+  const versions = new Map<number, Served>();
   const server = createServer((request, response) => {
-    request.resume();
+    let body = "";
+    request.setEncoding("utf8").on("data", (chunk) => (body += chunk));
     request.on("end", () => {
-      const data = request.url?.endsWith("/list") ? { items: held ? [held.item] : [] } : held;
+      let data: object | undefined = request.url?.endsWith("/list") ? { items: held ? [held.item] : [] } : held;
+      if (request.url?.endsWith("/history/get")) {
+        const kept = versions.get((JSON.parse(body) as { version: number }).version);
+        data = kept && {
+          version: { ...kept.item, description: "", note: "", updated_by: "admin", approved_by: null, request_id: null, changes: null, created_at_ms: 1 },
+          files: kept.files,
+        };
+      }
       response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ code: 0, data }));
     });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   return {
     origin: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
-    serve: (next) => (held = next),
+    serve: (next) => versions.set((held = next).item.version, next),
     close: () => (server.closeAllConnections(), server.close()),
   };
 }
@@ -301,9 +314,12 @@ async function inner(root: string, tool: Tool, binary: string): Promise<void> {
 
   const { agentMemoryHeldPluginsDir, agentMemoryPluginsDir, codexDir, resolvePaths, MARKETPLACE_NAME } = await import("../server/harness-paths.ts");
   const { createManagedHome } = await import("../server/managed-home.ts");
+  const { checkSendableTree } = await import("../server/publish-local.ts");
   const { createStore } = await import("../server/store.ts");
   const { collectInstalledTree, createTeamCatalogSync, hashDiskTree, hashTeamCatalogFiles } = await import("../server/team-catalog.ts");
   const { createInventoryApi } = await import("../server/inventory-api.ts");
+  const { createTeamChanges } = await import("../server/team-changes.ts");
+  const { createWorkQueue } = await import("../server/work-queue.ts");
 
   const home = join(root, tool, "home");
   const work = join(root, tool, "work");
@@ -335,6 +351,12 @@ async function inner(root: string, tool: Tool, binary: string): Promise<void> {
     return found;
   };
   if ((await executableOf(team)).length === 0) await chmod(join(team, "tools", "run.py"), 0o755);
+  // A team version is what a publish of the input holds: the files that a request cannot carry are not in it.
+  const copied = await collectInstalledTree(team, process.platform);
+  if (!copied) throw new Error("the team copy cannot be read as a catalog package");
+  const { unsendable, oversize } = checkSendableTree(copied);
+  for (const rel of [...unsendable, ...oversize]) await rm(join(team, rel));
+  say(`- left out of the team copy, as by a publish: ${[...unsendable, ...oversize].join(", ") || "nothing"}`);
 
   const store = createStore(join(root, tool, "store"));
   let teamVersion = 0;
@@ -563,11 +585,22 @@ async function inner(root: string, tool: Tool, binary: string): Promise<void> {
     deviceName: "run",
     savedAt: new Date().toISOString(),
   });
-  const catalog = createTeamCatalogSync({
+  const api = createInventoryApi({ signal: new AbortController().signal });
+  const readSettings = async () => ({ origin: catalogApi.origin, deviceName: "run", instanceId: "instance" });
+  const catalog = createTeamCatalogSync({ store, paths, api, readSettings });
+  const dataDir = join(root, tool, "store");
+  /** How far the clock of the merge is ahead. The file times stay those of the disk. */
+  let ahead = 0;
+  const changes = createTeamChanges({
     store,
+    readSettings,
+    api,
     paths,
-    api: createInventoryApi({ signal: new AbortController().signal }),
-    readSettings: async () => ({ origin: catalogApi.origin, deviceName: "run", instanceId: "instance" }),
+    dataDir,
+    findGit: async () => (existsSync("/opt/homebrew/bin/git") ? "/opt/homebrew/bin/git" : "/usr/bin/git"),
+    enqueue: createWorkQueue(),
+    reconcile: async () => {},
+    now: () => Date.now() + ahead,
   });
   /** The server now holds the plugin folder `dir` as the team version `number`. */
   const serve = async (dir: string, number: number) => {
@@ -579,11 +612,13 @@ async function inner(root: string, tool: Tool, binary: string): Promise<void> {
     });
   };
   const folderHash = async () => hashTeamCatalogFiles((await collectInstalledTree(team, process.platform))!);
-  /** One sync as the daemon runs it: the team catalog first, then the tools. */
+  /** One sync as the daemon runs it: the team catalog first, then the merge, then the tools. */
   const pull = async () => {
     const result = await catalog.syncOnce();
     if (result.listFailed || result.issues.length > 0) throw new Error(`the catalog sync reported ${JSON.stringify(result.issues)}`);
+    const merges = await changes.mergeOvertaken(result.overtaken ?? []);
     await sync();
+    return merges;
   };
   const published = join(root, tool, "published");
   const MINE = "EDITED-BY-MEMBER";
@@ -600,6 +635,9 @@ async function inner(root: string, tool: Tool, binary: string): Promise<void> {
       ...((await folderHash()) === mine ? [] : ["the folder of the member changed"]),
     ];
   };
+  /** The start hook as the version that the edit starts from has it. */
+  const hookFile = join(team, "hooks", "pengi-instructions.js");
+  const startedFrom = await readFile(hookFile, "utf8");
   await row(ROWS[8], async () => {
     await cp(team, published, { recursive: true, preserveTimestamps: true });
     await serve(published, teamVersion);
@@ -609,13 +647,35 @@ async function inner(root: string, tool: Tool, binary: string): Promise<void> {
     await pull();
     return teamRuns(MARKER, mine);
   });
+  const NEWER = "NEWER-TEAM-TEXT";
   await row(ROWS[9], async () => {
-    const NEWER = "NEWER-TEAM-TEXT";
     const mine = await folderHash();
     await mark(published, NEWER);
     await serve(published, teamVersion + 1);
     await pull();
     return teamRuns(NEWER, mine);
+  });
+  await row(ROWS[10], async () => {
+    // The member's edit moves to the first line, away from the end of the file, which the newer version changed.
+    const comment = `// ${MINE}\n`;
+    await writeFile(hookFile, `${comment}${startedFrom}`);
+    const before = await folderHash();
+    const problems: string[] = [];
+    const early = await pull();
+    say(`  - merge, folder just changed: ${early.map((merge) => merge.outcome).join(", ") || "none"}`);
+    if (early[0]?.outcome !== "waiting" || (await folderHash()) !== before) problems.push("the app did not wait for a quiet folder");
+    ahead = 11 * 60_000;
+    const merged = await pull();
+    say(`  - merge, 11 minutes later: ${merged.map((merge) => (merge.outcome === "not_possible" ? `${merge.outcome} ${merge.code}` : merge.outcome)).join(", ") || "none"}`);
+    if (merged[0]?.outcome !== "merged") problems.push("the app did not merge");
+    const wanted = `${comment}${await readFile(join(published, "hooks", "pengi-instructions.js"), "utf8")}`;
+    if ((await readFile(hookFile, "utf8")) !== wanted) problems.push("the folder is not the newer version with the edit on it");
+    const saved = (await readdir(join(dataDir, "skill-backups")).catch(() => [])).map((entry) => join(dataDir, "skill-backups", entry, "team-plugin", name));
+    const old = saved.length === 1 ? await collectInstalledTree(saved[0]!, process.platform) : null;
+    say(`  - saved copies of the old folder: ${saved.length}`);
+    if (!old || hashTeamCatalogFiles(old) !== before) problems.push("the old folder is not saved as it was");
+    problems.push(...(await teamRuns(NEWER, await folderHash())));
+    return problems;
   });
 
   await row(ROWS[6], async () => {

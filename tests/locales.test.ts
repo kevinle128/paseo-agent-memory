@@ -183,6 +183,18 @@ describe("locale files", () => {
   });
 });
 
+describe("the Vietnamese texts of the merge that the app runs", () => {
+  it("are the approved ones", () => {
+    const texts = flatten(vi);
+    expect(["merged", "mergeConflictOne", "mergeConflictMany", "mergeWaiting"].map((key) => texts.get(`changes.${key}`))).toEqual([
+      "Đã gộp thay đổi của bạn vào version {{version}}. Bản cũ ở:",
+      "App chưa gộp được thay đổi của bạn vào version {{version}}, vì cả hai cùng sửa file:",
+      "App chưa gộp được thay đổi của bạn vào version {{version}}, vì cả hai cùng sửa các file:",
+      "App sẽ gộp thay đổi của bạn vào version {{version}} khi bạn ngừng sửa.",
+    ]);
+  });
+});
+
 describe("the Vietnamese texts of the synced skills", () => {
   it("are the approved ones", () => {
     const texts = Object.fromEntries([...flatten(vi)].filter(([key]) => key.startsWith("synced.")));

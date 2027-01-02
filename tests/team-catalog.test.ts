@@ -10,6 +10,8 @@ const fsHook = vi.hoisted(() => ({
   afterStaged: null as null | (() => Promise<unknown>),
   // Makes the next removal of a folder that was moved aside fail, as a tree the user cannot delete would.
   failAsideRemoval: false,
+  // Runs in place of `rename`, so a test can act at an exact step of a folder swap.
+  rename: null as null | ((real: typeof import("node:fs/promises"), from: string, to: string) => Promise<void>),
 }));
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
@@ -23,6 +25,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
       }
       return actual.writeFile(...args);
     },
+    rename: async (from: string, to: string) => (fsHook.rename ? fsHook.rename(actual, from, to) : actual.rename(from, to)),
     rm: async (...args: Parameters<typeof actual.rm>) => {
       if (fsHook.failAsideRemoval && String(args[0]).endsWith(".old")) {
         fsHook.failAsideRemoval = false;
@@ -52,6 +55,7 @@ import {
   hashDiskTree,
   hashTeamCatalogFiles,
   installedTreeMatches,
+  installTree,
   verifyTeamPackage,
   type PreparedCatalogFile,
 } from "../server/team-catalog";
@@ -83,6 +87,7 @@ afterEach(async () => {
   fsHook.onStaging = null;
   fsHook.afterStaged = null;
   fsHook.failAsideRemoval = false;
+  fsHook.rename = null;
   vi.restoreAllMocks();
   lifetime.abort();
   await panel.close();
@@ -381,6 +386,388 @@ describe("the team version held while a member edits", () => {
     expect(await stat(held(home)).then(() => true, () => false)).toBe(false);
     expect((await store.readManaged())!.catalogItems[0]!.held).toBeUndefined();
     expect(await readFile(skill, "utf8")).toBe("team");
+  });
+});
+
+describe("an update of an installed plugin that the member saves into at the moment of the swap", () => {
+  it("keeps the folder of the member with every save and deletion of both sides", async () => {
+    const { plugin, sync, write, record } = await installedAlpha(alphaScripts(1, "v1"));
+    let swapped = false;
+    fsHook.rename = async (real, from, to) => {
+      if (from === plugin && to.endsWith(".old")) await write("SKILL.md", "saved before the swap");
+      await real.rename(from, to);
+      if (!swapped && to === plugin) {
+        swapped = true;
+        await write("notes.md", "saved after the swap");
+        await rm(join(plugin, "scripts", "helper.py"));
+      }
+    };
+    await sync(alphaScripts(2, "v2"));
+    expect(await readFile(join(plugin, "SKILL.md"), "utf8")).toBe("saved before the swap");
+    expect(await readFile(join(plugin, "notes.md"), "utf8")).toBe("saved after the swap");
+    await expect(readFile(join(plugin, "scripts", "helper.py"))).rejects.toThrow();
+    expect((await record()).version).toBe(1);
+    expect(await readdir(join(plugin, ".."))).toEqual(["alpha"]);
+  });
+});
+
+describe("a save that an editor ends while an update puts the old folder back", () => {
+  it.each(["removes the file first", "uses a temporary file"] as const)("is in the folder when the editor %s", async (way) => {
+    const { plugin, sync, write } = await installedAlpha(alphaScripts(1, "v1"));
+    const temp = join(plugin, "SKILL.md.swp");
+    let done: Promise<unknown> = Promise.resolve();
+    let newer = "";
+    fsHook.rename = async (real, from, to) => {
+      if (from === plugin && to.endsWith(".old")) await write("notes.md", "saved before");
+      await real.rename(from, to);
+      if (from === plugin && to.endsWith(".new")) {
+        newer = to;
+        if (way === "removes the file first") await rm(join(newer, "SKILL.md"));
+      }
+      if (way === "uses a temporary file" && to === plugin && !from.endsWith(".old") && !newer) await write("SKILL.md.swp", "newest");
+      if (way === "uses a temporary file" && newer && from === join(newer, "SKILL.md.swp")) await real.rename(temp, join(plugin, "SKILL.md"));
+      if (way === "removes the file first" && to === plugin && from.endsWith(".old"))
+        done = new Promise((resolve) => setTimeout(() => resolve(write("SKILL.md", "newest")), 300));
+    };
+    await sync(alphaScripts(2, "v2"));
+    await done;
+    expect(await readFile(join(plugin, "SKILL.md"), "utf8")).toBe("newest");
+    expect(await readFile(join(plugin, "notes.md"), "utf8")).toBe("saved before");
+  });
+});
+
+describe("a folder that goes back keeps what was saved in the new folder meanwhile", () => {
+  const OLD = { "plugin.json": "{}", "a.md": "a", "b.md": "b", "skills/s/SKILL.md": "s" };
+  const NEW = [
+    textFile("plugin.json", "{}").prepared,
+    textFile("a.md", "a of the new version").prepared,
+    textFile("b.md", "b").prepared,
+    textFile("skills/s/SKILL.md", "s").prepared,
+  ];
+
+  interface Steps {
+    /** A save just before the new folder takes the place of the old one. */
+    beforeSwap?: () => Promise<unknown>;
+    /** A save just after it. */
+    afterSwap?: () => Promise<unknown>;
+    /** The new folder has its hidden name `newer` and the old one is not back yet. */
+    between?: (newer: string) => Promise<unknown>;
+    /** The old folder is in its place again. */
+    afterBack?: (newer: string) => Promise<unknown>;
+    /** The app moves a file of the new folder into the old one: runs after it. */
+    afterTake?: (from: string) => Promise<unknown>;
+  }
+
+  /** The old folder of a member, replaced by `NEW`, where `steps` change the folders and the old one has to go back. */
+  async function swap(steps: Steps, options: Parameters<typeof installTree>[4] = {}) {
+    const root = join(tmp, "plugins");
+    const dest = join(root, "pack");
+    const at = (path: string) => join(dest, path);
+    for (const [path, text] of Object.entries(OLD)) {
+      await mkdir(join(at(path), ".."), { recursive: true });
+      await writeFile(at(path), text);
+    }
+    let newer = "";
+    fsHook.rename = async (real, from, to) => {
+      if (from === dest && to.endsWith(".old")) await steps.beforeSwap?.();
+      if (from === dest && to.endsWith(".new")) newer = to;
+      if (to === dest && from.endsWith(".old")) await steps.between?.(newer);
+      await real.rename(from, to);
+      if (to === dest && !from.endsWith(".old")) await steps.afterSwap?.();
+      if (to === dest && from.endsWith(".old")) await steps.afterBack?.(newer);
+      if (newer && from.startsWith(`${newer}${sep}`)) await steps.afterTake?.(from);
+    };
+    const run = () => installTree(dest, NEW, async () => "changed", async () => true, options);
+    const read = (path: string) => readFile(at(path), "utf8").catch(() => null);
+    const beside = async () => (await readdir(root)).filter((name) => name !== "pack").sort();
+    return { dest, at, run, read, beside, root };
+  }
+
+  /** Records the waits and does not sleep. */
+  const noWait = () => {
+    const waits: number[] = [];
+    return { waits, wait: async (ms: number) => void waits.push(ms) };
+  };
+
+  it("has the newest save of each side, a new file and a new subfolder, and removes the new folder", async () => {
+    const clock = noWait();
+    const ctx = await swap(
+      {
+        beforeSwap: () => writeFile(ctx.at("a.md"), "saved before"),
+        afterSwap: async () => {
+          await writeFile(ctx.at("b.md"), "saved after");
+          await writeFile(ctx.at("c.md"), "new file");
+          await mkdir(ctx.at("skills/t"), { recursive: true });
+          await writeFile(ctx.at("skills/t/SKILL.md"), "new folder");
+        },
+      },
+      clock,
+    );
+    expect(await ctx.run()).toBe("changed");
+    expect(await ctx.read("a.md")).toBe("saved before");
+    expect(await ctx.read("b.md")).toBe("saved after");
+    expect(await ctx.read("c.md")).toBe("new file");
+    expect(await ctx.read("skills/t/SKILL.md")).toBe("new folder");
+    expect(await ctx.read("skills/s/SKILL.md")).toBe("s");
+    expect(await ctx.beside()).toEqual([]);
+    expect(clock.waits).toEqual([]);
+  });
+
+  it("keeps the later of two saves of one file, on whichever side it was made", async () => {
+    const ctx = await swap({
+      beforeSwap: () => Promise.all([writeFile(ctx.at("a.md"), "first"), writeFile(ctx.at("b.md"), "first")]),
+      afterSwap: () => Promise.all([writeFile(ctx.at("a.md"), "second"), writeFile(ctx.at("b.md"), "second")]),
+      afterBack: () => writeFile(ctx.at("b.md"), "third"),
+    });
+    await ctx.run();
+    expect(await ctx.read("a.md")).toBe("second");
+    expect(await ctx.read("b.md")).toBe("third");
+  });
+
+  it("takes the files of a folder that was moved into the new folder, which are older than the save in the other one", async () => {
+    const ctx = await swap({
+      beforeSwap: async () => {
+        await mkdir(join(tmp, "draft"));
+        await writeFile(join(tmp, "draft", "SKILL.md"), "moved in");
+        // Saved later than the draft was written, and before the swap.
+        await writeFile(ctx.at("skills/s/SKILL.md"), "saved before");
+      },
+      afterSwap: async () => (await rm(ctx.at("skills/s"), { recursive: true }), rename(join(tmp, "draft"), ctx.at("skills/s"))),
+    });
+    await ctx.run();
+    expect(await ctx.read("skills/s/SKILL.md")).toBe("moved in");
+  });
+
+  it.each([
+    ["just after the swap", (ctx: () => string) => ({ afterSwap: () => rm(join(ctx(), "b.md")) })],
+    ["directly before the old folder is back", () => ({ between: (newer: string) => rm(join(newer, "b.md")) })],
+  ] as const)("deletes a file that was deleted %s, and keeps a save made before the swap", async (_label, steps) => {
+    const clock = noWait();
+    const dest = () => join(tmp, "plugins", "pack");
+    const ctx = await swap({ beforeSwap: () => writeFile(ctx.at("a.md"), "saved before"), ...steps(dest) }, clock);
+    await ctx.run();
+    expect(await ctx.read("b.md")).toBeNull();
+    expect(await ctx.read("a.md")).toBe("saved before");
+    expect(await ctx.beside()).toEqual([]);
+    expect(clock.waits).toEqual([1000]);
+  });
+
+  it("does not take a file that cannot be read as deleted, and keeps the new folder", async () => {
+    const ctx = await swap({ afterSwap: () => chmod(ctx.at("b.md"), 0) }, noWait());
+    await ctx.run();
+    expect(await ctx.read("b.md")).toBe("b");
+    expect(await ctx.beside()).toHaveLength(1);
+  });
+
+  it("does not take the files of a folder that cannot be listed as deleted", async () => {
+    let locked = "";
+    const ctx = await swap({ between: async (newer) => ((locked = join(newer, "skills", "s")), chmod(locked, 0)) }, noWait());
+    await ctx.run();
+    expect(await ctx.read("skills/s/SKILL.md")).toBe("s");
+    await chmod(locked, 0o755);
+  });
+
+  it("takes a later write into the new folder over an earlier save in the folder that went back", async () => {
+    const ctx = await swap({
+      afterBack: async (newer) => {
+        await writeFile(ctx.at("b.md"), "earlier");
+        await writeFile(join(newer, "b.md"), "later");
+      },
+    });
+    await ctx.run();
+    expect(await ctx.read("b.md")).toBe("later");
+  });
+
+  describe("nothing is written or deleted through a link in the folder that goes back", () => {
+    const outside = () => join(tmp, "repository");
+    /** The member made `at` a link to a folder of theirs, which holds the same file. */
+    const linkAway = async (at: string, file: string) => {
+      await mkdir(join(outside(), file, ".."), { recursive: true });
+      await writeFile(join(outside(), file), "in the repository");
+      await rm(at, { recursive: true });
+      await symlink(outside(), at, "junction");
+    };
+    const changes = [
+      ["a change of the new folder", (path: string) => writeFile(path, "changed")],
+      ["a deletion in the new folder", (path: string) => rm(path)],
+    ] as const;
+
+    it.each(changes)("below a linked folder: %s", async (_label, change) => {
+      const ctx = await swap(
+        { beforeSwap: () => linkAway(ctx.at("skills"), "s/SKILL.md"), afterSwap: () => change(ctx.at("skills/s/SKILL.md")) },
+        noWait(),
+      );
+      await ctx.run();
+      expect(await readFile(join(outside(), "s", "SKILL.md"), "utf8")).toBe("in the repository");
+      expect(await ctx.beside()).toHaveLength(1);
+    });
+
+    it.each(changes)("when the plugin folder is a link: %s", async (_label, change) => {
+      const ctx = await swap({ beforeSwap: () => linkAway(ctx.dest, "b.md"), afterSwap: () => change(ctx.at("b.md")) }, noWait());
+      await ctx.run();
+      expect(await readFile(join(outside(), "b.md"), "utf8")).toBe("in the repository");
+      expect(await ctx.beside()).toHaveLength(1);
+    });
+
+    // A link to a file needs rights on win32 that a test does not have.
+    describe.skipIf(process.platform === "win32")("at the path of the file itself", () => {
+      const mine = () => join(outside(), "a.md");
+      const linkFile = async (at: string) => {
+        await mkdir(outside(), { recursive: true });
+        await writeFile(mine(), "in the repository");
+        await rm(at, { force: true });
+        await symlink(mine(), at);
+      };
+
+      it.each(changes)("keeps the link, its target and the new folder after %s", async (_label, change) => {
+        const ctx = await swap({ beforeSwap: () => linkFile(ctx.at("a.md")), afterSwap: () => change(ctx.at("a.md")) }, noWait());
+        await ctx.run();
+        expect(await readlink(ctx.at("a.md"))).toBe(mine());
+        expect(await readFile(mine(), "utf8")).toBe("in the repository");
+        const [left] = await ctx.beside();
+        const kept = await readFile(join(ctx.root, left!, "a.md"), "utf8").catch(() => null);
+        expect(kept).toBe(_label === "a deletion in the new folder" ? null : "changed");
+        expect(await readFile(join(ctx.root, left!, "b.md"), "utf8")).toBe("b");
+      });
+
+      it("moves a link that the member made in the new folder as a link", async () => {
+        const ctx = await swap({ afterSwap: async () => (await linkFile(ctx.at("b.md")), symlink(mine(), ctx.at("c.md"))) });
+        await ctx.run();
+        expect([await readlink(ctx.at("b.md")), await readlink(ctx.at("c.md"))]).toEqual([mine(), mine()]);
+        expect(await readFile(mine(), "utf8")).toBe("in the repository");
+        expect(await ctx.beside()).toEqual([]);
+      });
+    });
+  });
+
+  it("does not take a file as deleted when the new folder reaches it through a link", async () => {
+    const ctx = await swap(
+      {
+        afterSwap: async () => {
+          await mkdir(join(tmp, "empty", "s"), { recursive: true });
+          await rm(ctx.at("skills"), { recursive: true });
+          await symlink(join(tmp, "empty"), ctx.at("skills"), "junction");
+        },
+      },
+      noWait(),
+    );
+    await ctx.run();
+    expect(await ctx.read("skills/s/SKILL.md")).toBe("s");
+    expect(await ctx.beside()).toHaveLength(1);
+  });
+
+  it("keeps the new folder when a file cannot be moved, and moves the others", async () => {
+    const ctx = await swap({
+      afterSwap: () => Promise.all([writeFile(ctx.at("a.md"), "stays behind"), writeFile(ctx.at("c.md"), "moves")]),
+    });
+    const held = fsHook.rename!;
+    fsHook.rename = async (real, from, to) => {
+      if (from.endsWith(`.new${sep}a.md`)) throw Object.assign(new Error("busy"), { code: "EBUSY" });
+      return held(real, from, to);
+    };
+    await ctx.run();
+    expect(await ctx.read("c.md")).toBe("moves");
+    const [left] = await ctx.beside();
+    expect(await readFile(join(ctx.root, left!, "a.md"), "utf8")).toBe("stays behind");
+    expect(logs.join("\n")).toContain("new folder");
+  });
+
+  // An editor that removes a file and writes it again under the same name, 300 ms later.
+  const late = (write: () => Promise<unknown>) => () => void setTimeout(() => void write(), 300);
+
+  it("keeps a file that an editor removed and writes again while the old folder goes back", async () => {
+    let done: Promise<unknown> = Promise.resolve();
+    const ctx = await swap({
+      between: (newer) => rm(join(newer, "b.md")),
+      afterBack: async () => {
+        done = new Promise((resolve) => setTimeout(() => resolve(writeFile(ctx.at("b.md"), "newest")), 300));
+      },
+    });
+    await ctx.run();
+    await done;
+    expect(await ctx.read("b.md")).toBe("newest");
+    expect(await ctx.beside()).toEqual([]);
+  });
+
+  it("moves the temporary file of a save that began before, so the editor can still rename it", async () => {
+    const ctx = await swap({
+      afterSwap: () => writeFile(ctx.at(".b.md.swp"), "newest"),
+      afterTake: async () => {
+        await rename(ctx.at(".b.md.swp"), ctx.at("b.md"));
+      },
+    });
+    await ctx.run();
+    expect(await ctx.read("b.md")).toBe("newest");
+    expect(await ctx.read(".b.md.swp")).toBeNull();
+  });
+
+  it("keeps a save that ended with a temporary file before the old folder went back", async () => {
+    const ctx = await swap({
+      afterSwap: async () => {
+        await writeFile(ctx.at(".b.md.swp"), "newest");
+        await rename(ctx.at(".b.md.swp"), ctx.at("b.md"));
+      },
+    });
+    await ctx.run();
+    expect(await ctx.read("b.md")).toBe("newest");
+  });
+
+  it("takes a save that reaches the new folder while the app waits", async () => {
+    let newer = "";
+    const ctx = await swap(
+      { between: async (path) => ((newer = path), rm(join(path, "b.md"))) },
+      { wait: () => writeFile(join(newer, "a.md"), "late save") },
+    );
+    await ctx.run();
+    expect(await ctx.read("a.md")).toBe("late save");
+    expect(await ctx.read("b.md")).toBeNull();
+  });
+
+  it("has the whole old folder when the app stops in the wait, and loses no content", async () => {
+    const ctx = await swap(
+      { afterSwap: async () => (await rm(ctx.at("b.md")), writeFile(ctx.at("c.md"), "new file")) },
+      {
+        wait: async () => {
+          throw new Error("stop");
+        },
+      },
+    );
+    await ctx.run();
+    expect(await ctx.read("b.md")).toBe("b");
+    expect(await ctx.read("c.md")).toBe("new file");
+    expect(await ctx.beside()).toHaveLength(1);
+  });
+
+  it("hands the new folder to the caller after the changes moved over", async () => {
+    let seen: Record<string, string> = {};
+    const ctx = await swap(
+      { afterSwap: () => writeFile(ctx.at("c.md"), "new file") },
+      {
+        keepNew: async (path) => {
+          seen = { a: await readFile(join(path, "a.md"), "utf8") };
+          await rename(path, join(tmp, "kept-new"));
+        },
+      },
+    );
+    await ctx.run();
+    expect(seen).toEqual({ a: "a of the new version" });
+    expect(await ctx.read("c.md")).toBe("new file");
+    expect(await ctx.beside()).toEqual([]);
+  });
+
+  it("keeps a save made in the old folder after the swap over an older one of the new folder", async () => {
+    let aside = "";
+    const ctx = await swap({
+      afterSwap: async () => {
+        await writeFile(ctx.at("b.md"), "older");
+        const name = (await readdir(ctx.root)).find((entry) => entry.endsWith(".old"))!;
+        aside = join(ctx.root, name);
+      },
+      // A program that still holds the old folder writes into it before it goes back.
+      between: () => writeFile(join(aside, "b.md"), "newer"),
+    });
+    await ctx.run();
+    expect(await ctx.read("b.md")).toBe("newer");
   });
 });
 

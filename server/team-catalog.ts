@@ -58,6 +58,14 @@ export interface CatalogSyncResult {
   issues: CatalogSyncIssue[];
   /** Of the list this pass acted on. Left out when signed out or when the list failed. */
   stamp?: string;
+  /** The edited plugins that the server has a newer version of. Left out when there is none. */
+  overtaken?: OvertakenPlugin[];
+}
+
+/** A plugin whose folder the member edited, as recorded after the sync, and the newer server row. */
+export interface OvertakenPlugin {
+  record: ManagedCatalogItem;
+  item: TeamCatalogItemSummary;
 }
 
 /** `name_taken`: another team's plugin of this name is installed, or asked for, on this machine. */
@@ -325,6 +333,124 @@ export async function writeTree(temp: string, files: readonly PreparedCatalogFil
  */
 export type OldTree = "none" | "removed" | "replaced_local" | "changed" | "kept" | "refused";
 
+/** How long a save that removed a file first gets to write it again. */
+const LATE_SAVE_MS = 1_000;
+
+export interface SwapOptions {
+  /** What happens to the new tree after the old one went back and took its changes. Left out: it is removed. */
+  keepNew?(path: string): Promise<void>;
+  wait?(ms: number): Promise<unknown>;
+}
+
+const absent = (error: unknown): undefined => {
+  if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  return undefined;
+};
+
+/** True when `path` in `root` is a link, or `root` or a folder on the way to it is a link or is no folder. */
+async function reachedThroughLink(root: string, path: string): Promise<boolean> {
+  const parts = ["", ...path.split("/")];
+  let at = root;
+  for (const [index, part] of parts.entries()) {
+    at = join(at, part);
+    const info = await lstat(at).catch(absent);
+    if (!info) return false;
+    if (info.isSymbolicLink() || (index < parts.length - 1 && !info.isDirectory())) return true;
+  }
+  return false;
+}
+
+const changeTime = async (path: string) => (await lstat(path, { bigint: true })).ctimeNs;
+
+/** The time of the disk of `path`, which is not always the time of the clock. Zero when it cannot be read. */
+async function diskTime(path: string): Promise<bigint> {
+  try {
+    await writeFile(path, "");
+    return await changeTime(path);
+  } catch {
+    return 0n;
+  } finally {
+    await rm(path, { force: true }).catch(() => undefined);
+  }
+}
+
+/**
+ * Moves what was changed in the tree `from`, which the app wrote as `written` at the time `since`, into the tree `to`
+ * that took its place again. The newest save of a file wins, and a file that was deleted in `from` is deleted in `to`.
+ * False: something could not be moved or read, so `from` must be kept.
+ */
+async function takeOver(
+  from: string,
+  to: string,
+  written: readonly PreparedCatalogFile[],
+  since: bigint,
+  wait: (ms: number) => Promise<unknown>,
+): Promise<boolean> {
+  const wrote = new Map(written.map((file) => [file.path, file.bytes]));
+  const moved = new Set<string>();
+  let whole = true;
+  const keep = () => {
+    whole = false;
+  };
+  /** The files of `written` that are not in `from`, after every change that is there moved over. */
+  const move = async (): Promise<string[]> => {
+    const seen = new Set<string>();
+    const walk = async (dir: string): Promise<void> => {
+      for (const entry of await readdir(join(from, dir), { withFileTypes: true })) {
+        const path = dir ? `${dir}/${entry.name}` : entry.name;
+        if (entry.isDirectory()) {
+          await walk(path).catch(keep);
+          continue;
+        }
+        seen.add(path);
+        try {
+          const source = join(from, path);
+          const bytes = wrote.get(path);
+          if (bytes && entry.isFile() && bytes.equals(await readFile(source))) continue;
+          // Nothing is written or deleted through a link: what is behind it belongs to somebody else.
+          if (await reachedThroughLink(to, path)) {
+            keep();
+            continue;
+          }
+          const target = join(to, path);
+          const there = await changeTime(target).catch(absent);
+          // Saved in the folder that went back, after the change in the other one: that save stays.
+          if (there !== undefined && there >= since && there > (await changeTime(source))) continue;
+          await mkdir(dirname(target), { recursive: true });
+          await rename(source, target);
+          moved.add(path);
+        } catch {
+          keep();
+        }
+      }
+    };
+    await walk("").catch(keep);
+    return [...wrote.keys()].filter((path) => !seen.has(path) && !moved.has(path));
+  };
+  let missing = await move();
+  if (missing.length > 0) {
+    // An editor can remove a file and write it again under the same name.
+    await wait(LATE_SAVE_MS);
+    missing = await move();
+  }
+  for (const path of missing) {
+    try {
+      // Only a file that is not there was deleted. Every other failure of the read says nothing.
+      if ((await reachedThroughLink(from, path)) || (await reachedThroughLink(to, path))) {
+        keep();
+        continue;
+      }
+      if ((await lstat(join(from, path)).catch(absent)) !== undefined) continue;
+      const target = join(to, path);
+      const there = await changeTime(target).catch(absent);
+      if (there !== undefined && there < since) await rm(target);
+    } catch {
+      keep();
+    }
+  }
+  return whole;
+}
+
 /**
  * Write the new tree next to `dest`, move whatever is at `dest` aside, and put the new tree in place.
  * `settleOld` decides about the old tree only after it was moved aside, so a change made to it during
@@ -333,12 +459,15 @@ export type OldTree = "none" | "removed" | "replaced_local" | "changed" | "kept"
  * `guard` says that `dest` is still reached through its own, unlinked catalog folder. It runs right before
  * the staging and again right before the swap, because the download in between can take long enough for the
  * folder to be replaced by a link; when it fails nothing is changed and the result is `refused`.
+ * When the old tree goes back, what was saved in the new one meanwhile goes with it, and the new tree stays
+ * when that cannot be done.
  */
 export async function installTree(
   dest: string,
   files: readonly PreparedCatalogFile[],
   settleOld: (aside: string) => Promise<OldTree>,
   guard: () => Promise<boolean>,
+  { keepNew, wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) }: SwapOptions = {},
 ): Promise<OldTree> {
   const parent = dirname(dest);
   if (!(await guard())) return "refused";
@@ -373,13 +502,18 @@ export async function installTree(
     throw error;
   }
   if (!hadOld) return "none";
+  // A file of the old tree that changes from here on was saved after the swap.
+  const since = await diskTime(`${temp}.mark`);
   const outcome = await settleOld(aside);
   if (outcome === "kept" || outcome === "changed") {
-    // The old tree could not be removed, or was edited meanwhile, so it goes back and the new one is dropped.
+    // The old tree could not be removed, or was edited meanwhile, so it goes back.
+    const newer = `${temp}.new`;
     try {
-      await rename(dest, `${temp}.new`);
+      await rename(dest, newer);
       await rename(aside, dest);
-      await rm(`${temp}.new`, { recursive: true, force: true });
+      if (!(await takeOver(newer, dest, files, since, wait))) console.error("team catalog kept the new folder: what was saved in it could not move back");
+      else if (keepNew) await keepNew(newer);
+      else await rm(newer, { recursive: true, force: true });
     } catch {
       console.error("team catalog could not put a replaced folder back");
     }
@@ -692,6 +826,7 @@ export function createTeamCatalogSync(deps: TeamCatalogDeps) {
     const { winners, conflicts } = selectWinners(listed.filter((item) => item.kind === "plugin" && asked.has(`${item.team_id}\0${item.name}`)), held);
     for (const item of conflicts) issues.push({ kind: item.kind, name: item.name, teamId: item.team_id, code: "name_conflict" });
     const next: ManagedCatalogItem[] = [];
+    const overtaken: OvertakenPlugin[] = [];
     // Records a winner took over; the cleanup below does not treat them as removed items.
     const consumed = new Set<ManagedCatalogItem>();
     const winnerDests = winners.flatMap((item) => catalogDest(deps.paths, item.kind, item.name) ?? []);
@@ -782,7 +917,9 @@ export function createTeamCatalogSync(deps: TeamCatalogDeps) {
           let read: Promise<TeamCatalogPackage> | undefined;
           const live = () =>
             (read ??= deps.api.getTeamCatalogItem(current.origin, current.instanceId, current.key, { teamId: item.team_id, kind: item.kind, name: item.name }));
-          next.push(equal ? keepHeld(prior, ownedRecord(item, hashDiskTree(local.files), executablesOf(local.files), from, backup)) : await holdTeamVersion(prior, item, live, issue));
+          const record = equal ? keepHeld(prior, ownedRecord(item, hashDiskTree(local.files), executablesOf(local.files), from, backup)) : await holdTeamVersion(prior, item, live, issue);
+          next.push(record);
+          if (!equal && prior.itemId === item.item_id && item.version > prior.version) overtaken.push({ record, item });
           // An edited folder keeps the skills that a newer version removed, so the member is told which ones.
           if (!equal && prior.itemId === item.item_id && item.version > prior.version) {
             const removed = await removedSkills(current, item, prior.version, live);
@@ -868,7 +1005,13 @@ export function createTeamCatalogSync(deps: TeamCatalogDeps) {
     const latest = (await deps.store.readManaged()) ?? previous;
     // The opt-in list is written here too, so a file from an older build keeps what it installed, for this account.
     await deps.store.writeManaged({ ...latest, catalogItems: records, optedIn: adoptOptIns(latest, current.userId) });
-    return { userId: current.userId, listFailed, issues, ...(listFailed ? {} : { stamp: stampOf(current.userId, asked, listed) }) };
+    return {
+      userId: current.userId,
+      listFailed,
+      issues,
+      ...(listFailed ? {} : { stamp: stampOf(current.userId, asked, listed) }),
+      ...(overtaken.length > 0 ? { overtaken } : {}),
+    };
   }
 
   /** The stamp of the catalog as it is now, from one list request. Null: signed out, or the list failed. Writes nothing. */

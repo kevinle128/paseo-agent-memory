@@ -6,7 +6,7 @@ import { resolvePaths } from "../server/harness-paths";
 import { createInventoryApi } from "../server/inventory-api";
 import { buildSyncReport, createSkillHub } from "../server/skill-hub";
 import { createStore, type CredentialFile } from "../server/store";
-import { HubSyncIssue } from "../shared/skill-hub";
+import { HubSyncIssue, HubSyncReport } from "../shared/skill-hub";
 import { hashTeamCatalogFiles } from "../server/team-catalog";
 
 const SECRET = "pam-test-key-9f3a/SECRET";
@@ -222,6 +222,14 @@ describe("skill.hub read", () => {
         { kind: "plugin" as const, name: "pengi", teamId: "t1", code: "removal_held" as const, removedSkills: ["review", plainKey, "../escape"] },
         { kind: "plugin" as const, name: "other", teamId: "t1", code: "removal_held" as const, removedSkills: [plainKey] },
       ],
+      merges: [
+        { name: "pengi", teamId: "t1", version: 2, outcome: "conflict" as const, paths: ["a.md", `${plainKey}.md`] },
+        { name: plainKey, teamId: "t1", version: 2, outcome: "waiting" as const },
+        // Nothing that may be shown is left of its files, and "no files" would say another thing.
+        { name: "hidden", teamId: "t1", version: 2, outcome: "conflict" as const, paths: [plainKey] },
+        { name: "unknown", teamId: "t1", version: 2, outcome: "conflict" as const, paths: [] },
+        { name: "tool", teamId: "t1", version: 2, outcome: "not_possible" as const, code: "unsendable_files" as const, paths: [plainKey], backup: `~/${plainKey}` },
+      ],
     };
     let owner = "u1";
     const hub = createSkillHub({
@@ -238,7 +246,16 @@ describe("skill.hub read", () => {
       if (snapshot.state !== "connected") throw new Error("expected connected");
       // A removed skill comes from a file path of the server, so a name that would not be shown is left out.
       const kept = { ...report.issues[4]!, removedSkills: ["review"] };
-      expect(snapshot.sync).toEqual({ listFailed: false, delivered: [report.delivered[0]], issues: [report.issues[0], kept] });
+      expect(snapshot.sync).toEqual({
+        listFailed: false,
+        delivered: [report.delivered[0]],
+        issues: [report.issues[0], kept],
+        merges: [
+          { ...report.merges[0]!, paths: ["a.md"] },
+          report.merges[3],
+          { name: "tool", teamId: "t1", version: 2, outcome: "not_possible", code: "unsendable_files" },
+        ],
+      });
       expect(JSON.stringify(snapshot)).not.toContain(plainKey);
       // A report made for another account is not shown to this one.
       owner = "someone-else";
@@ -756,6 +773,35 @@ describe("skill.hub requests", () => {
     } finally {
       down.lifetime.abort();
     }
+  });
+});
+
+describe("buildSyncReport with the merges of the sync", () => {
+  const owners = new Map([["plugin\0pack", "team-a"], ["plugin\0tool", "team-a"]]);
+  const empty = { targets: [], tools: [], conflicts: [], limitations: [], delivered: [], replaced: [] };
+  const merge = { teamId: "team-a", version: 2 };
+  const held = (name: string) => ({ kind: "plugin" as const, name, teamId: "team-a", code: "removal_held" as const, removedSkills: ["a"] });
+
+  it("keeps what the card has to say, and no merge that was done", () => {
+    const report = buildSyncReport({
+      pulled: { userId: "u1", listFailed: false, issues: [held("pack"), held("tool")] },
+      report: empty,
+      owners,
+      previous: undefined,
+      merges: [
+        { ...merge, name: "pack", outcome: "merged" },
+        { ...merge, name: "tool", outcome: "not_possible", code: "write_failed", paths: ["x"], backup: "~/copy" },
+      ],
+    });
+    expect(report.merges).toEqual([{ ...merge, name: "tool", outcome: "not_possible", code: "write_failed", paths: ["x"], backup: "~/copy" }]);
+    // The folder of a merged plugin holds the removed skills no more, so nothing says that it does.
+    expect(report.issues).toEqual([held("tool")]);
+    expect(HubSyncReport.parse(report)).toEqual(report);
+  });
+
+  it("has no list when there is nothing to say", () => {
+    const report = buildSyncReport({ pulled: { userId: "u1", listFailed: false, issues: [] }, report: empty, owners, previous: undefined, merges: [{ ...merge, name: "pack", outcome: "merged" }] });
+    expect(report).not.toHaveProperty("merges");
   });
 });
 

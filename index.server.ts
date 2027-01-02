@@ -219,6 +219,8 @@ export default function contribute(server: PluginServerContext) {
       const round = await teamRequests.beforeSync();
       const pulled = await teamCatalog.syncOnce();
       await teamRequests.afterSync(round);
+      // Before the tool pass, so that an edit that the merge closes reaches the tools in this pass.
+      const merges = await teamChanges.mergeOvertaken(pulled.overtaken ?? []);
       const report = await managedHome.reconcileOnce(options);
       // The account the pull itself used, not one read before or after it.
       const userId = pulled.userId;
@@ -230,8 +232,12 @@ export default function contribute(server: PluginServerContext) {
       // Reconcile knows names only; the installed record says which team's copy is on disk.
       const items = (await store.readManaged())?.catalogItems ?? [];
       const owners = new Map(items.map((row) => [`${row.kind}\0${row.name}`, row.teamId]));
-      updateCheck.passEnded(passSettled(pulled, report, new Set(items.map((row) => row.name))) ? pulled.stamp : undefined);
-      lastSync = { userId, report: buildSyncReport({ pulled: { ...pulled, userId }, report, owners, previous: lastSync }) };
+      const names = new Set(items.map((row) => row.name));
+      const settled = passSettled(pulled, report, names, merges);
+      // A pass that only waits for a quiet folder is no failure: the next check comes after the normal time.
+      if (!settled && passSettled(pulled, report, names, merges.filter((row) => row.outcome !== "waiting"))) updateCheck.passEnded(undefined, true);
+      else updateCheck.passEnded(settled ? pulled.stamp : undefined);
+      lastSync = { userId, report: buildSyncReport({ pulled: { ...pulled, userId }, report, owners, previous: lastSync, merges }) };
       return report;
     } catch (error) {
       // Cleared on failure, so a pull that throws does not leave an older report on screen.

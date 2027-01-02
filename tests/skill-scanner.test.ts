@@ -435,6 +435,22 @@ describe("scanLocalSkills", () => {
   });
 });
 
+describe("scanLocalSkills and the folders that a replace leaves next to a plugin", () => {
+  it("reports no skill of them, also when a tool holds a copy", async () => {
+    tmp = await mkdtemp(join(tmpdir(), "skill-scan-"));
+    const home = join(tmp, "Users", MARKER);
+    for (const name of ["pack", ".tmp-0123456789ab.old", ".tmp-0123456789ab.new"]) {
+      const plugin = join(home, ".agent-memory", "plugins", name);
+      await writeSkill(join(plugin, "skills", "pack-skill"), `body of ${name}`);
+      await mkdir(join(plugin, ".cursor-plugin"), { recursive: true });
+      await writeFile(join(plugin, ".cursor-plugin", "plugin.json"), JSON.stringify({ name }));
+      await cp(plugin, join(home, ".cursor", "plugins", "local", name), { recursive: true });
+    }
+    const located = await scanLocatedSkills({ paths: resolvePaths({ PATH: "" }, home), env: { PATH: "" }, systemDirs: [] });
+    expect(located.filter((item) => item.skill.harness === "cursor").map((item) => item.skill.relative_path)).toEqual(["pack/skills/pack-skill/SKILL.md"]);
+  });
+});
+
 describe("scanLocalSkills for plugins Claude Code installed", () => {
   const PLUGIN_BODY = "PLUGIN_SKILL_BODY_9f3a";
 

@@ -2,7 +2,7 @@ import { chmod, mkdir, mkdtemp, realpath, rm, symlink, unlink, writeFile } from 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { copyDifference, hashTree, PYTHON_GENERATED } from "../server/local-tree";
+import { copyDifference, hashTree, loadLocalCatalog, PYTHON_GENERATED } from "../server/local-tree";
 
 let root: string;
 
@@ -110,5 +110,15 @@ describe("the difference of a copy from the team plugin", () => {
     const team = await pair();
     await chmod(join(root, "copy", "run.js"), 0o755);
     expect(await difference(team)).toBe("copy_differs");
+  });
+});
+
+describe("loadLocalCatalog and the folders that a replace leaves next to a plugin", () => {
+  it("reads none of them as a plugin, and still reads a hidden folder of the member", async () => {
+    const kept = [".tmp-0123456789ab", ".tmp-0123456789ab.old", ".tmp-0123456789ab.new"];
+    for (const name of [...kept, "pack", ".mine", ".tmp-notes"]) await write(`plugins/${name}/plugin.json`, "{}");
+    const catalog = await loadLocalCatalog(join(root, "skills"), join(root, "plugins"));
+    expect(catalog.plugins.map((plugin) => plugin.name).sort()).toEqual([".mine", ".tmp-notes", "pack"]);
+    expect([...catalog.unreadablePlugins]).toEqual([]);
   });
 });

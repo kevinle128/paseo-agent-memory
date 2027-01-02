@@ -645,6 +645,10 @@
     "moreFilesOne": "và {{count}} file khác",
     "moreFilesMany": "và {{count}} file khác",
     "used": "Đã dùng version {{version}}. Bản cũ ở:",
+    "merged": "Đã gộp thay đổi của bạn vào version {{version}}. Bản cũ ở:",
+    "mergeConflictOne": "App chưa gộp được thay đổi của bạn vào version {{version}}, vì cả hai cùng sửa file:",
+    "mergeConflictMany": "App chưa gộp được thay đổi của bạn vào version {{version}}, vì cả hai cùng sửa các file:",
+    "mergeWaiting": "App sẽ gộp thay đổi của bạn vào version {{version}} khi bạn ngừng sửa.",
     "useMoveOut": "Chưa thay gì. Hãy chuyển các file này ra khỏi thư mục plugin rồi bấm lại:",
     "useServerMoved": "Chưa thay gì: server vừa có version mới hơn.",
     "useUnfinished": "Không cập nhật xong. Bản cũ ở:"
